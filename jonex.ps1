@@ -693,6 +693,15 @@ switch ($Command) {
             Write-Host "Jonex Wiki 配置已存在: deploy\.env.jonex_wiki" -ForegroundColor Yellow
         }
 
+        $envAnythingFile = Join-Path $DeployDir ".env.jonex_anything"
+        $envAnythingExample = Join-Path $DeployDir ".env.jonex_anything.example"
+        if (-not (Test-Path $envAnythingFile)) {
+            Copy-Item $envAnythingExample $envAnythingFile
+            Write-Host "已创建 JonexAnything 配置: deploy\.env.jonex_anything" -ForegroundColor Green
+        } else {
+            Write-Host "JonexAnything 配置已存在: deploy\.env.jonex_anything" -ForegroundColor Yellow
+        }
+
         $envOntologyCompileFile = Join-Path $DeployDir ".env.ontology_compile"
         $envOntologyCompileExample = Join-Path $DeployDir ".env.ontology_compile.example"
         if (-not (Test-Path $envOntologyCompileFile)) {
@@ -701,7 +710,7 @@ switch ($Command) {
         } else {
             Write-Host "Ontology Compile 配置已存在: deploy\.env.ontology_compile" -ForegroundColor Yellow
         }
-        Write-Host "下一步: 按需修改 deploy\.env、deploy\.env.rag、deploy\.env.mcp、deploy\.env.openkb、deploy\.env.jonex_wiki 和 deploy\.env.ontology_compile" -ForegroundColor Yellow
+        Write-Host "下一步: 按需修改 deploy\.env、deploy\.env.rag、deploy\.env.mcp、deploy\.env.openkb、deploy\.env.jonex_wiki、deploy\.env.jonex_anything 和 deploy\.env.ontology_compile" -ForegroundColor Yellow
 
         # 同时初始化前端 .env
         & $PSCommandPath "frontends-env"
@@ -1144,4 +1153,3 @@ switch ($Command) {
         exit 1
     }
 }
-

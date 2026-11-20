@@ -1,5 +1,5 @@
 # ============================================================
-# Jonex 平台 Makefile
+# Jonex平台 Makefile
 #
 # 模式约定:
 #   1) macOS/Linux 本机开发（中间件/RAG 走 Docker，前端本机运行，后端断点调试走 VSCode Debug）
@@ -126,7 +126,7 @@ LOCAL_BACKEND_ENV := ENV=dev DB_HOST=127.0.0.1 DB_PORT=$(DB_PORT) DB_USERNAME=$(
 	rebuild-gateway rebuild-sidecar rebuild-knowledge-base rebuild-business-domain rebuild-platform \
 	rebuild-frontend-gateway rebuild-shell-frontend rebuild-core-business-frontend rebuild-platform-management-frontend rebuild-ecosystem-management-frontend \
 	restart-gateway restart-sidecar restart-knowledge-base restart-business-domain restart-platform restart-frontend restart-frontend-gateway restart-shell-frontend restart-core-business-frontend restart-platform-management-frontend restart-ecosystem-management-frontend \
-	scale-knowledge-base up-postgres up-redis up-milvus up-lightrag pull-lightrag init-db db-migrate db-migrate-after-up test clean \
+	scale-knowledge-base up-postgres up-redis up-milvus up-lightrag pull-lightrag init-db db-migrate db-migrate-after-up db-create-jonex-anything test clean \
 	build-rag-slim build-rag-full \
 	exec-postgres exec-gateway exec-sidecar exec-knowledge-base exec-business-domain exec-platform exec-lightrag exec-shell-frontend \
 	shell-postgres shell-gateway shell-sidecar shell-knowledge-base shell-business-domain shell-platform shell-lightrag shell-frontend \
@@ -137,10 +137,10 @@ LOCAL_BACKEND_ENV := ENV=dev DB_HOST=127.0.0.1 DB_PORT=$(DB_PORT) DB_USERNAME=$(
 # 帮助信息
 # ------------------------------------------------------------
 help: ## 显示帮助信息
-	@echo "=== Jonex 平台 Makefile ==="
+	@echo "=== Jonex平台 Makefile ==="
 	@echo ""
 	@echo "初始化:"
-	@echo "  make init                         初始化 deploy/.env、deploy/.env.rag、deploy/.env.mcp、deploy/.env.openkb、deploy/.env.jonex_wiki、deploy/deploy/.env.ontology_compile、前端 .env"
+	@echo "  make init                         初始化 deploy/.env、deploy/.env.rag、deploy/.env.mcp、deploy/.env.openkb、deploy/.env.jonex_wiki、deploy/.env.jonex_anything、deploy/.env.ontology_compile、前端 .env"
 	@echo "  make frontends-env                仅初始化各前端子应用的 .env（从 .env.example 复制）"
 	@echo "  make version                      查看 Docker / Compose 版本"
 	@echo ""
@@ -269,6 +269,12 @@ init: ## 初始化环境配置
 	else \
 		echo "Jonex Wiki 配置已存在: deploy/.env.jonex_wiki"; \
 	fi
+	@if [ ! -f deploy/.env.jonex_anything ]; then \
+		cp deploy/.env.jonex_anything.example deploy/.env.jonex_anything; \
+		echo "已创建 JonexAnything 配置: deploy/.env.jonex_anything"; \
+	else \
+		echo "JonexAnything 配置已存在: deploy/.env.jonex_anything"; \
+	fi
 	@if [ ! -f deploy/.env.ontology_compile ]; then \
 		cp deploy/.env.ontology_compile.example deploy/.env.ontology_compile; \
 		echo "已创建 Ontology Compile 配置: deploy/.env.ontology_compile"; \
@@ -283,7 +289,7 @@ init: ## 初始化环境配置
 	@# 与 .vscode/launch.json）依赖它们，而 launch.json 里那份是写死的，承载不了随机 token。
 	@# ⚠️ 生产不要带这个开关。
 	@$(PYTHON) scripts/security/rotate_secrets.py --fill-missing --profile deploy --keep-llmgw-tokens
-	@echo "下一步: 按需修改 deploy/.env、deploy/.env.rag、deploy/.env.mcp、deploy/.env.openbk、deploy/.env.jonex_wiki 和 deploy/.env.ontology_compile"
+	@echo "下一步: 按需修改 deploy/.env、deploy/.env.rag、deploy/.env.mcp、deploy/.env.openkb、deploy/.env.jonex_wiki、deploy/.env.jonex_anything 和 deploy/.env.ontology_compile"
 	@$(MAKE) frontends-env
 
 frontends-env: ## 初始化各前端子应用 .env
@@ -506,7 +512,7 @@ wiki-runtime-setup: ## 管理员首次准备 Linux Wiki Agent 环境
 
 wiki-check: ## 检查运行中的 Wiki Agent 沙箱和解析分流
 	docker exec -i jonex-wiki python - < deploy/wiki-agent-preflight.py
-	docker exec jonex-knowledge-base python -c 'from capabilities.knowledge_base.services.ingest_backend import resolve_backend; assert resolve_backend("jonex_wiki", "cos") == "rag"; print("Wiki 解析分流：rag")'
+	docker exec jonex-knowledge-base python -c 'from capabilities.knowledge_base.services.ingest_backend import resolve_backend; assert resolve_backend("jonex_wiki", "cos") == "jonex_anything"; print("Wiki 解析分流：Jonex Anything")'
 
 up-gpu: wiki-runtime-auto ## GPU Docker 部署（Windows/Linux/服务器，需 NVIDIA GPU）
 	@$(MAKE) --no-print-directory _wiki-up-gpu
@@ -692,6 +698,19 @@ exec-jonex-wiki: ## 进入 jonex-wiki 容器
 rebuild-jonex-wiki: ## 重建 jonex-wiki 镜像
 	cd deploy && DOCKER_BUILDKIT=1 COMPOSE_BAKE=1 BUILDX_BAKE_ENTITLEMENTS_FS=0 $(COMPOSE) $(COMPOSE_LOCAL_FILES) build --no-cache jonex-wiki
 
+# ── jonex-anything（B1 单容器：引擎 + 能力同进程）──
+up-jonex-anything: ## 启动 jonex-anything（引擎 + 能力同容器）
+	$(DOCKER_OVERRIDE) up -d jonex-anything
+
+logs-jonex-anything: ## 查看 jonex-anything 日志
+	@$(MAKE) logs-service SERVICE=jonex-anything
+
+exec-jonex-anything: ## 进入 jonex-anything 容器
+	$(DOCKER_OVERRIDE) exec jonex-anything bash
+
+rebuild-jonex-anything: ## 重建 jonex-anything 镜像
+	cd deploy && DOCKER_BUILDKIT=1 COMPOSE_BAKE=1 BUILDX_BAKE_ENTITLEMENTS_FS=0 $(COMPOSE) $(COMPOSE_LOCAL_FILES) build --no-cache jonex-anything
+
 # ── ontology-compile（P2 独立容器：本体编译能力 + worker 同进程）──
 up-ontology-compile: ## 启动 ontology-compile（本体编译独立容器）
 	$(DOCKER_OVERRIDE) up -d ontology-compile
@@ -704,6 +723,7 @@ exec-ontology-compile: ## 进入 ontology-compile 容器
 
 rebuild-ontology-compile: ## 重建 ontology-compile 镜像
 	cd deploy && DOCKER_BUILDKIT=1 COMPOSE_BAKE=1 BUILDX_BAKE_ENTITLEMENTS_FS=0 $(COMPOSE) $(COMPOSE_LOCAL_FILES) build --no-cache ontology-compile
+
 logs-postgres: ## 查看 Postgres 日志
 	@$(MAKE) logs-service SERVICE=postgres
 
@@ -1028,6 +1048,21 @@ db-migrate-dry: ## 预览待应用迁移（不执行）
 
 db-migrate-yes: ## 跳过确认直接执行待应用迁移（CI/自动化）
 	bash deploy/postgres/update/apply.sh --yes
+
+# jonex-anything 需要独立的 jonex_anything 库：引擎（Reference/JonexAnything/）
+# 按独立库设计，alembic 迁移与 advisory lock 都建立在该库上，不复用共享的 jonex 库。
+# 容器 CMD 是 `alembic upgrade head && python deploy/start_capability.py`，库不存在
+# 即硬启动失败（叠加 restart: unless-stopped 会变成崩溃循环）。
+# 全新部署由 migrations/009_jonex_anything_db.sql 在 initdb 时自动建库；
+# 存量数据卷 initdb 永不再跑，必须手工执行本 target 一次。脚本内已自带存在性判断，
+# 重复执行安全（库已存在则跳过）。说明见 deploy/README.md「数据库管理」。
+db-create-jonex-anything: ## 创建 jonex-anything 独立库（幂等；存量部署手工执行一次，全新部署由 initdb 自动建）
+	@db_exists=$$($(DOCKER_OVERRIDE) exec postgres psql -U $(DB_USERNAME) -d $(DB_NAME) -tAc "SELECT 1 FROM pg_database WHERE datname='jonex_anything'"); \
+	if [ "$$db_exists" = "1" ]; then \
+		echo "数据库 jonex_anything 已存在，跳过"; \
+	else \
+		$(DOCKER_OVERRIDE) exec postgres psql -U $(DB_USERNAME) -d $(DB_NAME) -c "CREATE DATABASE jonex_anything"; \
+	fi
 
 test: ## 运行基础健康检查
 	$(DOCKER_OVERRIDE) ps

@@ -382,3 +382,10 @@ Reference/Rag-anything/docs/process/result/document/export_response.json
 /reasoner/runners/konclude/lib/
 /reasoner/runners/konclude/Configs/
 /reasoner/runners/konclude/Tests/
+
+# ===== JonexAnything 公开版范围（仅源码与部署资产入库）=====
+# 测试夹具含内网实测数据、evals 含真实业务语料、docs 为内部设计文档、审计语料含外部文档
+/Reference/JonexAnything/tests/
+/Reference/JonexAnything/evals/
+/Reference/JonexAnything/docs/
+/Reference/JonexAnything/scripts/audit/corpus/
