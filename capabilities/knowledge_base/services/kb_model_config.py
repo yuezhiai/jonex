@@ -40,7 +40,7 @@ class ScopeDef:
     env_var: str
     #: 该 scope 对哪些 KB 类型可见（空 = 全部可见，再按 is_configurable 细化）
     kb_types: frozenset[str] = field(default_factory=frozenset)
-    #: 即使可见也不可写（如只读展示 scope）
+    #: 即使可见也不可写（如 jonex_anything 链的 VLM）
     reason_not_configurable: str = ""
 
 
@@ -88,6 +88,9 @@ RERANK_ENV_VAR = "RERANK_MODEL"
 #: 与解析/编译分开成组：重排发生在检索期，不属于这两步任何一步
 RERANK_STAGE = "retrieve"
 
+#: 走 jonex_anything 管线的 KB：解析链不吃 KB 级 VLM 覆盖（JonexAnythingClient 无 vlm 入参）
+JONEX_ANYTHING_BACKEND = "jonex_anything"
+
 
 def visible_scopes(kb_type: str) -> list[ScopeDef]:
     """按 KB 类型给出可见的**可写** scope（顺序即展示顺序）。"""
@@ -111,10 +114,14 @@ def show_rerank_row(kb_type: str) -> bool:
 
 def is_configurable(scope_def: ScopeDef, kb_type: str, ingest_backend: str = "") -> bool:
     """该 scope 在这个 KB 上是否可写。"""
+    if scope_def.scope == "parse_multimodal" and ingest_backend == JONEX_ANYTHING_BACKEND:
+        return False
     return True
 
 
 def not_configurable_reason(scope_def: ScopeDef, kb_type: str, ingest_backend: str = "") -> str:
+    if not is_configurable(scope_def, kb_type, ingest_backend):
+        return "该库解析走 JONEX Anything 管线，暂不支持按库指定模型"
     return ""
 
 
@@ -179,6 +186,7 @@ __all__ = [
     "EMBEDDING_LABEL",
     "EMBEDDING_LABEL_KEY",
     "EMBEDDING_SCOPE",
+    "JONEX_ANYTHING_BACKEND",
     "SCOPE_DEFS",
     "ScopeDef",
     "WIKI_KB_TYPES",

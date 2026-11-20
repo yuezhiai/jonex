@@ -48,7 +48,7 @@ LEGACY_KEY = "MCP_KEY_SECRET_LEGACY"
 
 
 def _is_env_file(p: Path) -> bool:
-    """收 ``.env*`` 与 ``env.*``（57 画像用无点命名 ``env.<profile>.57``），排除模板与备份。"""
+    """收 ``.env*`` 与 ``env.*``（57 画像用无点命名 ``env.jonex_anything.57``），排除模板与备份。"""
     n = p.name
     if ".bak." in n or n.endswith(".example"):
         return False

@@ -1,15 +1,15 @@
 # jonex_core/capability/atomic/ontology_compile/client.py
 # -*- coding: utf-8 -*-
-"""[jonex] 本体编译「调用侧」客户端（KB 用，设计 §4.3）—— 照同类 capability client 同构。
+"""[jonex] 本体编译「调用侧」客户端（KB 用，设计 §4.3）—— 照 `jonex_anything/client.py` 同构。
 
 调用链：`knowledge_base → Sidecar /invoke → atomic.ontology_compile.v1`。
-payload 形状与 `jonex_wiki` 等能力钉死同一套：`{action, knowledge_base_id, data}`；
+payload 形状与 `jonex_anything` / `jonex_wiki` 钉死同一套：`{action, knowledge_base_id, data}`；
 `tenant_id` 走 body 顶层 + `X-Tenant-ID` 头，**不放进 payload**。
 
 只支持 MOCK / REMOTE —— 引擎与适配器同进程（B1），REMOTE 指向的就是那个能力容器。
 `LOCAL` 显式报错而不是静默回落。
 
-**与样板 client 的两处有意差异（都是「没有对应物」而非放松判断）**：
+**与样板 `jonex_anything/client.py` 的两处有意差异（都是「没有对应物」而非放松判断）**：
 
 1. **没有 `_ENGINE_ERROR_MAP`**：样板那张表是拿引擎 `AppError.code`（字符串）翻平台异常的
    —— 本能力**目前不产生业务错误码**（`capability.py` 的错误面只有
@@ -20,7 +20,7 @@ payload 形状与 `jonex_wiki` 等能力钉死同一套：`{action, knowledge_ba
    `details` 的**（`sidecar/main.py:90` 的 `details: Optional[dict] = None` 声明、
    `:843` 的 `details=result.get("details")` 在 `/invoke` 成功路径**原样转发**）。将来本能力
    若要输出结构化错误信息，把它放进 `CapabilityResponse.error(..., details={...})` 即可
-   透传上来 —— 本 client 已按样板把信封里的 `details`
+   透传上来 —— 本 client 已按样板（`jonex_anything/client.py:185`）把信封里的 `details`
    带进抛出的异常（见 `_invoke`）。
 2. **`success` 缺键视为成功**（`result.get("success", True)`）：样板写的是 `not result.get("success")`。
    Sidecar **自己**读能力结果就是这个口径（`sidecar/proxy.py:146`、`sidecar/main.py:834` 的
@@ -110,10 +110,10 @@ class OntologyCompileClient(ABC):
         执行在容器内 worker 后台跑（能力 action 只入队），所以本调用**不是**长调用：
         要等结果靠 `get_compile_status` 轮询，别把等待压在这一次 POST 上。
 
-        `mode`：`extract_only`（rag 链过渡期）。
+        `mode`：`ingest_extract`（jxa 链）/ `extract_only`（rag 链过渡期）。
 
         `chunks`（过渡兼容通道，P4 后删）：**不传**（默认 `None`）时容器经 Sidecar 调
-        chunks 由调用方随任务传入（本版本不自取）。
+        jxa `list_chunks` **自取**（设计 §4.3，jxa 库即权威副本）；传了则优先用传进来的。
         `None` 与 `[]` 语义不同：`None` = 自取，`[]` = 显式空 —— 故 `None` **不上线**。
 
         `schema` / `options` 同纪律：`None` = 没指定，不上线（送出去等于让对面去猜
@@ -172,7 +172,7 @@ class OntologyCompileClient(ABC):
 
 
 class MockOntologyCompileClient(OntologyCompileClient):
-    """测试桩（与既有 mock client 对齐）：返回成功形状，不碰网络。"""
+    """测试桩（与 MockJonexAnythingClient 对齐）：返回成功形状，不碰网络。"""
 
     async def compile(self, **kwargs: Any) -> dict[str, Any]:
         return {"compile_id": "mock-compile", "status": "queued"}
@@ -230,7 +230,7 @@ class RemoteOntologyCompileClient(OntologyCompileClient):
         payload: dict[str, Any] = {"action": action, "data": data}
         if kb_id:
             # 能力侧 `_dispatch` 读 `payload.get("knowledge_base_id") or data.get("kb_id")`
-            # ——kb_id 走 payload 顶层（平台既有约定，同 jonex_wiki）。
+            # ——kb_id 走 payload 顶层（平台既有约定，同 jonex_anything / jonex_wiki）。
             # 取状态 / 重投不带 KB：它们按 compile_id 定位，多传一个无关参数只会多一处歧义。
             payload["knowledge_base_id"] = kb_id
         body = {

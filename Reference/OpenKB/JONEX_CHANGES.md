@@ -1,6 +1,6 @@
 # OpenKB Jonex（jonex）改动点清单
 
-> 本文件记录Jonex 平台对 vendored OpenKB 源码的所有改动点，便于后续升级 OpenKB 时
+> 本文件记录Jonex平台对 vendored OpenKB 源码的所有改动点，便于后续升级 OpenKB 时
 > 快速定位、重新 apply。**所有改动均以 `# [jonex]` 注释标记**，可全局搜索 `[jonex]` 定位。
 
 ## 一、注释规范
@@ -8,7 +8,7 @@
 - 单行改动：行尾加 `# [jonex]`。
 - 代码块改动：块首加 `# ── [jonex] <说明> ───`，块尾可加 `# ── [jonex] end ───`。
 - 新增参数/字段：行尾 `# [jonex]`，参数名统一加前缀 `_jonex_` 或 `X-Jonex-`（HTTP 头）。
-- 新增整文件：文件头注释标明 `# [jonex] 新增文件`。
+- 新增整文件：文件头注释标明 `# [jonex] Jonex新增文件`。
 
 ## 二、改动分类
 
@@ -97,7 +97,7 @@ scene 取值枚举：
 
 ## 七、env 链补齐 `DEFAULT_LLM_MODEL` 兜底（2026-10-08）
 
-> ⛔ **本节已被 §九 推翻（2026-10-08 晚，线上 `400004` 事故后）。**
+> ⛔ **本节已被 §九 推翻（2026-10-08 晚，线上环境 `400004` 事故后）。**
 > 本节补的"`DEFAULT_LLM_MODEL` 兜底"**形态不成立** —— openkb 的模型名原样交给
 > LiteLLM 会被剥掉 `provider/` 前缀，而 `DEFAULT_LLM_MODEL` 是裸名口径。
 > **保留本节只为记录沿革**；当前实现以 §九 为准（该兜底已删除）。
@@ -179,7 +179,7 @@ docker exec jonex-openkb rm -f /tmp/migrate_openkb_model.py                   # 
 
 ## 九、删除 env 链的 `DEFAULT_LLM_MODEL` 回落（2026-10-08，**推翻 §七**）
 
-**触发**：2026-10-08 线上 openkb 报上游 `400004`（服务 ID 不存在）。根因不是"模型名写错了"，而是 §七 补的那条兜底**形态不成立**。
+**触发**：2026-10-08 线上环境 openkb 报上游 `400004`（服务 ID 不存在）。根因不是"模型名写错了"，而是 §七 补的那条兜底**形态不成立**。
 
 **为什么不成立（核心事实）**：openkb 的模型名是**原样**交给 LiteLLM 的（`agent/query.py::build_run_config_from_bundle` → `LitellmModel(model=...)` → `litellm.acompletion`），而 LiteLLM 把 `X/Y` 一律当成 `provider/model`、**剥掉第一段**才发给上游。所以 openkb 要的是 `provider/上游服务ID` 形态。
 
@@ -187,7 +187,7 @@ docker exec jonex-openkb rm -f /tmp/migrate_openkb_model.py                   # 
 
 | 回落值（= 平台全局 `DEFAULT_LLM_MODEL`） | LiteLLM 剥一层后上游收到 | 结果 |
 | --- | --- | --- |
-| `deepseek/deepseek-flash`（服务 ID 自带斜杠） | `deepseek-flash` | ❌ `400004` 服务 ID 不存在（**线上实况**） |
+| `deepseek/deepseek-flash`（服务 ID 自带斜杠） | `deepseek-flash` | ❌ `400004` 服务 ID 不存在（**线上环境实况**） |
 | `deepseek-v4-flash-202605` | — | ❌ `LLM Provider NOT provided` |
 
 即这条回落**只会把「没配」这个一眼能看懂的错误，换成一个看不懂的上游错误**。故删除 —— 缺失即响亮失败。
@@ -197,7 +197,7 @@ docker exec jonex-openkb rm -f /tmp/migrate_openkb_model.py                   # 
   - **删除常量 `DEFAULT_MODEL_ENV_VAR`**（留着它就是个"待补回"的邀请）。平台侧同名常量在 `jonex_core.common.model_config`，与本模块无关。
   - `env_llm_model()` 改为**只读** `OPENKB_LLM_MODEL` → `None`。
   - `resolve_llm_model()` 优先级变为 **config 显式值 > `OPENKB_LLM_MODEL` > 抛错**；`ModelNotConfiguredError` 文案点明「必须是 `provider/上游服务ID` 形态」以及**为什么不回落** `DEFAULT_LLM_MODEL`（否则后人看到空兜底会想补回来）。
-  - `OPENKB_MODEL_ENV_VAR` 的长注释承载全部理由（含 `400004` 实例）。
+  - `OPENKB_MODEL_ENV_VAR` 的长注释承载全部理由（含 生产环境 `400004` 实例）。
 - `openkb/cli.py`：交互式 `init` 的 `ModelNotConfiguredError` 文案同步（`:1021` 附近）——`DEFAULT_LLM_MODEL` 只在"为什么不看它"的语境里出现。
 - `jonex_core/capability/atomic/openkb/openkb_adapter.py`：两处注释同步（`ModelNotConfiguredError` 的 `except` 分支、`_handle_init` 的 init 注释）。
 - `scripts/migrate_openkb_model.py`：`--to` 默认值**只取** `OPENKB_LLM_MODEL`（原为回落到 `DEFAULT_LLM_MODEL`）。它写进 `config.yaml` 的值同样喂给 LiteLLM，所以有着**完全相同**的形态问题 —— 回落会写出一个必然报错的模型名。缺失时退出码 1，文案说明前缀要求。
@@ -205,7 +205,7 @@ docker exec jonex-openkb rm -f /tmp/migrate_openkb_model.py                   # 
   - `tests/unit/test_openkb_model_resolution.py`：原「必须认 `DEFAULT_LLM_MODEL`」的三例翻转为「**必须不认**」；新增 `test_no_fallback_constant_left_behind`（断言常量已消失）与 `test_error_message_explains_the_provider_prefix`。
   - `tests/unit/test_migrate_openkb_model.py`：原 `test_to_falls_back_to_default_llm_model` 翻转为 `test_to_ignores_default_llm_model`；新增 `test_missing_to_error_explains_the_provider_prefix` / `test_explicit_to_still_wins`。
 
-**⚠️「按部署统一换模型只改一处」对 openkb 明确不成立，而且不该试图让它成立**：`DEFAULT_LLM_MODEL` 只对 `env_file` 里含 `.env` 的服务（platform / sidecar / llm-gateway / knowledge-base / atomic-rag / business-domain / task-center）生效；openkb / jonex-wiki / lightrag 各带**专属 env 文件**，本来就收不到它。换模型时这几个文件要一起改，且 openkb 那个必须带 `provider/` 前缀 —— 详见平台侧 `deploy/.env.example` 的 `DEFAULT_LLM_MODEL` 注释。
+**⚠️「按部署统一换模型只改一处」对 openkb 明确不成立，而且不该试图让它成立**：`DEFAULT_LLM_MODEL` 只对 `env_file` 里含 `.env` 的服务（platform / sidecar / llm-gateway / knowledge-base / atomic-rag / business-domain / task-center）生效；openkb / jonex-wiki / jonex-anything / lightrag 各带**专属 env 文件**，本来就收不到它。换模型时这几个文件要一起改，且 openkb 那个必须带 `provider/` 前缀 —— 详见平台侧 `deploy/.env.example` 的 `DEFAULT_LLM_MODEL` 注释。
 
 **语义不变点**：config 显式写 model 的存量 KB 行为不变；新建 KB 的模型来源不变（仍是环境变量），只是**缺变量时不再可能借兜底蒙混过关**。
 

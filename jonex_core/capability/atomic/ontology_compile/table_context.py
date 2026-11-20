@@ -5,7 +5,7 @@
 L946-1011 的 sanitize 族已先搬入本包 sanitize.py）。
 
   · 存档族：content_list 的表格子集 gzip 落盘，供 ontology_only 重抽回放（P0-b）
-  · A18 聚合：引擎表格片（ctype=table_row 锚）→ 存档条目（跨仓契约 1 的渲染常量在此）
+  · A18 聚合：jxa 表格片（ctype=table_row 锚）→ 存档条目（跨仓契约 1 的渲染常量在此）
   · _as_int / _parse_anchor_kv：锚串解析（_parse_anchor_kv 与平台 parse_file_source 同构但不复用）
 """
 from __future__ import annotations
@@ -149,9 +149,9 @@ def _table_context_items(content_list) -> list:
     return items
 
 
-# ── [jonex] A18：引擎表格片 → 存档条目聚合（spec §4.4）──────────────────
+# ── [jonex] A18：jxa 表格片 → 存档条目聚合（spec §4.4）──────────────────
 #
-# 与引擎 `table_packer.py:19-22` 的渲染常量**同源**；引擎侧改这两个常量时
+# 与 jxa `table_packer.py:19-22` 的渲染常量**同源**；引擎侧改这两个常量时
 # 这里必须同步（跨仓契约，见 docs/codes-modified-a18-consume-integration.md）。
 _A18_CELL_LEAD = "| "
 _A18_CELL_TAIL = " |"
@@ -169,7 +169,7 @@ def _as_int(value, default: int = 0) -> int:
 
 
 def _parse_anchor_kv(file_source: str) -> dict:
-    """引擎 file_source 锚串 → {键: 值}（`|` 分段、`=` 拆分）。
+    """jxa file_source 锚串 → {键: 值}（`|` 分段、`=` 拆分）。
 
     与 `jonex_core.common.file_source_util.parse_file_source` 同构但**不复用**：
     那个实现读掉 `tenant=` 却不回传 tenant 键，而读回校验（T6 前置段）要用它。
@@ -258,7 +258,7 @@ def _merge_row_fragments(frags: list, n_cols: int, sig: str) -> str:
 def _assemble_table_item(sig: str, pieces: list) -> dict:
     """一组表格片 → 一条存档条目 {type, table_body, table_caption, table_idx}。
 
-    表头锚点法（spec §4.4）：片内**首个 `| ` 行**即表头行（引擎每片恒重发表头），
+    表头锚点法（spec §4.4）：片内**首个 `| ` 行**即表头行（jxa 每片恒重发表头），
     它上方是 caption（可多行；续段标记在首个 caption 行行尾，逐行剥除）。
     完整片（`cell_start is None`）数据行原样采用；碎片按 (row_start, row_end)
     键控、`_merge_row_fragments` 拼回。
@@ -282,7 +282,7 @@ def _assemble_table_item(sig: str, pieces: list) -> dict:
         if header_idx is None:
             raise ValueError(
                 f"[jonex][A18] 表格分组 {sig} 内 chunk={kv.get('chunk')} 无表头锚点行"
-                "（引擎表格片恒含 `| ` 表头行）——产出形态漂移，拒绝静默聚合"
+                "（jxa 表格片恒含 `| ` 表头行）——产出形态漂移，拒绝静默聚合"
             )
         if header_cells is None:
             header_cells = _split_cells(lines[header_idx]) or []
@@ -352,7 +352,7 @@ def _assemble_table_item(sig: str, pieces: list) -> dict:
 
 
 def _table_context_items_from_chunks(chunks: list) -> list:
-    """[jonex] A18：引擎全量 chunk → `_table_ctx` 存档条目（聚合，spec §4.4）。
+    """[jonex] A18：jxa 全量 chunk → `_table_ctx` 存档条目（聚合，spec §4.4）。
 
     只消费 `ctype == "table_row"` 锚的片；无表格片 ⇒ 返回 []（合法值：
     「确认无表格」，前置段恒写档会把空列表也写下去）。

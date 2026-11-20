@@ -53,17 +53,18 @@
 **`not_found` 与「取不到」绝不判死**：前者可能是「任务行被清理了但产物还在」
 （既有对账的查证链就是为这种情况准备的），后者可能只是一次 HTTP 抖动。两者都交给硬超时。
 
-## 编排形状（本服务只认文档行上的粘性值）
+## 两条编排（本服务只认文档行上的粘性值）
 
-Ontology 库一律进任务中心，**走哪条编排由提交时定下的 `ingest_backend` 决定**
+Ontology 库一律进任务中心，但**走哪条编排由提交时定下的 `ingest_backend` 决定**
 （文档行的 `extra_metadata["ingest_backend"]`，`backend_for_document` 读它）：
 
 | `backend` | 这次是哪种操作（`tc_intent`） | 步骤 | 「切片已入库」发生在哪一步 | 这一步的文档状态 |
 | --- | --- | --- | --- | --- |
 | `rag`（默认） | `upload` | `parse` → `compile` | **`parse`**（`full` 解析 + 多模态 + 推切片，一趟做完） | `parse` → `ready` |
 | `rag` | `reparse` | 同上（重跑的是 `parse_1` + `compile_1`） | **`parse`**（`reparse_strict` 解析 + 删旧切片 + 推新切片） | `parse` → `ready` |
+| `jonex_anything` | `upload` | `parse` → `compile` | `parse`（jxa 的 `insert` 一趟干完解析+切块+写库） | `parse` → `ready` |
 
-**`parse` 结束时切片已经可检索** —— 所以**置 `ready` 的判据是「这一步是不是
+**三行的 `parse` 结束时切片都已经可检索** —— 所以**置 `ready` 的判据是「这一步是不是
 `parse`（或改版前遗留的 `ingest`）」**，`tc_intent` 那一列只用于运行方**选引擎档位**
 （`full` / `reparse_strict`），本服务不读它。⚠️ 判据仍然**不能按 `current_step` 的字面量
 猜**：算错就是把搜索在一个空库上放行，或者让 `ready` 永远不来（这一步的收口只此一处）。
@@ -72,8 +73,13 @@ Ontology 库一律进任务中心，**走哪条编排由提交时定下的 `inge
 `parse` 只解析）：`parse` 现在自己推切片，`ingest` 只剩**改版前遗留的在途任务**会走到
 （它们的子任务已经固化在库里），所以那一步照样置 `ready`。
 
+⚠️ `jonex_anything` 那一行**没有「重新解析」这一档**：jxa 引擎没有「严格重解析」这个口，
+所以对 jxa 编排的文档点「重新解析」**根本不走任务中心**（`reparse_document` 的分流门槛里
+带 `backend == "rag"`），它落到既有老链路、由既有对账收尾，**不进本服务视野**。
+
 **问谁的状态也是它决定的**，但那一层在 `_fetch_task_status` 里（`reconciliation_service`
-已按同一个粘性值分派到 atomic-rag），本服务把文档行原样喂给它就行，不重复判一次。
+已按同一个粘性值分流到 atomic-rag 或 `get_jonex_anything_client().get_task_status`），
+本服务把文档行原样喂给它就行，不重复判一次。
 
 ## 三条纪律
 
@@ -1105,14 +1111,15 @@ class TaskWatchService:
                 doc = None
 
             # ── 哪一步把文档推到 `READY`：**这一步的产物已经就位** ──
-            # 对 lightrag 是「切片进了 LightRAG 的那一刻」，对 openkb / jonex_wiki 是
-            # 「解析产物落盘、可以编译了」—— 判据落在同一个步骤代号上（见模块 docstring
-            # 那张表）：
+            # 对 lightrag 是「切片进了 LightRAG 的那一刻」，对 openkb 是「解析产物落盘、
+            # 可以编译了」—— 判据落在同一个步骤代号上（见模块 docstring 那张表）：
             #   · rag 链上传：`full` 解析 + 多模态 + 推切片，一趟做完；
             #   · rag 链重新解析：`reparse_strict` 解析 + 删旧切片 + 推新切片；
-            #   · **openkb 链**：`parse_only` 只落 `content.md`（不推切片、不进 LightRAG）。
+            #   · **openkb 链**：rag 档 `parse_only` 只落 `content.md`（不推切片、不进
+            #     LightRAG）；jxa 档 `insert` 交付 `content.md` + `assets/`（P4b）。
             #     置 `READY` 在这里的含义是「**解析产物就绪、可以编译了**」—— openkb 的
-            #     编译相位另由 `llm_wiki_compile_status` 表达（前端 `docPhase` 就是这么读的）。
+            #     编译相位另由 `llm_wiki_compile_status` 表达（前端 `docPhase` 就是这么读的）；
+            #   · jxa 链：`insert` 一趟干完解析 + 切块 + 写库。
             # `ingest`（`push_only`）也推切片 —— 现役编排里已经没有它，留着是让**改版前
             # 遗留的在途任务**照样收得了口（它们的子任务固化在库里）。
             # ⚠️ 判据**不看 `tc_intent`**（它只归运行方选引擎档位用），也不能按
@@ -1124,14 +1131,15 @@ class TaskWatchService:
                 # READY 口径，不新造状态（§3.7 砍掉 `DocStatus.PARSED` 的同一条理由：
                 # 任务中心链原样映射到既有的 PARSING → READY，不引入新状态去喂既有守卫）。
                 if doc is not None:
-                    # 下游的产出里带了推入的切片 id 就顺手回写。**三个候选字段名都试**
-                    # （历史接口名不统一）：
+                    # 下游的产出里带了推入的切片 id 就顺手回写。**三个字段名都要试**，
+                    # 因为两个后端不统一：
                     #   · atomic-rag 的状态接口给的是 **`lightrag_doc_ids`**
                     #     （`atomic-rag-server-v2.py::handle_get_task_status`）—— 注意它
                     #     既没有 `doc_ids` 也没有 `document_ids`；漏了这一个，这一列会
                     #     静默地永远是空的（引擎在 `reparse_strict` 里会**自己按
                     #     `document_id` 现查**旧切片，所以一直没症状 —— `_snapshot_old_doc_ids`），
                     #     但这一列就名不副实了，将来靠它的逻辑（删除、排障、优化）会踩空。
+                    #   · jonex_anything 的 `get_task_status` 给的是 `doc_ids`。
                     # 没有也不必补：删除侧有 `find_rag_doc_ids` 兜底，且注释明说这一列
                     # 「可能为空」（`document_service.py` 的删除段）。
                     doc_ids = (

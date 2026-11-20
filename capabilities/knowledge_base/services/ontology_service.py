@@ -20,7 +20,7 @@ from ..models import OntologyStatus
 from ..ontology_write_state import clear_ontology_write_state
 from ..repository import KnowledgeDocumentRepository
 from ..repository.task_center_repository import TaskCenterDocumentRepository
-from . import compile_backend  # [jonex] P2：compile 步后端判据
+from . import compile_backend, ingest_backend  # [jonex] P2：compile 步后端判据 + 解析链（mode）
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +143,7 @@ class OntologyService:
         *,
         strict: bool = False,
         operator_id: Optional[str] = None,
+        engine_chunks: Optional[list] = None,
     ) -> dict:
         """手动重抽本体（ontology-only）/ OpenKB 重新编译。
 
@@ -165,6 +166,9 @@ class OntologyService:
         真的发出去 —— 拿到的回执是「我收下了」的意思，收下的却是一件没发出去的事，
         就会一路等到硬超时。传 `strict=True` 让那两处**抛异常**，由调用方转成显式拒绝。
         默认值不动是为了不改既有语义；只有 compile handler 传它。
+
+        [jonex] A18：`engine_chunks` = jxa 链 compile 步读到的引擎全量 chunk，
+        **只随 strict 路提交透传**（rag 链恒 None）；非 jxa 链调用方不传，行为零变化。
 
         ── 三类库的「重新编译」：**改由任务中心重跑 `compile_1`** ──
 
@@ -372,10 +376,16 @@ class OntologyService:
         # 提交 ontology-only 任务（不在此处 ++retry / 置 EXTRACTING）
         try:
             if backend == "ontology_compile":
-                # 新服务：`chunks` 不传 = 容器在 worker 执行时按 `document_id`
-                # 从 LightRAG 直读（设计 §4.5 ①-②「跳过灌库步」）。
+                # 新服务：`chunks` 不传 = 容器**在 worker 执行时自取**（
+                # `jonex_core/capability/atomic/ontology_compile/worker.py` 的
+                # `_ensure_engine_chunks` → 经 Sidecar 调 jxa `list_chunks`，设计 §4.5 第 ① 步）
+                # —— **仅 `mode=ingest_extract`（jxa 链）** 自取；`mode=extract_only` 的 chunk
+                # 由抽取阶段按 `document_id` 从 LightRAG 直读、设计 §4.5 ①-② 明确「跳过灌库步」，
+                # 故不自取（jxa 里没有 rag 链文档的 chunk，自取只会空/报错）。
                 # 拿回的 `compile_id` 就落在下面那个 `task_id` 槽位
                 # （与 rag 路径**同一列** `rag_task_id` —— 查询侧靠粘性值决定去问谁）。
+                # `mode` 按**解析链**（不是本开关）定：jxa 链的 chunk 在引擎里 →
+                # `ingest_extract`；rag 链的 chunk 已在 LightRAG → `extract_only`。
                 #
                 # `content_generation` 与下面 rag 支**同源同值**（提交那一刻的文档代次）：
                 # 对账收尾的代次栅栏读 `status_info["content_generation"]`，而新服务的任务
@@ -385,7 +395,9 @@ class OntologyService:
                     document_id=document_id,
                     knowledge_base_id=knowledge_base_id,
                     tenant_id=tenant_id,
-                    mode="extract_only",
+                    mode=("ingest_extract"
+                          if ingest_backend.backend_for_document(doc) == "jonex_anything"
+                          else "extract_only"),
                     schema=schema,
                     content_generation=content_generation,
                     # [jonex] KB 级本体抽取模型（空 = 不带这个键，容器用默认模型）
@@ -401,6 +413,9 @@ class OntologyService:
                     ontology_schema=schema,
                     schema_version=schema_version,
                     content_generation=content_generation,
+                    # [jonex] A18：jxa 链随提交携带引擎全量 chunk（任务体灌库 + 读回
+                    # 校验用）；rag 链恒 None ⇒ Remote payload 不含该键，行为逐字一致。
+                    engine_chunks=engine_chunks,
                     # [jonex] KB 级本体抽取模型（空 = 不带这个键，引擎用默认模型）
                     ontology_model=ontology_model,
                     # [jonex] 手动重抽 = 明确要求重跑，必须传 force_retry。
@@ -534,7 +549,7 @@ class OntologyService:
         ⚠ 与解析链的 `ingest_backend` 是**两把钥匙、两个语义**：那个读
         `knowledge_info.ingest_backend`，本方法读 `knowledge_info.ontology_compile_backend`。
         独立成方法（而不是内联）还有一个实务理由：单测按既有形状 patch 它即可，
-        不必让桩会话去支持 `execute`。
+        不必让桩会话去支持 `execute`（`test_a18_ontology_service_engine_chunks.py` 先例）。
         """
         from .kb_type_service import get_kb_ontology_compile_backend
         return await get_kb_ontology_compile_backend(tenant_id, kb_id)

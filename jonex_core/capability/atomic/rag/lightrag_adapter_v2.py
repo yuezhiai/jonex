@@ -581,7 +581,7 @@ class LightRAGAdapterV2(BaseRAGCapability):
     ) -> Optional[dict]:
         """重新触发本体抽取（含幂等保护）。对应 action retry_ontology_extract。
 
-        engine_chunks: 引擎全量 chunk（rag 链恒 None ⇒ 不加键）。
+        engine_chunks: jxa 链 compile 步携带的引擎全量 chunk（rag 链恒 None ⇒ 不加键）。
         """
         payload = {
             "document_id": document_id,

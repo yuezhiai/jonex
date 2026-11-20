@@ -241,7 +241,7 @@ class ModelSettingService:
                     "label_key": scope_def.label_key,
                     "label": scope_def.label,
                     "stage": scope_def.stage,
-                    # `configurable=false` = 只读展示（向量化行等）：
+                    # `configurable=false` = 只读展示（向量化行、jonex_anything 链的 VLM）：
                     # 它表示"这个 scope 对这本库没有意义"，与"能不能改"是同一件事。
                     # 不再有第二层灰度开关（2026-10 移除）。
                     "configurable": configurable,

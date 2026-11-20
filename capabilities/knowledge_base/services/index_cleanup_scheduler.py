@@ -2,15 +2,16 @@
 
 **问题**：删 KB（`knowledge_info.delete`）只软删 KB 行与文档行
 （`cleanup_kb_residue`），不走逐文档删除链路，因此检索侧索引不会清：
-LightRAG 切片、OpenKB / jonex_wiki 引擎文档、Neo4j 本体节点都会残留。
-文档行一旦被批量软删，就没有「按文档删除」的入口了。
+LightRAG 切片、jonex_anything 投影、OpenKB / jonex_wiki 引擎文档、Neo4j 本体节点
+都会残留。文档行一旦被批量软删，就没有「按文档删除」的入口了。
 
 **补偿**：周期性扫描「父 KB 已软删、文档 `is_deleted=1`、`indexes_cleaned_at IS NULL`」
 的文档行，用**删除前的粘性快照**调用与 `delete_document` 相同的
 `DocumentService._remove_document_indexes`，成功后打标 `indexes_cleaned_at`。
 
-粘性快照来自文档行自身（`rag_doc_ids`）与 KB 行（`kb_type`）—— 注意文档 / KB 已软删，
-`_remove_document_indexes` 不能自己反查（会拿到空值），所以显式传入。
+粘性快照来自文档行自身（`rag_doc_ids` / `extra_metadata.ingest_backend`）与
+KB 行（`kb_type`）—— 注意文档/ KB 已软删，`_remove_document_indexes` 不能
+自己反查（会拿到空值，jxa 投影会被误判成 rag 而漏清），所以显式传入。
 
 单副本假设（与 `RetentionScheduler` 相同）：多副本会重复清理；引擎侧删除是幂等的，
 最坏是多打几条 warning。失败按文档隔离，未打标的行下一轮重试。
@@ -36,6 +37,7 @@ _PENDING_SQL = text("""
            d.knowledge_base_id,
            d.file_name,
            d.rag_doc_ids,
+           d.extra_metadata->>'ingest_backend' AS doc_backend,
            k.kb_type
       FROM knowledge_base.knowledge_documents d
       JOIN knowledge_base.knowledge_info k
@@ -350,6 +352,7 @@ class IndexCleanupScheduler:
                     kb_id=row["knowledge_base_id"],
                     file_name=row.get("file_name") or "",
                     rag_doc_ids=rag_doc_ids,
+                    doc_backend=row.get("doc_backend") or "rag",
                     kb_type=row.get("kb_type"),
                 )
                 # ⚠️ 引擎侧报告有失败时**绝不能打标**：打标就等于宣布「这文档清过了」，

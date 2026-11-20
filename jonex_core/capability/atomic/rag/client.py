@@ -209,7 +209,7 @@ class RAGClient(ABC):
         """获取知识库文档列表（分页）。
 
         `document_id` 走 LightRAG 的 jonex 扩展：按 `file_source` 里
-        `doc=<id>` 锚点过滤（部分 chunk 的 file_name 为 null，关键词筛不到它们）。
+        `doc=<id>` 锚点过滤（jxa chunk 的 file_name 为 null，关键词筛不到它们）。
         `file_path` 是精确匹配。两者都为 None 时行为与从前一致。
         """
         pass
@@ -295,9 +295,10 @@ class RAGClient(ABC):
     ) -> dict:
         """重新触发文档的本体抽取（ontology-only 模式）
 
-        engine_chunks: 引擎全量 chunk（rag 链恒 None）。
+        engine_chunks: jxa 链 compile 步携带的引擎全量 chunk（rag 链恒 None）。
         ontology_model: [jonex] KB 级本体抽取模型覆盖。**空字符串 = 不下发**，
             引擎走自己的默认链（`ONTOLOGY_LLM_MODEL`）—— 与「这个库没配置」等价。
+            设计见 docs/knowledge-base/kb-model-settings-design.md §5.2。
         """
         pass
 
@@ -661,7 +662,7 @@ class LocalRAGClient(RAGClient):
         # 位置传参会把 knowledge_base_id 错位到 tenant_id —— 必须关键字传参。
         # schema_version / schema_hash / force_retry / content_generation 为 v1 独有控制项，
         # v2 无对应透传，LOCAL 面忽略（开发环境专用，生产走 REMOTE）；
-        # [jonex] A18：engine_chunks 是 v2 载荷，**透传**。
+        # [jonex] A18：engine_chunks 是 v2 载荷（jxa 链前置段用），**透传**。
         return await self._adapter.retry_ontology_extract(
             document_id, tenant_id,
             knowledge_base_id=knowledge_base_id, file_path=file_path,
@@ -1022,7 +1023,7 @@ class RemoteRAGClient(RAGClient):
             payload["keyword"] = keyword
         if status:
             payload["status"] = status
-        # jonex 扩展：按 `doc=` 锚点过滤（部分 chunk 的 file_name 为 null）
+        # jonex 扩展：按 `doc=` 锚点过滤（jxa chunk 的 file_name 为 null）
         if document_id:
             payload["doc_id"] = document_id
         if file_path:
@@ -1174,7 +1175,7 @@ class RemoteRAGClient(RAGClient):
             payload["ontology_schema"] = ontology_schema
         if schema_hash:
             payload["schema_hash"] = schema_hash
-        # [jonex] A18：引擎全量 chunk（严格载荷；None ⇒ 不加键，
+        # [jonex] A18：jxa 链 compile 步的引擎全量 chunk（严格载荷；None ⇒ 不加键，
         # rag 链 payload 与从前逐字一致）
         if engine_chunks:
             payload["engine_chunks"] = engine_chunks

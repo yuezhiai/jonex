@@ -2,7 +2,8 @@
 """[jonex] 编译任务的 PG 存储（P2）。
 
 形状对齐 raganything `TaskRepository`（save/get），但落 PG 而非 JSON 文件。
-自建 engine（不复用平台 `jonex_core.common.database`）—— 与现有引擎容器自建 DB 层的做法一致，保持编译服务的存储边界独立。
+自建 engine（不复用平台 `jonex_core.common.database`）—— 与 `jonex-anything`
+容器自建 `infra/db.py` 的做法一致，保持编译服务的存储边界独立。
 """
 from __future__ import annotations
 

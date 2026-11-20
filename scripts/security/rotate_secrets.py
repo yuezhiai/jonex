@@ -6,11 +6,12 @@
     一个部署画像不是单个 `.env`，而是**一组**文件。以 `deploy/env/tencent/` 为例::
 
         .env.tencent                    JWT_SECRET GATEWAY_API_KEY INTERNAL_API_KEY MINIO_* LLMGW_INTERNAL_TOKENS
+        .env.jonex_anything.tencent     JWT_SECRET GATEWAY_API_KEY      <- 必须与 .env.tencent 同值
         .env.mcp.tencent                JWT_SECRET INTERNAL_API_KEY     <- 必须与 .env.tencent 同值
         .env.openkb.tencent             JWT_SECRET
         .env.jonex_wiki.tencent         JWT_SECRET
 
-    只改 `.env.tencent` 会造成**同值假设破裂**：例如某些服务仍发旧的
+    只改 `.env.tencent` 会造成**同值假设破裂**：例如 jonex-anything 仍发旧的
     `GATEWAY_API_KEY`，被 Gateway 拒绝；mcp-server 仍发旧 `INTERNAL_API_KEY`，
     MCP 知识库工具全部 401。故轮换必须以 profile 为单位、跨文件写入同一个新值。
 
@@ -53,7 +54,7 @@ PUBLIC_DEFAULTS: dict[str, set[str]] = {
     "JWT_SECRET": {
         "your_jwt_secret_key_here_please_change_in_production",
         "your_jwt_secret_key_here_change_in_production_please_use_a_strong_secret",
-        # 兄弟模板（.env.openkb / .env.jonex_wiki .example）
+        # 三个兄弟模板（.env.openkb / .env.jonex_wiki / .env.jonex_anything .example）
         # 用的是这个占位值。若不算哨兵，整键会被判成「各文件取值不一致，需人工确认」
         # 而被**整体跳过** → deploy/.env 的 JWT_SECRET 会留在空值上。
         "change-me-must-match-platform-deploy-env",
@@ -66,7 +67,7 @@ PUBLIC_DEFAULTS: dict[str, set[str]] = {
         "jonex_test_gateway",
         # `.env.ontology_compile.example` 的占位值（已注释说明「必须与 deploy/.env
         # 逐值一致」）。不算哨兵时，它与主 `.env` 的空值会被判成「各文件取值不一致」
-        # ⇒ fill-missing 整键跳过 ⇒ 新环境 ontology-compile 出站时 401。
+        # ⇒ fill-missing 整键跳过 ⇒ 新环境 ontology-compile 调 jxa 时 401。
         "change-me-must-match-platform-deploy-env",
     },
     "KEYCLOAK_CLIENT_SECRET": {
@@ -78,7 +79,7 @@ PUBLIC_DEFAULTS: dict[str, set[str]] = {
     "MINIO_SECRET_KEY": {"minioadmin"},
     "MINIO_ROOT_USER": {"minioadmin"},
     "REDIS_PASSWORD": {"change-me-in-production"},
-    "DB_PASSWORD": {"change-me-in-production"},
+    "DB_PASSWORD": {"change-me-in-production", "change-me"},
     # llm-gateway 令牌组：公开的测试令牌
     "LLMGW_INTERNAL_TOKENS": {"gw_lightrag,gw_platform,gw_openkb,gw_jonex_wiki"},
     # 注意：这里必须穷举 OLD_LLMGW_TOKENS 里的**全部**公开 token。少一个（曾漏
@@ -119,6 +120,7 @@ LLMGW_KEY_GROUP = frozenset(
         "RERANK_BINDING_API_KEY",
         "VLM_BINDING_API_KEY",
         "ONTOLOGY_LLM_BINDING_API_KEY",
+        "JONEX_ANYTHING_VLM_API_KEY",
         "OPENKB_LLM_API_KEY",
     }
 )
@@ -145,7 +147,7 @@ GROUPS: list[list[str]] = [
 # 实测后果（2026-10-15，本机生产形态部署）：
 #   · MINIO_ROOT_USER ≠ MINIO_ACCESS_KEY ⇒ MinIO 客户端报
 #     "The Access Key Id you provided does not exist in our records"
-#   · RERANK/VLM/EMBEDDING 等客户端 token 不在白名单内 ⇒ llm-gateway 401
+#   · RERANK/VLM/EMBEDDING/JONEX_ANYTHING 等客户端 token 不在白名单内 ⇒ llm-gateway 401
 # 分组成员一律只由分组路径处理（组内共享同一新值、跨全部文件）。
 _GROUP_MEMBERS = frozenset(k for g in GROUPS for k in g)
 
@@ -153,7 +155,7 @@ _ALNUM = string.ascii_letters + string.digits
 
 # 历史上公开过的 llm-gateway 客户端 token。用于**按值发现**客户端键：
 # 只靠键名枚举会漏 —— 实际就漏了 ONTOLOGY_LLM_BINDING_API_KEY /
-# OPENKB_LLM_API_KEY（命名不统一，不属于
+# JONEX_ANYTHING_VLM_API_KEY / OPENKB_LLM_API_KEY（命名不统一，不属于
 # *_BINDING_API_KEY 家族），导致轮换白名单后这些调用全部 401。
 # 故改为「值 ∈ 已知 llm-gw token 集合」即认定为客户端凭据，与键名无关。
 OLD_LLMGW_TOKENS = {
@@ -192,7 +194,7 @@ def sync_llmgw_clients(data, changed: list, skipped: list) -> None:
                 continue
             cur = _value_of(lines[i])
             # 两类都归一：① 已知失效值（历史公开 token）；
-            # ② 该键属于 llm-gw 令牌组、且当前为公开/空值（如模板里的空 OPENKB_LLM_API_KEY）。
+            # ② 该键属于 llm-gw 令牌组、且当前为公开/空值（如模板里的空 JONEX_ANYTHING_VLM_API_KEY）。
             stale = cur in known
             blank_group_key = key in LLMGW_KEY_GROUP and _is_public_or_empty(key, cur)
             if (stale or blank_group_key) and cur != canonical:
@@ -358,7 +360,7 @@ def run(
 
     # 不变式：REDIS_URL 里的口令必须与 REDIS_PASSWORD 一致，否则应用连不上 Redis。
     # ⚠️ 必须**跨文件**取口令：通常只有主 .env 声明 `REDIS_PASSWORD`，而各引擎的 env 文件
-    # （.env.mcp / .env.openkb / .env.jonex_wiki）只带 `REDIS_URL`。
+    # （.env.jonex_anything / .env.mcp / .env.openkb / .env.jonex_wiki）只带 `REDIS_URL`。
     # 早先按「本文件同时有这两个键」判断，会整体漏掉它们 —— 表现为 Redis 已开 requirepass，
     # 引擎却仍以无口令 URL 连接而失败。
     _redis_pw = ""
@@ -427,7 +429,7 @@ def run(
     if touched & (set(OLD_LLMGW_TOKENS) | {"LLMGW_INTERNAL_TOKENS"} | {
         "LLM_BINDING_API_KEY", "EMBEDDING_BINDING_API_KEY",
         "RERANK_BINDING_API_KEY", "VLM_BINDING_API_KEY",
-        "ONTOLOGY_LLM_BINDING_API_KEY",
+        "ONTOLOGY_LLM_BINDING_API_KEY", "JONEX_ANYTHING_VLM_API_KEY",
         "OPENKB_LLM_API_KEY",
     }):
         extra = [str(f) for f in (Path(".env.local"), Path(".vscode/launch.json")) if f.is_file()]

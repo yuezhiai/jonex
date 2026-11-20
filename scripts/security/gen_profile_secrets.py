@@ -7,7 +7,7 @@
     rotate_secrets.py   只认一小组硬编码键，且**只能在已有行上改值** —— 补不出缺失的
                         ``NEO4J_PASSWORD`` / ``MINIO_ROOT_*`` 行；公开值名单也窄，实测漏掉
                         ``LIGHTRAG_API_KEY`` / ``JONEX_WIKI_API_KEY`` / ``AUTH_ACCOUNTS`` /
-                        ``TOKEN_SECRET`` / ``POSTGRES_PASSWORD``。
+                        ``TOKEN_SECRET`` / ``POSTGRES_PASSWORD`` / ``JONEX_ANYTHING_DATABASE_URL``。
     audit_profile.py    只读体检，不改文件。
     本脚本              面向「新环境一次成型」：生成**平台自管**的全部密钥，补上模板有而
                         画像缺的行，并顺手清理只对「新环境」有意义的遗留值。
@@ -58,11 +58,12 @@ SAME_VALUE_GROUPS: list[list[str]] = [
     ["MCP_KEY_SECRET"],
     ["KEYCLOAK_CLIENT_SECRET"],
     ["JONEX_WIKI_API_KEY"],
+    ["JONEX_ANYTHING_API_KEY"],
     ["DATA_SOURCE_SECRET_KEY"],
     ["NEO4J_PASSWORD"],
     ["MILVUS_PASSWORD"],
     ["DB_PASSWORD", "POSTGRES_PASSWORD"],          # LightRAG 写同一个 jonex 库
-    ["LIGHTRAG_API_KEY"],
+    ["LIGHTRAG_API_KEY", "JONEX_ANYTHING_LIGHTRAG_API_KEY"],
     ["MINIO_ROOT_USER", "MINIO_ACCESS_KEY"],       # compose 读 ROOT_*，旧名保持同步
     ["MINIO_ROOT_PASSWORD", "MINIO_SECRET_KEY"],
     sorted(R.LLMGW_KEY_GROUP),                     # 服务端白名单 + 全部客户端令牌
@@ -79,6 +80,7 @@ NEVER_GENERATE = {
     "MPS_SECRET_KEY": "腾讯云 MPS 凭据",
     "MINERU_API_TOKEN": "MinerU 解析服务 token",
     "ASR_API_KEY": "ASR 服务 token",
+    "JONEX_ANYTHING_ASR_API_KEY": "ASR 服务 token",
     "TCADP_API_KEY": "TCADP 侧签发（生成会让对端不一致）",
     "TCADP_WEBHOOK_SECRET": "TCADP 侧签发",
     "KEYCLOAK_REALM_ADMIN_CLIENT_SECRET": "Keycloak realm 管理客户端，须与 Keycloak 侧一致",
@@ -110,7 +112,7 @@ MUST_PRESENT: dict[str, dict] = {
     "MINIO_ROOT_USER": {"files": ["main"], "why": "缺 ⇒ compose 回落到 minioadmin"},
     "MINIO_ROOT_PASSWORD": {"files": ["main"], "why": "缺 ⇒ compose 回落到 minioadmin"},
     "NEO4J_PASSWORD": {"files": ["main", ".env.rag"],
-                       "why": "缺 ⇒ compose 与 neo4j_client 双双回落到硬编码默认口令；主文件是 Neo4j 容器与 KB 的来源，.env.rag 是 LightRAG 的来源，两处必须同值"},
+                       "why": "缺 ⇒ compose 与 neo4j_client 双双回落到硬编码 change-me；主文件是 Neo4j 容器与 KB 的来源，.env.rag 是 LightRAG 的来源，两处必须同值"},
 }
 
 # 名字像密钥、实际是配置值：绝不能随机化
@@ -124,7 +126,7 @@ _LOOKS_PLACEHOLDER = re.compile(r"(your_|change[-_]?me|placeholder|example|xxx+|
 
 # 派生值：URL 里内嵌的口令（由 DB 口令组统一决定，不能独立随机）
 _URL_RE = re.compile(r"^(?P<scheme>[A-Za-z][A-Za-z0-9+.\-]*://)(?P<user>[^:/@]*)(?::(?P<pw>[^@]*))?@(?P<rest>.+)$")
-_DB_URL_KEYS = ("DATABASE_URL", "DB_URL")
+_DB_URL_KEYS = ("JONEX_ANYTHING_DATABASE_URL", "DATABASE_URL", "DB_URL")
 
 BACKUP_STAMP = "%Y%m%dT%H%M%SZ"
 

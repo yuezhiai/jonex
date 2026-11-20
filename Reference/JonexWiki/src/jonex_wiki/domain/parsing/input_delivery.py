@@ -48,7 +48,7 @@ def _media_items(snapshot: dict, suffix: str) -> list[dict]:
             "time_end": float(end) if end is not None else None,
             "evidence_kind": "generated_summary" if generated else "mixed_transcript_description",
             "chunk_index": chunk["chunk_index"], "spans": spans,
-            "file_source": chunk.get("file_source"), "processor": "legacy.delivery"})
+            "file_source": chunk.get("file_source"), "processor": "jonex_anything.delivery"})
     return items
 
 
@@ -60,7 +60,7 @@ def publish_input_bundle(*, root: Path, tenant_id: str, kb_id: str, document_id:
     """Validate first, then atomically publish an immutable, scope-bound input directory.
 
     The returned path is the only ingest pointer. Legacy sources are explicit and never
-    receive a fabricated parser generation. A new parse delivery must have a matching generation.
+    receive a fabricated parser generation. A new JXA task must have a matching generation.
     """
     if not tenant_id or not kb_id or not document_id or generation < 0:
         raise ValueError("WIKI_INPUT_SCOPE_REQUIRED")
@@ -124,7 +124,7 @@ def publish_input_bundle(*, root: Path, tenant_id: str, kb_id: str, document_id:
         "content_generation": generation, "source_name": file_name,
         "original_path": "original" + suffix, "original_sha256": original_sha,
         "parsed_sha256": sha(parsed), "input_path": "original" + suffix if native else "content_list.json",
-        "parser_delivery": {"kind": "legacy_shared_artifact",
+        "parser_delivery": {"kind": "jxa" if snapshot is not None else "legacy_shared_artifact",
             "task": (snapshot or {}).get("task"), "version": (snapshot or {}).get("version")},
         "counts": {"items": len(items), "chunks": len((snapshot or {}).get("chunks") or [])},
         "source_context": {k: v for k, v in (source_context or {}).items() if k in {

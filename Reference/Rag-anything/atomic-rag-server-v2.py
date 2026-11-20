@@ -851,7 +851,7 @@ async def handle_retry_ontology_extract(params: dict, tenant_id: str, task_manag
     schema_hash = params.get("schema_hash", "") or ""
     force_retry = bool(params.get("force_retry", False))
     content_generation = int(params.get("content_generation", 0) or 0)
-    # [jonex] A18：引擎链 compile 步随提交携带的引擎全量 chunk（任务体灌库 +
+    # [jonex] A18：jxa 链 compile 步随提交携带的引擎全量 chunk（任务体灌库 +
     # 读回校验用）。rag 链不传 ⇒ 空列表，任务体跳过前置段（行为与从前一致）。
     engine_chunks = params.get("engine_chunks") or []
 

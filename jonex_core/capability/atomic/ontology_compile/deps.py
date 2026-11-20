@@ -5,7 +5,7 @@ P1（纯搬迁）由 raganything 的 TaskManager._compile_deps() 提供全部实
 P2（独立容器 + 灰度）把宿主任务层类型换成编译服务自带模型，并把表网格化
 四件套从 raganything.utils 正式迁入（或另择归属）。
 
-设计依据：本体编译拆分设计 §4.2/§4.4。
+设计依据：docs/superpowers/specs/2026-10-14-ontology-compile-split-and-jxa-parse-switch-design.md §4.2/§4.4。
 
 ## 宿主任务对象契约（task）
 

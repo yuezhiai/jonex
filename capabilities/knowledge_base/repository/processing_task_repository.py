@@ -191,6 +191,66 @@ async def record_compile_task(
     )
 
 
+async def jxa_reparse_is_safe(
+    session: AsyncSession, tenant_id: str, document_id: str
+) -> bool:
+    """该 jxa 文档重新解析是否安全 —— 即 **LightRAG 里没有它的内容**。
+
+    ── 为什么需要它 ──
+
+    jxa 链的 compile 步会把引擎全量 chunk 推进 LightRAG
+    （`task_manager._ingest_engine_chunks`），但**全程没有删除**：五步是
+    「锚校验 → 表格存档 → 逐条 upload_text → 轨道等待 → 读回校验」。而 jxa 文档的
+    `rag_doc_ids` 恒为 `[]`（它在 compile 步才推、不在 parse 步），所以 rag 链那套
+    `old_rag_doc_ids` 全量替换机制在 jxa 链上**拿不到可删的 id**。
+
+    ⇒ 对**已编译过**的 jxa 文档做重新解析，旧 chunk 会以孤儿的形态留在 LightRAG 里
+    （检索仍命中、锚指向已不存在的 chunk ⇒ 引用打不开），且**不报错**。
+    故重新解析只对「确定没东西」的文档开放。
+
+    ── 判据：**该文档从未有过任何 `extract` 事件** ──
+
+    事件表是**追加的**（不是当前值），`task_type='extract'` 由
+    `document_repository.set_ontology_status` 在 `ontology_status` 每次离开
+    `PENDING` 时写入（`EXTRACT_STATUS_MAP`：EXTRACTING/READY/FAILED →
+    running/success/failed；`PENDING` 不在表里 ⇒ 不落事件）。所以「零条 extract
+    事件」等价于「`ontology_status` 从未离开 `PENDING`」 ⇒ **parse 都从未成功收尾过**
+    ⇒ LightRAG 里必然没东西。
+    （⚠️ 别被名字带偏：`set_status` 写的是 **parse** 事件、`set_ontology_status`
+    才写 extract —— 判据指向的写入点只有一个。）
+
+    ⚠️ **不要改成 `task_type='compile'`**：那个 task_type 由
+    `llm_wiki_compile_status` 驱动，写入点只有 OpenKB / LLM-Wiki 链
+    （`openkb_service.py:438`、`reconciliation_service.py:2886/3402`）。
+    jxa 链的 compile 步做的是本体抽取，走的就是 `TASK_TYPE_EXTRACT`。
+    用 `'compile'` 会对**每一份** jxa 文档都判"安全"⇒ 全部放行 ⇒ 留孤儿。
+
+    ⚠️ **不要按 `status` 过滤**：任何 extract 事件都算"本体活动"。收紧到
+    `success` 会把「抽取跑到一半失败」的文档误放行 —— 而那正是"可能已部分推送"
+    的高危档（`_ingest_engine_chunks` 是条级重试，失败前的条已经进库了）。
+
+    ⚠️ **保守方向**：parse 成功但 compile 从未跑的文档也会被拒（reconciliation
+    收尾那条 `set_ontology_status(READY)` 走默认 `emit_task=True`，写了一条"假"
+    extract 事件）。**过保守是安全的**，本期接受。
+    """
+    if not tenant_id or not document_id:
+        # 空值一律按**不安全**处置（保守），且不打库
+        return False
+    count = (
+        await session.execute(
+            select(func.count())
+            .select_from(ProcessingTaskEvent)
+            .where(
+                ProcessingTaskEvent.tenant_id == tenant_id,
+                ProcessingTaskEvent.asset_id == document_id,
+                ProcessingTaskEvent.task_type == TASK_TYPE_EXTRACT,
+                ProcessingTaskEvent.is_deleted == 0,
+            )
+        )
+    ).scalar_one()
+    return int(count) == 0
+
+
 __all__ = [
     "COMPILE_STATUS_MAP",
     "EXTRACT_STATUS_MAP",
@@ -202,6 +262,7 @@ __all__ = [
     "TASK_TYPE_EXTRACT",
     "TASK_TYPE_PARSE",
     "build_processing_task_id",
+    "jxa_reparse_is_safe",
     "record_compile_task",
     "record_processing_task",
 ]

@@ -2,7 +2,7 @@
 # -*- coding:utf-8 -*-
 """[jonex] `apipeline_enqueue_documents` 的写入顺序回归。
 
-事故（2026-10-19，引擎灌库）：一份 68 条 chunk 的文档读回少 1 条
+事故（2026-10-19，jxa 链 compile 灌库）：一份 68 条 chunk 的文档读回少 1 条
 （锚 54），一份 93 条的少 1 条（锚 1），编译任务因此判 `[A18] 读回校验失败`。
 LightRAG 日志给出了直接证据：
 

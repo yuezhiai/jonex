@@ -1,4 +1,4 @@
-# [jonex] 新增文件 — Jonex Wiki 编译服务
+# [jonex] Jonex新增文件 — Jonex Wiki 编译服务
 """knowledge_base 侧 jonex_wiki 编译/查询/删除编排服务。
 
 通过 RemoteJonexWikiClient → Sidecar /invoke 调用 jonex_wiki 适配器容器。
@@ -154,6 +154,7 @@ async def stage_jonex_wiki_ingest_source(
     其他模态以 content_list.json 为入口，均通过同一份范围和代次回执校验。
     """
     from .wiki_input_delivery import publish_input_bundle
+    from jonex_core.capability.atomic.jonex_anything.client import get_jonex_anything_client
     if not tenant_id or not kb_id:
         raise ValueError("WIKI_INPUT_SCOPE_REQUIRED")
     if content_generation is None or not ingest_backend:
@@ -174,8 +175,19 @@ async def stage_jonex_wiki_ingest_source(
         raise ValueError("WIKI_INPUT_UNSAFE_DOCUMENT_ID")
     raw_path = legacy / _JONEX_WIKI_CONTENT_LIST
     raw = raw_path.read_bytes() if raw_path.is_file() else None
-    snapshot = None
+    snapshot = (await get_jonex_anything_client().get_delivery(document_id=document_id,
+        knowledge_base_id=kb_id, tenant_id=tenant_id)) if ingest_backend == "jonex_anything" else None
     assets = {}
+    if snapshot is not None:
+        from jonex_core.common.object_storage import build_asset_key
+        for asset in snapshot.get("assets", []):
+            asset_key = build_asset_key(tenant_id, kb_id, document_id, asset["image_idx"], asset["ext"])
+            assets[f'images/img_{asset["image_idx"]}.{asset["ext"]}'] = await storage.get_bytes(asset_key)
+        checked = await get_jonex_anything_client().get_delivery(document_id=document_id,
+            knowledge_base_id=kb_id, tenant_id=tenant_id)
+        if (checked.get("version") != snapshot.get("version") or checked.get("task") != snapshot.get("task")
+                or checked.get("doc", {}).get("status") != "SUCCEEDED"):
+            raise ValueError("WIKI_INPUT_CHANGED_DURING_CAPTURE")
     import asyncio
     import tempfile
     inputs_root.mkdir(parents=True, exist_ok=True)

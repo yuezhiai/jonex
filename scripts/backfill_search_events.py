@@ -141,6 +141,9 @@ _ONTOLOGY_STATUS_FAILED = "failed"
 _COMPILE_STATUS_COMPILED = "compiled"
 _COMPILE_STATUS_FAILED = "failed"
 
+# 新链路（jonex_anything）根本没有「知识抽取」这一步：`ontology_status` 是代码强制
+# 置 READY 的。给它回填 extract 成功 = **造一条不存在的任务**。
+_INGEST_BACKEND_NO_ONTOLOGY = "jonex_anything"
 # wiki 库类型（照抄 services/kb_type_service.py 的 LLM_WIKI_TYPES）
 _LLM_WIKI_TYPES = frozenset({"openkb", "jonex_wiki"})
 
@@ -402,6 +405,7 @@ _DOC_SQL = """
            d.ontology_status, d.ontology_error,
            d.llm_wiki_compile_status, d.llm_wiki_compile_error,
            d.content_generation,
+           d.extra_metadata ->> 'ingest_backend' AS ingest_backend,
            d.created_at AT TIME ZONE current_setting('TimeZone') AS started_at,
            d.updated_at AT TIME ZONE current_setting('TimeZone') AS finished_at,
            ki.kb_type AS kb_type
@@ -898,19 +902,22 @@ def _build_task_rows(doc: dict, stats: dict) -> list[dict]:
     | `status='ready'` | `parse` | success |
     | `status='failed'` | `parse` | failed |
     | `status IN (pending, parsing, ingesting)` | **不写** | — |
-    | `ontology_status='ready'` 且 lightrag | `extract` | success |
-    | `ontology_status='failed'` 且 lightrag | `extract` | failed |
+    | `ontology_status='ready'` 且 lightrag 且 `ingest_backend≠jonex_anything` | `extract` | success |
+    | `ontology_status='failed'` 且同上 | `extract` | failed |
     | `llm_wiki_compile_status='compiled'` | `compile` | success |
     | `llm_wiki_compile_status='failed'` | `compile` | failed |
     | `llm_wiki_compile_status IN (stale, compiling, NULL)` | **不写** | — |
 
-    两条限定（每条都对应一个真实误判）：
+    三条限定（每条都对应一个真实误判）：
 
     1. **`ontology_status` 必须加 kb_type 限定** —— wiki 文档的 `ontology_status`
        恒 `ready`（代码强制置位），不加限定会给每个 wiki 资产回填一条**假的抽取成功**；
     2. **kb_type 判据是 JOIN `knowledge_info.kb_type`**，不靠
        「`llm_wiki_compile_status` 是否非空」反推（该列在 lightrag 文档上恒 NULL、
-       在 wiki 文档的 `stale` 路径下也可能为 NULL）。
+       在 wiki 文档的 `stale` 路径下也可能为 NULL）；
+    3. **lightrag 还要看粘性值 `extra_metadata->>'ingest_backend'`** —— 值为
+       `jonex_anything` 的 lightrag 文档**根本没抽过本体**（`ontology_status` 是代码
+       强制置 READY 的），回填 extract 成功就是造一条不存在的任务。
     """
     rows: list[dict] = []
 
@@ -927,14 +934,17 @@ def _build_task_rows(doc: dict, stats: dict) -> list[dict]:
         # knowledge_info 里查不到对应 KB 的孤儿文档 —— 判不出库类型，保守跳过 extract
         stats["unknown_kb_type"] += 1
     elif kb_type not in _LLM_WIKI_TYPES:
-        # lightrag（标准检索型）：抽取阶段的终态看 ontology_status
-        ontology_status = str(doc["ontology_status"] or "").strip()
-        if ontology_status == _ONTOLOGY_STATUS_READY:
-            rows.append(_task_row(doc, TASK_TYPE_EXTRACT, TASK_STATUS_SUCCESS, None))
-        elif ontology_status == _ONTOLOGY_STATUS_FAILED:
-            rows.append(
-                _task_row(doc, TASK_TYPE_EXTRACT, TASK_STATUS_FAILED, doc["ontology_error"])
-            )
+        # lightrag：抽取阶段是否存在取决于粘性值（限定 3）
+        if str(doc["ingest_backend"] or "").strip() == _INGEST_BACKEND_NO_ONTOLOGY:
+            stats["no_ontology_backend"] += 1
+        else:
+            ontology_status = str(doc["ontology_status"] or "").strip()
+            if ontology_status == _ONTOLOGY_STATUS_READY:
+                rows.append(_task_row(doc, TASK_TYPE_EXTRACT, TASK_STATUS_SUCCESS, None))
+            elif ontology_status == _ONTOLOGY_STATUS_FAILED:
+                rows.append(
+                    _task_row(doc, TASK_TYPE_EXTRACT, TASK_STATUS_FAILED, doc["ontology_error"])
+                )
 
     # 编译：不额外加 kb_type 限定 —— 该列在 lightrag 文档上恒 NULL，天然只覆盖 wiki
     compile_status = str(doc["llm_wiki_compile_status"] or "").strip()
@@ -1012,6 +1022,7 @@ async def run(args: argparse.Namespace) -> int:
         "no_kb": 0,
         "no_steps": 0,
         "unknown_kb_type": 0,
+        "no_ontology_backend": 0,
         "in_flight": 0,
     }
 
@@ -1026,8 +1037,9 @@ async def run(args: argparse.Namespace) -> int:
         stats["no_kb"], stats["no_steps"],
     )
     logger.info(
-        "收尾：kb_type 未知（孤儿文档）%d 行、处理中跳过 %d 行",
-        stats["unknown_kb_type"], stats["in_flight"],
+        "收尾：kb_type 未知（孤儿文档）%d 行、粘性值 jonex_anything 跳过 extract %d 行、"
+        "处理中跳过 %d 行",
+        stats["unknown_kb_type"], stats["no_ontology_backend"], stats["in_flight"],
     )
     logger.info(
         "回填结束: 成功 %d / 跳过 %d / 失败 %d",

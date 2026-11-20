@@ -14,6 +14,9 @@ from uuid import uuid4
 from sqlalchemy import and_, delete, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from jonex_core.capability.atomic.jonex_anything.client import (
+    get_jonex_anything_client,  # [jonex] P3a：新链路灰度（KB_INGEST_BACKEND）
+)
 from jonex_core.capability.atomic.rag.client import get_rag_client
 from jonex_core.common.audit import schedule_emit
 from jonex_core.common.audit_enums import ResourceType
@@ -41,8 +44,9 @@ from jonex_core.common.object_storage import (
 )
 from jonex_core.common.tenant import require_tenant
 
-from . import ingest_backend  # [jonex] 入库后端（提交时定 / 查询时读粘性值）
+from . import ingest_backend  # [jonex] P3a：入库后端灰度开关（提交时定 / 查询时读粘性值）
 from . import task_intent  # [jonex] 第二个粘性值：这次是哪种操作（upload / reparse）
+from .engine_chunk_reader import fetch_engine_chunks  # [jonex] A18：引擎 chunk 全量读口（共享读函数）
 from .kb_type_service import LLM_WIKI_TYPES, get_kb_type_or_none  # [jonex] llm-wiki 子集 {openkb, jonex_wiki}
 
 from ..models import (
@@ -64,6 +68,7 @@ from ..repository import (
     KnowledgeDocumentVersionRepository,
     OntologyGraphRepository,
     UNCLASSIFIED_SENTINEL,
+    jxa_reparse_is_safe,
     record_processing_task,
     safe_record_asset_status_event,
 )
@@ -79,6 +84,7 @@ from ..dtos import (
 )
 from .quota_service import QuotaService
 from .rag_storage_lookup import find_rag_doc_ids, find_rag_doc_ids_by_document
+from .source_spans import anchors_match, normalize_spans  # [jonex] 引用 bbox 定位纯函数
 from jonex_core.common.quota import classify_quota_category
 
 logger = logging.getLogger(__name__)
@@ -358,10 +364,15 @@ def reset_document_for_rerun(doc: Any, *, is_llm_wiki: bool) -> Dict[str, Any]:
     ── 只管「状态列 + `extra_metadata` 里那几项『这次重来』的键」 ──
 
     `source_content_hash` / `config_fingerprint` / `ingest_backend` 这些是
-    `reparse_document` 那条路**自己的业务**（它要重算文件 hash、写回后端粘性值）——
-    **留在调用点，别搬进来**。
+    `reparse_document` 那条路**自己的业务**（它要重算文件 hash；`ingest_backend` 也只对
+    确实回落旧链路的那一档改回 `rag` —— jxa 档保持原值，重跑由任务中心按 jxa 编排接管）——
+    **留在调用点，别搬进来**。尤其 `ingest_backend`：一旦在这里被写成 `rag`，
+    任务中心链上 `jonex_anything` 编排的文档就会被发去错的下游
+    （`_submit_downstream` 按它分派）。
 
-    `tc_intent` 也不在这里写：谁需要「严格重解析」谁自己置。
+    `tc_intent` 也不在这里写：谁需要「严格重解析」谁自己置 —— 两条置它的路
+    （`reparse_document` / 任务重试）都要先确认编排不是 `jonex_anything`
+    （那个引擎没有 `reparse_strict` 口）。
     """
     rollback = {
         "content_generation": doc.content_generation,
@@ -861,7 +872,7 @@ class DocumentService:
         # 不够用了（见下）。
         kb_type = await self._get_kb_type(tenant_id, req.knowledge_base_id)
         # ── [jonex] 库级派单值（2026-10-09）：与 kb_type 同点取 ───
-        # 它是 `resolve_backend` 两层判据里更高的一层（之下是服务端开关 `KB_INGEST_BACKEND`）。
+        # 它是 `resolve_backend` 的库值层（仅剩的存储硬回落之下、服务端开关之上）。
         # 在这里取一次、供下面两处调用点共用 —— 一个请求只读一次，免得两次读之间
         # 库上被改、同一份文档的「选链」与「粘性值」对不上。`None` = 跟随开关。
         kb_backend = await self._get_kb_ingest_backend(tenant_id, req.knowledge_base_id)
@@ -935,7 +946,7 @@ class DocumentService:
                     # 清掉「已开始提交」锚点：看门狗据此判断要不要补交，这里没有提交。
                     meta.pop("submit_started_at", None)
                     # **粘性值**（审计发现）：不写的话，派活时 `backend_for_document`
-                    # 会回落 `rag` —— KB 级/全局配置被静默绕过。
+                    # 会回落 `rag` —— KB 级/全局的 jonex_anything 配置被静默绕过。
                     # 与 `_upload_via_task_center` 同口径：提交那一刻定死、跟文档走。
                     meta["kb_type"] = kb_type
                     meta["ingest_backend"] = ingest_backend.resolve_backend(
@@ -962,10 +973,15 @@ class DocumentService:
                     storage_backend=storage_backend,
                     # 两类 wiki 库恒为 0（上面那段按 llm-wiki 跳过了 schema 计算）。
                     schema_version=schema_version,
-                    # 走哪条编排：`rag` → 任务中心链（atomic-rag 解析 + 推切片）。
+                    # 走哪条编排：`rag` → 任务中心链（atomic-rag 解析 + 推切片），
+                    # `jonex_anything` → 两步链（jonex_anything 引擎一趟干完解析+入库）。
+                    # **两条都进任务中心** —— 判据只决定「第一步交给谁干」。
                     # 取值（库级值优先，其次服务端开关）非法会在这里响亮抛错
-                    # （落进外层 except → 文档 FAILED，配置错不静默挑一条路走）。
-                    backend=ingest_backend.resolve_backend(kb_backend),
+                    # （落进外层 except → 文档 FAILED），与老路径同口径：
+                    # 配置错不静默挑一条路走。
+                    backend=ingest_backend.resolve_backend(
+                        kb_type, storage_backend, kb_backend,
+                    ),
                     # 任务名 = 文档名（用户定的）。空白名交给任务中心回落成编排定义名
                     # —— 判据只有那一份，这里不做「是不是空的」判断。
                     task_name=req.file_name,
@@ -980,13 +996,15 @@ class DocumentService:
             gen = getattr(doc, "content_generation", 0) or 0
             idempotency_key = f"insert:{tenant_id}:{req.knowledge_base_id}:{doc_id}:{gen}"
 
-            # ── [jonex] **提交时**定后端（库级值优先，其次 KB_INGEST_BACKEND）──
-            # 取值非法会在这里响亮抛错（落进外层 except → 文档 FAILED，配置错不静默挑路）。
-            # 定下来的值随后**写进文档行**，查询侧一律读它 ——
+            # ── [jonex] P3a 灰度：**提交时**定后端（库级值优先，其次 KB_INGEST_BACKEND）──
+            # 唯一一条存储回落（cos/s3/local 之外的存储）在 resolve_backend 里，带上
+            # WARNING 说明原因。定下来的值随后**写进文档行**，查询侧一律读它 ——
             # 开关/库值翻转后，在途文档继续从它当初提交的后端取状态。
-            backend = ingest_backend.resolve_backend(kb_backend)
+            backend = ingest_backend.resolve_backend(kb_type, storage_backend, kb_backend)
 
-            # [jonex] KB 级 VLM 覆盖（P2b）：有覆盖才下发。全程只读一次。
+            # [jonex] KB 级 VLM 覆盖（P2b）：有覆盖才下发。全程只读一次；
+            # `jonex_anything` 链在 `resolve_for_dispatch` 里就被过滤掉（它的
+            # insert 没有 VLM 形参），所以这里照常算、下面那条分支不会用到它。
             vlm_override = await self._resolve_vlm_override(
                 tenant_id,
                 req.knowledge_base_id,
@@ -994,23 +1012,88 @@ class DocumentService:
                 ingest_backend_name=backend,
             )
 
-            rag_result = await get_rag_client().insert(
-                file_path=file_path,
-                tenant_id=tenant_id,
-                knowledge_base_id=req.knowledge_base_id,
-                document_id=doc_id,
-                ontology_schema=schema,           # [jonex] push compiled schema 到抽取链路
-                storage_backend=storage_backend,  # P3: COS 本地后端
-                storage_key=storage_key,
-                preset=preset,                    # KB 按文件类型选择的解析器（v2 preset 链路）
-                prompt_ids=prompt_ids,            # KB 主解析提示词
-                schema_version=schema_version,    # [jonex] P1-E：供对账写图前 fencing
-                execution_mode=execution_mode,    # [jonex] OpenKB parse_only 分流
-                idempotency_key=idempotency_key,  # [jonex] R1
-                kb_type=kb_type,                  # [jonex] llm-wiki 产物分支（openkb→content.md / jonex_wiki→content_list.json）
-                # [jonex] KB 级 VLM 覆盖（空 = 不带这个键，引擎用默认模型）
-                kb_vlm_override=vlm_override,
-            )
+            if backend == "jonex_anything":
+                # D6：文件以**预签名 URL** 交给新链路（它自己下载，KB 侧不转存）。
+                # [P4b 2026-10-17] `local` 存储没有预签名 URL，改交共享卷绝对路径
+                # （`fs_path`）——与任务中心那条路（`task_runner_service
+                # ._submit_jonex_anything`）同口径。⚠ 这条直连分支当前不可达（三类库
+                # 都先走任务中心），但保持一致，防复活时踩坑。
+                storage = get_object_storage_for(storage_backend)
+                local_path = None
+                if (storage_backend or "").strip().lower() == "local":
+                    fs_path = getattr(storage, "fs_path", None)
+                    local_path = fs_path(storage_key) if fs_path else None
+                presigned = ""
+                if not local_path:
+                    # ⚠ 有效期必须覆盖「下载 + 整段解析」，不能沿用预览那处的 300 秒 ——
+                    # 见 `ingest_backend.PRESIGNED_URL_TTL_SECONDS` 的注释。
+                    presigned = await storage.presigned_url(
+                        storage_key, tenant_id,
+                        expires=ingest_backend.PRESIGNED_URL_TTL_SECONDS,
+                    )
+                    if not presigned:
+                        # 后端声明是 cos/s3 却签不出 URL ⇒ 服务端配置 / 凭据问题
+                        # （不是调用方的错）
+                        raise InternalError(
+                            message="对象存储未返回预签名 URL，无法交给 jonex_anything",
+                            details={"storage_backend": storage_backend},
+                        )
+                # 产物格式与分派侧（`task_runner_service._submit_downstream`）一致：
+                # openkb ⇒ `content_md`；jonex_wiki ⇒ `content_list`；lightrag ⇒ 不点名。
+                artifact_kind = None
+                if kb_type == "openkb":
+                    artifact_kind = "content_md"
+                elif kb_type == "jonex_wiki":
+                    artifact_kind = "content_list"
+                # 返回体形状与 `RAGClient.insert` 一致（`{task_id, doc_ids}`），使下游
+                # `set_status(rag_task_id=..., rag_doc_ids=...)` **一行不用改** ——
+                # 换的是 client，不是流程。
+                # ⚠ **不传 kb_type**：KB 侧在调用**之前**就用它完成了路由（产物格式由
+                # `artifact_kind` 表达；三类库都先走任务中心，这条直连分支当前不可达），
+                # client 与引擎门面都没有这个形参。
+                #
+                # [jonex] P3b：per-task 富化开关（D4 第二层）从**上传方的 `metadata`**
+                # 取 —— 与 `ingest_backend` 粘性值同一个来源（它随后随 `metadata` 落成
+                # 文档行的 `extra_metadata`，所以「这份文档当初是怎么要求的」查得回来）。
+                # ⚠ **只认真正的布尔**：`metadata` 是外部 JSON，字符串 `"false"` 在
+                # Python 里是**真值** —— 原样透传会把「这份文档不要富化」翻成「要富化」，
+                # 方向正好相反，而引擎那边只会看到一个合法的 `true`（无报错、无日志）。
+                # 给不出布尔就当**没给**（`None` = 跟随引擎总闸，client 侧缺省不上线）。
+                raw_enrich = metadata.get("modality_enrich")
+                rag_result = await get_jonex_anything_client().insert(
+                    file_url=presigned,
+                    local_path=local_path,
+                    tenant_id=tenant_id,
+                    knowledge_base_id=req.knowledge_base_id,
+                    document_id=doc_id,
+                    preset=preset,                    # KB 按文件类型选择的解析器（v2 preset 链路）
+                    file_name=req.file_name,
+                    idempotency_key=idempotency_key,  # [jonex] R1
+                    artifact_kind=artifact_kind,      # [P4b] openkb→content_md / jonex_wiki→content_list
+                    modality_enrich=raw_enrich if isinstance(raw_enrich, bool) else None,
+                    # [jonex] 交付面溯源（rev2 §4.4）：**仅标注**，不承担版本判定
+                    # （版本判据是引擎侧 bundle_sha）。reparse 回落旧链路、引擎行
+                    # 不回切 ⇒ 引擎侧它只等于首投时的这个值（多半 0）。
+                    content_generation=gen,
+                )
+            else:
+                rag_result = await get_rag_client().insert(
+                    file_path=file_path,
+                    tenant_id=tenant_id,
+                    knowledge_base_id=req.knowledge_base_id,
+                    document_id=doc_id,
+                    ontology_schema=schema,           # [jonex] push compiled schema 到抽取链路
+                    storage_backend=storage_backend,  # P3: COS 本地后端
+                    storage_key=storage_key,
+                    preset=preset,                    # KB 按文件类型选择的解析器（v2 preset 链路）
+                    prompt_ids=prompt_ids,            # KB 主解析提示词
+                    schema_version=schema_version,    # [jonex] P1-E：供对账写图前 fencing
+                    execution_mode=execution_mode,    # [jonex] OpenKB parse_only 分流
+                    idempotency_key=idempotency_key,  # [jonex] R1
+                    kb_type=kb_type,                  # [jonex] llm-wiki 产物分支（openkb→content.md / jonex_wiki→content_list.json）
+                    # [jonex] KB 级 VLM 覆盖（空 = 不带这个键，引擎用默认模型）
+                    kb_vlm_override=vlm_override,
+                )
         except Exception as exc:
             logger.exception("Knowledge document ingestion failed: %s", doc_id)
             async with get_db_session() as session:
@@ -1041,10 +1124,10 @@ class DocumentService:
         async with get_db_session() as session:
             repo = KnowledgeDocumentRepository(session)
             doc = await repo.get_required(doc_id, tenant_id)
-            # ── [jonex] **粘性**：把提交时定的后端写进行上 ──
+            # ── [jonex] P3a **粘性**：把提交时定的后端写进行上 ──
             # 必须在 `set_status(rag_task_id=...)` **之前**、且在**同一次 session** 里：
             # 中途崩溃不许留下「任务建了、却没记住它是从哪个后端起的」的文档 ——
-            # 那种行的 rag_task_id 在任何后端都不存在，只能等超时判死。
+            # 那种行的 rag_task_id 在两个后端都不存在，只能等超时判死。
             # ⚠ SQLAlchemy JSON 列不追踪原地改，必须整体重赋值（与 submit_started_at 同纪律）
             meta = dict(doc.extra_metadata or {})
             meta["ingest_backend"] = backend
@@ -1106,16 +1189,18 @@ class DocumentService:
         task_name: Optional[str] = None,
         operator_id: Optional[str] = None,
     ) -> dict:
-        """**接入任务中心的库**（见 `SUPPORTED_KB_TYPES`）的上传：把整条链交给任务中心。
+        """**接入任务中心的两类库**（`lightrag` / `openkb`）的上传：把整条链交给任务中心。
 
         调用方（`upload_document`）已经按 `kb_type` 分过叉，走到这里的一律要进任务中心；
         `kb_type` 与 `backend` 一起决定提交到哪条编排（见 `definition_for_kb_type`）。
 
-        ── `backend`（入库后端）──
+        ── lightrag 的两条编排，一个开关 ──
 
-        `backend`（由调用方在分叉点定下，当前恒为 `rag`）决定**提交到哪条编排**：
+        `backend`（= `KB_INGEST_BACKEND`，由调用方在分叉点定下）决定**提交到哪条编排**：
         `rag` → `definition-file-processing-ontology`（atomic-rag `full` / `reparse_strict`
-        解析+推切片，再到 `compile` 步的 `ontology_only`）。链是**两步**。
+        解析+推切片，再到 `compile` 步的 `ontology_only`）；`jonex_anything` →
+        `definition-file-processing-ontology-jonex-anything`（jonex_anything 引擎一趟
+        干完解析+入库，再到同一个 `compile` 步）。两条链都是**两步**。
         这个值**同时**写进文档行的粘性值 —— 运行方与看门狗都靠它决定「去问谁的状态」，
         而且必须在**这一次提交**里落库（见下面「两件事实同一次提交」）。
 
@@ -1202,7 +1287,7 @@ class DocumentService:
             # 模型文件的模块 docstring 钉了同一条纪律（接管行与文档状态的写入必须在
             # 同一个事务里）：分两次提交的话，中间崩一下就留下「任务已经被接管、
             # 文档行却还看不出走的是哪条链」的残局 —— 而看门狗补交与 handler 都要读
-            # 这个值，读到空就只能按默认链走（文档走错链，且没有任何报错）。
+            # 这个值，读到空就只能按默认链走（把一份该走 jonex_anything 那条链的文档塞进另一条）。
             #
             #   ① 目标 schema 版本（P1-E 图写 fencing）：链的 `parse` 步从这列读它、
             #      随 `insert` 传到 atomic-rag。与老路径同口径。
@@ -1609,6 +1694,13 @@ class DocumentService:
         if kb_type in LLM_WIKI_TYPES:
             return await self._get_document_wiki_chunks(tenant_id, doc, kb_type)
 
+        # [jonex] P3b：新链路文档的 chunk 在**引擎库**，不在 LightRAG —— 按文档行上的
+        # 粘性值分流（`ingest_backend.backend_for_document`）。查询侧**不读 env**：
+        # 一个在旧后端提交的文档，在开关翻转后必须继续从旧后端取（同 `resolve_backend`
+        # 的模块 docstring）—— 读 env 会让在途文档读错后端，表现为「详情页没有切片」。
+        if ingest_backend.backend_for_document(doc) == "jonex_anything":
+            return await self._get_engine_chunks(document_id=document_id, doc=doc)
+
         result = await get_rag_client().get_doc_chunks(
             document_id=document_id,
             knowledge_base_id=doc.knowledge_base_id,
@@ -1640,6 +1732,171 @@ class DocumentService:
             "total": len(enriched),
             "chunks": enriched,
         }
+
+    async def get_document_source_spans(
+        self,
+        tenant_id: str,
+        document_id: str,
+        chunk_index: Optional[int] = None,
+        expect: Optional[dict] = None,
+    ) -> dict:
+        """读引用片段在原文里的 bbox 坐标（打开原文时的框选定位）。
+
+        **只服务 jonex_anything 链**：span 投影在引擎库，旧链路（rag / wiki）没有
+        这份数据，直接降级为只跳页。降级绝不抛错 —— 调用方是「点开引用」的
+        交互路径，框选是增强，不是阅读原文的前置条件。
+
+        `chunk_index` 必须由引用带过来（引用锚点里的 `chunk=`），缺了就无从定位。
+        `expect` 是引用侧的位置锚点（`page_no` / `table_idx` / `row_start` /
+        `row_end` / `image_idx`，都可缺省），与**引擎当前** chunk 的 `file_source`
+        比对：对不上说明引用是重切前的旧引用，宁可只跳页也不把框画到错误区域。
+
+        超时（默认 `SOURCE_SPANS_TIMEOUT_SEC=2.5`）与引擎异常都走降级：远端客户端
+        默认 300s 的 HTTP 超时不能暴露给这条点击路径。
+        """
+        tenant_id = require_tenant(tenant_id)
+        async with get_db_session() as session:
+            repo = KnowledgeDocumentRepository(session)
+            doc = await repo.get_required(document_id, tenant_id)
+
+        def _result(spans: list[dict], reason: Optional[str] = None) -> dict:
+            return {
+                "document_id": document_id,
+                # 非法入参（如 JSON 里的字符串）不回显成 chunk_index:int 契约之外的值
+                "chunk_index": (chunk_index if isinstance(chunk_index, int)
+                                and not isinstance(chunk_index, bool) else None),
+                "spans": spans,
+                "degraded": reason is not None,
+                "reason": reason,
+            }
+
+        if (not isinstance(chunk_index, int) or isinstance(chunk_index, bool)
+                or chunk_index < 0):
+            return _result([], "no_chunk_index")
+
+        # 查询侧读文档行上的粘性值（不读 env）—— 与 `get_document_chunks` 同口径：
+        # 开关翻转后，在旧后端提交的文档仍须按旧后端取数。
+        if ingest_backend.backend_for_document(doc) != "jonex_anything":
+            return _result([], "backend_not_supported")
+
+        try:
+            timeout = float(os.getenv("SOURCE_SPANS_TIMEOUT_SEC", "2.5"))
+        except ValueError:
+            timeout = 2.5
+        try:
+            result = await asyncio.wait_for(
+                get_jonex_anything_client().list_chunk_spans(
+                    document_id=document_id,
+                    knowledge_base_id=doc.knowledge_base_id,
+                    tenant_id=tenant_id,
+                    chunk_indexes=[chunk_index],
+                ),
+                timeout=timeout,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "get_document_source_spans timeout tenant=%s doc=%s chunk=%s timeout=%ss",
+                tenant_id, document_id, chunk_index, timeout,
+            )
+            return _result([], "engine_timeout")
+        except Exception as exc:  # noqa: BLE001 —— 定位失败只降级，不打断阅读
+            logger.warning(
+                "get_document_source_spans engine_unavailable tenant=%s doc=%s chunk=%s err=%r",
+                tenant_id, document_id, chunk_index, exc,
+            )
+            return _result([], "engine_unavailable")
+
+        items = (result or {}).get("items") or []
+        item = next(
+            (i for i in items
+             if isinstance(i, dict) and i.get("chunk_index") == chunk_index),
+            None,
+        )
+        if item is None:
+            return _result([], "no_spans")
+
+        if not anchors_match(expect or {}, item.get("file_source") or ""):
+            return _result([], "stale_reference")
+
+        raw_spans = item.get("spans") or []
+        spans = normalize_spans(raw_spans)
+        if not spans:
+            # 有 span 但全被过滤 = 坐标脏（no_bbox）；压根没有 = 这条 chunk 无投影
+            return _result([], "no_bbox" if raw_spans else "no_spans")
+        return _result(spans)
+
+    async def _get_engine_chunks(self, *, document_id: str, doc: Any) -> dict:
+        """新链路（jonex_anything）文档的 chunk 视图：读引擎投影，映射成详情页既有形状。
+
+        引擎那条读口只搬 `parsed_chunks` 的三列（`chunk_index` / `content` /
+        `file_source`），详情页要的这套键在这里补齐：
+
+        - **合成**（投影里推不出来，而前端是**非空必填**）：`chunk_id`（前端拿它当
+          列表 key 与选中态；`chunk_index` 在 `(tenant, kb, doc)` 内唯一，可当稳定 id）、
+          `content_length`（`len(content)`）、`chunk_order_index`；
+        - **改名**：`file_source` → `file_path`（前端只认后者，两个名字不许都发）；
+        - **取自平台文档表**：`file_name` —— 引擎锚点缺省不写 `file=` 段，而前端那个
+          「从 file_path 里抠文件名」的兜底正是读 `file=` 的，不补会让标题退化成
+          「Chunk <id>」；
+        - **锚点解出**：页码 / 字符区间 / 时间轴 / 表格行 / 图片序号，用平台那份
+          **宽松**解析器（未知键静默忽略）：坏锚点只让这几个字段为 None，不会让整页
+          读不出来。
+
+        `total` 与旧链路分支同口径（= 返回的条数）：这条读口不截断（引擎 adapter 的
+        `limit` 缺省不封顶），所以两者恒等。
+        """
+        # [jonex] A18：唯一读口实现收敛到 engine_chunk_reader（本处纯读容忍空）
+        result = {
+            "chunks": await fetch_engine_chunks(
+                tenant_id=doc.tenant_id,
+                knowledge_base_id=doc.knowledge_base_id,
+                document_id=document_id,
+            )
+        }
+        chunks: list[dict] = []
+        for c in result.get("chunks") or []:
+            # ⚠ 这一串就是**整条锚点**（`kb=|doc=|chunk=|page=…`）。不许拿
+            # `parsed["file_path"]`：那是锚点 `file=` 段的**值**，而引擎缺省不写该段
+            # （`file_source_util.py:101-106`），拿它会让详情页的 file_path 变成 None。
+            file_source = c.get("file_source") or ""
+            parsed = parse_file_source(file_source) if file_source else {}
+            content = c.get("content") or ""
+            chunk_index = c.get("chunk_index")
+            chunks.append({
+                "chunk_id": f"{document_id}:{chunk_index}",
+                "content": content,
+                "content_length": len(content),
+                "chunk_order_index": chunk_index,
+                "file_path": file_source,
+                "file_name": doc.file_name,
+                "chunk_index": chunk_index,
+                "time_start": parsed.get("time_start"),
+                "time_end": parsed.get("time_end"),
+                "page_no": parsed.get("page_no"),
+                "char_start": parsed.get("char_start"),
+                "char_end": parsed.get("char_end"),
+                # [jonex] §table-ctypes / §image-refs：与旧链路分支同一套键名；
+                # `image_idx` / `asset_ext` 前端类型里还没有（本期透出但不消费）
+                "chunk_type": parsed.get("chunk_type"),
+                "table_sig": parsed.get("table_sig"),
+                "table_cols": parsed.get("table_cols"),
+                "row_start": parsed.get("row_start"),
+                "row_end": parsed.get("row_end"),
+                "image_idx": parsed.get("image_idx"),
+                "asset_ext": parsed.get("asset_ext"),
+            })
+        return {"doc_id": document_id, "total": len(chunks), "chunks": chunks}
+
+    async def _get_document_wiki_chunks(self, tenant_id: str, doc, kb_type: str) -> dict:
+        if kb_type == "jonex_wiki":
+            from jonex_core.capability.atomic.jonex_wiki.client import get_jonex_wiki_client
+            try:
+                return await get_jonex_wiki_client().get_document_chunks(
+                    doc.id, tenant_id, doc.knowledge_base_id)
+            except ResourceNotFoundError:
+                # Parsed on the platform, but not yet ingested into the Wiki engine.
+                return {"doc_id": doc.id, "total": 0, "chunks": [], "kb_type": kb_type}
+        return self._get_llm_wiki_chunks(doc.id, kb_type)
 
     def _get_llm_wiki_chunks(self, document_id: str, kb_type: str) -> dict:
         """OpenKB 的兼容 Markdown 视图，保持既有共享卷读取和分块规则。
@@ -1954,9 +2211,20 @@ class DocumentService:
             # 即使 KB 侧状态已是 READY/FAILED，只要 RAG 任务仍在跑就不允许新建第二个。
             if doc.rag_task_id:
                 try:
-                    task_info = await get_rag_client().get_task_status(
-                        doc.rag_task_id, tenant_id,
-                    )
+                    # [jonex] P3a：按**行上的粘性值**问后端 —— 这份任务是谁建的，
+                    # 状态就只能问谁（开关翻转与它无关）。
+                    doc_backend = ingest_backend.backend_for_document(doc)
+                    if doc_backend == "jonex_anything":
+                        task_info = await get_jonex_anything_client().get_task_status(
+                            task_id=doc.rag_task_id, tenant_id=tenant_id,
+                        )
+                        task_info = ingest_backend.normalize_status_info(
+                            doc_backend, task_info,
+                        )
+                    else:
+                        task_info = await get_rag_client().get_task_status(
+                            doc.rag_task_id, tenant_id,
+                        )
                     task_status = str((task_info or {}).get("status", "")).lower()
                     if task_status in ("created", "queued", "processing"):
                         raise ResourceConflictError(
@@ -2100,23 +2368,135 @@ class DocumentService:
                 doc.content_hash = extra["source_content_hash"]
             if cfg_hash:
                 extra["config_fingerprint"] = cfg_hash
-            # [jonex] openkb：reparse 开始时把编译结果标为 stale（旧 Wiki 已过期），
-            # 避免页面显示旧编译结果。解析完成后由对账 _handle_completed → _dispatch_openkb_compile 自动重新编译。
-            if is_llm_wiki:
-                # 列化为主（migration 008）；JSONB 键仍写一份兼容旧读点（迁移期）
-                doc.llm_wiki_compile_status = "stale"
-                doc.llm_wiki_compile_error = None
-                doc.llm_wiki_compile_warnings = None
-                # [jonex] 清旧编译 task_id：stale 窗口内读到的 task_id 是陈旧的
-                # （对应旧 Wiki 的编译任务）；补提交时 claim_compile 会重写
-                doc.llm_wiki_task_id = None
-                extra["openkb_compile_status"] = "stale"
-                extra.pop("openkb_compile_error", None)
-                extra.pop("openkb_compile_warnings", None)
-            # ── [jonex] reparse 写回后端粘性值（下面走的是 `get_rag_client().retry`）──
-            # 这次重新解析由 atomic-rag 承接，行上的**粘性值按同一口径写回 `rag`**，
-            # 保证查询侧「这份任务是谁建的、状态就问谁」的判据始终成立。
-            extra["ingest_backend"] = "rag"
+            # ── [jonex] P3a：**回落旧链路**的 reparse（下面走的是 `get_rag_client().retry`）──
+            # 新链路没有 `retry` 的对等物（`reparse_strict` / `strict_push` /
+            # `old_rag_doc_ids` 全量替换语义），硬切会丢语义。于是这里必须把行上的
+            # **粘性值也改回 `rag`** —— 否则新任务由 atomic-rag 建、而查询侧还按旧值
+            # 去问新后端，那条 task_id 在那边根本不存在：对账连续三拍 not_found 后
+            # 把一份**正在正常跑**的文档判死成 FAILED。
+            # ⚠ [docq] jxa 文档**不再**无条件套用这一段（"一律回落"已拆）：
+            # 见下面按 `jxa_reparse_is_safe` 的分流 —— 已编译的明确拒绝，未编译的不换链。
+            doc_backend = ingest_backend.backend_for_document(doc)
+            if doc_backend == "jonex_anything":
+                # ── [docq] 拆雷：不再**静默**把 jxa 文档换链到 rag ──
+                # 从前这里无条件 `extra["ingest_backend"] = "rag"`：用户点一次
+                # 「重新解析」，文档就永久换了链，且不告知。
+                #
+                # 现在按 `jxa_reparse_is_safe` 分流（判据 = 该文档**从未有过任何
+                # extract 事件** ⇒ ontology_status 从未离开 PENDING ⇒ parse 都从未
+                # 成功收尾过 ⇒ LightRAG 里必然没东西）：
+                #   · 安全 ⇒ 保持 jxa 粘性值，交任务中心重跑（下面 `tc_plan` 处；
+                #     parse + compile 两步，直投引擎会漏掉平台侧灌 LightRAG 的 compile 步）；
+                #   · 不安全（已编译）⇒ **B11：先清旧后放行**。jxa 链的 compile 步
+                #     推 LightRAG 全程无删除，重跑会留下孤儿切片：检索仍命中、锚指向
+                #     已不存在的 chunk ⇒ 引用打不开。清旧是平台的事（引擎不知道
+                #     LightRAG 存在）。按 `doc=<id>` 锚点反查旧 doc_ids →
+                #     `delete_batch` → Neo4j 摘除该文档贡献；任一步失败/查不了
+                #     ⇒ **明确拒绝**（删一半就重跑正是要消灭的形态）。
+                # Wiki compilation consumes Anything delivery directly and does
+                # not push chunks into LightRAG.  Do not make a Wiki reparse
+                # depend on that unrelated service.  If a historical document
+                # explicitly records RAG ids, retain the fail-closed cleanup.
+                needs_rag_cleanup = bool(old_rag_doc_ids) or (
+                    not is_llm_wiki
+                    and not await jxa_reparse_is_safe(session, tenant_id, document_id)
+                )
+                if needs_rag_cleanup:
+                    old_ids = await find_rag_doc_ids_by_document(
+                        get_rag_client,
+                        tenant_id=tenant_id,
+                        knowledge_base_id=kb_id,
+                        document_id=document_id,
+                    )
+                    block_msg = None
+                    block_reason = None
+                    failed_ids: list = []
+                    if old_ids is None:
+                        block_reason = "jxa_reparse_lightrag_lookup_failed"
+                        block_msg = translate(
+                            "err.kb.reparse.lightrag_lookup_failed",
+                            fallback=(
+                                "暂时无法确认该文档在检索库中的旧内容。为避免留下"
+                                "失效引用，本次重新解析已取消，请稍后重试。"
+                            ),
+                        )
+                    elif old_ids:
+                        try:
+                            cleanup = await get_rag_client().delete_batch(
+                                old_ids,
+                                tenant_id=tenant_id,
+                                knowledge_base_id=kb_id,
+                                document_id=document_id,
+                            )
+                            failed_ids = list((cleanup or {}).get("failed") or [])
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(
+                                "B11 lightrag cleanup failed for doc=%s: %s",
+                                document_id, exc,
+                            )
+                            failed_ids = list(old_ids)
+                        if failed_ids:
+                            block_reason = "jxa_reparse_lightrag_cleanup_failed"
+                            block_msg = translate(
+                                "err.kb.reparse.lightrag_cleanup_failed",
+                                params={"count": len(failed_ids)},
+                                fallback=(
+                                    "旧检索内容未能全部清理（{count} 条）。本次重新"
+                                    "解析已取消，请稍后重试。"
+                                ),
+                            )
+                    if block_msg is None:
+                        # 旧本体图：摘除该文档的贡献；本轮 compile 会按新结果重写。
+                        # 图清理失败不阻断（写图路径开头也会 delete_by_document），
+                        # 只留 warning。
+                        try:
+                            gdao = OntologyGraphRepository(get_neo4j_driver())
+                            await gdao.delete_by_document(
+                                tenant_id, kb_id, document_id,
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(
+                                "B11 graph cleanup failed for doc=%s: %s",
+                                document_id, exc,
+                            )
+                        # 旧 ids 已交给 LightRAG 后台删除；清掉行上的陈旧清单，
+                        # 待本轮 compile 完成后由对账按新结果回填。
+                        doc.rag_doc_ids = []
+                    if block_msg is not None:
+                        # 留痕走**既有机制**（spec §5.7「入口归属与留痕」）：文档操作埋点，
+                        # 与下面成功路径那条 `schedule_emit(action="reparse_document")` 同形，
+                        # 只把 outcome 换成 FAILED 并附原因。不新建审计表。
+                        schedule_emit({
+                            "tenant_id": tenant_id,
+                            "user_id": _audit_user_id(user_id),
+                            "username": username,
+                            "ip": ip,
+                            "log_type": "TASK",
+                            "action": "reparse_document",
+                            "outcome": "FAILED",
+                            "service_name": "knowledge_base",
+                            "resource": ResourceType.DOCUMENT.value,
+                            "resource_id": str(document_id),
+                            "error_message": block_msg[:1000],
+                            "request_params": {
+                                "reason": block_reason,
+                                "failed_doc_ids": failed_ids[:10],
+                            },
+                        })
+                        raise ResourceConflictError(
+                            message=block_msg,
+                            details={
+                                "document_id": document_id,
+                                "reason": block_reason,
+                                "failed_doc_ids": failed_ids[:10],
+                            },
+                        )
+                # 安全 / 已清旧：**不动粘性值**，继续走任务中心重跑（下面 `tc_plan`）
+            else:
+                extra["ingest_backend"] = "rag"
+            # `submit_started_at`（R2-a0 提交锚点）与 `parsing_started_at`（P0-3 patrol
+            # 计时基准）已由 `reset_document_for_rerun` 一并写上 —— 它们同样属于
+            # 「这次重来」的那一组，任务重试那条路也需要。
 
             # ── [jonex] 三类库：这次重新解析**改由任务中心重跑**（§4.2 ④）──
             # 用户定的两条：① 只针对接了任务中心的库（`lightrag` 与 `openkb` 自 2026-09-29
@@ -2125,11 +2505,18 @@ class DocumentService:
             # 一次。发起在下面的 `tc_plan` 分支里，那一步必须等本次提交落库之后才做
             # （接管行得先是被重跑的状态）。
             #
-            # ⚠️ 判据**只认「有没有接管行」**，不认按钮名之外的任何东西：
+            # ⚠️ 判据**只认「有没有接管行」与编排**，不认按钮名之外的任何东西：
             #   · 没有接管行 → 明确报错（老文档 / 任务被删过），**绝不偷偷新建一条任务**；
-            #   · 接管行在途 → 上面那道 `exists_active` 已经拦过（用户被要求「等」）。
-            #   · 两类 wiki 库**没有**「严格重解析」那一档（它们不推切片），它们的 `parse`
-            #     步照发 `parse_only` —— 分支条件因此不比 lightrag 更严，只是都走这条。
+            #   · 接管行在途 → 上面那道 `exists_active` 已经拦过（用户被要求「等」）；
+            #   · 编排是 `jonex_anything` → **同走这条**（也是任务中心重跑），只是**不置
+            #     reparse intent**（见下面拆开的那半截条件）：置了会路由到
+            #     `_submit_reparse`，而那个方法对 `backend != rag` 当场拒
+            #     （jxa 引擎没有「严格重解析」这个口）——不置 ⇒ `parse_1` 由
+            #     `_submit_jonex_anything` 重投、`compile_1` 照常灌 LightRAG。
+            #   · **两类 wiki 库都没有**「严格重解析」那一档（它们不推切片）：都按
+            #     `backend` 走 `parse_only` 或 jxa `insert`（openkb 交付 `content_md`、
+            #     jonex_wiki 交付 `content_list`）—— 分支条件因此不比 lightrag 更严，
+            #     只是都走这条。
             # 同样只认运行方那一份事实来源（`SUPPORTED_KB_TYPES`），不另抄字面量。
             # 局部 import：`task_runner_service` 反过来要在 handler 里用 `DocumentService`
             # （解析 preset 那一处），模块级互相 import 会成环。
@@ -2153,7 +2540,7 @@ class DocumentService:
                 # ── [docq] 名单只放**已终态的节点**（2026-10-14，真机复现后修）──
                 # 从前这里恒交 `(parse, compile)` 两步，而任务中心对名单里**每一行**都要求
                 # 「那一步已终态」⇒ 从未编译过的文档（`compile_1` 必然是 `pending`，那正是
-                # 「解析失败后重试」要覆盖的那一档）**整批被拒**、主用例
+                # 上面 `jxa_reparse_is_safe` 判「安全」的那一档）**整批被拒**、主用例
                 # 「解析失败后重试」100% 不可用。判据与逐条论证收在 `reparse_step_codes`。
                 #
                 # ⚠️ **必须在本次提交里读**（就在武装接管行之后、提交之前）：读回来是
@@ -2166,8 +2553,8 @@ class DocumentService:
                 # Minor 1 收口）：这条拒绝在「名单只放已终态节点」之前由任务中心那一侧发出
                 # （整批被拒 → 走下面「未受理」那段，那里有审计 + warning）；现在它提前到
                 # 提交之前、**不再经过那段**了 —— 不在这里补一笔，用户「点了重新解析没反应」
-                # 时审计里什么都查不到，而同一方法里另一条拒绝路径（下面未受理）也刻意
-                # 留了痕。形状照抄未受理那条
+                # 时审计里什么都查不到，而同一方法里另外两条拒绝路径（上面 jxa 阻断 /
+                # 下面未受理）都刻意留了痕。形状照抄 jxa 阻断那条
                 # （`action="reparse_document"` + `outcome="FAILED"`），不自创字段。
                 # `schedule_emit` 是 fire-and-forget：即便随后整笔回滚（**它确实会回滚**），
                 # 审计行仍在 —— 用户确实点了、确实被拒了，这正是要记的。
@@ -2195,11 +2582,19 @@ class DocumentService:
                         },
                     })
                     raise
-                # 与接管行的武装**同一次提交**：分两次的话，中间崩一下就留下
-                # 「接管行说重跑解析、文档行还说这是上传的解析」—— 而运行方按后者
-                # 分派，会把一次「重新解析」干成「白解析一遍」（切片没重推、旧切片没删，
-                # 用户看到的是「点了没反应」）。
-                extra = task_intent.with_intent(extra, task_intent.INTENT_REPARSE)
+                # ⚠️ **jxa 不置 reparse intent** —— 这是本条件拆成两段的原因，别合并回去。
+                # `_handle_step` 按 intent 分派：置了 `INTENT_REPARSE` 会路由到
+                # `_submit_reparse`，而那个方法对 `backend != rag` **当场 raise**
+                # （jxa 引擎没有「严格重解析」口，见它的 docstring）。
+                # 不置 ⇒ parse 步走 `_submit_jonex_anything`（新 `execution_id`
+                # ⇒ 新 key ⇒ 重新解析 + `replace_projection`），成功后再由任务中心
+                # **按依赖**派 `compile_1` 灌 LightRAG —— 那半步正是直投漏掉的。
+                if doc_backend != "jonex_anything":
+                    # 与接管行的武装**同一次提交**：分两次的话，中间崩一下就留下
+                    # 「接管行说重跑解析、文档行还说这是上传的解析」—— 而运行方按后者
+                    # 分派，会把一次「重新解析」干成「白解析一遍」（切片没重推、旧切片没删，
+                    # 用户看到的是「点了没反应」）。
+                    extra = task_intent.with_intent(extra, task_intent.INTENT_REPARSE)
             doc.extra_metadata = extra
             # [jonex] 数据运营二期：reparse 的 parse/running 埋点。
             # ⚠️ 必须带 **new_generation** —— `build_processing_task_id` 的键含代次，
@@ -2238,8 +2633,9 @@ class DocumentService:
         # ── [jonex] Ontology 库：把名单（解析，外加已跑过时的编译）**一次**交给任务中心重跑 ──
         # 走到这里说明接管行已经武装好（`rearm_for_rerun`，与上面那些写入同一次提交）。
         # 这一步**不再自己调引擎**：任务中心会把 `parse_1` 派回来，由 handler 按文档行上的
-        # `tc_intent` 分派 —— `reparse` 走「严格重解析」；它成功之后再派 `compile_1`
-        # 抽本体（先后由任务中心写进依赖，见 `retry_subtasks_for_steps`）。
+        # `tc_intent` 分派 —— `reparse` 走「严格重解析」、`jxa` 文档（不置 intent）走
+        # `_submit_jonex_anything` 重投；它成功之后再派 `compile_1` 抽本体 / 灌 LightRAG
+        # （先后由任务中心写进依赖，见 `retry_subtasks_for_steps`）。
         if tc_plan is not None:
             from .task_runner_service import (
                 node_id_for_step,
@@ -2382,6 +2778,12 @@ class DocumentService:
             return doc_dict
 
         # ── 下面的旧链路只服务「库类型不在 `SUPPORTED_KB_TYPES`」的库 ──
+        # jxa 文档到不了这里：它的库类型必是任务中心三类之一（`kb_type` 创建后不可变、
+        # 取值受创建白名单约束），上面已交任务中心并 `return`。**别把 jxa 文档放进来** ——
+        # 那会给一份粘性值仍是 `jonex_anything` 的文档建出 **atomic-rag** 任务：查询侧按
+        # 粘性值去问 jxa 后端，那条 task_id 在那边根本不存在，对账连续三拍 not_found 后
+        # 把一份**正在正常跑**的文档判死成 FAILED（与上面 P3a 那段注释里同一个形状，
+        # 方向相反：那次是"改了粘性值"，这次是"不该建的 rag 任务"）。
 
         # 确保 KB 编译 schema 存在（非阻塞）
         # 若已在指纹计算阶段解析过，优先复用缓存值
@@ -2806,8 +3208,9 @@ class DocumentService:
     ) -> dict:
         """文档解析质量报告（单元二 D1）。
 
-        归属先校验（跨租户 / 跨 KB 一律按不存在处理）。
-        质量观测不在本线范围，恒返回 `supported=False`。
+        归属先校验（跨租户 / 跨 KB 一律按不存在处理），再按**文档行粘性**
+        `ingest_backend` 分派 —— 与 chunk 读口同口径，不看当前全局开关。
+        非 jxa 文档返回 `supported=False`（rag 链的质量观测不在本线范围）。
         """
         tenant_id = require_tenant(tenant_id)
         async with get_db_session() as session:
@@ -2820,33 +3223,23 @@ class DocumentService:
             raise ResourceNotFoundError(
                 message=translate("err.doc.not_found", fallback="知识文档不存在"),
             )
-        return {
-            "supported": False,
-            "document_id": document_id,
-            "report": None,
-            "md_url": None,
-        }
+        kb_id = knowledge_base_id or doc.knowledge_base_id
+        if ingest_backend.backend_for_document(doc) != "jonex_anything":
+            return {
+                "supported": False,
+                "document_id": document_id,
+                "report": None,
+                "md_url": None,
+            }
+        # 函数内 import：读侧模块依赖对象存储与 jxa 客户端，只为这一条 action
+        # 加载；与 `engine_chunk_reader` 的调用点保持同一层。
+        from .quality_report_reader import fetch_document_quality_report
 
-    async def get_document_source_spans(
-        self,
-        tenant_id: str,
-        document_id: str,
-        chunk_index: Optional[int] = None,
-        expect: Optional[dict] = None,
-    ) -> dict:
-        """读引用片段在原文里的 bbox 坐标（打开原文时的框选定位）。
-
-        本版本不接入引用坐标投影，恒降级为只跳页；**降级绝不抛错** —— 调用方是
-        「点开引用」的交互路径，框选是增强，不是阅读原文的前置条件。
-        """
-        return {
-            "document_id": document_id,
-            "chunk_index": (chunk_index if isinstance(chunk_index, int)
-                            and not isinstance(chunk_index, bool) else None),
-            "spans": [],
-            "degraded": True,
-            "reason": "backend_not_supported",
-        }
+        return await fetch_document_quality_report(
+            tenant_id=tenant_id,
+            knowledge_base_id=kb_id,
+            document_id=document_id,
+        )
 
     async def get_document_quality_reports(
         self, tenant_id: str, knowledge_base_id: str, document_ids: list[str],
@@ -2854,7 +3247,7 @@ class DocumentService:
         """批量质量摘要（列表页用）。返回 `{items: [{document_id, supported, verdict, reasons}]}`。
 
         归属过滤：不在本租户、或不属于本 KB 的 id **静默跳过**（批量接口不泄露
-        存在性）。质量观测不在本线范围，恒返回 `supported=False`。
+        存在性）。非 jxa 文档返回 `supported=False`；jxa 文档批量读最近任务。
         """
         tenant_id = require_tenant(tenant_id)
         ids = list(dict.fromkeys(
@@ -2874,15 +3267,34 @@ class DocumentService:
             doc.id: doc for doc in docs
             if doc.knowledge_base_id == knowledge_base_id
         }
+        jxa_ids = [
+            doc_id for doc_id in ids
+            if doc_id in by_id
+            and ingest_backend.backend_for_document(by_id[doc_id]) == "jonex_anything"
+        ]
+        reports: dict = {}
+        if jxa_ids:
+            from .quality_report_reader import fetch_document_quality_reports
+
+            reports = await fetch_document_quality_reports(
+                tenant_id=tenant_id,
+                knowledge_base_id=knowledge_base_id,
+                document_ids=jxa_ids,
+            )
         items = []
         for doc_id in ids:
             if doc_id not in by_id:
                 continue
+            report = (reports.get(doc_id) or {}).get("quality_report")
             items.append({
                 "document_id": doc_id,
-                "supported": False,
-                "verdict": None,
-                "reasons": [],
+                "supported": doc_id in jxa_ids,
+                "verdict": (
+                    report.get("verdict") if isinstance(report, dict) else None
+                ),
+                "reasons": (
+                    report.get("reasons") if isinstance(report, dict) else []
+                ),
             })
         return {"items": items}
 
@@ -3256,9 +3668,9 @@ class DocumentService:
         `rag_doc_ids` 可能为空（insert 不返回 doc_ids、对账未及时补充时），
         此时从 LightRAG 存储反查，确保已入库的内容能被清理。
 
-        ⚠ 先按 `doc=<id>` 锚点反查（部分文档的 `file_name` 为 null，关键词筛选永远
-        筛不到它们 —— 这正是这类文档删除后残留 LightRAG 切片的根因）；未命中
-        （`[]`）才退回文件名兜底。查询失败（`None`）
+        ⚠ 先按 `doc=<id>` 锚点反查（jxa chunk 文档的 `file_name` 为 null，
+        关键词筛选永远筛不到它们 —— 这正是 jxa 文档删除后残留 LightRAG
+        切片的根因）；未命中（`[]`）才退回文件名兜底。查询失败（`None`）
         仍按删除链路的既有语义 best-effort 继续，但记 warning。
         """
         ids = list(rag_doc_ids or [])
@@ -3297,6 +3709,7 @@ class DocumentService:
         kb_id: str,
         file_name: str,
         rag_doc_ids: list[str],
+        doc_backend: str | None = None,
         kb_type: str | None = None,
     ) -> bool:
         """从检索索引移除文档（不删对象存储、不软删文档行），返回**是否全部清成功**。
@@ -3315,6 +3728,16 @@ class DocumentService:
         **已软删**的文档与 KB 行，按行反查会拿到空值（文档行读不到 → 默认 rag；
         KB 行已删 → kb_type 查不到），必须用删除前的快照值。
         """
+        # 引擎投影只在引擎库：先按文档行粘性值判定是否要清 jxa 投影。
+        # 这一步必须在文档行仍可见时读（delete_document 在本函数之后才软删）。
+        if doc_backend is None:
+            async with get_db_session() as _session:
+                _doc = await KnowledgeDocumentRepository(_session).get_by_id(
+                    document_id, tenant_id,
+                )
+            doc_backend = (
+                ingest_backend.backend_for_document(_doc) if _doc is not None else "rag"
+            )
 
         # [jonex] batch delete 失败的 doc 兜底重试清单；delete_batch 抛异常时
         # 全部 doc 视为失败（批量删除未发生）。默认空，避免后续循环误删。
@@ -3404,6 +3827,22 @@ class DocumentService:
                 except Exception:
                     ok = False
                     logger.warning("Failed to delete RAG document %s", rag_doc_id, exc_info=True)
+
+        # jxa 文档的切片/span 只在引擎库，LightRAG/OpenKB 的删除口碰不到：
+        # 不清就会在归档/删除后仍能被引擎 chunk API 读到（检索不可达，但残留）。
+        if doc_backend == "jonex_anything":
+            try:
+                await get_jonex_anything_client().delete_projection(
+                    document_id=document_id,
+                    knowledge_base_id=kb_id,
+                    tenant_id=tenant_id,
+                )
+            except Exception:
+                ok = False
+                logger.warning(
+                    "Failed to delete jonex_anything projection for doc %s",
+                    document_id, exc_info=True,
+                )
 
         # 清理 Neo4j 本体图谱中该文档关联的实体节点和关系
         # [jonex] llm-wiki 文档从不写 Neo4j（parse_only 管线），跳过——纯多余调用

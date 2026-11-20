@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 # -*- coding:utf-8 -*-
 """
-Jonex 平台 - 配置管理模块
+Jonex平台 - 配置管理模块
 
 支持：
 - 多环境配置（dev/test/uat/prod）
@@ -587,6 +587,7 @@ class AppSettings(BaseSettings):
     JONEX_WIKI_URL: str = "http://localhost:7567"  # [jonex] Sidecar → 适配器容器（实现 /invoke）
     JONEX_WIKI_ENGINE_URL: str = "http://localhost:8007"  # [jonex] 适配器 → 引擎容器（jonex_wiki REST）
     JONEX_WIKI_API_KEY: str = "jonex_wiki_engine_key"  # [jonex] 适配器→引擎内部 key（方案 B 单一 key，与引擎 JONEX_WIKI_API_KEY 一致）
+    JONEX_ANYTHING_URL: str = "http://jonex-anything:8008"  # [jonex] Sidecar → 适配器容器（B1 单容器，实现 /invoke）
     ONTOLOGY_COMPILE_URL: str = "http://ontology-compile:8009"  # [jonex] Sidecar → 本体编译独立容器（P2，B1 单容器，实现 /invoke）
 
     # 注：此处原有 `CONTAINER_REST_ENABLED`（能力容器并行 REST 层开关）。

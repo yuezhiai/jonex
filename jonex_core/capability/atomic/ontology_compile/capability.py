@@ -51,7 +51,8 @@ def _extract_compiled_schema(raw):
 
     只认一种的失效模式是**静默的**：取不到就是 `None` ⇒ `service.run_ontology_only`
     的 `if not task.ontology_schema` 直接判 `CONFIG_INVALID`，编译任务全数失败，
-    而报错只说「缺少 compiled schema」，看不出是形状问题。真机上两条样本（不同链）都栽在这上面。故此处不赌一边，两种形状都认，取不到仍返回 `None`
+    而报错只说「缺少 compiled schema」，看不出是形状问题。真机上两条样本（jxa 链与
+    rag 链）都栽在这上面。故此处不赌一边，两种形状都认，取不到仍返回 `None`
     （保持原有「没有 schema 就该失败」的语义）。
     """
     if not isinstance(raw, dict):

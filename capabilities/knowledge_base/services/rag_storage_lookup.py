@@ -60,7 +60,7 @@ async def find_rag_doc_ids_by_document(
     """按 `doc=<id>` 锚点反查 LightRAG doc_ids（B11）。
 
     LightRAG 的 `/documents/paginated` 有 jonex 扩展 `doc_id`：按 `file_source`
-    里的 `doc=<id>` 锚点过滤。部分 chunk 文档的 `file_name` 为 null，关键词筛选
+    里的 `doc=<id>` 锚点过滤。jxa 的 chunk 文档 `file_name` 为 null，关键词筛选
     永远筛不到它们，必须走这个过滤。
 
     **三态**（与 `find_rag_doc_ids` 的「失败即空」不同，这里不能合并）：

@@ -96,6 +96,7 @@ class OpenAIDriver(BaseModelDriver):
             if _apply_think is not None:
                 _think_spec = (
                     os.getenv("VLM_THINKING_FIELDS")
+                    or os.getenv("JONEX_ANYTHING_VLM_THINKING_FIELDS")
                     or ""
                 ).strip()
                 _apply_think(

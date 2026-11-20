@@ -13,7 +13,7 @@
 用法::
 
     scripts/security/audit_profile.py --profile deploy/env/tencent
-    scripts/security/audit_profile.py --profile deploy/env/<profile>
+    scripts/security/audit_profile.py --profile deploy/env/prod
     scripts/security/audit_profile.py --profile deploy --dev      # 本地 dev 画像，放宽 ENV/MCP_KEY_SECRET
 
 退出码：0 = 无 🔴；1 = 存在 🔴（该环境不具备上线前提）。
@@ -60,6 +60,7 @@ EXTRA_SAME_VALUE = [
     "NEO4J_PASSWORD",
     "KEYCLOAK_CLIENT_SECRET",
     "JONEX_WIKI_API_KEY",
+    "JONEX_ANYTHING_LIGHTRAG_API_KEY",
     "MINIO_ROOT_USER",
     "MINIO_ROOT_PASSWORD",
 ]
@@ -68,7 +69,7 @@ CROSS_KEY_GROUPS = [
     # LightRAG 的 PGKVStorage / PGDocStatusStorage 连的是**同一个** jonex 库
     ["DB_PASSWORD", "POSTGRES_PASSWORD"],
     # 同一把 lightrag 引擎 key，两个键名（三处出现）
-    ["LIGHTRAG_API_KEY"],
+    ["LIGHTRAG_API_KEY", "JONEX_ANYTHING_LIGHTRAG_API_KEY"],
 ]
 # B1 能力容器（跑 start_capability.py）必须自带的键
 B1_KEYS = ["JWT_SECRET", "JWT_ALGORITHM", "REDIS_URL"]
@@ -112,7 +113,7 @@ def run(paths: list[Path], *, dev: bool, verbose: bool) -> int:
 
     # ── 1. 文件清单 ────────────────────────────────────────────────
     suffix = "" if main and main.name == ".env" else f".{files[0].parent.name}"
-    expected = {"mcp", "rag", "openkb", "jonex_wiki"}
+    expected = {"mcp", "rag", "openkb", "jonex_wiki", "jonex_anything"}
     missing = [k for k in sorted(expected) if f".env.{k}{suffix}" not in names]
     if missing:
         findings.append((WARN, "文件清单", f"缺 {', '.join('.env.' + m + suffix for m in missing)}（compose 的 env_file 缺文件会直接起不来；make init 可从 .example 补，但补完必须核对共享凭据）"))
@@ -242,7 +243,7 @@ def run(paths: list[Path], *, dev: bool, verbose: bool) -> int:
         findings.append((WARN, "llm-gw 令牌白名单", "LLMGW_INTERNAL_TOKENS 为空 ⇒ gateway fail-closed 返回 503（不是漏配就是故意的）"))
 
     # ── 8. B1 能力容器必须自带三个键 ──────────────────────────────
-    for k in ("jonex_wiki", "openkb"):
+    for k in ("jonex_wiki", "openkb", "jonex_anything"):
         f = next((p for p in files if p.name in (f".env.{k}{suffix}", f".env.{k}")), None)
         if f is None:
             continue

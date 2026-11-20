@@ -763,9 +763,9 @@ def _table_context_items(content_list) -> list:
     return items
 
 
-# ── [jonex] A18：引擎表格片 → 存档条目聚合（spec §4.4）──────────────────
+# ── [jonex] A18：jxa 表格片 → 存档条目聚合（spec §4.4）──────────────────
 #
-# 与引擎 `table_packer.py:19-22` 的渲染常量**同源**；引擎侧改这两个常量时
+# 与 jxa `table_packer.py:19-22` 的渲染常量**同源**；引擎侧改这两个常量时
 # 这里必须同步（跨仓契约，见 docs/codes-modified-a18-consume-integration.md）。
 _A18_CELL_LEAD = "| "
 _A18_CELL_TAIL = " |"
@@ -783,7 +783,7 @@ def _as_int(value, default: int = 0) -> int:
 
 
 def _parse_anchor_kv(file_source: str) -> dict:
-    """引擎 file_source 锚串 → {键: 值}（`|` 分段、`=` 拆分）。
+    """jxa file_source 锚串 → {键: 值}（`|` 分段、`=` 拆分）。
 
     与 `jonex_core.common.file_source_util.parse_file_source` 同构但**不复用**：
     那个实现读掉 `tenant=` 却不回传 tenant 键，而读回校验（T6 前置段）要用它。
@@ -872,7 +872,7 @@ def _merge_row_fragments(frags: list, n_cols: int, sig: str) -> str:
 def _assemble_table_item(sig: str, pieces: list) -> dict:
     """一组表格片 → 一条存档条目 {type, table_body, table_caption, table_idx}。
 
-    表头锚点法（spec §4.4）：片内**首个 `| ` 行**即表头行（引擎每片恒重发表头），
+    表头锚点法（spec §4.4）：片内**首个 `| ` 行**即表头行（jxa 每片恒重发表头），
     它上方是 caption（可多行；续段标记在首个 caption 行行尾，逐行剥除）。
     完整片（`cell_start is None`）数据行原样采用；碎片按 (row_start, row_end)
     键控、`_merge_row_fragments` 拼回。
@@ -896,7 +896,7 @@ def _assemble_table_item(sig: str, pieces: list) -> dict:
         if header_idx is None:
             raise ValueError(
                 f"[jonex][A18] 表格分组 {sig} 内 chunk={kv.get('chunk')} 无表头锚点行"
-                "（引擎表格片恒含 `| ` 表头行）——产出形态漂移，拒绝静默聚合"
+                "（jxa 表格片恒含 `| ` 表头行）——产出形态漂移，拒绝静默聚合"
             )
         if header_cells is None:
             header_cells = _split_cells(lines[header_idx]) or []
@@ -966,7 +966,7 @@ def _assemble_table_item(sig: str, pieces: list) -> dict:
 
 
 def _table_context_items_from_chunks(chunks: list) -> list:
-    """[jonex] A18：引擎全量 chunk → `_table_ctx` 存档条目（聚合，spec §4.4）。
+    """[jonex] A18：jxa 全量 chunk → `_table_ctx` 存档条目（聚合，spec §4.4）。
 
     只消费 `ctype == "table_row"` 锚的片；无表格片 ⇒ 返回 []（合法值：
     「确认无表格」，前置段恒写档会把空列表也写下去）。
@@ -1928,7 +1928,7 @@ class TaskManager:
             execution_mode=req.execution_mode or "full",
             kb_type=getattr(req, "kb_type", "") or "",
             content_generation=req.content_generation or 0,
-            # [jonex] A18：透传引擎全量 chunk（缺省空列表 = 非引擎链/未携带）
+            # [jonex] A18：透传引擎全量 chunk（缺省空列表 = 非 jxa 链/未携带）
             engine_chunks=req.engine_chunks or [],
             schema_version=req.schema_version or 0,
             schema_hash=req.schema_hash or "",
@@ -2508,7 +2508,7 @@ class TaskManager:
                     # 入池 "mps"；config.video_analysis_binding（env VIDEO_ANALYSIS_BINDING）
                     # 入池 "mineru" 等。绑定接活之后「池非空」就再≠走 MPS —— mineru 同样入池，
                     # 而它读的是本地 video_path、不需要 COS URL。旧的粗判据会把 mineru 绑定的
-                    # 视频当成 MPS 直接跳过（2026-10-08：MPS_ENABLED=false、绑定 mineru，
+                    # 视频当成 MPS 直接跳过（2026-10-08 生产环境：MPS_ENABLED=false、绑定 mineru，
                     # 却产出「MPS 需要 COS 存储的 URL」占位，转写一次都没发生）。
                     # ⚠ 判据走 `route_video`（与 full 链 MultimodalStage._process_one
                     # **同一个函数**）—— 两条链各写一份正是那次事故的根因，别再拆开。
@@ -2680,7 +2680,7 @@ class TaskManager:
            ``parsers.mineru`` 在**拿得到状态码的地方**打好标签（HTTP 400/401/402/404/
            429/5xx、连不上、连不上超时，以及任务体里写的 402 …）。此前传输层把
            urllib 的异常一律重抛成 ``RuntimeError``，下面那套按类型名的判定拿到的
-           信息是**零**，于是全部塌缩成同一句「转写服务不可用」——2026-10-09 线上
+           信息是**零**，于是全部塌缩成同一句「转写服务不可用」——2026-10-09 生产环境
            上游欠费（402）排查绕远路，就是因为用户和运维看到的都是那一句。
         ② 没有 ``reason`` 的（httpx / asyncio 等其它生产者）仍按**类型名**判定。
         ③ 其余一律「转写服务不可用」。
@@ -3746,10 +3746,10 @@ class TaskManager:
 
     # ── Ontology-only execution (P0-A) ──────────────────────────────
 
-    # ── [jonex] A18：引擎前置段（灌库 + 等终态 + 读回校验，spec §4.3）────────
+    # ── [jonex] A18：jxa 前置段（灌库 + 等终态 + 读回校验，spec §4.3）────────
 
     async def _ingest_engine_chunks(self, task: TaskInfo, chunks: list) -> None:
-        """把平台随任务带来的 引擎全量 chunk 灌入 LightRAG 并做读回校验。
+        """把平台随任务带来的 jxa 全量 chunk 灌入 LightRAG 并做读回校验。
 
         步骤（顺序重要）：
           1. 锚校验：`doc=/tenant=/kb=` 三元与任务一致；不符 ⇒ 抛（错锚会静默读回空）。
@@ -3965,7 +3965,7 @@ class TaskManager:
                                  error=getattr(task, "error_message", ""))
             return
 
-        # ── [jonex] A18：引擎前置段 —— 灌引擎全量 chunk + 等 + 读回校验（spec §4.3）──
+        # ── [jonex] A18：jxa 前置段 —— 灌引擎全量 chunk + 等 + 读回校验（spec §4.3）──
         # 平台在 compile 步读全量随任务携带（engine_chunks）；这里灌入 LightRAG、
         # 等轨道终态、以读回为唯一裁决，通过后才继续既有流程（含存档回放）。
         # 任何失败一律 raise —— N6：补发 ingest_timing 后由 worker 的

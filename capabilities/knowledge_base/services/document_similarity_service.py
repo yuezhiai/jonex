@@ -8,6 +8,9 @@ from uuid import uuid4
 
 from sqlalchemy import select
 
+from jonex_core.capability.atomic.jonex_anything.client import (
+    get_jonex_anything_client,
+)
 from jonex_core.capability.atomic.rag.client import get_rag_client
 from jonex_core.common.audit_enums import ResourceType
 from jonex_core.common.config import get_config
@@ -63,7 +66,7 @@ def _ordered_chunk_contents(chunks: list[dict]) -> list[str]:
     相似检测要拿两篇文档的文本做逐行比对，顺序不一致会让同一份内容被判低相似
     （实测同一对文档：乱序 0.46、规范序 0.98）。引擎侧顺序有两处不可靠：
 
-    * 通用 RAG 读口（LightRAG 投影）返回顺序不稳定，`chunk_order_index`
+    * jxa 链路的通用 RAG 读口（LightRAG 投影）返回顺序不稳定，`chunk_order_index`
       恒为 0；引擎自己的 chunk 投影才有可靠的 `chunk_index`（调用方映射成
       `chunk_order_index` 传进来）；
     * 其余链路只有部分返回 `chunk_order_index`。
@@ -171,6 +174,73 @@ class DocumentSimilarityService:
             except Exception:
                 logger.warning("wiki 文本读取失败: doc=%s", doc.id, exc_info=True)
                 return "", "", False
+
+        backend = ingest_backend.backend_for_document(doc)
+        if backend == "jonex_anything":
+            # parse.md 由引擎用**全局** get_object_storage() 写入，读取也必须同源；
+            # 按 doc.storage_backend 读会在 local↔cos 切换后静默读空。
+            try:
+                storage = get_object_storage()
+                raw = await storage.get_bytes(
+                    build_parse_md_key(
+                        doc.tenant_id, doc.knowledge_base_id, doc.id,
+                    )
+                )
+                text = raw.decode("utf-8", "ignore")
+                if text.strip():
+                    return text, "parse_md", True
+                # 空 parse.md 视为未命中，继续退 chunks
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("parse.md 不可用，退回 chunks: doc=%s err=%s", doc.id, exc)
+
+            # 文本类文档（.txt/.md/json 等）的「解析产物」就是原文本身。历史文档
+            # （引擎产出 md 之前入库的）没有 parse.md，而 chunk 投影既会重排、也可能
+            # 因去重缺块 —— 直接读**原始文件**，形态与 md 完全一致，跨文档可比。
+            storage_key = getattr(doc, "storage_key", None)
+            if (
+                storage_key
+                and DocumentService._is_text_like(
+                    getattr(doc, "file_name", ""),
+                    getattr(doc, "mime_type", None),
+                )
+            ):
+                try:
+                    raw = await get_object_storage_for(
+                        doc.storage_backend or "local",
+                    ).get_bytes(storage_key)
+                    text = (
+                        raw.decode("utf-8", "ignore")
+                        .replace("\r\n", "\n")
+                        .replace("\r", "\n")
+                    )
+                    if text.strip():
+                        return text, "file_text", True
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(
+                        "原文不可用，退回 chunk 投影: doc=%s err=%s", doc.id, exc,
+                    )
+
+            # jxa 链路的文本优先读**引擎自己的 chunk 投影**：它带可靠的
+            # `chunk_index`，而通用 RAG 读口返回顺序不稳定（见
+            # `_ordered_chunk_contents`）。文本快路径不产 parse.md，这条就是主路径。
+            try:
+                result = await get_jonex_anything_client().list_chunks(
+                    document_id=doc.id,
+                    knowledge_base_id=doc.knowledge_base_id,
+                    tenant_id=doc.tenant_id,
+                    limit=None,
+                )
+                chunks = [
+                    {**c, "chunk_order_index": c.get("chunk_index")}
+                    for c in (result.get("chunks") or [])
+                ]
+                contents = _ordered_chunk_contents(chunks)
+                return "\n\n".join(contents), "jxa_chunks", True
+            except Exception:
+                logger.warning(
+                    "jxa chunk 投影读取失败，退回通用 RAG: doc=%s",
+                    doc.id, exc_info=True,
+                )
 
         try:
             result = await get_rag_client().get_doc_chunks(
@@ -879,7 +949,7 @@ class DocumentSimilarityService:
         return done
 
 
-# READY 收口与引擎投影可见之间有秒级~分钟级延迟（实测在 READY 当下
+# READY 收口与引擎投影可见之间有秒级~分钟级延迟（实测 jxa 链在 READY 当下
 # 查不到 chunk）。逐次退避重试，问题没解决就交给回填兜底。
 _SCAN_RETRY_DELAYS: tuple[float, ...] = (5.0, 15.0, 30.0, 60.0, 120.0)
 

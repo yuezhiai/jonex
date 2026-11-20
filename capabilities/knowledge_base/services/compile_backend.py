@@ -1,4 +1,4 @@
-# [jonex] 新增文件 — compile 步（本体编译）后端灰度开关（P2 §5.1 / Task 6）
+# [jonex] Jonex新增文件 — compile 步（本体编译）后端灰度开关（P2 §5.1 / Task 6）
 """compile 步（本体编译）后端灰度开关 —— **照 `ingest_backend.py` 的同构纪律**。
 
 **提交时决定、写进文档行、查询时读回来**：只有提交那一处读 env，查询侧只读粘性。
@@ -15,8 +15,8 @@ EXTRACTING** —— 一个不报错、只是永远不完成的失败形态。回
 
 那一支（`reconciliation_service.py:2533` 一带）问的 `rag_task_id` 是**本体任务**，
 不是解析任务。改动前它硬编码 `force_backend="rag"`（本体任务当时在 atomic-rag）。
-若改用解析链的 `ingest_backend.backend_for_document(doc)`：解析链与本体链一旦不是
-同一条，这一支会去问错后端要一个属于 atomic-rag 的本体任务号
+若改用解析链的 `ingest_backend.backend_for_document(doc)`：jxa 文档的解析链粘性值是
+`jonex_anything`，于是这一支会去问**引擎**要一个属于 atomic-rag 的本体任务号
 ⇒ 恒 404 ⇒ `not_found` 一条分支都不命中 ⇒ 真因读不回来、只剩空转重试
 （2026-10-09 事故）。所以本能力自带一把钥匙：**写它的是 compile 提交那一处，
 读它的是 compile 轮询这一处**，两处同源。

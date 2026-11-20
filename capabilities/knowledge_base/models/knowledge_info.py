@@ -30,9 +30,16 @@ class KnowledgeInfo(TenantMixin, TimestampMixin, SoftDeleteMixin, Base):
     # 创建时选定，之后不可变（改类型意味着旧数据全部失效）。
     # 原名 pipeline_type，位于 service_knowledge_bases。
     kb_type = Column(String(16), nullable=False, default="lightrag")
-    # [jonex] 库级派单值（2026-10-09）：这个库走哪条入库链。当前仅 `rag` 一条链；
+    # [jonex] 库级派单值（2026-10-09）：这个库走哪条入库链，`rag` / `jonex_anything`。
     # **NULL 是合法值** = 没表态、跟随服务端开关（`KB_INGEST_BACKEND`）—— 存量库全是
-    # NULL，行为与从前逐字一致。
+    # NULL；P3a（2026-10-17）起该开关缺省已翻为 `jonex_anything`，故 NULL 的
+    # **cos/s3/local 存储**的库现在未设库值即默认走新链（回滚 = 显式设
+    # `KB_INGEST_BACKEND=rag`）。**仅剩一条硬回落**不受开关影响、恒走 `rag`：
+    # 未知存储后端（既没有预签名 URL 也没有本地共享卷路径）。`local` 自 P4b
+    # （2026-10-17）起放行（引擎直读共享卷）；`jonex_wiki`（P3b）与 `openkb`（P4b）
+    # 也都受开关/库值管辖 —— 走 jxa 时引擎分别交付 `content_list.json` / `content.md`。
+    # 起因：ESWiki（要 jxa）与 raganything（要 rag）的需求
+    # 撞在同一个全局 env 上，改谁伤谁；下沉到库上后两边各自就地设置。
     # 建列脚本：`deploy/postgres/update/045_knowledge_info_ingest_backend.sql`。
     ingest_backend = Column(String(32), nullable=True)
     # [jonex] P2 库级派单值：这个库的 **compile 步**（本体编译）走哪个后端，

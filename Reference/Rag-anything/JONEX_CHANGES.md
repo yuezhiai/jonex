@@ -1,6 +1,6 @@
 # RAG-Anything Jonex（jonex）改动点清单
 
-> 本文件记录Jonex 平台对 vendored RAG-Anything（`Reference/Rag-anything/`）源码的改动点，
+> 本文件记录Jonex平台对 vendored RAG-Anything（`Reference/Rag-anything/`）源码的改动点，
 > 便于后续升级 RAG-Anything 时快速定位、重新 apply。**代码改动均以 `# [jonex]` 注释标记**，
 > 可全局搜索 `[jonex]` 定位。约定与 `Reference/LightRAG/JONEX_CHANGES.md` 一致。
 
@@ -8,7 +8,7 @@
 
 - 单行改动：行尾加 `# [jonex]`。
 - 代码块改动：块首 `# ── [jonex] <说明> ───`，块尾 `# ── [jonex] end ───`。
-- 新增整类/整文件：类/文件头注释标明 `# [jonex] 新增`。
+- 新增整类/整文件：类/文件头注释标明 `# [jonex] Jonex新增`。
 
 ## 二、改动总览
 
@@ -33,7 +33,7 @@
 
 | 文件 | 位置 | 说明 |
 |------|------|------|
-| `raganything/parser.py` | `class MineruSelfHostParser(MineruParser)` | `# ── [jonex] 新增：内网自建 MinerU (mineru-api) 解析器 ───` |
+| `raganything/parser.py` | `class MineruSelfHostParser(MineruParser)` | `# ── [jonex] Jonex新增：内网自建 MinerU (mineru-api) 解析器 ───` |
 
 要点：
 - 对接内网自建的 **MinerU 官方 `mineru-api`（FastAPI）** 服务（默认 `http://127.0.0.1:8000`；实际内网地址在 gitignored 的 `deploy/.env` 配），
@@ -2534,7 +2534,7 @@ slides 是 OCR 原文、**含 chapters 没有的精确数字**（营收 328.5亿
 
 ## §55 `2026-09-24` — 文档/图片/文本档位解析器切到内网自建（`mineru_online` → `mineru_selfhost`）
 
-**动因**：把平台 MinerU 解析整体指向 jonex-gpu `127.0.0.1:20490`（MinerU-master fork），
+**动因**：把平台 MinerU 解析整体指向 GPU `127.0.0.1:20490`（MinerU-master fork），
 文档/图片/文本不再走 mineru.net 云。此前只有视频档（`video_mineru.yaml`）接了内网自建，
 文档类档位仍钉死 `mineru_online`。
 
@@ -2562,9 +2562,9 @@ slides 是 OCR 原文、**含 chapters 没有的精确数字**（营收 328.5亿
 **镜像重建批次**：preset 是**烤进镜像**的（`COPY Reference/Rag-anything/ /opt/raganything/`，
 无挂载）→ 必须 `docker compose build atomic-rag` 后 `--force-recreate` 容器，**只重启无效**。
 
-## §56 `2026-10-08` — 视频后端判据从「后端池非空」改为「实际选中的后端」（线上：绑定 mineru 却报 MPS 不可用）
+## §56 `2026-10-08` — 视频后端判据从「后端池非空」改为「实际选中的后端」（线上环境：绑定 mineru 却报 MPS 不可用）
 
-**现象**（线上，`客户环境变量文件`）：该画像 `MPS_ENABLED=false`、
+**现象**（线上环境，`deploy/env/prod/.env.prod`）：该画像 `MPS_ENABLED=false`、
 `VIDEO_ANALYSIS_BINDING=mineru`（`MINERU_VIDEO_BASE_URL=http://127.0.0.1:20490`），
 但上传视频后文档 chunk 正文只有一句：
 
@@ -2606,7 +2606,7 @@ else:
 
 | 场景 | 池 | 绑定 | task COS URL | 改前 | 改后 |
 |------|----|------|--------------|------|------|
-| **线上**：绑定 mineru、本地存储 | `{mineru}` | mineru | 无 | ❌ 跳过（假 MPS 消息） | ✅ 调 mineru 后端转写 |
+| **生产环境**：绑定 mineru、本地存储 | `{mineru}` | mineru | 无 | ❌ 跳过（假 MPS 消息） | ✅ 调 mineru 后端转写 |
 | 绑定 mineru + COS 存储 | `{mineru}` | mineru | 有 | ❌ 跳过 | ✅ 调 mineru，**不**注入 URL（注入会被当本地路径 → `FileNotFoundError`） |
 | `video_mps` 预设 + COS 存储 | `{mps}` | local | 有 | ✅ 走 MPS | ✅ 走 MPS（不变） |
 | 绑定 mps + 本地存储 | `{mps}` | mps | 无 | ✅ 短路 + 占位 | ✅ 短路 + 占位（不变） |
@@ -2704,10 +2704,12 @@ def route_video(processor, modal_content, mps_url) -> VideoRouting:
   prompt 内容（模型输出会变），故未擅动。见
   `test_item_info_divergence_is_known_and_pinned`。
 
-**⚠️ 排查时顺带发现**：排查现场那份 env 文件里的
-`MINERU_VIDEO_BASE_URL` 与仓库文档给出的示例值不一致（示例见
-`deploy/mineru-video/README.md` 与 `deploy/.env.example`）。**本处未改**（可能确为独立实例）：若该值
-是笔误，即使本 bug 修好，MinerU 调用仍会连不上（`_resolve_base_url` 取到非空值就不会回退
+**⚠️ 排查时顺带发现**：`deploy/env/prod/.env.prod` 的
+`MINERU_VIDEO_BASE_URL=http://127.0.0.1:20490` 这个 IP **全仓其他地方一次都没出现过**
+（MinerU 视频机在 `deploy/mineru-video/README.md`、`deploy/.env.example:1097`、
+`.env.local.example:485`、`deploy/.env.jonex_anything.example:54` 里一律是
+`127.0.0.1:20490`）。**本处未改**（可能 生产环境 确有独立实例）：若该 IP 是笔误，
+即使本 bug 修好，MinerU 调用仍会连不上（`_resolve_base_url` 取到非空值就不会回退
 `MINERU_SELFHOST_BASE_URL`）。
 
 **镜像重建批次**：`raganything/service/task_manager.py`、`pipeline/stages.py`、
@@ -2718,7 +2720,7 @@ def route_video(processor, modal_content, mps_url) -> VideoRouting:
 
 ## §57 `2026-10-09` — 转写失败原因分类器认不出真实传输层：urllib/402 全塌缩成「转写服务不可用」（bd `jonex-platform-977`）
 
-**现象**（线上 2026-10-08）：视频转写因上游 tokenhub 欠费失败，写进 `content.md`
+**现象**（线上环境 2026-10-08）：视频转写因上游 tokenhub 欠费失败，写进 `content.md`
 的占位句却只有一句
 
 > 该视频的转写失败（转写服务不可用），暂无可提取文本。
@@ -2732,7 +2734,7 @@ def route_video(processor, modal_content, mps_url) -> VideoRouting:
    `except urllib.error.HTTPError: raise RuntimeError(f"… HTTP {exc.code}: {body}")`；
 2. 更隐蔽的一条：`_poll_task` 判到 `state == "failed"` 时抛
    `RuntimeError(f"… {status.get('error') or status}")` —— **这类失败的 HTTP 是 200**，
-   状态码只写在**任务体**的 `error` 文本里。**线上那次正是这一种。**
+   状态码只写在**任务体**的 `error` 文本里。**生产环境 那次正是这一种。**
 
 而分类器 `TaskManager._classify_transcribe_error` 只按**异常类型名**判定
 （`"Timeout" in name` / `"ConnectError" in name` / `"Config"…"Error"`），
@@ -2776,7 +2778,7 @@ HTTP 语义明确的写法与 `unauthorized` / `payment required` 等短语，
 | HTTP 400 | 转写服务不可用 | （转写服务拒绝请求） |
 | HTTP 404 / 429 / 5xx | 转写服务不可用 | （端点不对 / 限流 / 内部错误） |
 | 端口关闭 / 对端掐断 | 转写服务不可用 | （转写服务连不上） |
-| **线上那次的真实形态（任务体 402）** | 转写服务不可用 | （**转写服务额度不足**） |
+| **生产环境 那次的真实形态（任务体 402）** | 转写服务不可用 | （**转写服务额度不足**） |
 
 **验证**：新增 `tests/test_video_analysis/test_transcribe_error_classification.py`
 （25 例，纯行为面、不引用新内部类型名）—— 改前 **20 failed / 5 passed**，

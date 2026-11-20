@@ -26,18 +26,22 @@
 ## 四条编排（第一步交给谁干）
 
 **三类库全都经任务中心**（分叉点是 `document_service.upload_document` 里
-`kb_type in SUPPORTED_KB_TYPES` 那一处），各自落到一条编排上。三份平台级定义**都是
+`kb_type in SUPPORTED_KB_TYPES` 那一处），各自落到一条编排上。四份平台级定义**都是
 两步 `parse_1 → compile_1`**：
 
 | 库类型 | 编排定义 | 第一步 `parse` | 第二步 `compile` |
 | --- | --- | --- | --- |
-| `lightrag`（Ontology） | `definition-file-processing-ontology` | atomic-rag `full`（上传）/ `reparse_strict`（重新解析）—— **解析 + 推切片一趟干完** | atomic-rag `ontology_only`（抽本体） |
-| `openkb`（Ontology Wiki） | `definition-file-processing-ontology-wiki` | atomic-rag `parse_only`（落 `content.md`） | Wiki 编译（`recompile_openkb`） |
-| `jonex_wiki`（Jonex Wiki） | `definition-file-processing-jonex-wiki` | atomic-rag `parse_only`（落 `content_list.json`） | Wiki 编译（`recompile_jonex_wiki`） |
+| `lightrag`（Ontology） | `definition-file-processing-ontology`（由 `KB_INGEST_BACKEND` 选的那条） | atomic-rag `full`（上传）/ `reparse_strict`（重新解析）—— **解析 + 推切片一趟干完** | atomic-rag `ontology_only`（抽本体） |
+| `lightrag` + jxa 开关 | `definition-file-processing-ontology-jonex-anything` | jonex_anything 引擎 `insert`（**一趟干完解析+切块+写 LightRAG**） | 同上 |
+| `openkb`（Ontology Wiki） | `definition-file-processing-ontology-wiki` | atomic-rag `parse_only` **或** jxa `insert`（交付 `content.md`；由 `backend` 定） | Wiki 编译（`recompile_openkb`） |
+| `jonex_wiki`（Jonex Wiki） | `definition-file-processing-jonex-wiki` | atomic-rag `parse_only` **或** jxa `insert`（均落 `content_list.json`；由 `backend` 定） | Wiki 编译（`recompile_jonex_wiki`） |
 
-链的选择（后端取值）在**提交那一刻定死**、写进文档行的粘性值
+只有 `lightrag` 按 `KB_INGEST_BACKEND`（`ingest_backend.resolve_backend`）分两条**编排**；
+两类 wiki 库各只有一条任务中心编排。但 `jonex_wiki`（P3b）与 `openkb`（P4b）自
+2026-10-17 起，第一步 `parse` 交给谁由同一个开关/库值决定（`rag` → atomic-rag
+`parse_only`；`jonex_anything` → jxa `insert` + 交付 `content_list.json` / `content.md`）。选哪条在**提交那一刻定死**、写进文档行的粘性值
 （`extra_metadata.ingest_backend`），运行方与看门狗都按它分流（`_prepare_step` 取进
-快照）—— 改库设置只影响下一次提交。
+快照）—— 开关事后翻转不影响在途文档。
 
 ⚠️ **`rag` 链曾经是三步**（`parse` = `prepare_only` 只解析 → `ingest` = `push_only`
 推切片 → `compile`）。那两步拆的是**本来就在同一个引擎调用里**的事（`full` /
@@ -62,7 +66,7 @@ handler 里上报」。
 | 按钮 | 重跑哪几步 | 这次是哪种操作（`tc_intent`） |
 | --- | --- | --- |
 | 重新编译 | `compile_1`（**单步**，`retry_subtask_for_step`） | 不变（`compile` 步对三种来头语义相同） |
-| 重新解析 | `parse_1`（外加 `compile_1`，**当它已终态时**；一次调用交出去，`retry_subtasks_for_steps`） | `reparse` —— lightrag 触发 `_submit_reparse`（`reparse_strict`）；两类 wiki 库都**没有严格重解析那个档**（它们不推切片）：都走 `parse_only`，差异只在 `document_service` 那一侧（代次 +1、编译标 `stale`） |
+| 重新解析 | `parse_1`（外加 `compile_1`，**当它已终态时**；一次调用交出去，`retry_subtasks_for_steps`） | `reparse` —— lightrag 触发 `_submit_reparse`（`reparse_strict`）；两类 wiki 库都**没有严格重解析那个档**（它们不推切片）：都按 `backend` 走 `parse_only` 或 jxa `insert`（openkb 交付 `content_md`、jonex_wiki 交付 `content_list`），差异只在 `document_service` 那一侧（代次 +1、编译标 `stale`） |
 
 ⚠️ **「重新解析」一口气把名单交出去**（不是「只交 `parse_1`、靠连带带出 `compile_1`」），
 **但名单里只放已终态的节点**（2026-10-14 修，判据收在 `reparse_step_codes`）：
@@ -109,6 +113,9 @@ atomic-rag**，真正干活的是它、跑几十分钟；handler 里等它跑完
 import logging
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
+from jonex_core.capability.atomic.jonex_anything.client import (
+    get_jonex_anything_client,
+)
 from jonex_core.capability.atomic.rag.client import get_rag_client
 from jonex_core.capability.response import ApiResponse
 from jonex_core.common.database import get_db_session
@@ -142,6 +149,7 @@ from jonex_core.task_runtime import (
 )
 
 from . import ingest_backend, kb_model_config, task_intent
+from .engine_chunk_reader import read_all_engine_chunks
 from ..models import DocStatus
 from ..models.task_center import (
     ACTIVE_STATES,
@@ -163,7 +171,7 @@ logger = logging.getLogger(__name__)
 #: 本运行方认的步骤 —— 与内置清单里的三个 `step_code` 一一对应。
 #: **运行方只认这三个字面量**，收到别的一律由基类回失败壳。
 #:
-#: ⚠️ 现役编排（`definition-file-processing-ontology` 等三条）只用
+#: ⚠️ 现役编排（`definition-file-processing-ontology` 与 jonex_anything 那条）只用
 #: `parse` + `compile`；`ingest` 留着**只服务改版前遗留的在途任务**（它们的子任务行
 #: 已经固化在 `task_center.subtasks` 里，编排改了两步也拦不住那些行被派活）。
 STEP_PARSE = "parse"
@@ -310,18 +318,22 @@ def node_id_for_step(step_code: str) -> str:
 #: - (`parse`, `lightrag`)   → `full`：解析 + 多模态 + **推切片**，一趟干完 —— 与接入任务
 #:   中心之前的上传是同一个档位。个别切片推失败仍算整体成功（宽容）。
 #: - (`parse`, `openkb`)     → `parse_only`：只解析出 `content.md`（**不推切片**、不写
-#:   LightRAG），产物落共享卷喂给「知识编译」那一步。
+#:   LightRAG），产物落共享卷喂给「知识编译」那一步。`backend=jonex_anything` 时
+#:   不走这张表（引擎按 `artifact_kind="content_md"` 交付同一形状的产物）。
 #: - (`parse`, `jonex_wiki`) → `parse_only`：同样只解析、不推切片、不写 LightRAG；
 #:   **产物形状不同**（MinerU 结构化 `content_list.json`，不是重组过的 markdown）——
-#:   这个差别由引擎按随请求下发的 `kb_type` 决定，这里只管档位。
+#:   这个差别由引擎按随请求下发的 `kb_type` 决定，这里只管档位。同样，`backend=
+#:   jonex_anything` 时不走这张表（引擎按 `artifact_kind="content_list"` 交付）。
 #: - (`ingest`, `lightrag`)  → `push_only`：只服务**改版前遗留的在途任务**。
 #: - `compile` → 三类库都不走 `insert`：lightrag 走本体抽取（`ontology_only`）、
 #:   openkb / jonex_wiki 各走自己的 Wiki 编译。
 #:
 #: ⚠️ **这张表只覆盖「上传」那一次解析**。lightrag 的同一个 `parse` 步在「重新解析」时
 #: 发的是 `reparse_strict`（解析 + 删旧切片 + 推新切片，走 `_submit_reparse`）—— 判据是
-#: 文档行上的 `tc_intent`。**两类 wiki 库都没有这个分叉**（它们不推切片）：都发
-#: `parse_only` —— 差异全在 `document_service` 那一侧：代次 +1、编译标 `stale`。
+#: 文档行上的 `tc_intent`。**两类 wiki 库都没有这个分叉**（它们不推切片）：都按
+#: `backend` 走 `parse_only` 或 jxa `insert`（openkb 交付 `content_md`、jonex_wiki 交付
+#: `content_list`；jonex_anything 链同样没有「严格重解析」档）—— 差异全在
+#: `document_service` 那一侧：代次 +1、编译标 `stale`。
 _INSERT_MODES: Dict[tuple, str] = {
     (STEP_PARSE, "lightrag"): "full",
     (STEP_PARSE, "openkb"): "parse_only",
@@ -348,11 +360,15 @@ def insert_mode_for(step_code: str, kb_type: str) -> str:
 
 
 #: 本运行方认的**库类型**（`kb_type`）。三类库全部接入：
-#:   · `lightrag`   —— 页面上的「Ontology」，走 atomic-rag 那条链；
+#:   · `lightrag`   —— 页面上的「Ontology」，走 atomic-rag 那条链（或 jxa 那条，看开关）；
 #:   · `openkb`     —— 页面上的「Ontology Wiki」，走 wiki 链（`parse_only` + Wiki 编译）；
+#:     自 P4b 2026-10-17 起 `parse` 交给谁由 `backend` 定（`parse_only` 或 jxa
+#:     `insert` + `content_md` 交付）；
 #:   · `jonex_wiki` —— 页面上的「Jonex Wiki」，两步形状与 openkb 相同（parse + Wiki
 #:     编译），差别是产物形状（`content_list.json` vs `content.md`）与编译入口 / 巡检
-#:     各自一个（见下面那两个定义常量与 `_submit_jonex_wiki_compile`）。
+#:     各自一个（见下面那两个定义常量与 `_submit_jonex_wiki_compile`）；自 P3b
+#:     2026-10-17 起 `parse` 交给谁同样由 `backend` 定（`parse_only` 或 jxa `insert` +
+#:     `content_list` 交付）。
 #: 域外的值进来一律显式拒 —— 拒比「按 lightrag 的模式去解析一个本该走 parse_only 的库」
 #: 安全（那会把它的产物口径写坏）。
 _KB_TYPE_LIGHTRAG = "lightrag"
@@ -360,9 +376,9 @@ _KB_TYPE_OPENKB = "openkb"
 _KB_TYPE_JONEX_WIKI = "jonex_wiki"
 SUPPORTED_KB_TYPES = (_KB_TYPE_LIGHTRAG, _KB_TYPE_OPENKB, _KB_TYPE_JONEX_WIKI)
 
-#: 本链用的平台级编排定义（2026-11-18 起 **多条合并为 1 条**）。
+#: 本链用的平台级编排定义（2026-11-18 起 **4 条合并为 1 条**）。
 #:
-#: 原来按库类型/引擎分成多条（Ontology / Ontology Wiki / Jonex Wiki），
+#: 原来按库类型/引擎分成 4 条（Ontology / Ontology Wiki / Jonex Wiki / jonex_anything），
 #: 但它们的编排内容完全相同（`parse_1 → compile_1`）；真正的类型分流在**运行方内部**
 #: 按文档行上的 `kb_type` / `ingest_backend` 做（选哪个引擎、编译走哪条入口），
 #: 与 `definition_id` 无关。合并后：
@@ -374,8 +390,9 @@ SUPPORTED_KB_TYPES = (_KB_TYPE_LIGHTRAG, _KB_TYPE_OPENKB, _KB_TYPE_JONEX_WIKI)
 #: 会表现为「任务建不上」，而错误信息是任务中心那句「找不到编排定义」。
 KB_DOCUMENT_DEFINITION_ID = "definition-kb-document-parse-compile"
 
-#: 后端取值。**字面量与 `ingest_backend.VALID_BACKENDS` 一致**（那边是权威）。
+#: 两个后端取值。**字面量与 `ingest_backend.VALID_BACKENDS` 一致**（那边是权威）。
 _BACKEND_RAG = "rag"
+_BACKEND_JONEX_ANYTHING = "jonex_anything"
 
 
 def definition_for_kb_type(kb_type: str, backend: str) -> str:
@@ -399,13 +416,13 @@ def definition_for_backend(backend: str) -> str:
     保留这道取值校验：`ingest_backend.resolve_backend` 已经把过关，但看门狗补交
     那一路也调它；多一道兜底只会在配置真正出错时响亮报错，不会改变正确的行为。
     """
-    if backend != _BACKEND_RAG:
+    if backend not in (_BACKEND_RAG, _BACKEND_JONEX_ANYTHING):
         # 走不到：`resolve_backend` 已经把取值校验过了。静默落到默认定义的后果要到
         # 「第一步按错的引擎发下游」才看得见 —— 而且是**配置**问题，不是调用方参数问题。
         raise InternalError(
             message=(
                 f"KB_INGEST_BACKEND 取值 {backend!r} 没有对应的编排定义"
-                f"（可选 {(_BACKEND_RAG,)}）"
+                f"（可选 {sorted((_BACKEND_RAG, _BACKEND_JONEX_ANYTHING))}）"
             ),
         ) from None
     return KB_DOCUMENT_DEFINITION_ID
@@ -493,7 +510,7 @@ def _is_transient_engine_error(exc: BaseException) -> bool:
 
 
 class TaskRunnerService(RunnerBase):
-    """运行方：把编排里发过来的每一步转成一次下游调用（atomic-rag）。"""
+    """运行方：把编排里发过来的每一步转成一次下游调用（atomic-rag / jonex_anything）。"""
 
     runner_code = "knowledge_base"
 
@@ -811,9 +828,15 @@ class TaskRunnerService(RunnerBase):
         # （`reparse_strict`：解析 + 删旧切片 + 推新切片），这正是用户要的
         # 「清掉旧的解析数据、重来一次」。
         #
-        doc.extra_metadata = task_intent.with_intent(
-            doc.extra_metadata, task_intent.INTENT_REPARSE,
-        )
+        # ⚠️ **`jonex_anything` 编排要排除**：那个引擎没有 `reparse_strict` 这个口
+        # （client 只有 `insert` / `get_task_status`），按 intent 分派的
+        # `_submit_reparse` 会当场 raise。口径与 `reparse_document` 一致 ——
+        # 两条路（按钮 / 任务重试）现在都是「**进重跑分支、只不置 intent**」
+        # （那边见它拆开的那半截条件），避免的是同一件事。
+        if ingest_backend.backend_for_document(doc) != _BACKEND_JONEX_ANYTHING:
+            doc.extra_metadata = task_intent.with_intent(
+                doc.extra_metadata, task_intent.INTENT_REPARSE,
+            )
 
         # 埋点：这是**新代次**的一次解析开工。`reset_document_for_rerun` 是直写属性
         # （不走 `set_status`），所以没有自动埋点 —— 不补的话，收口那次
@@ -1222,7 +1245,7 @@ class TaskRunnerService(RunnerBase):
 
             # ③'' [jonex] KB 级 VLM 覆盖（P2b）：**派活那一刻**读库，与 `kb_type`
             # 同源、同一段事务。判据全部收在 `kb_model_config.resolve_for_dispatch`：
-            #   - 该 scope 对这个库没有意义的（如只读展示 scope）不下发；
+            #   - 该 scope 对这个库没有意义的（jonex_anything 链的 VLM 走不通）不下发；
             #   - 没有行的库不下发。
             # 于是「没配置」与「这个库用不上」在引擎侧是同一件事 ——
             # 都走引擎自己的默认链，平台不替它决定默认值。
@@ -1250,13 +1273,15 @@ class TaskRunnerService(RunnerBase):
                 # 这份文档走的是哪条编排（= 第一步交给谁干）。读的是文档行上的**粘性值**
                 # —— 上传时与接管行**同一次提交**写下的（见
                 # `document_service._upload_via_task_center`）。用粘性值而不是读 env：
-                # 开关翻转后在途文档必须继续按它当初提交的那条路走完，这与查询侧
+                # 开关翻转后在途文档必须继续按它当初提交的那条路走完，这与 P3a 查询侧
                 # 「不读 env、只读行」是同一条纪律。
                 backend=ingest_backend.backend_for_document(doc),
                 # 这份文档属于哪类库（`get_kb_type` 那一查的结果，与闸门同源）。
                 # **下游分派靠它**：同一个 `parse` / `compile` 在 lightrag 与两类 wiki
-                # 库上是三件各不相同的事（发什么档位、走哪个编译入口），而 `backend`
-                # 胜任不了这个判据 —— 两类 wiki 库的粘性值也是 `rag`，与 lightrag 一样。
+                # 库上是三件各不相同的事（发什么档位、走哪个编译入口）。`backend` 单独
+                # 不够：两类 wiki 库自 P3b/P4b 2026-10-17 起都可能落在 `rag` 也可能落在
+                # `jonex_anything`（同一个 kb_type 两档），且两类 wiki 库的编译入口也
+                # 各不相同。
                 kb_type=kb_type,
                 # 这次是哪种操作（`upload` / `reparse`）。与上一项同源、同样是文档行上的
                 # **粘性值**；⚠️ **分流只准看它、不准看 `step_code`** —— 同一个 `parse`
@@ -1281,38 +1306,164 @@ class TaskRunnerService(RunnerBase):
     async def _submit_downstream(self, step_code: str, snapshot: "_StepSnapshot") -> Optional[str]:
         """提交下游任务；Jonex Wiki 持久化合批请求后返回 None，其余返回 task_id。
 
-        分派是**三维**的：哪一步 × 哪类库（`snapshot.kb_type`）× 这次是哪种操作
-        （`snapshot.intent`）。
+        分派是**四维**的：哪一步 × 哪类库（`snapshot.kb_type`）× 这份文档走哪条编排
+        （`snapshot.backend`）× 这次是哪种操作（`snapshot.intent`）。
 
         - **`kb_type` 必须排在最前面**：两类 wiki 库（`openkb` / `jonex_wiki`）的两步与
-          lightrag 是两件完全不同的事 —— 它们的 `parse` 发 `parse_only`（只落解析产物、
-          不进 LightRAG）、`compile` 是 **Wiki 编译**（不抽本体、不写 Neo4j）。
-        - `compile`：lightrag 走它（交 atomic-rag 抽本体，「重新编译」重跑
+          lightrag 是两件完全不同的事 —— `compile` 是 **Wiki 编译**（不抽本体、不写
+          Neo4j），`parse` 也只落解析产物、不进 LightRAG。但两类 wiki 库的 `parse` 自
+          P3b/P4b（2026-10-17）起都可被 `resolve_backend` 判成 `jonex_anything`（走 jxa
+          解析 + 交付；openkb 交付 `content_md`、jonex_wiki 交付 `content_list`），
+          所以进分支后还要再看 `backend`。
+        - `compile`：lightrag 两条链都是它（都交 atomic-rag 抽本体，「重新编译」重跑
           `compile_1` 会重新进这里、**语义零分叉**）；两类 wiki 库各走自己的 Wiki 编译
           （入口与巡检各一个，见 `_submit_wiki_compile` / `_submit_jonex_wiki_compile`）。
-        - 差别全在第一步：`rag` 链的 `parse` 是 atomic-rag 的 `full`（解析 + 推切片一趟）。
+        - 差别全在第一步：`rag` 链的 `parse` 是 atomic-rag 的 `full`（解析 + 推切片一趟）；
+          `jonex_anything` 链的 `parse` 是 jonex_anything 引擎的一次 `insert`，所以那条
+          编排里**没有 `ingest` 步**。
         - 第三个维度只落在 lightrag 上：`intent == reparse` 时同一个 `parse` 步要发的是
           `reparse_strict`（解析 + 推切片 + 替换旧的）。**两类 wiki 库都没有这个分叉** ——
-          它们不推切片，「重新解析」与上传发的是同一个 `parse_only`。
+          它们不推切片，「重新解析」与上传发的是同一条下游（都按 `backend` 走
+          `parse_only` 或 jxa `insert`，见上）。
+
+        ── 为什么 `reparse` 分派排在 `backend` 分派**前面** ──
+
+        它只对 `rag` 生效（jonex_anything 引擎没有「严格重解析」这个口，见
+        `_submit_reparse`），所以两个分派条件其实互斥、顺序无关；写在前面的理由是让
+        「同一个步骤名、两种动作」这件事在代码里一眼可见 —— 排在 `backend` 后面的话，
+        读代码的人会以为它属于 `rag` 链的默认分支。
         """
         if step_code == STEP_COMPILE:
             if snapshot.kb_type == _KB_TYPE_OPENKB:
                 return await self._submit_wiki_compile(snapshot)
             if snapshot.kb_type == _KB_TYPE_JONEX_WIKI:
                 return await self._submit_jonex_wiki_compile(snapshot)
-            return await self._submit_ontology_only(snapshot)
+            # [jonex] A18：jxa 链 compile 步先读引擎全量 chunk 随提交携带（平台侧
+            # 只做「读全量 + 传参」；灌库/读回校验在任务体，见 spec §4.3/§4.5）。
+            # 读空 ⇒ ResourceNotFoundError 显式抛（compile 步拒绝提交，与「提交
+            # 失败当场抛」同一纪律）；rag 链不读不传（None）—— 行为与从前逐字一致。
+            engine_chunks = None
+            if snapshot.backend == _BACKEND_JONEX_ANYTHING:
+                engine_chunks = await read_all_engine_chunks(
+                    tenant_id=snapshot.tenant_id,
+                    knowledge_base_id=snapshot.knowledge_base_id,
+                    document_id=snapshot.document_id,
+                )
+            return await self._submit_ontology_only(snapshot, engine_chunks=engine_chunks)
         if snapshot.kb_type in (_KB_TYPE_OPENKB, _KB_TYPE_JONEX_WIKI):
             # 两类 wiki 库都只有两步链、且两步都不吃 `tc_intent`（它们没有严格重解析
             # 那个档）。
+            # [P4b 2026-10-17] 两类库的第一步都可走 jxa，差异只在产物格式：
+            # openkb ⇒ `artifact_kind="content_md"`（引擎交付重组过的 `content.md` +
+            # `assets/`）；jonex_wiki ⇒ `artifact_kind="content_list"`（引擎交付 MinerU
+            # `content_list.json`）。wiki 编译侧读法零改动。
             # [P3b 复审 fix] 显式门 `step_code == STEP_PARSE`：`compile` 已在本块上游
             # 提前返回，而 `ingest` 只存在于改版前遗留任务（`_INSERT_MODES` 里仅
             # lightrag 有该档）。将来若有人给 wiki 编排加 ingest 节点，落回
             # `_submit_insert` 会因取不到执行模式**显式抛错**；缺了这道门，那个步会
             # 再投一次引擎 insert（重复解析 / 重复扣配额），且完全不报错。
+            if (step_code == STEP_PARSE
+                    and snapshot.backend == _BACKEND_JONEX_ANYTHING):
+                kind = ("content_md" if snapshot.kb_type == _KB_TYPE_OPENKB
+                        else "content_list")
+                return await self._submit_jonex_anything(
+                    snapshot, artifact_kind=kind,
+                )
             return await self._submit_insert(step_code, snapshot)
         if step_code == STEP_PARSE and snapshot.intent == task_intent.INTENT_REPARSE:
             return await self._submit_reparse(snapshot)
+        if snapshot.backend == _BACKEND_JONEX_ANYTHING:
+            if step_code != STEP_PARSE:
+                # 走不到：两步编排里只有 `parse` 与 `compile`。真出现了说明定义被改过
+                # —— 拒绝比「按 prepare_only/push_only 再发一次」安全，后者会在
+                # jonex_anything 已经推完切片之后再推一遍（重复向量、重复扣配额）。
+                raise RuntimeError(
+                    f"{_BACKEND_JONEX_ANYTHING} 编排没有 {step_code} 步"
+                    f"（文档 {snapshot.document_id}）"
+                )
+            return await self._submit_jonex_anything(snapshot)
         return await self._submit_insert(step_code, snapshot)
+
+    async def _submit_jonex_anything(
+        self, snapshot: "_StepSnapshot", *,
+        deliver_raw_artifact: bool = False,
+        artifact_kind: Optional[str] = None,
+    ) -> str:
+        """`jonex_anything` 链的第一步：把文件交给 jonex_anything 引擎。
+
+        与老路径（`document_service.upload_document` 的 `backend == "jonex_anything"`
+        分支）**同源**，差异只有两处，都是刻意的：
+
+        1. **幂等键取 `execution_id`**（`task-execution:{execution_id}`）。老路径取
+           `insert:{tenant}:{kb}:{doc}:{gen}`（同一份文档重复上传复用同一个引擎任务），
+           而这里要的是「**同一次派活重发**不重复解析」—— 两者防的是不同的重复。
+        2. **preset 在这里现算**（老路径在上传时就算好了、顺手传下来）。它必须算：
+           `jonex_anything` 是**自己下载并解析**的，不给 preset 它就用不了这个 KB
+           按文件类型配好的解析器。
+
+        取文件有两条路（P4b 2026-10-17）：
+
+        - `cos` / `s3`：**预签名 URL** 直给（引擎自己下载，KB 侧不转存）；
+        - `local`：没有预签名 URL，改用共享卷上的绝对路径 `fs_path(storage_key)`
+          （`local_path`）。引擎把它复制到临时文件再解析（**必须复制** —— 临时文件
+          结尾会被 unlink，直接用源路径会删掉共享卷上的文件）。
+          `fs_path` 拿不到（非 local 实现 / 取不到路径）时回落到预签名 URL —— 那条路
+          对 local 一定签不出来，于是这里显式抛 `InternalError`，而不是把「共享卷
+          没挂」伪装成一次成功投递。
+        （回落发生在选编排之前，所以这里拿到的 `backend` 一定取得到文件；真拿不到是
+        凭据/配置/挂载问题，抛出去比静默继续好。）
+
+        `deliver_raw_artifact`（P3b 2026-10-17）默认 `False` = **不交付**（lightrag 那条
+        既有调用点靠它保持行为零变化）；透传时 `False` 翻译成 `None` **不上线**
+        （client 的缺省不发纪律：没给 ≠ 明确不要）。
+
+        `artifact_kind`（P4b 2026-10-17）**点名产物格式**，优先于 `deliver_raw_artifact`：
+        openkb ⇒ `content_md`；jonex_wiki ⇒ `content_list`。`None` 不上线（lightrag）。
+        """
+        # 复用上传路径的同一份解析逻辑，不另抄一份「按文件类型选 preset」。
+        from .document_service import DocumentService
+
+        preset, _prompt_config_id = await DocumentService._resolve_parser_preset(
+            snapshot.tenant_id,
+            snapshot.knowledge_base_id,
+            snapshot.file_name,
+        )
+        storage = get_object_storage_for(snapshot.storage_backend)
+        # `local` 存储：引擎读共享卷上的绝对路径，不经预签名 URL。
+        # 归一与 `resolve_backend` 同口径（历史文档不保证大小写统一）。
+        local_path: Optional[str] = None
+        if (snapshot.storage_backend or "").strip().lower() == "local":
+            fs_path = getattr(storage, "fs_path", None)
+            local_path = fs_path(snapshot.storage_key) if fs_path else None
+        file_url = ""
+        if not local_path:
+            file_url = await storage.presigned_url(
+                snapshot.storage_key,
+                snapshot.tenant_id,
+                # ⚠ 有效期必须覆盖「下载 + 整段解析」，不能沿用预览那处的 300 秒 ——
+                # 见 `ingest_backend.PRESIGNED_URL_TTL_SECONDS` 的注释。
+                expires=ingest_backend.PRESIGNED_URL_TTL_SECONDS,
+            )
+            if not file_url:
+                raise InternalError(
+                    message="对象存储未返回预签名 URL，无法交给 jonex_anything",
+                    details={"storage_backend": snapshot.storage_backend},
+                )
+        result = await get_jonex_anything_client().insert(
+            file_url=file_url,
+            local_path=local_path,
+            tenant_id=snapshot.tenant_id,
+            knowledge_base_id=snapshot.knowledge_base_id,
+            document_id=snapshot.document_id,
+            preset=preset,
+            file_name=snapshot.file_name,
+            idempotency_key=f"task-execution:{snapshot.execution_id}",
+            content_generation=snapshot.content_generation,
+            # `None` = 没指定、不上线（client 的缺省不发纪律）。
+            artifact_kind=artifact_kind,
+            deliver_raw_artifact=True if deliver_raw_artifact else None,
+        )
+        return _require_task_id(result, STEP_PARSE)
 
     async def _submit_insert(self, step_code: str, snapshot: "_StepSnapshot") -> str:
         """`insert` 那条路上的各步（现役只有 `parse`），档位见 `_INSERT_MODES` / `insert_mode_for`。
@@ -1389,11 +1540,14 @@ class TaskRunnerService(RunnerBase):
            然后编译步再抽一遍。`schema_version` 仍然照传 —— 它是给引擎回传做版本
            fencing 的，与「抽不抽」无关。
 
-        ── 后端守卫 ──
+        ── 为什么只服务 `rag` ──
 
-        这条下游调用只对 `rag` 编排成立；落到这里的 `snapshot.backend` 不是 `rag`，
-        说明有人手工改了文档行的粘性值 —— 拒绝比「按 atomic-rag 的 `reparse_strict`
-        去重解析一份不该由它管的文档」安全（那会把旧切片删错、留下重复向量）。
+        `jonex_anything` 引擎**没有「严格重解析」这个口**（它的 client 只有 `insert` /
+        `get_task_status`，见 `jonex_core/capability/atomic/jonex_anything/client.py`）。
+        所以「重新解析」这条路对 jxa 编排的文档**在入口处就不走任务中心**
+        （`document_service.reparse_document` 的分流门槛里带 `backend == "rag"`），
+        落到这里说明有人手工改了文档行的粘性值 —— 拒绝比「按 atomic-rag 的 reparse_strict
+        去重解析一份切片归 jxa 管的文档」安全（那会把旧切片删错、留下重复向量）。
         """
         if snapshot.backend != _BACKEND_RAG:
             raise RuntimeError(
@@ -1500,7 +1654,7 @@ class TaskRunnerService(RunnerBase):
         )
 
     async def _submit_ontology_only(
-        self, snapshot: "_StepSnapshot",
+        self, snapshot: "_StepSnapshot", *, engine_chunks: Optional[list] = None,
     ) -> str:
         """`compile` 步：发起本体抽取（`ontology_only`）。
 
@@ -1512,6 +1666,9 @@ class TaskRunnerService(RunnerBase):
         传 `strict=True`：那两处「提交失败」的默认处置是「打条 warning、原样返回文档」
         （给用户点按钮那条交互路径用的），那我们就会把一个没发出去的事当成收到了 ——
         必须让失败当场抛出来，由 `_handle_step` 转成显式拒。
+
+        [jonex] A18：`engine_chunks` 由 compile 分支为 jxa 链读取后传入，
+        `retry_extract` 一路透传到 atomic-rag 任务体。
 
         ── 为什么回包里取不到、要回头再读一次文档 ──
 
@@ -1532,6 +1689,7 @@ class TaskRunnerService(RunnerBase):
             snapshot.document_id,
             snapshot.knowledge_base_id,
             strict=True,
+            engine_chunks=engine_chunks,
         )
 
         async with get_db_session() as session:
@@ -2043,14 +2201,17 @@ async def submit_ontology_task(
     需要的值，不是每一步的入参。
 
     `kb_type` **必须由调用方显式传**（`lightrag` / `openkb` / `jonex_wiki`）：与
-    `backend` 一起决定提交到**哪条编排**（`definition_for_kb_type`）。两类 wiki 库都只有
-    一条链（wiki 链），`backend` 对它们无意义 —— 但仍然照传，因为粘性值本来就要落库。
+    `backend` 一起决定提交到**哪条编排**（`definition_for_kb_type`）。两类 wiki 库的
+    `backend` 都**决定 parse 走哪条下游**：`rag` → atomic-rag `parse_only`；
+    `jonex_anything` → jonex_anything `insert` + 交付产物（openkb 交付 `content_md`、
+    jonex_wiki 交付 `content_list`；编译步两边相同）。openkb 自 P4b 2026-10-17 起
+    不再被 `resolve_backend` 硬回落 `rag`。
 
-    `backend` **必须由调用方显式传**（当前恒为 `rag`）：它决定提交到**哪条编排**
-    （`definition_for_backend`）。**不要传「现读的配置值」** —— 传的是**这份文档当初
-    提交时定下的那个**（粘性值）：看门狗补交与上传路径隔了几十分钟，中间库设置可能被
-    改过；按改后的值重交，会让一份已经在任务中心链上跑了一半的文档**换一条编排重来**
-    （任务中心那边是同一条任务、同一个 `task_id`，但步骤集合变了）。
+    `backend` **必须由调用方显式传**（`rag` / `jonex_anything`）：它决定提交到**哪条
+    编排**（`definition_for_backend`）。**不要传「当前开关的值」** —— 传的是**这份
+    文档当初提交时定下的那条**（粘性值）：看门狗补交与上传路径隔了几十分钟，中间开关
+    可能被翻转过；按翻转后的值重交，会让一份已经在任务中心链上跑了一半的文档**换一条
+    编排重来**（任务中心那边是同一条任务、同一个 `task_id`，但步骤集合变了）。
 
     ── `task_name`（纯展示）──
 
@@ -2412,7 +2573,7 @@ async def reparse_step_codes(
     重试的）；③ 这一步的上游全都 `success`。批量口是**对名单里每一行**套同一套 ——
     带上一个没跑完的节点，**整批被拒**。
 
-    而「从未成功编译过」的文档（=「解析失败后重试」要覆盖的那一档）其
+    而「从未成功编译过」的文档（= `jxa_reparse_is_safe` 判「安全」的那一档）其
     `compile_1` **必然是 `pending`**（判据 ⟺ 无 `extract` 事件 ⟺ `ontology_status`
     从未离开 `PENDING` ⟺ 编译从未跑过）⇒ 名单里带上它，主用例「解析失败后重试」
     100% 不可用。真机原文（2026-10-14 复现）：

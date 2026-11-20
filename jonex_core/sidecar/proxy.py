@@ -45,6 +45,7 @@ class CapabilityProxy:
             "platform": self.config.PLATFORM_URL,
             "openkb": self.config.OPENKB_URL,  # [jonex]
             "jonex_wiki": self.config.JONEX_WIKI_URL,  # [jonex] Sidecar → 适配器容器
+            "jonex_anything": self.config.JONEX_ANYTHING_URL,  # [jonex] Sidecar → 适配器容器（B1 单容器）
             "ontology_compile": self.config.ONTOLOGY_COMPILE_URL,  # [jonex] Sidecar → 本体编译容器（P2 独立容器）
         }
 

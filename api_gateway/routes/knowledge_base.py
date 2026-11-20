@@ -665,7 +665,7 @@ async def get_document_quality_report(
 ):
     """单文档质量报告（含 md 证据的预签名 URL）。
 
-    非引擎链文档返回 `supported=false`（不报错）；从未摄取的文档返回 404。
+    非 jxa 链文档返回 `supported=false`（不报错）；从未摄取的 jxa 文档返回 404。
     """
     result = await _call_kb_capability(
         request,
@@ -6395,7 +6395,7 @@ async def get_quality_anomalies(
     domain_space_id: Optional[str] = Query(None, max_length=64, description="领域空间 ID（空表示租户级全量）"),
     kb_id: Optional[str] = Query(None, max_length=64, description="知识库 ID（空表示空间/租户全量）"),
 ):
-    """最近 `verdict='bad'` 的 解析质量异常（观测档，最近 50 条）。
+    """最近 `verdict='bad'` 的 jxa 解析质量异常（观测档，最近 50 条）。
 
     与 `abnormal-assets` 不同：这是**质量观测**，不是处理失败；档位差不拦截检索。
     """

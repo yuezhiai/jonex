@@ -1650,7 +1650,7 @@ class KnowledgeBaseCapability(BaseCapability):
             logger.warning("保留策略调度器启动失败（服务继续启动）: %s", exc)
 
         # [jonex] 删库索引补偿：软删 KB 的文档行没有逐文档删除入口，
-        # 检索索引（LightRAG/OpenKB/jonex_wiki/Neo4j）由该后台循环补清。
+        # 检索索引（LightRAG/jxa 投影/OpenKB/jonex_wiki/Neo4j）由该后台循环补清。
         try:
             from .services.index_cleanup_scheduler import (
                 start_scheduler as _start_index_cleanup,

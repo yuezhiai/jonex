@@ -17,6 +17,9 @@ import time
 from datetime import datetime, timedelta
 from typing import Optional
 
+from jonex_core.capability.atomic.jonex_anything.client import (
+    get_jonex_anything_client,  # [jonex] P3a：按文档行上的粘性值分派取状态
+)
 from jonex_core.capability.atomic.ontology_compile.client import (  # [jonex] P2 compile 步新后端
     get_ontology_compile_client,
 )
@@ -26,7 +29,7 @@ from jonex_core.common.audit_enums import ResourceType
 from jonex_core.common.database import get_db_session
 from jonex_core.common.exceptions import (
     ResourceConflictError,  # [jonex] 解析身份预检「搬不动」→ 巡检跳过本轮
-    ResourceNotFoundError,  # [jonex] jonex_wiki 编译任务查询：任务不存在 ≠ 查询失败
+    ResourceNotFoundError,  # [jonex] P3a：新链路 task_not_found → 与旧链路同口径的状态
 )
 from jonex_core.common.neo4j_client import get_neo4j_driver
 
@@ -42,8 +45,9 @@ from ..repository.ontology_graph_repository import (
     _is_transient_error,
     _write_retry_base_delay,
 )
-from . import compile_backend, ingest_backend  # [jonex] P2：compile 步后端 + 粘性值判据
+from . import compile_backend, ingest_backend  # [jonex] P3a/P2：粘性值分派 + 状态词汇归一
 from . import kb_model_config  # [jonex] P2b：KB 级模型覆盖的派活判据（SSOT）
+from .engine_chunk_reader import read_all_engine_chunks  # [jonex] A18：jxa 引擎 chunk 全量读口
 from .document_service import DocumentService  # [jonex] O7 残留扫描复用
 from .kb_type_service import LLM_WIKI_TYPES  # [jonex] llm-wiki 子集 {openkb, jonex_wiki}
 from .ontology_data_projection import rebuild_alignments_best_effort
@@ -289,36 +293,58 @@ async def _fetch_task_status(tenant_id: str, kb_id: str, task_id: str,
       ③ HTTP 抛异常 → 回退磁盘。
     两条路都拿不到时返回 None，调用方保持原有降级语义。
 
-    `doc`（文档行）与 `force_backend` 一起声明这条 `task_id` 属于哪条链：解析链由
-    `ingest_backend.backend_for_document` 读粘性值（当前只有 `rag` 一条）；
-    compile 步由 `compile_backend.backend_for_document` 读 `ontology_compile_backend`
-    粘性值，决定问 atomic-rag 还是独立编译服务（P2）。
+    `doc` 用来读**粘性值**决定问哪个后端：`jonex_anything`（解析链）与 `ontology_compile`
+    （compile 步，P2）各走自己的新 client，且都**不参与**上面那三条磁盘路径 —— 磁盘回退
+    找的是 atomic-rag 落在共享卷上的任务 JSON，这两类新链路的任务都不在那儿，走一趟只会
+    白读一次盘、还把「取不到状态」伪装成「读盘失败」。状态词汇在返回前归一到对账循环
+    消费的小写口径（否则 `SUCCEEDED` 一条分支都不命中，文档永远不落 READY）。
 
-    ⚠ `doc` 是**必填关键字参数**（没有默认值）：它的默认值曾经是 `None`，于是
-    「漏传」与「有意不传」在调用点长得一模一样 —— 新加的调用点漏传时不会报错，
-    只会静默走错后端。必填逼每个调用点显式表态。
+    ⚠ `doc` 是**必填关键字参数**（没有默认值）：它的默认值曾经是 `None`，语义上
+    「没传 = 老链路」，于是「漏传」与「确实是老链路」在调用点长得一模一样 ——
+    新加的调用点漏传时不会报错，只会静默走错后端。必填逼每个调用点显式表态。
 
     ── `force_backend`：调用方**知道**这条 `task_id` 是谁建的时，替掉粘性值 ──
 
     `backend_for_document` 读的是**解析链**的粘性值（`insert` 发给了谁），可调用方手里
     的 `rag_task_id` 未必是解析任务：`_retry_ontology_one` 的 EXTRACTING 分支问的是
-    **本体任务**。本体任务在哪由 compile 步的粘性值（`ontology_compile_backend`）
+    **本体任务**。本体任务在**哪**由 compile 步的粘性值（`ontology_compile_backend`）
     决定 —— 该分支据此传 `force_backend`（见那里的注释），把**解析链**的粘性值让位。
 
-    ⚠ **取值域**：本参数认 `ontology_compile`，以及「其余一切」（走 atomic-rag 那三条
-    路径）。`rag` 不在新域里，但语义上等价于「atomic-rag 那一支」。认不出的值仍走
-    「不是新链路」的那一支（与粘性值出脏值时的回落同口径），不会静默当成新链路。
+    ⚠ **取值域在 P2 之后不再与 `ingest_backend.VALID_BACKENDS` 同域**：本参数现在认
+    三个值 —— `jonex_anything`、`ontology_compile`，以及「其余一切」（走 atomic-rag 那
+    三条路径）。`rag` 不在新域里，但语义上等价于「atomic-rag 那一支」。
+    认不出的值仍走「不是新链路」的那一支（与粘性值出脏值时的回落同口径），
+    不会静默当成新链路。
 
-    取不到状态时**区分两种**（对齐 `RAGClient.get_task_status` 的返回形态）：
-      · 任务行不存在 ⇒ `{"status": "not_found"}`（下游 client 归一为状态、不抛异常），
+    取不到状态时**区分两种**（对齐旧链路的返回形态，见 `RAGClient.get_task_status`）：
+      · 任务行不存在（新链路 404 → `ResourceNotFoundError`）⇒ `{"status": "not_found"}`，
         让调用方走 `_verify_chain`。那里的存储兜底是**后端无关**的，能救回一个
         「其实已经推成功、只是任务行丢了」的文档（DB 重置/恢复、手工清理、跨环境切库）。
         塌成 `None` 的话它只会被对账跳过、最终由 patrol 判死。
       · 其它取状态失败 ⇒ `None`，保持调用方的降级语义不变。
     """
     backend = force_backend or ingest_backend.backend_for_document(doc)
+    if backend == "jonex_anything":
+        try:
+            info = await get_jonex_anything_client().get_task_status(
+                task_id=task_id, tenant_id=tenant_id,
+            )
+        except ResourceNotFoundError:
+            # 与旧链路同口径：不是异常，是一个状态
+            logger.warning(
+                "P3a 新链路任务不存在（进入查证链）: doc_id=%s task=%s",
+                doc_id or "-", task_id,
+            )
+            return {"status": "not_found"}
+        except Exception as exc:  # noqa: BLE001 —— 取不到就是取不到，交给调用方降级
+            logger.warning(
+                "P3a 新链路取任务状态失败: doc_id=%s task=%s err=%s",
+                doc_id or "-", task_id, exc,
+            )
+            return None
+        return ingest_backend.normalize_status_info("jonex_anything", info)
     if backend == "ontology_compile":
-        # [jonex] P2：compile 步在独立服务里的那一支 —— 与解析链那一支同形。
+        # [jonex] P2：compile 步在独立服务里的那一支 —— 与上面 `jonex_anything` 同形。
         # `include_data=True` 是**承重**的：本函数的调用方之一是对账的 EXTRACTING
         # 轮询，它命中 `completed` 后要靠 `ontology_data` 收尾（`_handle_completed` 写
         # Neo4j）。默认的 `include_data=False` 只是「不带数据」，**键都不在** —— 少了它
@@ -1002,8 +1028,9 @@ def _ontology_task_failure_detail(status_info: dict, rag_status: str) -> str:
     （`rag` → atomic-rag，`ontology_compile` → P2 新服务，见 `_fetch_task_status` 的
     `force_backend` 一节），而 `error` 是两边归一后**共同的**字段名
     （新服务侧的 `ontology_error` 由 `compile_backend.normalize_status_info` 别名过来）；
-    `error_message` 是历史别名，留着只是兜底。取不到任何键时给出一句「状态是 X」——
-    总比落一个空字符串强：空串会让「读不到真因」与「真因就是空」两件事长得一模一样。
+    `error_message` 是引擎侧（jxa）的名字，随 `ingest_backend.normalize_status_info` 的
+    别名机制才出现，这里留着只是兜底。取不到任何键时给出一句「状态是 X」—— 总比落一个
+    空字符串强：空串会让「读不到真因」与「真因就是空」两件事长得一模一样。
     """
     for key in ("error", "error_message", "message"):
         detail = str(status_info.get(key) or "").strip()
@@ -1320,7 +1347,7 @@ class ReconciliationService:
                 else:
                     rag_status = st.get("status") or st.get("state") or ""
                     current_step = st.get("current_step") or ""
-                    # [jonex] 白名单在 `ingest_backend`（见 _reconcile_one 同处注释）
+                    # [jonex] P3a：白名单挪到 `ingest_backend`（见 _reconcile_one 同处注释）
                     alive = rag_status in ingest_backend.RAG_ALIVE_STATUSES
                     # 探测成功 → 清零失败计数
                     if probe_failures > 0:
@@ -1545,10 +1572,10 @@ class ReconciliationService:
                     # 在 fresh 上写 metadata；禁止 session.add(detached doc)。
                     fm = dict(fresh.extra_metadata or {})
                     fm["parsing_retry_count"] = retry_count + 1
-                    # [jonex] 这条路重投发生在 atomic-rag（上面的
-                    # `get_rag_client().insert`），粘性值必须与之一致 —— 查询侧
-                    # 按粘性值派取状态，值指错链时那份 task_id 在对面不存在，
-                    # 对账会把正在跑的文档判死。
+                    # [jonex] P3a：这条路重投的是**旧链路**（上面的
+                    # `get_rag_client().insert`），粘性值必须一起改回来 ——
+                    # 否则新任务由 atomic-rag 建、查询侧还按旧值问新后端，
+                    # 那份 task_id 在那边不存在，对账会把正在跑的文档判死。
                     # （与 `document_service.reparse_document` 同一条纪律）
                     fm["ingest_backend"] = "rag"
                     # [jonex] P0-b: 重推成功时重置计时锚点，每次 attempt 重新计时。
@@ -1667,7 +1694,8 @@ class ReconciliationService:
         # not_found 不走这里（进入 _verify_chain → _death_candidate），例外不参与计数。
         # [jonex] P1-c: TaskStatus 合法值: created / queued / processing / completed
         # / failed / cancelled
-        # [jonex] 白名单在 `ingest_backend`（两份白名单共用一处定义，分开写迟早漂移）
+        # [jonex] P3a：白名单挪到 `ingest_backend`（新链路的状态词汇在那里归一 ——
+        # 两份白名单必须与归一表的产出口径一致，分开写迟早漂移）
         _ALIVE_STATES = ingest_backend.RAG_RECONCILE_ALIVE_STATUSES
         if rag_status in _ALIVE_STATES:
             await self._clear_death_verdict(doc)
@@ -2057,6 +2085,19 @@ class ReconciliationService:
             elif schema_fenced and ont_status == "completed":
                 # 本体结果按目标版本作废：保持 PENDING 等目标版本任务重抽，不写 applied
                 await repo.set_ontology_status(doc, OntologyStatus.PENDING)
+            elif (
+                ingest_backend.backend_for_document(doc) == "jonex_anything"
+                and ont_status != "completed"
+            ):
+                # [jonex] P3a：**解析链收尾**（没有本体结果）才直接标 READY。
+                # ⚠️ 任务中心 compile 步也会给 jxa 文档抽本体：那时
+                # `ont_status=completed`，必须走下面的写图/失败分支 —— 无条件
+                # READY 会把写图失败或 schema fencing 整个吞掉，并让 compile 谎报成功。
+                await repo.set_ontology_status(doc, OntologyStatus.READY)
+                logger.info(
+                    "P3a 新链路解析收尾（无本体结果），直接标 READY: doc_id=%s task=%s",
+                    doc.id, doc.rag_task_id,
+                )
             elif ont_status == "completed" and neo4j_ok:
                 # [jonex] P1-E：写图成功后记录已应用的 schema 版本/hash，
                 # 同时将 target 版本同步到任务版本（编译 schema 升级后 task_ver > target_ver 为正常态）。
@@ -2416,6 +2457,17 @@ class ReconciliationService:
             "FILE_NOT_FOUND", "OBJECT_FETCH_FAILED",
             "PROFILE_NOT_FOUND", "PRESET_NOT_FOUND",
             "MODEL_NOT_FOUND", "CONFIG_INVALID",
+            # [jonex] P3a：新链路取件的失败码。与 `OBJECT_FETCH_FAILED` 是**同一件事
+            # 的两个名字**（旧/新链路各自的取件出口），登记理由也对应：预签名 URL 过期
+            # 后 403，等 3 拍（90s）不会有第二份 URL 生成出来。
+            # 判据的本质是**任务侧已是终态**：`FetchError` 覆盖的不止 403（还有传输错误、
+            # 超限），但无论哪一种，引擎都把任务落成 `FAILED` 且**不续跑**（D12）—— 那一行
+            # 不会再变，KB 多等 3 拍只是在把同一个结论读三遍。文档的出路是重新上传（拿到
+            # 新代次的 URL），与 `OBJECT_FETCH_FAILED` 完全一致；「数据其实已进 LightRAG」
+            # 的兜底（`_verify_via_storage`）在**这之前**已经试过，不受影响。
+            # ⚠ `upstream_error` **刻意不在**这里：MinerU / LightRAG 挂掉是瞬时故障，
+            # 3 拍确认正是为它准备的（登记进去会把「对面重启一下就好的任务」当场判死）。
+            "fetch_failed",
         })
         if (error_code in _DETERMINISTIC_TERMINAL_CODES
                 or error_msg.startswith(_DETERMINISTIC_TEXT_PREFIXES)):
@@ -2489,8 +2541,14 @@ class ReconciliationService:
                 pass  # 损坏的时间戳 → 穿透继续
 
         # ── R2-b: 幂等键反查 atomic-rag 在途任务 → 回填 rag_task_id ──
+        # [jonex] P3a：**新链路文档跳过 R2-b**。幂等键格式两边一样（`insert:租户:kb:doc:代次`），
+        # 反查打的却是 atomic-rag —— 新链路文档在那里命中只会回填一个**外来 task id**，
+        # 而粘性值仍指向新后端：查询侧此后问新后端必然 not_found，一份正常跑的文档被判死。
+        # R2-a（宽限）与 R2-c（存储兜底）与后端无关，继续生效。
+        _sticky = ingest_backend.backend_for_document(doc)
         if (
-            os.getenv("RECONCILE_IDEMPOTENCY_LOOKUP_ENABLED", "true").lower() in ("1", "true", "yes", "on")
+            _sticky != "jonex_anything"
+            and os.getenv("RECONCILE_IDEMPOTENCY_LOOKUP_ENABLED", "true").lower() in ("1", "true", "yes", "on")
         ):
             ik = self._build_idempotency_key(doc)
             if ik:
@@ -2664,6 +2722,17 @@ class ReconciliationService:
 
     async def _retry_ontology_one(self, doc) -> bool:
         """Retry ontology extraction for a single doc. Returns True if a new task was queued.
+
+        [jonex] P3a：新链路（`jonex_anything`）的文档**不需要**在这里加「不参与本体重抽」
+        的守卫，因为领取阶段已经挡住了：`reconcile_ontology` 用的
+        `list_by_ontology_status_for_reconciliation` 要求
+        `KnowledgeDocument.status == DocStatus.READY`
+        （`capabilities/knowledge_base/repository/document_repository.py`），
+        而新链路文档在 PARSING 期间的 `status` 就是 PARSING ⇒ 根本领不走；
+        完成时 `set_status(READY)` 与 `set_ontology_status(READY)` 又在**同一次
+        commit** 里（`_handle_completed`），没有「已 READY 但 ontology 仍 PENDING」
+        的窗口。守卫若真被命中（READY + PENDING 的脏行），返回 False 反而把 PENDING
+        钉成终态 —— 文档被永久计为「处理中」，制造出它声称要防的那类卡死。
         """
         # [jonex] P0-3 门闩：已停自动重抽 / 退避窗口内的文档直接跳过。
         # 领取阶段（list_by_ontology_status_for_reconciliation）也会排除已停抽的
@@ -2730,9 +2799,10 @@ class ReconciliationService:
                 # （`ontology_compile_backend`），不是解析链的 `ingest_backend`。
                 # 这一支问的 `rag_task_id` 是**本体任务**，而本体任务在哪由 compile 步
                 # 当时派给了谁决定：`rag`（atomic-rag，现状）/ `ontology_compile`（P2 新
-                # 服务）。**不能按解析链的粘性值派** —— 按它派会去问错后端 ⇒ 恒 404
-                # ⇒ `not_found` 一个分支都不命中 ⇒ 真因读不回来、只剩空转重试
-                # （2026-10-09 事故）。
+                # 服务）。**不能按解析链的粘性值派**：jxa 文档的解析链粘性值是
+                # `jonex_anything`，按它派会去问引擎要一个属于 atomic-rag（或新服务）的
+                # 本体任务号 ⇒ 恒 404 ⇒ `not_found` 一个分支都不命中 ⇒ 真因读不回来、
+                # 只剩空转重试（2026-10-09 事故）。
                 # 老文档没有这个键 ⇒ 回落 `rag` ⇒ 与改动前**逐字等价**（见
                 # `compile_backend.backend_for_document`）。
                 # ⚠ 这个值必须与 `_fetch_task_status` 的分支**成对**改：那函数认不出
@@ -2749,8 +2819,8 @@ class ReconciliationService:
                     # 取不到状态（下游后端连不上 / atomic-rag 的任务 JSON 读不出来）→
                     # 本轮跳过。
                     # ⚠ 这里**必须留声**：这一支原先静默返回，于是「按解析链的粘性值去问
-                    # 了错的服」这件事和真因一起被吞掉，日志上什么也看不出来，只有重试
-                    # 次数在涨（2026-10-09 事故的排查代价就花在这）。
+                    # 了错的服」这件事和真因一起被吞掉 —— jxa 文档问引擎恒 404，日志上
+                    # 什么也看不出来，只有重试次数在涨（2026-10-09 事故的排查代价就花在这）。
                     # 文案里点明问的是哪个后端（P2 起是**compile 步的粘性值**，可能是
                     # atomic-rag，也可能是新服务），假设一旦不成立能一眼看见。
                     logger.warning(
@@ -2934,6 +3004,71 @@ class ReconciliationService:
             return False
 
         # Trigger new ontology retry (ontology-only, 携带 schema + 版本 + 代次)
+        #
+        # [jonex] A18（v3.1 C1 修复）：jxa 链必须先读引擎全量 chunk 随提交携带——
+        # 任务体前置段灌库 + 读回校验的唯一输入。**读空 ≠ 读失败**：
+        # - 读空（ResourceNotFoundError）= 引擎确无产物（「reparse 不刷新引擎投影」
+        #   ⇒ 重传前恒空）⇒ 本轮不提交 + 连击护栏 N4（env ONTOLOGY_ENGINE_EMPTY_MAX，
+        #   默认 3，与 MAX_ONTOLOGY_RETRIES 同阶），超限落 FAILED 提示重传；
+        # - 传输类异常 ⇒ 按既有 revert 形制本轮放弃、不计数，下一轮重来。
+        # force_retry=True 无条件（N5 外溢：rag 链对账重抽同样撞 v2 handler 的
+        # 「completed 且非 force_retry」早退 ⇒ 属修复隐性 bug）。
+        engine_chunks: Optional[list] = None
+        cleared_streak = False
+        if ingest_backend.backend_for_document(doc) == "jonex_anything":
+            try:
+                engine_chunks = await read_all_engine_chunks(
+                    tenant_id=doc.tenant_id,
+                    knowledge_base_id=kb_id,
+                    document_id=doc.id,
+                )
+            except ResourceNotFoundError as e:
+                meta = dict(doc.extra_metadata or {})
+                streak = int(meta.get("engine_chunks_empty_streak") or 0) + 1
+                meta["engine_chunks_empty_streak"] = streak
+                doc.extra_metadata = meta
+                max_streak = int(os.getenv("ONTOLOGY_ENGINE_EMPTY_MAX", "3"))
+                logger.warning(
+                    "jxa 文档引擎无 chunk 产物（第 %d/%d 轮），本轮不提交重抽: doc_id=%s err=%s",
+                    streak, max_streak, doc.id, e,
+                )
+                if streak >= max_streak:
+                    async with get_db_session() as session:
+                        repo = KnowledgeDocumentRepository(session)
+                        await repo.set_ontology_status(
+                            doc, OntologyStatus.FAILED,
+                            error="引擎无 chunk 产物，需重传（A18 读空护栏）",
+                        )
+                        await session.commit()
+                    return False
+                async with get_db_session() as session:
+                    repo = KnowledgeDocumentRepository(session)
+                    await repo.revert_ontology_status(doc, prev_status)
+                    # [jonex] A18/T12 修复波：streak 写的是 detached 内存态，必须
+                    # `session.add(doc)` 重新挂载才随本 commit 落库（否则每轮从 DB
+                    # 重读恒为 1，N4 护栏永不触发）。先例：`_death_candidate` :2235。
+                    # 实测该写法只 UPDATE 脏列（extra_metadata + updated_at），不
+                    # 覆盖其它列；此刻 ontology_status 内存值与 revert 后的 DB 值
+                    # 同为 prev_status，无字段冲突。
+                    session.add(doc)
+                    await session.commit()
+                return False
+            except Exception as e:
+                logger.warning(
+                    "读取引擎 chunk 失败（传输类，本轮不提交，下轮重来）: doc_id=%s err=%s",
+                    doc.id, e,
+                )
+                async with get_db_session() as session:
+                    repo = KnowledgeDocumentRepository(session)
+                    await repo.revert_ontology_status(doc, prev_status)
+                    await session.commit()
+                return False
+            else:
+                # 读成功 ⇒ 清零读空连击（内存），由下方成功收尾段写 `fresh` 落库
+                meta = dict(doc.extra_metadata or {})
+                if meta.pop("engine_chunks_empty_streak", None) is not None:
+                    doc.extra_metadata = meta
+                    cleared_streak = True
 
         # [jonex] P3a：对账重抽同样是**新派活**，吃当前配置。这条路只服务
         # lightrag（本体抽取只有 Ontology 库有），所以 kb_type 直接给 lightrag。
@@ -2961,6 +3096,7 @@ class ReconciliationService:
                 ontology_schema=schema,
                 schema_version=schema_version,
                 content_generation=int(getattr(doc, "content_generation", 0) or 0),
+                engine_chunks=engine_chunks,
                 # [jonex] KB 级本体抽取模型（空 = 不带这个键，引擎用默认模型）
                 ontology_model=_ontology_model,
                 # [jonex] A18（N5）：无条件 force_retry —— 对账重抽 = 明确要求重跑；
@@ -2996,6 +3132,14 @@ class ReconciliationService:
                 doc, OntologyStatus.EXTRACTING, increment_retry=True, error="",
             )
             fresh = await repo.set_status(doc, doc.status, rag_task_id=retry_task_id)
+            # [jonex] A18/T12 修复波：读空连击清零必须落库——`repo.set_*` 改的是
+            # fresh（get_by_id）实例，detached doc 的 meta 不会被它们带写；不写
+            # fresh 则 DB 残留旧 streak，下一轮读空会提前触发 N4 护栏。
+            # 写 `fresh`（`_finalize_failure` :2271 先例）；**不能**这里
+            # `session.add(doc)` 重挂——同会话已存在同主键 fresh 实例，实测直接抛
+            # `InvalidRequestError: another instance with key ... already present`。
+            if cleared_streak:
+                fresh.extra_metadata = dict(doc.extra_metadata or {})
             await session.commit()
 
         logger.info("Ontology retry queued: doc_id=%s, new_task_id=%s", doc.id, retry_task_id)

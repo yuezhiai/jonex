@@ -66,6 +66,21 @@ async def run_ontology_only(deps: CompileDeps, task, cancel_event) -> None:
                              error=getattr(task, "error_message", ""))
         return
 
+    # ── [jonex] A18：jxa 前置段 —— 灌引擎全量 chunk + 等 + 读回校验（spec §4.3）──
+    # 平台在 compile 步读全量随任务携带（engine_chunks）；这里灌入 LightRAG、
+    # 等轨道终态、以读回为唯一裁决，通过后才继续既有流程（含存档回放）。
+    # 任何失败一律 raise —— N6：补发 ingest_timing 后由 worker 的
+    # `except Exception: _fail_task(...)` 落 FAILED + str(e)。
+    engine_chunks = list(getattr(task, "engine_chunks", None) or [])
+    if engine_chunks:
+        try:
+            await deps.hooks.ingest_engine_chunks(task, engine_chunks)
+        except Exception as e:
+            deps.log_ingest_timing(
+                task, "failed", force_ontology_only=True, error=str(e)[:500],
+            )
+            raise
+
     # 轻量 ctx：不解析原文件，_run_ontology_extraction 按 document_id 读
     # LightRAG chunk 原文；content_list 的表格子集由首轮存档回放（P0-b）。
     ctx = CompileCtx(

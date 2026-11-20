@@ -3059,9 +3059,10 @@ SELECT id, created_at, knowledge_base_id, data_source_id, entity_name,
 
     @_resilient(_empty_quality_anomalies)
     async def quality_anomalies(self, tenant_id: str, user_id, data: dict) -> dict:
-        """解析质量异常（观测档）：最近 `quality_report.verdict='bad'` 的任务。
+        """解析质量异常（观测档）：最近 `quality_report.verdict='bad'` 的 jxa 任务。
 
-        本版本不接入解析质量观测，恒返回空列表。
+        权威副本在引擎任务行；平台**不落副本表**，按需经能力协议读最近 N 条
+        （默认 50，引擎侧封顶 200）。非 jxa 库 / 无 KB 范围 ⇒ 空列表。
         **观测档**：档位差不拦截检索、不改变任务结论。
         """
         tenant_id = require_tenant(tenant_id)
@@ -3073,7 +3074,13 @@ SELECT id, created_at, knowledge_base_id, data_source_id, entity_name,
         if not kb_ids:
             return {"items": [], "total": 0}
 
-        result = {"items": []}
+        from jonex_core.capability.atomic.jonex_anything.client import (
+            get_jonex_anything_client,
+        )
+
+        result = await get_jonex_anything_client().get_bad_quality_tasks(
+            tenant_id=tenant_id, kb_ids=list(kb_ids), limit=50,
+        )
         raw_items = [
             raw for raw in ((result or {}).get("items") or [])
             # 范围兜底：引擎已按 kb_ids 过滤，这里再挡一次跨范围泄露。
