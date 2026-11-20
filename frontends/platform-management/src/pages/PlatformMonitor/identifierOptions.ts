@@ -61,7 +61,7 @@ export function normalizeTargetText(text: string): string {
 /**
  * 目标对象选择器的回显文本：原始标识 → 选项 label。
  *
- * 输入框不能直接回显原始标识（选中「本体编译」后显示 `atomic.ontology_compile.v1`
+ * 输入框不能直接回显原始标识（选中「文档解析」后显示 `atomic.jonex_anything.v1`
  * 反直觉）；命中选项时显示释义，未命中（自由输入的模型名等）原样回退。
  * 空值返回空串，交给 placeholder「全部对象」。
  */

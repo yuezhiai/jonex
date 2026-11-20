@@ -1855,6 +1855,7 @@
       "atomic_rag_lightrag_v1": "知识检索",
       "atomic_openkb_v1": "OpenKB 编译",
       "atomic_jonex_wiki_v1": "Wiki 编译",
+      "atomic_jonex_anything_v1": "文档解析",
       "atomic_ontology_compile_v1": "本体编译",
       "atomic_llm_qwen_v1": "通义千问",
       "atomic_audio_asr_v1": "语音识别",

@@ -667,7 +667,7 @@ export type QualityVerdict = 'ok' | 'bad';
 /** 列表页批量摘要（不签 md URL）。 */
 export interface DocumentQualitySummary {
   document_id: string;
-  /** 是否支持解析质量观测；false ⇒ 该文档没有解析质量观测。 */
+  /** 是否走 jxa 链；false ⇒ 该文档没有解析质量观测。 */
   supported: boolean;
   /** null = 已跑但未产出报告 / 未评估。 */
   verdict: QualityVerdict | null;
@@ -711,7 +711,7 @@ export interface ManualDocItem {
   /** [jonex] LLM-Wiki 编译失败原因（顶层字段 llm_wiki_compile_error）。 */
   llmWikiCompileError?: string;
   /** [jonex] 文档粘性入库后端（后端 extra_metadata.ingest_backend；缺省=老文档按 rag）。
-      详情页用它决定是否显示独立的「质量报告」Tab（仅支持的链有质量观测）。 */
+      详情页用它决定是否显示独立的「质量报告」Tab（仅 jonex_anything 有质量观测）。 */
   ingestBackend?: string;
   /** [jonex] 管线类型 lightrag/openkb/jonex_wiki（后端 extra_metadata.kb_type，upload/reparse 时写入）。
       详情页用它随 doc 详情同一次请求到达，消除独立 KB 详情请求慢/失败的竞态窗口
@@ -726,7 +726,7 @@ export interface ManualDocItem {
   mimeType?: string;
   /** 派生的媒体类型：video | document。 */
   mediaType?: 'video' | 'document';
-  /** 解析质量：该文档是否支持质量观测（false/缺省 = 不显示质量档位）。 */
+  /** 解析质量：该文档是否走 jxa 链（false/缺省 = 不显示质量档位）。 */
   qualitySupported?: boolean;
   /** 解析质量档位；null = 已跑但未产出报告 / 未评估。 */
   qualityVerdict?: QualityVerdict | null;

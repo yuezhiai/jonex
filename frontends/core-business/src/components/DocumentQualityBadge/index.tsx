@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next';
 import type { QualityVerdict } from '@/types/domainKnowledge';
 
 export interface DocumentQualityBadgeProps {
-  /** 是否支持解析质量观测；false/缺省 = 该文档没有解析质量观测。 */
+  /** 是否走 jxa 链；false/缺省 = 该文档没有解析质量观测。 */
   supported?: boolean;
   /** 档位；null = 已跑但未产出报告 / 未评估。 */
   verdict?: QualityVerdict | null;

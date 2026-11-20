@@ -1855,6 +1855,7 @@
       "atomic_rag_lightrag_v1": "LightRAG Retrieval",
       "atomic_openkb_v1": "OpenKB Compiler",
       "atomic_jonex_wiki_v1": "Jonex Wiki Compiler",
+      "atomic_jonex_anything_v1": "JonexAnything Parser",
       "atomic_ontology_compile_v1": "Ontology Compilation",
       "atomic_llm_qwen_v1": "Qwen LLM",
       "atomic_audio_asr_v1": "Speech Recognition",
@@ -2111,7 +2112,7 @@
       "syncPartial": "Sync completed with failures — check the record detail",
       "syncFailed": "Sync failed. Check the data source connection and credential",
       "testFailed": "Connection failed",
-      "testFailedContract": "The endpoint did not return a standard user list (contract mismatch). Make sure the endpoint points to a service that implements the Jonex Pull API, not a portal homepage or console page.",
+      "testFailedContract": "The endpoint did not return a standard user list (contract mismatch). Make sure the endpoint points to a service that implements the Yuexi Pull API, not a portal homepage or console page.",
       "testFailedWithTarget": "{{message}} (probed target: {{target}})",
       "saveFailed": "Save failed"
     },

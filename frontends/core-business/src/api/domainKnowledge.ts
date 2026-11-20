@@ -1886,7 +1886,7 @@ export interface KbModelSettingItem {
   label_key: string;
   label: string;
   stage: 'parse' | 'compile' | 'retrieve';
-  /** false = 只读展示（如向量化等） */
+  /** false = 只读展示（如向量化、jonex_anything 链的 VLM） */
   configurable: boolean;
   kb_value: string | null;
   effective: string | null;

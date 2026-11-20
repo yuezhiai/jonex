@@ -42,7 +42,7 @@ function metricRows(metrics: Record<string, unknown> | undefined) {
  * - `attribution` **不展示**：`unknown` 是「没有命中判据、没有要归的因」，不是缺陷。
  * - `suggested_actions` 是**阶段契约**，渲染成按钮；它不代表「这份文档该修」。
  * - `verdict="ok"` 不是「全维度通过」：旁边同时显示「已标定 N 条判据未见命中」。
- * - 非支持链文档（`supported=false`）整卡不渲染。
+ * - 非 jxa 文档（`supported=false`）整卡不渲染。
  */
 export default function DocumentQualityCard({
   kbId,
@@ -90,7 +90,7 @@ export default function DocumentQualityCard({
     );
   }
 
-  // 非支持链文档没有解析质量观测：整卡不渲染（不是「待评估」）。
+  // 非 jxa 文档没有解析质量观测：整卡不渲染（不是「待评估」）。
   if (data && !data.supported) return null;
 
   const header = (

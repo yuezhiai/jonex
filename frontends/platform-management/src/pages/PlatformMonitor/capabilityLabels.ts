@@ -12,7 +12,7 @@
 import type { TFunction } from 'i18next';
 import type { PmCallProtocol } from './types';
 
-/** 12 条已注册能力（顺序即词条维护顺序，不作为页面排序依据） */
+/** 13 条已注册能力（顺序即词条维护顺序，不作为页面排序依据） */
 export const CAPABILITY_IDS = [
   'business.business_domain.v1',
   'business.knowledge_base.v1',
@@ -22,6 +22,7 @@ export const CAPABILITY_IDS = [
   'atomic.rag.lightrag.v1',
   'atomic.openkb.v1',
   'atomic.jonex_wiki.v1',
+  'atomic.jonex_anything.v1',
   'atomic.ontology_compile.v1',
   'atomic.llm.qwen.v1',
   'atomic.audio.asr.v1',
@@ -38,6 +39,7 @@ export const CAPABILITY_I18N_KEY: Record<string, string> = {
   'atomic.rag.lightrag.v1': 'platformMonitor.capability.atomic_rag_lightrag_v1',
   'atomic.openkb.v1': 'platformMonitor.capability.atomic_openkb_v1',
   'atomic.jonex_wiki.v1': 'platformMonitor.capability.atomic_jonex_wiki_v1',
+  'atomic.jonex_anything.v1': 'platformMonitor.capability.atomic_jonex_anything_v1',
   'atomic.ontology_compile.v1': 'platformMonitor.capability.atomic_ontology_compile_v1',
   'atomic.llm.qwen.v1': 'platformMonitor.capability.atomic_llm_qwen_v1',
   'atomic.audio.asr.v1': 'platformMonitor.capability.atomic_audio_asr_v1',

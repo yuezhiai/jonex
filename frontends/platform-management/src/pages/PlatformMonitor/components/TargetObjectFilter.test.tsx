@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 /**
  * 「目标对象」选择器的交互契约（监控调用记录页）：
- *  ① 选中能力后用选项 label 回显（「本体编译」），输入框不能露出原始能力 ID；
+ *  ① 选中能力后用选项 label 回显（「文档解析」），输入框不能露出原始能力 ID；
  *  ② 已选中时展开下拉仍列出全部候选 —— 用户不必先点清空才能改选；
  *  ③ 输入只改输入框文本，提交（Enter / 失焦 / 选中 / 清空）才把筛选值交给页面；
  *  ④ 输入文本里的空格属于对象名本身（如模型名），不能被吞；
@@ -28,7 +28,7 @@ vi.stubGlobal(
 
 const OPTIONS: PmSelectOption[] = [
   { value: '', label: '全部对象' },
-  { value: 'atomic.ontology_compile.v1', label: '本体编译' },
+  { value: 'atomic.jonex_anything.v1', label: '文档解析' },
   { value: 'business.knowledge_base.v1', label: '知识库' },
   { value: 'search_ontology', label: 'search_ontology' },
 ];
@@ -81,26 +81,26 @@ function findOption(container: HTMLElement, text: string): Element {
 
 describe('目标对象选择器', () => {
   it('选中能力后回显选项 label，而不是原始能力 ID', () => {
-    const { input } = renderFilter('atomic.ontology_compile.v1');
+    const { input } = renderFilter('atomic.jonex_anything.v1');
 
-    expect(input.value).toBe('本体编译');
+    expect(input.value).toBe('文档解析');
   });
 
   it('已选中时展开下拉仍列出全部候选（不必先清空）', () => {
-    const { container } = renderFilter('atomic.ontology_compile.v1');
+    const { container } = renderFilter('atomic.jonex_anything.v1');
 
-    expect(openOptions(container)).toEqual(['全部对象', '本体编译', '知识库', 'search_ontology']);
+    expect(openOptions(container)).toEqual(['全部对象', '文档解析', '知识库', 'search_ontology']);
   });
 
   it('未选中时展开下拉同样列出全部候选', () => {
     const { container } = renderFilter('');
 
-    expect(openOptions(container)).toEqual(['全部对象', '本体编译', '知识库', 'search_ontology']);
+    expect(openOptions(container)).toEqual(['全部对象', '文档解析', '知识库', 'search_ontology']);
   });
 
   it('改选其它选项下发原始标识，并回显新选项 label', () => {
     const onChange = vi.fn();
-    const { container, input } = renderFilter('atomic.ontology_compile.v1', onChange);
+    const { container, input } = renderFilter('atomic.jonex_anything.v1', onChange);
 
     openOptions(container);
     fireEvent.click(findOption(container, '知识库'));
@@ -128,8 +128,8 @@ describe('目标对象选择器', () => {
     typeText(input, 'v1');
 
     // 不必先点开：打字本身就要把下拉拉起来
-    expect(visibleOptions(container)).toEqual(['本体编译', '知识库']);
-    expect(openOptions(container)).toEqual(['本体编译', '知识库']);
+    expect(visibleOptions(container)).toEqual(['文档解析', '知识库']);
+    expect(openOptions(container)).toEqual(['文档解析', '知识库']);
   });
 
   it('候选匹配大小写不敏感', () => {
@@ -157,7 +157,7 @@ describe('目标对象选择器', () => {
 
     openOptions(container);
     typeText(input, 'v1');
-    const hovered = findOption(container, '本体编译');
+    const hovered = findOption(container, '文档解析');
     fireEvent.mouseMove(hovered);
     // 悬停确实把该项设成了 active —— 不然这个用例证明不了什么
     expect(hovered.className).toContain('ant-select-item-option-active');
@@ -165,7 +165,7 @@ describe('目标对象选择器', () => {
     fireEvent.keyDown(input, { key: 'Enter' });
 
     expect(onChange).toHaveBeenLastCalledWith('v1');
-    expect(onChange).not.toHaveBeenCalledWith('atomic.ontology_compile.v1');
+    expect(onChange).not.toHaveBeenCalledWith('atomic.jonex_anything.v1');
   });
 
   it('输入法组合态（keyCode 229）的 Enter 不提交', () => {

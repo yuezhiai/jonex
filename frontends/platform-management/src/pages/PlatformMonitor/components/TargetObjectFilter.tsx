@@ -25,7 +25,7 @@ export interface TargetObjectFilterProps {
  *    所以「用户正在敲的文本」和「已提交给页面的筛选值」必须是两份状态：
  *    `text` 只驱动输入框，`commit()` 才把文本收敛成原始标识交给页面。若照旧逐字回灌，
  *    `resolveTargetInput` 的 trim 会吞掉尾空格，选中态还会让下方的过滤判据恒真。
- * ② 回显用选项 label（「本体编译」），不是原始能力 ID（`atomic.ontology_compile.v1`）；
+ * ② 回显用选项 label（「文档解析」），不是原始能力 ID（`atomic.jonex_anything.v1`）；
  *    已选项的 label 同时是输入框文本 —— 文本等于当前已选展示值时视为「没在搜索」，
  *    列出全部候选，用户不必先点清空才能改选。
  * ③ 提交时机是 Enter / 失焦 / 选中候选 / 清空；打字过程只过滤候选、不触发查询。

@@ -74,11 +74,11 @@ describe('目标对象选择器', () => {
 
   it('回显文本按选项 label，未知值 / 空值回退原值 / 空串', () => {
     const options = buildCallTargetOptions(makeT('zh'), {
-      callTargets: ['atomic.ontology_compile.v1', 'deepseek-v4-flash-202605'],
+      callTargets: ['atomic.jonex_anything.v1', 'deepseek-v4-flash-202605'],
     });
 
-    // 选中「本体编译」回显释义，而不是 atomic.ontology_compile.v1
-    expect(targetDisplayText(options, 'atomic.ontology_compile.v1')).toBe('本体编译');
+    // 选中「文档解析」回显释义，而不是 atomic.jonex_anything.v1
+    expect(targetDisplayText(options, 'atomic.jonex_anything.v1')).toBe('文档解析');
     // 模型名不在能力表里，label 与 value 同值
     expect(targetDisplayText(options, 'deepseek-v4-flash-202605')).toBe('deepseek-v4-flash-202605');
     // URL 带来的未知值原样回退，不吞成空
@@ -89,13 +89,13 @@ describe('目标对象选择器', () => {
 
   it('输入文本命中 label / value 时收敛为原始标识，未命中按自由输入原样下发', () => {
     const options = buildCallTargetOptions(makeT('zh'), {
-      callTargets: ['atomic.ontology_compile.v1', 'search_ontology'],
+      callTargets: ['atomic.jonex_anything.v1', 'search_ontology'],
     });
 
     // 点选项：AutoComplete 给的就是 value
-    expect(resolveTargetInput(options, 'atomic.ontology_compile.v1')).toBe('atomic.ontology_compile.v1');
+    expect(resolveTargetInput(options, 'atomic.jonex_anything.v1')).toBe('atomic.jonex_anything.v1');
     // 手输展示名：还原成接口认的原始标识
-    expect(resolveTargetInput(options, '本体编译')).toBe('atomic.ontology_compile.v1');
+    expect(resolveTargetInput(options, '文档解析')).toBe('atomic.jonex_anything.v1');
     // 自由输入（MCP 工具名等）原样下发，去首尾空白
     expect(resolveTargetInput(options, '  custom_tool  ')).toBe('custom_tool');
     // 清空 = 不筛
@@ -104,13 +104,13 @@ describe('目标对象选择器', () => {
 
   it('命中判定大小写不敏感，对象名内部空格原样保留', () => {
     const options = buildCallTargetOptions(makeT('zh'), {
-      callTargets: ['atomic.ontology_compile.v1', 'DeepSeek V4 Flash'],
+      callTargets: ['atomic.jonex_anything.v1', 'DeepSeek V4 Flash'],
     });
 
     // 大小写不同的完整值 / 展示名都要收敛回接口认的原始值
     expect(resolveTargetInput(options, 'deepseek v4 flash')).toBe('DeepSeek V4 Flash');
     expect(resolveTargetInput(options, 'DEEPSEEK V4 FLASH')).toBe('DeepSeek V4 Flash');
-    expect(targetDisplayText(options, 'ATOMIC.ONTOLOGY_COMPILE.V1')).toBe('本体编译');
+    expect(targetDisplayText(options, 'ATOMIC.JONEX_ANYTHING.V1')).toBe('文档解析');
     // 只去首尾空白：内部空格是对象名的一部分，不能压掉
     expect(resolveTargetInput(options, '  deepseek  v4  ')).toBe('deepseek  v4');
   });

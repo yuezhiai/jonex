@@ -133,7 +133,7 @@ export interface DoAnomalyAsset {
   occurredAt: string;
 }
 
-/** 解析质量异常（观测档）：最近 `verdict='bad'` 的摄取任务。 */
+/** 解析质量异常（观测档）：最近 `verdict='bad'` 的 jxa 摄取任务。 */
 export interface DoQualityAnomaly {
   documentId: string;
   documentName: string;

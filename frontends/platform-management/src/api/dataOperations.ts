@@ -591,7 +591,7 @@ export async function getAbnormalAssets(spaceId?: string | null): Promise<{
   };
 }
 
-/** 解析质量异常（观测档）：`verdict='bad'` 的最近 50 条任务。 */
+/** 解析质量异常（观测档）：`verdict='bad'` 的最近 50 条 jxa 任务。 */
 interface ApiQualityAnomalyItem {
   document_id: string;
   document_name: string | null;
