@@ -37,6 +37,7 @@ DEFAULTS = {
     "JONEX_WIKI_COMPILE_CONCURRENCY": "15",
     "JONEX_WIKI_BLOCKING_POOL_SIZE": "15",
     "JONEX_WIKI_KEEP_BUNDLES": "1",
+    "JONEX_ANYTHING_INGEST_MAX_CONCURRENCY": "15",
     "TASK_CENTER_SCHEDULER_BATCH": "15",
 }
 WRITER_LIMITS = {
@@ -450,7 +451,7 @@ def ensure_runtime(root, profile, check):
         settings.update(missing)
         print("✓ 已补齐缺失的 Wiki 运行参数。")
     for name in ("JONEX_WIKI_API_PARSE_CONCURRENCY", "JONEX_WIKI_API_COMPILE_CONCURRENCY",
-                 "JONEX_WIKI_COMPILE_CONCURRENCY"):
+                 "JONEX_WIKI_COMPILE_CONCURRENCY", "JONEX_ANYTHING_INGEST_MAX_CONCURRENCY"):
         if settings[name] != "15":
             print(f"提示：{name} 使用自定义值，未覆盖。")
     gateway_path = runtime / "gateway.env"
@@ -467,6 +468,7 @@ def check_services(root):
     deploy = root / "deploy"
     main = read_env(deploy / ".env")
     wiki = read_env(deploy / ".env.jonex_wiki")
+    anything = read_env(deploy / ".env.jonex_anything")
     llm_host = env_value(wiki.get("LLM_BINDING_HOST", ""))
     llm_key = env_value(wiki.get("LLM_BINDING_API_KEY", ""))
     if not llm_host or not llm_key:
@@ -482,6 +484,19 @@ def check_services(root):
         upstream_key = env_value(main.get("LLMGW_UPSTREAM_LLM_API_KEY", ""))
         if upstream_key == "your_upstream_llm_api_key_here":
             raise Problem("模型网关的上游密钥仍是模板占位值。")
+    anything_key = env_value(anything.get("JONEX_ANYTHING_API_KEY", ""))
+    if anything_key in PLACEHOLDERS:
+        raise Problem("Jonex Anything 内部密钥缺失或仍是模板占位值；不自动轮换共享密钥。")
+    if not env_value(anything.get("JONEX_ANYTHING_MINERU_BASE_URL", "")):
+        raise Problem("Jonex Anything 的 MinerU 地址未配置。")
+    if env_value(anything.get("JONEX_ANYTHING_MODALITY_ENRICH", "true")).lower() in {"false", "0", "off", "no"}:
+        raise Problem("Jonex Anything 图片富化已关闭；请核对图片检索需要的配置。")
+    if not env_value(anything.get("JONEX_ANYTHING_VLM_BASE_URL", "")) or not env_value(anything.get("JONEX_ANYTHING_VLM_MODEL", "")):
+        raise Problem("图片富化已开启，但 VLM 地址或模型未配置。")
+    if env_value(anything.get("JONEX_ANYTHING_VLM_BASE_URL", "")).rstrip("/").endswith("/v1"):
+        raise Problem("Jonex Anything 的 VLM 基础地址末尾不能带 /v1；请核对服务地址。")
+    if env_value(anything.get("JONEX_ANYTHING_ASSET_UPLOAD_ENABLED", "true")).lower() in {"false", "0", "off", "no"}:
+        raise Problem("Jonex Anything 图片资产上传已关闭。")
     if not env_value(wiki.get("DATABASE_URL", "")):
         same_host = env_value(wiki.get("DB_HOST", "postgres")) == env_value(main.get("DB_HOST", "postgres"))
         same_user = env_value(wiki.get("DB_USERNAME", "jonex")) == env_value(main.get("DB_USERNAME", "jonex"))
@@ -490,9 +505,13 @@ def check_services(root):
             wiki_pw = env_value(wiki.get("DB_PASSWORD", "change-me"))
             if wiki_pw and not wiki_pw.startswith("${") and main_pw != wiki_pw:
                 raise Problem("平台与 Wiki 的数据库口令不一致；请管理员核对。")
+    storage_main = env_value(main.get("OBJECT_STORAGE_BACKEND", ""))
+    storage_anything = env_value(anything.get("OBJECT_STORAGE_BACKEND", ""))
+    if storage_main and storage_anything and storage_main != storage_anything:
+        raise Problem("平台与 Jonex Anything 的对象存储类型不一致；请管理员核对。")
     if not env_value(wiki.get("LLM_MODEL", "")) and not env_value(wiki.get("DEFAULT_LLM_MODEL", "")):
         print("提示：Wiki 环境未指定默认模型；请确认知识库级模型配置。")
-    print("✓ Wiki 的基础配置项存在；真实连通性尚未验证。")
+    print("✓ Wiki、解析与图片服务的基础配置项存在；真实连通性尚未验证。")
 
 
 def compose_config(root):
@@ -802,6 +821,7 @@ def migration_chain(folder):
 
 def engine_databases(root):
     wiki = read_env(root / "deploy/.env.jonex_wiki")
+    anything = read_env(root / "deploy/.env.jonex_anything")
     wiki_url = env_value(wiki.get("DATABASE_URL", ""))
     if wiki_url:
         try:
@@ -814,14 +834,23 @@ def engine_databases(root):
     else:
         wiki_host = env_value(wiki.get("DB_HOST", "postgres"))
         wiki_db = env_value(wiki.get("DB_NAME", "jonex"))
-    if wiki_host != "postgres":
-        raise Problem("Wiki 使用非本机 Compose PostgreSQL；请管理员核对数据库版本和备份。")
-    if not wiki_db or "${" in wiki_db:
+    anything_url = env_value(anything.get("JONEX_ANYTHING_DATABASE_URL", ""))
+    if not anything_url:
+        raise Problem("未配置 Jonex Anything 数据库地址，无法核对其迁移。")
+    try:
+        parsed = urlsplit(anything_url)
+    except ValueError as exc:
+        raise Problem("Jonex Anything 数据库地址格式无效。") from exc
+    anything_db = unquote(parsed.path.lstrip("/"))
+    if not parsed.scheme.startswith("postgres") or parsed.hostname != "postgres" or wiki_host != "postgres":
+        raise Problem("Wiki 或 Anything 使用非本机 Compose PostgreSQL；请管理员核对数据库版本和备份。")
+    if not wiki_db or not anything_db or "${" in wiki_db or "${" in anything_db:
         raise Problem("数据库名未配置或包含未解析变量；请管理员核对。")
     schema = env_value(wiki.get("DB_SCHEMA", "jonex_wiki"))
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", schema):
         raise Problem("Wiki 数据库 schema 名称无法安全检查。")
-    return [("Wiki", wiki_db, schema, root / "Reference/JonexWiki/src/jonex_wiki/storage/migrations/versions")]
+    return [("Wiki", wiki_db, schema, root / "Reference/JonexWiki/src/jonex_wiki/storage/migrations/versions"),
+            ("Jonex Anything", anything_db, "public", root / "Reference/JonexAnything/src/jonex_anything/storage/migrations/versions")]
 
 
 def inspect_engine_migrations(root):

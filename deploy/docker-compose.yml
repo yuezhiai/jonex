@@ -1,5 +1,5 @@
 # ============================================================
-# Jonex 平台 Docker Compose 编排文件
+# Jonex平台 Docker Compose 编排文件
 # ============================================================
 # 基础设施版本选型（锁定）：
 #   PostgreSQL  15-alpine   (LTS → 2027-11)
@@ -23,6 +23,11 @@
 #
 # 例外与保留：
 #   - `frontend-gateway` 80/443：唯一对外的**用户入口**，保留。
+#   - `jonex-anything` 39301：**保留发布**。消费方 ESWiki 是**外部系统**，契约里的
+#     Base 就是 `http://<部署机>:39301`（见 docs/knowledge-base/eswiki-delivery-consumer-notes.md），
+#     而 nginx 未代理 `/delivery` —— 绑回环或撤端口都会**静默打断 ESWiki 投放面**。
+#     ⚠ 因此**必须由安全组把 39301 限制为 ESWiki 出口 IP**；该交付面的 API key
+#     「不绑定租户」，持 key 者可读全部租户，裸奔风险高于普通端口。
 #   - `identity-sync-gateway` `127.0.0.1:8099`：已绑回环，是正确范式，保留。
 # ============================================================
 
@@ -636,6 +641,7 @@ services:
       PLATFORM_URL: http://platform-service:8000
       OPENKB_URL: http://openkb:7566
       JONEX_WIKI_URL: http://jonex-wiki:8007
+      JONEX_ANYTHING_URL: http://jonex-anything:8008
       ONTOLOGY_COMPILE_URL: http://ontology-compile:8009
       # 内部 X-API-Key：Sidecar 是校验方，必须与调用方一致——
       # gateway（Gateway→Sidecar）与 knowledge-base（RAG/openkb/jonex_wiki client→Sidecar）
@@ -1399,6 +1405,58 @@ services:
         condition: service_started
 
   # ============================================================
+  # jonex-anything - 单容器（B1）：引擎 + Jonex Atomic Capability 同进程 pydantic v2
+  # ============================================================
+  # 运行 deploy/docker/jonex-anything.Dockerfile：alembic upgrade head + start_capability.py（8008）。
+  # B1：JonexAnythingCapability 进程内 import jonex_anything 调 JonexAnythingApplication，
+  # 无独立 adapter / HTTP 转调。
+  # Sidecar 通过 JONEX_ANYTHING_URL 指向本容器（8008）。
+  # 端口避开 8007 —— jonex-wiki 已占，本项目自带的 docker-compose.yml 亦占。
+  # ============================================================
+  jonex-anything:
+    build:
+      context: ..
+      dockerfile: deploy/docker/jonex-anything.Dockerfile
+      args:
+        USE_OVERSEAS_MIRROR: ${USE_OVERSEAS_MIRROR:-false}
+    container_name: jonex-anything
+    hostname: jonex-anything
+    image: jonex-anything-server
+    networks:
+      - jonex-network
+    ports:
+      # 验证期宿主端口（rev2 §5.3 / Q1）：交付面给 ESWiki 拉取用；/invoke 仍 JWT 守卫。
+      # 生产可整段删除（回到容器网内）。39301 全仓无冲突。
+      - "${JONEX_ANYTHING_HOST_PORT:-39301}:8008"
+    expose:
+      - "8008"                      # 仅容器内，Sidecar 通过此端口调用 /invoke
+    # ⚠ 当前无调用明细埋点，故不注入平台 DB_*；将来补埋点时，必须同时注入
+    #   DB_HOST/DB_PORT/DB_USERNAME/DB_PASSWORD/DB_NAME，否则采集器写库会失败（write_failed）。
+    env_file:
+      - .env.jonex_anything         # 引擎专属环境变量（JONEX_ANYTHING_*）
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8008/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    environment:
+      # Sidecar 用它签发内部服务 JWT，本容器用它验签；不依赖 .env.jonex_anything
+      # 里的同名项（模板若漏填/未对齐即 403 code=3004）。
+      JWT_SECRET: ${JWT_SECRET}
+      # [P3b] jonex_wiki 的解析产物要落在共享卷，与 wiki 引擎读同一个路径。
+      # ⚠ 必须与 KB 侧 `KB_INPUT_DIR`、wiki 侧 `JONEX_WIKI_INPUT_ROOT` **逐值一致**
+      #   （两边各算一次 `parsed/{doc_id}/content_list.json`，不同值 = 产物写了没人读，
+      #   且**没有任何报错**）。
+      KB_INPUT_DIR: /app/inputs
+    volumes:
+      - jonex-rag-inputs:/app/inputs
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # ============================================================
   # ontology-compile - 本体编译独立容器（P2）：能力 + worker 同进程（8009）
   # ============================================================
   # 运行 deploy/docker/ontology-compile.Dockerfile：start_capability.py（8009）。
@@ -1431,9 +1489,11 @@ services:
       JWT_SECRET: ${JWT_SECRET}
       KB_INPUT_DIR: /app/inputs
       WORKING_DIR: /app/rag_storage
-      # ⚠ 能力清单：locator 找清单的顺序是 CAPABILITY_RUNTIME_FILE → cwd/capability_runtime.yaml
+      # ⚠ 能力清单（**Task 5 补充，brief 给的片段里没有**）：本容器运行期要经 locator
+      #   调 `atomic.jonex_anything.v1` 自取文档 chunk（chunk_source.py）。
+      #   locator 找清单的顺序是 CAPABILITY_RUNTIME_FILE → cwd/capability_runtime.yaml
       #   → 内置默认（**全部 LOCAL**）。容器 WORKDIR=/app、清单却在 /app/deploy/config/
-      #   下 ⇒ 不指这条就**读不到清单**，LOCAL 分支会抛
+      #   下 ⇒ 不指这条就**读不到清单**，jonex_anything 掉进 LOCAL 分支并抛
       #   OperationNotSupportedError（client.py 有意不静默回落）。
       #   与 knowledge-base-service / atomic-rag 同款：值 + 挂载**成对**，缺一不可。
       CAPABILITY_RUNTIME_FILE: /app/config/capability_runtime.yaml
@@ -1451,7 +1511,7 @@ services:
       #   而不是在 .env.ontology_compile 里写死口令 —— 口令若写死，改 `DB_PASSWORD` 时
       #   不会被 rotate_secrets 同步（它在 FILL_MISSING_EXCLUDED + ROTATE_REQUIRES_OPT_IN 里），
       #   容器必然崩循环（`docker compose ps` 永远 Restarting、日志只有连接失败）。
-      #   同类服务上已踩过（见 deploy/README.md）。
+      #   jonex-anything 上已踩过（见 deploy/README.md）。
       #   compose 的 `environment:` 优先级高于 `env_file:`，故模板里那行已注释掉。
       ONTOLOGY_COMPILE_DATABASE_URL: postgresql+asyncpg://${DB_USERNAME:-jonex}:${DB_PASSWORD:-change-me}@postgres:5432/${DB_NAME:-jonex}
       # ---- procedural 抽取子管线（Skill/Action 规程抽取）----
@@ -1477,7 +1537,7 @@ services:
       #     _table_ctx  jonex  parsed    ← **_table_ctx 真实存在且非空**
       # 结论：存档 = `_table_context_dir()` 回落链 RAG_TABLE_CTX_DIR(未设) → KB_INPUT_DIR(= /app/inputs)
       #       ⇒ 落在 **jonex-rag-inputs** 卷；故本服务必须挂它并设同值 KB_INPUT_DIR。
-      # 挂 rw（非 ro）：本服务在编译时**自己写档**（设计 §4.5）。
+      # 挂 rw（非 ro）：jxa 链 `ingest_extract` 时本服务**自己写档**（设计 §4.5）。
       # ⚠ 存量注释曾把 lightrag 段（compose :914-915 的 /app/data/…）误当 atomic-rag，已订正。
       - jonex-rag-inputs:/app/inputs
       - jonex-rag-storage:/app/rag_storage

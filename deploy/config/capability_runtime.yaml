@@ -14,6 +14,9 @@ atomic:
   jonex_wiki:
     mode: remote
     # endpoint 留空走 SIDECAR_URL 默认值
+  jonex_anything:
+    mode: remote
+    # endpoint 留空走 SIDECAR_URL 默认值
   ontology_compile:
     mode: remote
     # endpoint 留空走 SIDECAR_URL 默认值

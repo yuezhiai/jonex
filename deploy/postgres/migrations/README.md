@@ -31,6 +31,7 @@
 | `006_metering.sql` | `metering`：LLM 用量明细与日汇总（含 4 个视图） |
 | `007_monitor.sql` | `monitor`：调用链与尝试记录 |
 | `008_data_governance.sql` | `data_governance`：标准资产 / 合同 / 质量 / 落标绑定 |
+| `009_jonex_anything_db.sql` | 独立数据库 `jonex_anything`（建库，不是建 schema；手写、不参与 dump 生成） |
 | `010_ontology_compile.sql` | 本体编译（compiled schema）子系统，表同属 `ontology_compile` |
 | `090_seed_data.sql` | 种子数据 + **种子之后的数据修正**（手写，不参与 dump 生成） |
 | `091_comments.sql` | 表 / 列 / schema 注释（由 dump 重新生成） |

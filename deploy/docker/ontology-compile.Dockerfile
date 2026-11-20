@@ -16,7 +16,7 @@ RUN if [ "$USE_OVERSEAS_MIRROR" = "true" ]; then \
         && pip config set global.trusted-host mirrors.cloud.tencent.com; \
     fi
 
-# 能力框架最小依赖（两段式：先装基础依赖，再装能力依赖）
+# 能力框架最小依赖（照 jonex-anything.Dockerfile:62-63 的两段式）
 COPY deploy/docker/ontology-compile-capability-requirements.txt /tmp/
 RUN pip install --no-cache-dir -r /tmp/ontology-compile-capability-requirements.txt
 

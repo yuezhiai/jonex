@@ -1,4 +1,4 @@
-# Jonex 平台部署架构
+# Jonex平台部署架构
 
 本文描述当前部署拓扑。系统按全新架构维护：生产环境浏览器只访问 `frontend-gateway`，前端业务请求统一通过 `/api/**` 进入 API Gateway。
 
@@ -65,7 +65,7 @@ PostgreSQL / Redis / Milvus / etcd / MinIO
 
 | 模式 | 对外端口 | 说明 |
 |---|---|---|
-| 生产 | `frontend-gateway:80` / `:443` | 唯一浏览器入口是 gateway。**后端、能力服务和基础设施仅容器网络访问** —— 2026-10 起 `docker-compose.yml` 里这些 `ports:` 已全部移除（渗透测试 RC-B），不再只靠防火墙。 |
+| 生产 | `frontend-gateway:80` / `:443`（+ `jonex-anything:39301`，安全组限 ESWiki IP） | 唯一浏览器入口是 gateway。**后端、能力服务和基础设施仅容器网络访问** —— 2026-10 起 `docker-compose.yml` 里这些 `ports:` 已全部移除（渗透测试 RC-B），不再只靠防火墙。 |
 | 开发 | `80`/`443`、`8000`(gateway)、`8001`(sidecar)、`8002`(mcp)、`8003`(kb)、`8004`(atomic-rag)、`8005`(bd)、`8006`(platform)、`8007`(task-center)、`7566`(openkb)、`8788`(llm-gateway，见下注)、`9000`/`9001`(minio)、`9621`(lightrag)、`5432`/`6379`/`19530`/`9091`/`7474`/`7687`(中间件) | **全部只在 `docker-compose.override.yml` 里**，仅 `make up` 加载。 |
 
 > **注**：`llm-gateway` 容器内监听 `8787`，但宿主映射是 **`8788:8787`**（`8787` 常被本机 bun 进程占用）。
@@ -140,6 +140,28 @@ atomic-rag 轮询 GET /documents/track_status/{track_id} 拿 doc_id → 写回�
 ```text
 Gateway -> Sidecar -> Capability Service -> Repository -> PostgreSQL / Redis
 ```
+
+### jonex-anything 交付面（/delivery）
+
+`jonex-anything` 容器（B1：引擎 + 能力同进程，容器内 8008）在能力 app 上挂了一组**只读**交付端点
+（子应用 `/delivery`，引擎 `X-API-Key` + `X-Tenant-ID` 认证）：
+
+| 端点 | 用途 |
+|---|---|
+| `GET /delivery/docs?kb_id=&cursor=&limit=` | 对账列表（有投影的文档；limit 默认 100、上限 1000） |
+| `GET /delivery/docs/{doc_id}?kb_id=` | 文档级 chunk 快照（含稳定坐标；**不含 span_id**） |
+| `GET /delivery/docs/{doc_id}/manifest?kb_id=` | 版本 + 元数据 + 资产清单（无 chunk） |
+| `GET /delivery/docs/{doc_id}/assets/{image_idx}?kb_id=` | 资产字节（引擎代理对象存储） |
+| `GET /delivery/docs/{doc_id}/bundle.tar?kb_id=` | 全量 tar（流式） |
+
+- 信任模型：引擎 key **不绑定租户** —— 持 key 者可用任意 `X-Tenant-ID` 读**全部租户**，必须按机密管理（换真值、暴露范围限必要网络、备轮换预案）。
+- 验证期宿主端口 `${JONEX_ANYTHING_HOST_PORT:-39301}`（见 `docker-compose.yml`）；消费方 = ESWiki。
+  - **2026-10 决策**：该端口**保留发布**（不是「生产可撤」）—— ESWiki 是外部系统，契约里的 Base 就是
+    `http://<部署机>:39301`，而 nginx 未代理 `/delivery`，撤端口或绑回环都会**静默打断投放面**。
+  - ⚠ 因此**必须由安全组把 39301 限制为 ESWiki 出口 IP**。结合上一条（key 不绑定租户），
+    这个端口裸奔的后果是**全租户数据可读**，比其他端口更敏感。
+  - 终态可选：nginx 增加 `/delivery` 代理后撤掉本端口，ESWiki 改用 `https://<对外域名>/delivery/...`
+    （需与 ESWiki 侧联调改 base URL）。
 
 ## 5. 基础设施
 

@@ -20,7 +20,7 @@
 
 分文件规则（沿用已批准的布局）：
   001 schemas ｜ 002 platform ｜ 003 knowledge_base ｜ 004 business_domain ｜ 005 task_center
-  006 metering（含视图）｜ 007 monitor ｜ 008 data_governance
+  006 metering（含视图）｜ 007 monitor ｜ 008 data_governance ｜ 009 jonex_anything（保留手写）
   010 ontology_compile ｜ 090 seed（保留，不动）｜ 091 comments（由 dump 重新生成）
 
 排除：`jonex_wiki` / `mes_demo` / `test_mcp01` / `test_mcp02` / `monitor123`（外部引擎或测试

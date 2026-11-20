@@ -35,8 +35,9 @@ git merge-base --is-ancestor "$previous" "$target" || {
 }
 if ! git diff --quiet "$previous" "$target" -- \
     deploy/docker-compose.yml deploy/docker-compose.override.yml deploy/postgres/update \
-    deploy/docker/python-base.Dockerfile \
-    frontends; then
+    deploy/docker/python-base.Dockerfile deploy/docker/jonex-anything.Dockerfile \
+    deploy/docker/jonex-anything-capability-requirements.txt requirements.txt pyproject.toml \
+    Reference/JonexAnything frontends; then
   echo '目标版本包含基础依赖、解析器、部署配置、数据库增量或前端更新，请先人工核对更新方式。' >&2
   exit 1
 fi

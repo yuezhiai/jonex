@@ -1,5 +1,5 @@
 -- ============================================================
--- Jonex 平台数据库初始化脚本（入口文件）
+-- Jonex平台数据库初始化脚本（入口文件）
 -- ============================================================
 -- 用法（手动 psql，在 deploy/postgres 目录下执行）：
 --   psql -U jonex -d jonex -f init.sql
@@ -21,6 +21,7 @@
 \ir migrations/006_metering.sql
 \ir migrations/007_monitor.sql
 \ir migrations/008_data_governance.sql
+\ir migrations/009_jonex_anything_db.sql
 \ir migrations/010_ontology_compile.sql
 \ir migrations/090_seed_data.sql
 \ir migrations/091_comments.sql

@@ -208,7 +208,7 @@ COMMENT ON COLUMN knowledge_base.knowledge_info.status IS '知识库状态：syn
 
 COMMENT ON COLUMN knowledge_base.knowledge_info.owner_id IS '负责人用户 ID';
 
-COMMENT ON COLUMN knowledge_base.knowledge_info.ingest_backend IS '[jonex] 库级入库派单：rag；NULL=跟随服务端开关 KB_INGEST_BACKEND（2026-10-09）';
+COMMENT ON COLUMN knowledge_base.knowledge_info.ingest_backend IS '[jonex] 库级入库派单：rag / jonex_anything；NULL=跟随服务端开关 KB_INGEST_BACKEND（2026-10-09）';
 
 COMMENT ON COLUMN knowledge_base.knowledge_info.ontology_compile_backend IS 'compile 步后端派单值：rag（atomic-rag）/ ontology_compile（新服务）/ NULL=跟随 env';
 
@@ -456,7 +456,7 @@ COMMENT ON COLUMN knowledge_base.task_center_documents.execution_id IS '本步�
 
 COMMENT ON COLUMN knowledge_base.task_center_documents.handled_execution_id IS '最后一次上报过终态的那次执行编号（值来自同一句 UPDATE 里那个被清空的 execution_id，所以本步报完之后这一对恒为 (NULL, 刚报的那次)）。用途：① 审计——回答「现在这个文档状态是哪一次执行做出来的」；② mark_step_handled 的 WHERE 条件 handled_execution_id IS DISTINCT FROM :execution_id 兜住「上报与清空之间进程崩掉、下一轮又拿同一行去报」的残余窗口（第二次 rowcount=0）。看门狗自己不读这一列，也没有「handled == execution」这种分档';
 
-COMMENT ON COLUMN knowledge_base.task_center_documents.rag_task_id IS '本步发给下游的任务号：`rag` 链两步都是 atomic-rag 的任务号。**每步完成后清空**——让下一轮的「有 execution_id、无 rag_task_id」天然只衡量任务中心的派活延迟，而不是下游的执行时长（两个完全不同的东西不能共用一个阈值）';
+COMMENT ON COLUMN knowledge_base.task_center_documents.rag_task_id IS '本步发给下游的任务号：`rag` 链两步与 jxa 链的 compile 步是 atomic-rag 的任务号，jxa 链的 parse 步是 jonex_anything 引擎的（两条链的引擎不同，列名沿用不改）。**每步完成后清空**——让下一轮的「有 execution_id、无 rag_task_id」天然只衡量任务中心的派活延迟，而不是下游的执行时长（两个完全不同的东西不能共用一个阈值）';
 
 COMMENT ON COLUMN knowledge_base.task_center_documents.step_started_at IS '看门狗的计时基准。**不是 created_at**——那是「接管开始」的时刻，而每步的活是从「本步开始」算的，共用一个基准会把前一步的耗时算到后一步头上';
 

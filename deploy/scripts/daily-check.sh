@@ -25,12 +25,12 @@ cd "$DEPLOY_DIR" || { echo "找不到 compose 目录: $DEPLOY_DIR" >&2; exit 1; 
 export COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.yml}"
 
 # 生产允许对外发布的容器（只有这两个）
-ALLOW_EXPOSED="jonex-frontend-gateway"
+ALLOW_EXPOSED="jonex-frontend-gateway jonex-anything"
 
 echo "== compose 文件集 =="
 echo "  $COMPOSE_FILE"
 
-echo; echo "== 端口暴露面（生产只应 jonex-frontend-gateway 80/443）=="
+echo; echo "== 端口暴露面（生产只应 jonex-frontend-gateway 80/443，可选 jonex-anything 39301）=="
 exposed_bad=0
 while IFS='|' read -r name pubs; do
   # .Publishers 形如 [{0.0.0.0 80 80 tcp} {:: 80 80 tcp}]；expose-only 的 URL 为空、PublishedPort 为 0

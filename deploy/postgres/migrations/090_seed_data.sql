@@ -2875,7 +2875,7 @@ INSERT INTO knowledge_base.knowledge_parser_settings (id, tenant_id, knowledge_b
 -- 目前只有两类节点 —— `parse`（文件解析）/ `compile`（知识编译），都交给知识库运行方。
 -- 「哪类库」现在由**编排定义名**承载，不再靠目录/步骤名区分。
 --
--- 三类知识库（Ontology / Ontology Wiki / Jonex Wiki）的差异
+-- 四类知识库（Ontology / Ontology Wiki / Jonex Wiki / Ontology·jonex_anything）的差异
 -- 全在运行方内部按 KB 的 `kb_type` 分流（parse 落 content.md 还是 content_list.json、
 -- compile 走 recompile_openkb 还是 recompile_jonex_wiki），编排不承载这个差别。
 

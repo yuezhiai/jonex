@@ -202,12 +202,13 @@ UPDATE task_center.task_triggers
    SET definition_id = 'definition-kb-document-parse-compile'
  WHERE definition_id = 'definition-file-processing-ontology';
 
--- 其余 2 条软删（定义 + 版本）；它们名下的历史任务不改指针，靠快照跑完
+-- 其余 3 条软删（定义 + 版本）；它们名下的历史任务不改指针，靠快照跑完
 UPDATE task_center.task_definition_versions
    SET is_deleted = 1
  WHERE definition_id IN (
        'definition-file-processing-ontology-wiki',
-       'definition-file-processing-jonex-wiki'
+       'definition-file-processing-jonex-wiki',
+       'definition-file-processing-ontology-jonex-anything'
    );
 
 UPDATE task_center.task_definitions
@@ -215,7 +216,8 @@ UPDATE task_center.task_definitions
        updated_at = CURRENT_TIMESTAMP
  WHERE id IN (
        'definition-file-processing-ontology-wiki',
-       'definition-file-processing-jonex-wiki'
+       'definition-file-processing-jonex-wiki',
+       'definition-file-processing-ontology-jonex-anything'
    );
 
 -- 被软删定义名下的触发器一并下线（与 def.delete 的级联口径一致）
@@ -223,7 +225,8 @@ UPDATE task_center.task_triggers
    SET status = 'deleted'
  WHERE definition_id IN (
        'definition-file-processing-ontology-wiki',
-       'definition-file-processing-jonex-wiki'
+       'definition-file-processing-jonex-wiki',
+       'definition-file-processing-ontology-jonex-anything'
    );
 
 -- ── 7. 合并后的定义发布 v3（新编排结构 + 新变量契约） ─────────

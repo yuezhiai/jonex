@@ -1,5 +1,5 @@
 # [jonex] ontology-compile 单容器（B1）:Jonex Atomic Capability 运行时最小依赖
-# 本服务**无引擎源码、
+# 对照 deploy/docker/jonex-anything-capability-requirements.txt —— 本服务**无引擎源码、
 # 无 GPU、无 alembic 迁移**,故这里**不 pin pydantic/fastapi**(与平台其余能力容器同约束,
 # 由 fastapi 自带版本决定;平台侧 `from pydantic.v1 import ...` 走 pydantic v2 的 v1 垫片)。
 fastapi
@@ -19,7 +19,9 @@ asyncpg>=0.29.0
 neo4j>=5.25.0,<6.0.0
 bcrypt>=4.0.0
 
-# ⚠️ 本清单**有意不含**「对象存储 SDK」段（cos-python-sdk-v5 / boto3）。
-#    本服务的编译链（表网格化与本体抽取全是纯 CPU/LightRAG 调用）不碰对象存储 ——
+# ⚠️ 与 jonex-anything 的能力依赖清单**有意不同**:这里**没有**「对象存储 SDK」段
+#    (cos-python-sdk-v5 / boto3)。那两个 SDK 是给 jonex-anything 的交付面资产读口与
+#    入库资产段用的;本服务的编译链(chunk 自取走 Sidecar → jonex_anything、表网格化与
+#    本体抽取全是纯 CPU/LightRAG 调用)不碰对象存储 ——
 #    jonex_core.common.object_storage 是**惰性**导入(backend 在 get_object_storage()
 #    里才 import),缺 SDK 不会阻塞启动,只会让没人调用的那条路径失效。
