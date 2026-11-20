@@ -1,0 +1,15 @@
+services:
+  jonex-anything:
+    build: .
+    container_name: jonex-anything
+    restart: unless-stopped
+    environment:
+      # `:?` 表示必填 —— 缺值时 compose 直接报错退出，不会起一个无鉴权 / 无库的服务。
+      # 变量从同目录的 .env（gitignored）或 shell 环境插值；全新 clone 没有 .env，
+      # 请显式 export 后再 `docker compose up`。
+      JONEX_ANYTHING_API_KEY: ${JONEX_ANYTHING_API_KEY:?必须配置}
+      # CMD 里的 `alembic upgrade head` 的 URL 来源：迁移读环境变量优先于 Settings
+      JONEX_ANYTHING_DATABASE_URL: ${JONEX_ANYTHING_DATABASE_URL:?必须配置}
+      JONEX_ANYTHING_LOG_LEVEL: ${JONEX_ANYTHING_LOG_LEVEL:-INFO}
+    ports:
+      - "8007:8007"

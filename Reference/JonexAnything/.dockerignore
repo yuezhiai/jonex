@@ -1,0 +1,13 @@
+# .env 含测试库凭据与开发 API key，且它在 .gitignore 里（全新 clone 根本没有它）。
+# 构建镜像与运行容器都不得依赖它 —— 配置一律走环境变量。
+.env
+
+# 构建上下文瘦身：以下路径 Dockerfile 一个都不 COPY
+.venv/
+tests/
+docs/
+.git/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/

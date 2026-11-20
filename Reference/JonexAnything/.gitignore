@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.env
+*.egg-info/
+
+# 根 .gitignore 的 `*.ini` 会连 alembic.ini 一起忽略；它是迁移的必需配置，
+# 不入库则 clone 后无法执行 `alembic upgrade head`。此处为本项目解禁。
+!alembic.ini
