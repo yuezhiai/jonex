@@ -117,7 +117,8 @@
     "templateDomains": "Ontology Templates",
     "templateScenarios": "Domain Template Scenarios",
     "mcpKeyManagement": "MCP Key Management",
-    "mcpServiceDirectory": "MCP Ecosystem"
+    "mcpServiceDirectory": "MCP Ecosystem",
+    "openApiKeys": "API Key Management"
   },
   "toolRuntime": {
     "type": "Runtime",

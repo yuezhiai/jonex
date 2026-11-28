@@ -75,7 +75,10 @@ pnpm start   # 单次运行
 | Path | Upstream |
 |------|----------|
 | `/health` | 返回 `200 OK` |
-| `/api/*` | `API_TARGET` (默认 :8000) |
+| `/api/*` | `API_TARGET` (默认 :8000)，超时 300s |
+| `/api/v1/knowledge-base/evolution*` | `API_TARGET`，超时 610s（覆盖演化台长任务） |
+| `/open/*` | `API_TARGET` (默认 :8000)，开放 API 运行时 `yxa_` 鉴权 |
+| `/mcp`, `/mcp/*` | `MCP_TARGET` (默认 :8002)，SSE 长连接，超时 3600s |
 | `/remotes/expert-call/*` | 去掉 `/remotes` → Expert Call dev server (:5174) |
 | `/remotes/core-business/*` | 去掉 `/remotes` → Core Business dev server (:5175) |
 | `/remotes/ecosystem-management/*` | 去掉 `/remotes` → Eco Management dev server (:5176) |
@@ -100,3 +103,4 @@ Nginx `app-locations.conf` 中的路由规则被原样映射到
   因为 Vite dev server 的 `base` 是 `/<app>/`（例如 `expert-call/`）
 - 添加了 WebSocket upgrade 支持，保障 Vite HMR 正常运作
 - 保留了部分安全响应头（X-Frame-Options 等）
+- 超时与 Nginx 对齐：常规代理 300s（`proxy_read_timeout`），`/mcp` 3600s（SSE）

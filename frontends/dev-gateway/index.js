@@ -20,6 +20,8 @@ const PORT = parseInt(process.env.GATEWAY_PORT || '8080', 10)
 const UPSTREAMS = {
   // Backend API gateway
   api: process.env.API_TARGET || 'http://localhost:8000',
+  // MCP server（SSE 长连接），对齐生产 Nginx 的 location /mcp
+  mcp: process.env.MCP_TARGET || 'http://localhost:8002',
   // Frontend Vite dev servers
   shell: process.env.SHELL_TARGET || 'http://localhost:5173',
   'expert-call': process.env.EXPERT_CALL_TARGET || 'http://localhost:5174',
@@ -38,11 +40,16 @@ const REMOTE_ENTRY_MODULES = {
 // ============================================================
 // HTTP Proxy
 // ============================================================
+// 与生产 Nginx 的 proxy_read_timeout 300s 对齐。原先 60s 会让本地任何超过 60s
+// 的 /api 调用（深度检索、文档解析触发、schema-gen 等）先断成 502 而生产正常，
+// 是「本地调不通、上线就坏」这类假故障最常见的一种。
+const DEFAULT_TIMEOUT_MS = 300_000
+
 const proxy = createProxyServer({
   changeOrigin: true,
   ws: true,
-  proxyTimeout: 60000,
-  timeout: 60000,
+  proxyTimeout: DEFAULT_TIMEOUT_MS,
+  timeout: DEFAULT_TIMEOUT_MS,
 })
 
 proxy.on('error', (err, req, res) => {
@@ -87,7 +94,22 @@ function findRoute(pathname) {
     return { target: UPSTREAMS.api }
   }
 
-  // 4. Remote entry (Module Federation dev server virtual module)
+  // 4. 开放 API 运行时 /open/v1/**
+  //    对齐生产 Nginx 的 location ^~ /open/：只到 Gateway :8000，不直连能力服务。
+  //    鉴权由 Sidecar 的 yxa_ 链完成，因此 Authorization 必须原样透传（http-proxy
+  //    默认转发全部请求头，changeOrigin 只改 Host，无需额外处理）。
+  if (pathname.startsWith('/open/')) {
+    return { target: UPSTREAMS.api }
+  }
+
+  // 5. MCP server（SSE 长连接）
+  //    对齐生产 Nginx 的 location /mcp：直连 mcp-server:8002，不经 Gateway。
+  //    SSE 是长连接，超时放宽到 3600s。
+  if (pathname === '/mcp' || pathname.startsWith('/mcp/')) {
+    return { target: UPSTREAMS.mcp, timeoutMs: 3_600_000 }
+  }
+
+  // 6. Remote entry (Module Federation dev server virtual module)
   for (const app of SUB_APPS) {
     const entryPrefix = `/remotes/${app}/assets/remoteEntry.js`
     if (pathname === entryPrefix) {
@@ -98,7 +120,7 @@ function findRoute(pathname) {
     }
   }
 
-  // 5. Remote assets (Module Federation) — strip /remotes prefix
+  // 7. Remote assets (Module Federation) — strip /remotes prefix
   for (const app of SUB_APPS) {
     const prefix = `/remotes/${app}/`
     if (pathname.startsWith(prefix)) {
@@ -107,14 +129,14 @@ function findRoute(pathname) {
     }
   }
 
-  // 6. Standalone SPA routes
+  // 8. Standalone SPA routes
   for (const app of SUB_APPS) {
     if (pathname.startsWith(`/${app}/`) || pathname === `/${app}`) {
       return { target: UPSTREAMS[app] }
     }
   }
 
-  // 7. Shell — catch-all
+  // 9. Shell — catch-all
   return { target: UPSTREAMS.shell }
 }
 
@@ -196,6 +218,7 @@ server.listen(PORT, () => {
   console.log('')
   console.log('Upstreams:')
   console.log(`  API               → ${UPSTREAMS.api}`)
+  console.log(`  MCP               → ${UPSTREAMS.mcp}`)
   console.log(`  Shell             → ${UPSTREAMS.shell}`)
   console.log(`  Expert Call       → ${UPSTREAMS['expert-call']}`)
   console.log(`  Core Business     → ${UPSTREAMS['core-business']}`)
@@ -204,6 +227,8 @@ server.listen(PORT, () => {
   console.log('')
   console.log('Routing:')
   console.log('  /api/*                              → API')
+  console.log('  /open/*                             → API (open API runtime)')
+  console.log('  /mcp, /mcp/*                        → MCP server (SSE, 3600s)')
   console.log('  /remotes/<app>/* (→ strip /remotes) → Sub-app Vite dev server')
   console.log('  /<app>/* (standalone SPA)           → Sub-app Vite dev server')
   console.log('  /* (catch-all)                       → Shell Vite dev server')

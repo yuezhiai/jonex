@@ -7,7 +7,13 @@ import { useNavigate, useLocation, useMatches } from 'react-router-dom';
 import { useStore } from '@/store';
 import { findMenuPathKeys, getMenuItemsByPermission } from '@/utils/menu';
 import { getAvatarText, clearLocalStorageExcept } from '@/utils/utils';
-import { clearAuthStorage, finishLogout, revokeServerSession } from '@jonex/shell-sdk';
+import {
+  clearAuthStorage,
+  finishLogout,
+  readCachedUser,
+  revokeServerSession,
+  saveResumeLocation,
+} from '@jonex/shell-sdk';
 import { safeMessage } from '@/utils/safeMessage';
 import useIsMobile from '@/hooks/useIsMobile';
 import { getMenuFromRoutes } from '@/router/menu';
@@ -83,6 +89,9 @@ export default function HeaderNav({ type = null, previous = '', title = '', prev
       shellContext.logout();
       return;
     }
+    // 恢复点必须在 clearAuthStorage 之前写：user 缓存随后会被删掉。
+    const cached = readCachedUser<{ id?: string; tenantId?: string }>();
+    saveResumeLocation(cached?.tenantId, cached?.id);
     // SSO 会话返回 sso_logout_url 时由 finishLogout 走顶层导航到 Keycloak 结束会话
     const ssoLogoutUrl = await revokeServerSession();
     clearAuthStorage({ keepLocale: true });

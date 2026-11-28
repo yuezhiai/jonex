@@ -1,8 +1,9 @@
-import { clearAuthStorage } from './authStorage';
+import { clearAuthStorage, readCachedUser } from './authStorage';
 import { stopAutoRefresh } from './autoRefresh';
 import { isImpersonating } from './impersonation';
 import { buildLoginRedirectUrl, stripBlockedAuthQuery, stripCallbackQuery } from './authRedirect';
 import { consumeLogoutSettle, isLogoutNavigationInFlight, markLogoutNavigationInFlight } from './logoutNavigation';
+import { readLatestResumeMeta, saveResumeLocation } from './resumeLocation';
 
 /**
  * 统一登录跳转与会话失效信号。
@@ -33,7 +34,19 @@ export function getCleanCurrentUrl(): string {
 
 /** 真正的登录页跳转实现。私有：不受哨兵约束，只给 redirectToLogin 与 finishLogout 用。 */
 function navigateToLogin(options: RedirectToLoginOptions): void {
-  let target = buildLoginRedirectUrl(options.loginUrl, getCleanCurrentUrl(), options.appId);
+  // 有恢复点时不再把「当前深链」带过去：
+  // - 子应用恢复点带 appRootUrl：先回应用根，由子应用启动后消费自己的恢复点；
+  // - shell 恢复点没有 appRootUrl：直接回登录页，登录成功后由登录页消费。
+  // 没有恢复点才保留原来的「显式深链入口」语义（未登录用户自己打开了某个 URL）。
+  const latest = readLatestResumeMeta();
+  let target: string;
+  if (latest) {
+    target = latest.appRootUrl
+      ? buildLoginRedirectUrl(options.loginUrl, latest.appRootUrl, options.appId || latest.appId)
+      : options.loginUrl;
+  } else {
+    target = buildLoginRedirectUrl(options.loginUrl, getCleanCurrentUrl(), options.appId);
+  }
   // 主动登出的兜底收尾跳转不拼 ?expired=1：对用户而言那是一次主动登出，不是会话过期。
   // 短路顺序不可调换：只有确实要拼 expired 时才消费标记，否则会误吞真·会话过期路径的标记。
   if (options.expired && !consumeLogoutSettle()) {
@@ -104,6 +117,10 @@ export function emitSessionExpired(): void {
     dispatchAuthEvent(IMPERSONATION_EXPIRED_EVENT);
     return;
   }
+  // 必须在 clearAuthStorage 之前写：user 缓存随后会被删掉，届时已无从得知
+  // 这段会话属于哪个 (租户, 用户)。模拟态不要写 —— 它要还原原租户，不是去登录页。
+  const cached = readCachedUser<{ id?: string; tenantId?: string }>();
+  saveResumeLocation(cached?.tenantId, cached?.id);
   clearAuthStorage({ keepLocale: true });
   dispatchAuthEvent('jonex:token-expired');
 }

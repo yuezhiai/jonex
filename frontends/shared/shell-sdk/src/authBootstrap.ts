@@ -9,6 +9,7 @@ import {
 import { hasTicketCallback, getTicketCallback, stripBlockedAuthQuery, stripCallbackQuery } from './authRedirect';
 import { emitSessionExpired, redirectToLogin } from './sessionExpired';
 import { refreshTokens, scheduleAutoRefresh } from './autoRefresh';
+import { clearResumeLocation, consumeResumeLocation, getResumeContext } from './resumeLocation';
 
 export interface AuthBootstrapOptions {
   appId: string;
@@ -24,6 +25,8 @@ export interface AuthBootstrapResult {
   token: string | null;
   user: ShellUser | null;
   source: 'ticket' | 'local-token' | 'none';
+  /** 本次启动消费到的 (租户, 用户) 恢复点；调用方应在挂载前把地址恢复到该路径 */
+  resumePath?: string | null;
 }
 
 interface ApiEnvelope<T> {
@@ -85,6 +88,34 @@ function normalizeUser(raw: Record<string, unknown>): ShellUser | null {
   };
 }
 
+/** 消费当前用户自己的恢复点；缺租户/用户时返回 null（宁可回应用根，也不跨身份恢复）。 */
+function consumeResumeFor(user: ShellUser | null): string | null {
+  if (!user?.tenantId || !user.id) return null;
+  return consumeResumeLocation(user.tenantId, user.id)?.path ?? null;
+}
+
+/**
+ * 当前页面是否就是子应用根。
+ *
+ * 只对「回到应用根之后再启动」这一条路径消费恢复点：如果用户直接打开了深链，
+ * 说明这次是显式访问，不应该被上一次会话的恢复点覆盖。
+ */
+function isAtAppRoot(): boolean {
+  const root = getResumeContext().appRootUrl;
+  if (!root) return false;
+  try {
+    const rootUrl = new URL(root, window.location.origin);
+    const current = new URL(window.location.href);
+    const normalize = (p: string) => p.replace(/\/+$/, '') || '/';
+    return (
+      rootUrl.origin === current.origin &&
+      normalize(rootUrl.pathname) === normalize(current.pathname)
+    );
+  } catch {
+    return false;
+  }
+}
+
 export async function bootstrapStandaloneAuth(options: AuthBootstrapOptions): Promise<AuthBootstrapResult> {
   const fetchFn = options.fetchImpl || window.fetch.bind(window);
   const currentUrl = options.currentUrl || window.location.href;
@@ -133,7 +164,15 @@ export async function bootstrapStandaloneAuth(options: AuthBootstrapOptions): Pr
           window.history.replaceState({}, '', url.toString());
           // ticket 交换成功同样启动定时自动刷新（滑动续期）
           scheduleAutoRefresh();
-          return { authenticated: true, token: accessToken, user: user || null, source: 'ticket' };
+          // ticket 是跨源回跳唯一可靠的「新会话身份」来源：拿到用户后立即消费他自己的恢复点
+          const resumePath = consumeResumeFor(user);
+          return {
+            authenticated: true,
+            token: accessToken,
+            user: user || null,
+            source: 'ticket',
+            resumePath,
+          };
         }
       }
     } catch (err) {
@@ -172,24 +211,35 @@ export async function bootstrapStandaloneAuth(options: AuthBootstrapOptions): Pr
           const user = rawUser ? normalizeUser(rawUser) : null;
           if (user) {
             writeCachedUser(user);
-            return { authenticated: true, token, user, source: 'local-token' };
+            // 同源 standalone：登录页写的是同一 origin 的 storage，子应用回到应用根后
+            // 直接读到 token；此时才消费恢复点。直接打开深链时不消费，避免覆盖显式访问。
+            const atRoot = isAtAppRoot();
+            const resumePath = atRoot ? consumeResumeFor(user) : null;
+            if (!atRoot) clearResumeLocation(user.tenantId, user.id);
+            return {
+              authenticated: true,
+              token,
+              user,
+              source: 'local-token',
+              resumePath,
+            };
           }
         }
         // 401 或其他错误 → 发会话失效信号（清 token + 事件），跳转由监听者统一执行
         if (resp.status === 401 || resp.status === 403) {
           emitSessionExpired();
-          return { authenticated: false, token: null, user: null, source: 'none' };
+          return { authenticated: false, token: null, user: null, source: 'none', resumePath: null };
         }
       } catch {
         // 网络错误，信任本地 token
-        return { authenticated: true, token, user: null, source: 'local-token' };
+        return { authenticated: true, token, user: null, source: 'local-token', resumePath: null };
       }
     }
     // 没有配置 authMeUrl，信任本地 token
-    return { authenticated: true, token, user: null, source: 'local-token' };
+    return { authenticated: true, token, user: null, source: 'local-token', resumePath: null };
   }
 
   // 4. 无任何登录态 → 跳转登录页（首次未登录引导，走统一跳转）
   redirectToLogin({ loginUrl: options.loginUrl, appId: options.appId });
-  return { authenticated: false, token: null, user: null, source: 'none' };
+  return { authenticated: false, token: null, user: null, source: 'none', resumePath: null };
 }

@@ -145,6 +145,13 @@ export const prototypeNavConfig: NavSection[] = [
             internalPath: 'mcp-service-directory',
             icon: ClusterOutlined,
           },
+          {
+            key: 'open-api-keys',
+            label: 'navigation.openApiKeys',
+            appId: 'ecosystem-management',
+            internalPath: 'open-api-keys',
+            icon: ApiOutlined,
+          },
         ],
       },
       {

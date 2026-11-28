@@ -20,11 +20,13 @@ const NORMAL_TOKEN = makeToken({ sub: 'admin', tenant_id: 'tenant_a' });
 interface Harness {
   store: Map<string, string>;
   events: string[];
+  assigned: { href: string };
 }
 
-function installGlobals(): Harness {
+function installGlobals(pathname = '/apps/demo', origin = 'http://localhost'): Harness {
   const store = new Map<string, string>();
   const events: string[] = [];
+  const assigned = { href: '' };
   const storage = {
     getItem: (key: string) => store.get(key) ?? null,
     setItem: (key: string, value: string) => void store.set(key, value),
@@ -36,6 +38,18 @@ function installGlobals(): Harness {
   const fakeWindow: Record<string, unknown> = {
     localStorage: storage,
     sessionStorage: storage,
+    location: {
+      pathname,
+      search: '',
+      hash: '',
+      origin,
+      get href() {
+        return `${origin}${pathname}`;
+      },
+      set href(value: string) {
+        assigned.href = value;
+      },
+    },
     dispatchEvent: (event: FakeCustomEvent) => {
       events.push(event.type);
       return true;
@@ -47,7 +61,7 @@ function installGlobals(): Harness {
   vi.stubGlobal('localStorage', storage);
   vi.stubGlobal('sessionStorage', storage);
   vi.stubGlobal('CustomEvent', FakeCustomEvent);
-  return { store, events };
+  return { store, events, assigned };
 }
 
 let harness: Harness;
@@ -120,5 +134,53 @@ describe('emitSessionExpired —— 非模拟态路径一个字节都不变', ()
     expect(harness.store.get(JONEX_ACCESS_TOKEN_KEY)).toBeUndefined();
     expect(harness.store.get(JONEX_TOKEN_EXPIRES_AT_KEY)).toBeUndefined();
     expect(harness.store.get('locale')).toBe('zh');
+  });
+});
+
+describe('emitSessionExpired —— 恢复点', () => {
+  it('清 storage 前按 (租户, 用户) 写恢复点', async () => {
+    harness.store.set(JONEX_ACCESS_TOKEN_KEY, NORMAL_TOKEN);
+    harness.store.set(JONEX_USER_KEY, JSON.stringify({ id: 'admin', tenantId: 'tenant_a' }));
+    const { emitSessionExpired } = await import('./sessionExpired');
+    const { peekResumeLocation } = await import('./resumeLocation');
+
+    emitSessionExpired();
+
+    expect(peekResumeLocation('tenant_a', 'admin')?.path).toBe('/apps/demo');
+  });
+
+  it('模拟态不写恢复点', async () => {
+    seedImpersonationSession();
+    const { emitSessionExpired } = await import('./sessionExpired');
+    const { peekResumeLocation } = await import('./resumeLocation');
+
+    emitSessionExpired();
+
+    expect(peekResumeLocation('tenant_b', 'admin')).toBeNull();
+  });
+});
+
+describe('redirectToLogin —— 有恢复点时不带深链', () => {
+  it('同源：只跳 /login', async () => {
+    harness.store.set(JONEX_USER_KEY, JSON.stringify({ id: 'admin', tenantId: 'tenant_a' }));
+    const resume = await import('./resumeLocation');
+    resume.saveResumeLocation('tenant_a', 'admin', '/apps/core-business/domain-knowledge/1');
+    const { redirectToLogin } = await import('./sessionExpired');
+
+    expect(redirectToLogin({ loginUrl: '/login' })).toBe(true);
+    expect(harness.assigned.href).toBe('/login');
+  });
+
+  it('跨源：先回应用根并带 appId', async () => {
+    const resume = await import('./resumeLocation');
+    resume.configureResumeContext({ appId: 'core-business', appRootUrl: 'http://localhost:5175/' });
+    resume.saveResumeLocation('tenant_a', 'admin', '/domain-knowledge/1');
+    const { redirectToLogin } = await import('./sessionExpired');
+
+    expect(
+      redirectToLogin({ loginUrl: 'http://localhost:5173/login', appId: 'core-business' }),
+    ).toBe(true);
+    expect(harness.assigned.href).toContain('http://localhost:5173/login?redirect=');
+    expect(decodeURIComponent(harness.assigned.href)).toContain('http://localhost:5175/');
   });
 });

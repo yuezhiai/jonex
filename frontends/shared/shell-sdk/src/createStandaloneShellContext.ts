@@ -2,6 +2,7 @@ import type { ShellContext, ShellUser } from './types';
 import { readAccessToken, readCachedUser, clearAuthStorage } from './authStorage';
 import { finishLogout } from './sessionExpired';
 import { revokeServerSession } from './logout';
+import { configureResumeContext, saveResumeLocation } from './resumeLocation';
 
 interface StandaloneOptions {
   appId: string;
@@ -17,6 +18,13 @@ const listeners = new Map<string, Set<(payload?: unknown) => void>>();
 export function createStandaloneShellContext(options: StandaloneOptions): ShellContext {
   const appId = options.appId;
   const basePath = options.basePath;
+
+  // 恢复点上下文：让 emitSessionExpired() / logout 这类通用入口知道
+  // 这是哪个子应用、应用根在哪里（跨源登录后先回这里，再消费恢复点）。
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    const root = new URL(basePath.endsWith('/') ? basePath : `${basePath}/`, window.location.origin);
+    configureResumeContext({ appId, appRootUrl: root.toString() });
+  }
 
   return {
     appId,
@@ -38,7 +46,10 @@ export function createStandaloneShellContext(options: StandaloneOptions): ShellC
 
     logout: async () => {
       // 与 shell 宿主同口径：先吊销服务端会话与 httpOnly refresh cookie，再清本地并跳转；
-      // SSO 会话返回 sso_logout_url 时由 finishLogout 走顶层导航到 Keycloak 结束会话
+      // SSO 会话返回 sso_logout_url 时由 finishLogout 走顶层导航到 Keycloak 结束会话。
+      // 恢复点必须在 clearAuthStorage 之前写：user 缓存随后会被删掉。
+      const user = options.user ?? readCachedUser<ShellUser>();
+      saveResumeLocation(user?.tenantId, user?.id);
       const ssoLogoutUrl = await revokeServerSession();
       clearAuthStorage({ keepLocale: true });
       finishLogout(ssoLogoutUrl, { loginUrl: options.loginUrl || '/login', appId });

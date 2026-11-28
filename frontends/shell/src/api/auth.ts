@@ -16,6 +16,7 @@ import {
   scheduleAutoRefresh,
   stopAutoRefresh,
   isImpersonating,
+  saveResumeLocation,
 } from '@jonex/shell-sdk';
 import { clearSsoNavigationInFlight } from '../utils/ssoInflight';
 import {
@@ -354,6 +355,10 @@ export async function logout(): Promise<void> {
   // 服务端会话也仍然有效 —— 登出后访问根路径会被 /auth/refresh 静默恢复登录态。
   // SSO 会话（sso_logout_url 非 null）必须由顶层导航到 Keycloak 才能结束，故走 finishLogout。
   const ssoLogoutUrl = await revokeServerSession();
+  // 恢复点必须在 clearTokens() 之前写：它会删掉 jonex_user，届时已无从得知
+  // 这段会话属于哪个 (租户, 用户)。写完再由 finishLogout 决定落点。
+  const user = getUser();
+  saveResumeLocation(user?.tenantId, user?.id);
   clearTokens();
   // 登出即视为那次 SSO 导航的收尾，哨兵不应跨会话/跨用户残留：哨兵存在 sessionStorage，
   // 按 origin + 标签页隔离而**不按用户**，本可存活 5 分钟；若不清除，同一标签页换人登录后

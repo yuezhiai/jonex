@@ -117,7 +117,8 @@
     "templateDomains": "本体模板",
     "templateScenarios": "领域模板场景",
     "mcpKeyManagement": "MCP Key 管理",
-    "mcpServiceDirectory": "MCP生态"
+    "mcpServiceDirectory": "MCP生态",
+    "openApiKeys": "API Key 管理"
   },
   "toolRuntime": {
     "type": "运行时",

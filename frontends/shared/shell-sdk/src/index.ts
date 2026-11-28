@@ -20,6 +20,7 @@ export { isPlatformAdmin } from './platformAdmin';
 export * from './authRedirect';
 export { bootstrapStandaloneAuth } from './authBootstrap';
 export * from './sessionExpired';
+export * from './resumeLocation';
 export * from './logoutNavigation';
 export * from './crossAppNavigation';
 export * from './routeSync';

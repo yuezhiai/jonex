@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { BrowserRouter, Routes, Route, Navigate, Outlet, useLocation } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { ConfigProvider, Spin } from 'antd';
 import { StyleProvider } from '@ant-design/cssinjs';
 import zhCN from 'antd/locale/zh_CN';
@@ -16,11 +16,13 @@ import Dashboard from './pages/Dashboard';
 import AppHost from './pages/AppHost';
 import { getAccessToken, fetchCurrentUser, isAccessTokenExpired } from './api/auth';
 import { clearSsoNavigationInFlight } from './utils/ssoInflight';
+import { resolveResumeAfterAuth } from './utils/resumeAfterAuth';
 import type { ShellUser } from '@jonex/shell-sdk';
 import type { ReactNode } from 'react';
 
 function RequireAuth({ children }: { children: ReactNode }) {
   const [authChecked, setAuthChecked] = useState(false);
+  const navigate = useNavigate();
 
   // token 过期（jonex:token-expired 事件 / 轮询兜底 / 路由守卫）只处理一次：
   // 页面并发请求同时 401 时会收到多个事件，全部挡掉只跳转一次。
@@ -42,6 +44,14 @@ function RequireAuth({ children }: { children: ReactNode }) {
       setAuthChecked(true);
       // 刷新页面 / 重新打开时已有有效 token：重启定时自动刷新（滑动续期）。
       scheduleAutoRefresh();
+      // 认证成功后消费当前用户自己的恢复点：SSO 落点、刷新恢复都经过这里。
+      // 密码登录的消费点在登录页（见 pages/Login/resolvePostLogin.ts）。
+      const action = resolveResumeAfterAuth(user, window.location.pathname);
+      if (action.kind === 'hard-navigate') {
+        window.location.href = action.url;
+      } else if (action.kind === 'navigate') {
+        navigate(action.path, { replace: true });
+      }
     };
 
     // SSO 登录后 access 为空（后端只下发 httpOnly refresh cookie、不下发 access）：
@@ -121,7 +131,7 @@ function RequireAuth({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [goLogin]);
+  }, [goLogin, navigate]);
 
   // 监听子应用发来的 token 过期事件
   useEffect(() => {

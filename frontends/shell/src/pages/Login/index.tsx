@@ -22,20 +22,18 @@ import { isAllowedRedirect } from '@jonex/shell-sdk';
 import { colors, radius } from '@jonex/platform-theme/tokens';
 import { userDisplayName } from '../../utils/userDisplay';
 import { markSsoNavigationInFlight, consumeSsoReturnHint } from '../../utils/ssoInflight';
+import { resolvePostLoginAction } from './resolvePostLogin';
 
 function logoSrc(lng: string) {
   return lng === 'en' ? '/logo-en.svg' : '/logo.svg';
 }
 
 function getRedirectParam(): string | null {
-  const params = new URLSearchParams(window.location.search);
-  const raw = params.get('redirect');
-  if (!raw) return null;
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    return null;
-  }
+  // URLSearchParams.get() 已经按 application/x-www-form-urlencoded 解码过一次；
+  // 这里**不能**再 decodeURIComponent —— 双重解码会把含字面 `%` 的地址弄坏，
+  // 甚至抛 URIError，表现为「已登录却提示登录失败」。
+  const raw = new URLSearchParams(window.location.search).get('redirect');
+  return raw || null;
 }
 
 function getAppIdParam(): string | null {
@@ -214,9 +212,11 @@ function LoginPage() {
       setTokens(result.access_token, result.refresh_token, result.expires_in);
       setUser(result.user as unknown as Record<string, unknown>);
       message.success(t('shell.welcome', { name: userDisplayName(result.user, t) }));
-      const redirectTo = getRedirectParam();
-      if (redirectTo) {
-        await handleRedirect(redirectTo);
+      const action = resolvePostLoginAction(getRedirectParam(), result.user);
+      if (action.kind === 'redirect') {
+        await handleRedirect(action.url);
+      } else if (action.kind === 'navigate') {
+        navigate(action.path, { replace: true });
       } else {
         navigate('/');
       }
