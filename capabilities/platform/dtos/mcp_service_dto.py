@@ -54,6 +54,10 @@ class McpServiceResponse(BaseModel):
     kb_count: int = 0
     kb_names: list[str] = []
     enabled: int = 1
+    #: 服务本体状态（knowledge_base.services.status，'active' / 'inactive'）。
+    #: 注意与上方 ``status`` 区分：``status`` 是 MCP 发布态（published/unpublished/stopped）。
+    #: 开放 API 的可调用判据是 service_status='active' 且 enabled != 0，与发布态无关。
+    service_status: str = "active"
     is_published: bool = False
     published_at: datetime | None = None
     published_by: str | None = None
@@ -77,15 +81,17 @@ class McpServiceListResponse(BaseModel):
 
 
 class ApiAccessInfo(BaseModel):
-    """领域服务 API 接入信息。
+    """领域服务 API 接入信息（指向真实的开放运行时契约）。
 
-    endpoint 为规划路径占位（/api/v1/domain-services/{id}/query），真实接口另立；
-    auth=api-key 锁定 API Key 认证；sample_payload 为通用占位（query 无真实 schema）。
+    endpoint / method / auth 与 ``jonex_core.common.open_api_contract`` 同源：
+    ``POST /open/v1/services/{service_id}/search``，认证是
+    ``Authorization: Bearer yxa_...``。前端直接展示即可，不要再自行拼路径。
     """
 
     endpoint: str
     method: str = "POST"
-    auth: str = "api-key"
+    auth: str = "bearer"
+    auth_header: str | None = None
     sample_payload: dict | None = None
 
 
@@ -179,4 +185,17 @@ class AuthorizedKeyListResponse(BaseModel):
     """领域服务已授权 Key 列表响应"""
 
     items: list[AuthorizedKeyItem]
+    total: int
+
+
+class AuthorizedKeySummaryResponse(BaseModel):
+    """领域服务已授权 Key 数量汇总（MCP Key 与开放 API Key 分开计）。
+
+    只统计**当前可用**的 Key：撤销 / 停用 / 过期 / 软删都不计入。与列表端点
+    「返回全量（含已撤销）」口径不同是有意的——列表用于审计与重建，数量用于
+    「现在有几个调用方在用这个服务」。
+    """
+
+    mcp_key_count: int
+    open_api_key_count: int
     total: int

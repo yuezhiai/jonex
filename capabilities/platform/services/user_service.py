@@ -46,6 +46,30 @@ class UserService:
 
         self.account_sync = AccountSyncService(session)
 
+    async def _mark_open_api_keys_for_review(
+        self, tenant_id: str, username: str | None
+    ) -> None:
+        """用户停用 / 软删 / 角色变更后，把其创建的开放 API Key 标记待复核。
+
+        失败不阻塞主流程（与审计同口径）：Key 复核是治理动作，不能因为标记
+        失败就回滚停用或角色变更。逐请求重算授权不在此处做，见
+        ``OpenApiKeyService.mark_operator_keys_needs_review``。
+        """
+        if not username:
+            return
+        try:
+            from capabilities.platform.services.open_api_key_service import (
+                OpenApiKeyService,
+            )
+
+            await OpenApiKeyService(self.session).mark_operator_keys_needs_review(
+                tenant_id, username
+            )
+        except Exception:
+            logger.exception(
+                "开放 API Key 待复核标记失败: username=%s", username
+            )
+
     async def create(self, tenant_id: str, req: UserCreateRequest) -> UserResponse:
         tenant_id = require_tenant(tenant_id)
         existing = await self.repo.get_by_username(tenant_id, req.username)
@@ -150,6 +174,7 @@ class UserService:
             await AuthService(self.session).revoke_user_sessions(tenant_id, user_id)
         except Exception:  # 同步/吊销失败不阻塞业务
             logger.exception("软删账号同步 Keycloak / 吊销会话失败: user_id=%s", user_id)
+        await self._mark_open_api_keys_for_review(tenant_id, user.username)
         logger.info(f"删除用户: {user.username} (id={user.id})")
 
     async def disable(self, tenant_id: str, user_id: int, operator_id: int) -> UserResponse:
@@ -238,6 +263,7 @@ class UserService:
             )
         except Exception:  # 审计失败不阻塞业务
             logger.exception("停用账号审计日志写入失败: user_id=%s", user_id)
+        await self._mark_open_api_keys_for_review(tenant_id, user.username)
         logger.info(f"停用账号: {user.username} (id={user.id})")
         return UserResponse.from_orm(user)
 
@@ -354,6 +380,9 @@ class UserService:
         from jonex_core.security.permission import invalidate_user_permissions
 
         await invalidate_user_permissions(tenant_id, user_id)
+        # 角色变更可能收窄该用户可分配的空间 / 知识库范围：其历史 Key 的授权
+        # 不再有「授出时合规」的保证，统一标记待复核（管理员确认保留或收窄）。
+        await self._mark_open_api_keys_for_review(tenant_id, user.username)
 
     async def list_all_users(self) -> list:
         """跨租户查询所有用户（管理员视角）。返回 UserResponse 列表。"""

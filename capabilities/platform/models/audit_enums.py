@@ -288,6 +288,15 @@ _LABEL_ZH: dict[str, str] = {
     "mcp_key.recreate": "重新生成 MCP Key",
     "mcp_key.delete": "删除 MCP Key",
     "mcp_key.update": "更新 MCP Key",
+    # ---- 开放 API Key ----
+    "openapi_key.create": "创建开放 API Key",
+    "openapi_key.update": "更新开放 API Key",
+    "openapi_key.enable": "启用开放 API Key",
+    "openapi_key.disable": "停用开放 API Key",
+    "openapi_key.revoke": "撤销开放 API Key",
+    "openapi_key.recreate": "重新创建开放 API Key",
+    "openapi_key.grant_change": "变更开放 API Key 授权",
+    "openapi_key.review": "复核开放 API Key",
     # ---- 租户模拟 ----
     "impersonate_start": "开始租户模拟",
     "impersonate_end": "结束租户模拟",
@@ -608,6 +617,15 @@ _LABEL_EN: dict[str, str] = {
     "mcp_key.recreate": "Recreate MCP Key",
     "mcp_key.delete": "Delete MCP Key",
     "mcp_key.update": "Update MCP Key",
+    # ---- Open API Key ----
+    "openapi_key.create": "Create Open API Key",
+    "openapi_key.update": "Update Open API Key",
+    "openapi_key.enable": "Enable Open API Key",
+    "openapi_key.disable": "Disable Open API Key",
+    "openapi_key.revoke": "Revoke Open API Key",
+    "openapi_key.recreate": "Recreate Open API Key",
+    "openapi_key.grant_change": "Change Open API Key Grants",
+    "openapi_key.review": "Review Open API Key",
     # ---- 租户模拟 ----
     "impersonate_start": "Start Tenant Impersonation",
     "impersonate_end": "End Tenant Impersonation",

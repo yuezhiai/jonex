@@ -16,6 +16,7 @@ from capabilities.platform.dtos.mcp_service_dto import (
     ApiAccessInfo,
     AuthorizedKeyItem,
     AuthorizedKeyListResponse,
+    AuthorizedKeySummaryResponse,
     McpAccessInfo,
     McpServiceDetailResponse,
     McpServiceListRequest,
@@ -25,6 +26,7 @@ from capabilities.platform.dtos.mcp_service_dto import (
     ToolConfigRequest,
 )
 from capabilities.platform.models.mcp_key import McpKey
+from capabilities.platform.repository.open_api_key_repository import OpenApiKeyRepository
 from capabilities.platform.repository.mcp_service_repository import (
     McpServiceRepository,
     SYSTEM_SERVICE_DESCRIPTION,
@@ -39,6 +41,12 @@ from jonex_core.common.exceptions import (
     ResourceNotFoundError,
 )
 from jonex_core.common.i18n import translate
+from jonex_core.common.open_api_contract import (
+    AUTH_HEADER_TEMPLATE,
+    AUTH_SCHEME,
+    SEARCH_PATH,
+    with_prefix,
+)
 from jonex_core.common.tenant import require_tenant
 from jonex_core.security.user_auth import get_user_auth
 
@@ -208,7 +216,9 @@ class McpServiceService:
                     status=self._derive_publish_status(
                         bool(row.get("is_published") or 0), row.get("stopped_at")
                     ),
-                    enabled=int(row["enabled"]) if row.get("enabled") is not None else 0,
+                    # NULL 与运行时谓词 COALESCE(enabled,1) 同口径：视为启用（与详情接口一致）
+                    enabled=int(row["enabled"]) if row.get("enabled") is not None else 1,
+                    service_status=row.get("service_status") or "active",
                     kb_count=row.get("kb_count") or 0,
                     kb_names=row.get("kb_names") or [],
                     is_published=bool(row.get("is_published") or 0),
@@ -306,15 +316,21 @@ class McpServiceService:
             created_at=row.get("created_at"),
             updated_at=row.get("updated_at"),
             enabled=int(row.get("enabled")) if row.get("enabled") is not None else 1,
+            service_status=row.get("service_status") or "active",
             tool=row.get("tool"),
             tool_description=row.get("tool_description"),
             service_type=row.get("service_type") or "domain",
             access=ServiceAccessInfo(
                 api=ApiAccessInfo(
-                    endpoint=f"/api/v1/domain-services/{service_id}/query",
+                    endpoint=with_prefix(SEARCH_PATH.format(service_id=service_id)),
                     method="POST",
-                    auth="api-key",
-                    sample_payload={"query": "..."},
+                    auth=AUTH_SCHEME,
+                    auth_header=AUTH_HEADER_TEMPLATE,
+                    sample_payload={
+                        "query": "...",
+                        "top_k": 10,
+                        "with_answer": False,
+                    },
                 ),
                 mcp=McpAccessInfo(
                     transport="streamable-http",
@@ -356,6 +372,38 @@ class McpServiceService:
             for key, permission_level in rows
         ]
         return AuthorizedKeyListResponse(items=items, total=len(items))
+
+    async def get_authorized_key_summary(
+        self, tenant_id: str, service_id: str
+    ) -> AuthorizedKeySummaryResponse:
+        """统计领域服务当前可用的已授权 Key 数量（MCP Key 与开放 API Key 分开计）。
+
+        与 ``get_authorized_keys`` 的口径差异是有意的：列表返回全量（含已撤销，
+        供审计与重建），数量只统计当前可用的那些，回答的是「现在有几个调用方
+        在用这个服务」。两者分开计才能让调用方一眼看出授权来自哪套接入方式。
+        """
+        tenant_id = require_tenant(tenant_id)
+
+        if service_id == SYSTEM_SERVICE_ID:
+            # 系统服务的写能力走 KB 级 write_grants，两套 Key 都不以服务维度授权。
+            return AuthorizedKeySummaryResponse(
+                mcp_key_count=0, open_api_key_count=0, total=0
+            )
+
+        await self._assert_service_exists(tenant_id, service_id)
+
+        rows = await self.repo.get_authorized_keys(tenant_id, service_id)
+        mcp_count = sum(
+            1 for key, _level in rows if McpKey._derive_status(key) == "active"
+        )
+        open_api_count = await OpenApiKeyRepository(
+            self.session
+        ).count_active_by_service(tenant_id, service_id)
+        return AuthorizedKeySummaryResponse(
+            mcp_key_count=mcp_count,
+            open_api_key_count=open_api_count,
+            total=mcp_count + open_api_count,
+        )
 
     async def save_tool_config(
         self, tenant_id: str, service_id: str, req: ToolConfigRequest

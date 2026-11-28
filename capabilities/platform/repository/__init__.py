@@ -5,6 +5,12 @@ from capabilities.platform.repository.permission_repository import PermissionRep
 from capabilities.platform.repository.role_permission_repository import RolePermissionRepository
 from capabilities.platform.repository.user_role_repository import UserRoleRepository
 from capabilities.platform.repository.mcp_key_repository import McpKeyRepository, McpKeyServiceMappingRepository
+from capabilities.platform.repository.open_api_key_repository import (
+    OpenApiKbGrantRepository,
+    OpenApiKeyRepository,
+    OpenApiOperationRepository,
+    OpenApiServiceGrantRepository,
+)
 from capabilities.platform.repository.menu_repository import MenuRepository
 from capabilities.platform.repository.application_repository import ApplicationRepository
 from capabilities.platform.repository.system_config_repository import SystemConfigRepository
@@ -23,6 +29,10 @@ __all__ = [
     "UserRoleRepository",
     "McpKeyRepository",
     "McpKeyServiceMappingRepository",
+    "OpenApiKeyRepository",
+    "OpenApiServiceGrantRepository",
+    "OpenApiKbGrantRepository",
+    "OpenApiOperationRepository",
     "MenuRepository",
     "ApplicationRepository",
     "SystemConfigRepository",

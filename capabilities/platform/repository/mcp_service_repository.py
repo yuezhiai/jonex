@@ -42,6 +42,7 @@ _SERVICE_BASE_SQL = """
         s.domain_type,
         s.space_id,
         s.enabled,
+        s.status AS service_status,
         s.created_at,
         s.updated_at,
         COALESCE(kb_counts.cnt, 0) AS kb_count,

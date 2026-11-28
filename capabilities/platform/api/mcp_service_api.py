@@ -3,10 +3,11 @@ MCP 服务目录 API 端点（platform 容器内部）
 
 由 Sidecar 代理调用，不直接对外暴露。
 
-8 个端点：
+9 个端点：
 - GET /mcp-services — 领域服务列表（含 MCP 发布状态、关联 KB 数量）
 - GET /mcp-services/{service_id} — 查询单个领域服务详情（含发布状态、启用状态、关联 KB）
 - GET /mcp-services/{service_id}/authorized-keys — 查询领域服务已授权 Key 列表
+- GET /mcp-services/{service_id}/authorized-key-summary — 已授权 Key 数量（MCP + 开放 API）
 - PUT /mcp-services/{service_id}/tool — 保存领域服务的 MCP Tool 配置
 - POST /mcp-services/{service_id}/publish — 发布领域服务
 - POST /mcp-services/{service_id}/unpublish — 取消发布领域服务
@@ -97,6 +98,28 @@ async def get_authorized_keys(
     tenant_id = extract_tenant_id(request)
     svc = McpServiceService(db)
     result = await svc.get_authorized_keys(tenant_id, service_id)
+    return success_response(
+        data=result.dict(),
+        message="查询成功",
+    )
+
+
+@router.get("/mcp-services/{service_id}/authorized-key-summary")
+async def get_authorized_key_summary(
+    service_id: str = Path(..., description="领域服务 ID (knowledge_base.services.id)"),
+    request: Request = None,
+    db: AsyncSession = Depends(get_db),
+    _admin: dict = Depends(require_permission("mcp:service:view")),
+    _openapi: dict = Depends(require_permission("openapi:key:view")),
+):
+    """统计领域服务当前可用的已授权 Key 数量（MCP Key 与开放 API Key 分开计）。
+
+    同时要求 ``mcp:service:view`` 与 ``openapi:key:view``：前者是本端点所在的
+    服务目录权限，后者决定调用方能否看到开放 API Key 的存在与规模。
+    """
+    tenant_id = extract_tenant_id(request)
+    svc = McpServiceService(db)
+    result = await svc.get_authorized_key_summary(tenant_id, service_id)
     return success_response(
         data=result.dict(),
         message="查询成功",

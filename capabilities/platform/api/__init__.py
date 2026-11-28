@@ -22,6 +22,18 @@ def create_platform_router() -> APIRouter:
     from capabilities.platform.api.mcp_service_api import router as mcp_svc_router
     router.include_router(mcp_svc_router, prefix="/platform", tags=["MCP 服务目录"])
 
+    from capabilities.platform.api.open_api_key_api import router as open_api_key_router
+    router.include_router(
+        open_api_key_router, prefix="/platform", tags=["开放 API Key 管理"]
+    )
+
+    from capabilities.platform.api.open_api_introspect_api import (
+        router as open_api_introspect_router,
+    )
+    router.include_router(
+        open_api_introspect_router, prefix="/platform", tags=["开放 API Key 自省"]
+    )
+
     from capabilities.platform.api.identity_integration_config import (
         router as identity_config_router,
     )
