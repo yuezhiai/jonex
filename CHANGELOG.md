@@ -4,6 +4,21 @@ All notable changes to Jonex Platform will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project intends to follow [Semantic Versioning](https://semver.org/). Release sections are dated by public release; version tags have not yet been adopted.
 
+## [2026-11-28]
+
+### Added
+
+- JonexAnything parsing engine: span projection layer over MinerU `content_list`, chunking, quality reports, artifact delivery, Alembic migrations and the `jonex-anything` service image.
+- JonexAnything capability adapter and client in the kernel, including delivery projection and task status normalization.
+- Ingest backend selection (`rag` / `jonex_anything`) with per-knowledge-base overrides, wiki delivery and engine chunk readers.
+- `jonex_anything` database migration, Compose service, environment template and deployment wiring.
+- JonexAnything capability labels, document quality badges and document tab views in the console.
+
+### Changed
+
+- Knowledge-base document handling, reconciliation, task orchestration and wiki delivery now dispatch on the recorded ingest backend.
+- Local configuration samples and ignore rules updated for the published JonexAnything scope.
+
 ## [2026-11-20]
 
 ### Added
