@@ -60,6 +60,12 @@ class EmbeddingConfig:
     # 的名额。spec §4.5 说 ingest 是「有界流程」，那个界只能由这一项兑现。
     # 超了抛 `EmbeddingUnavailable` ⇒ `semantic_embedding_unavailable`（**已有**分类）。
     total_timeout: float
+    # 计量归因维度：网关按这四个头记 Token 归属。全部可选 ——
+    # 取不到就不发对应请求头（网关落 `unknown`），绝不填默认值/编造租户。
+    tenant_id: str | None = None
+    kb_id: str | None = None
+    doc_id: str | None = None
+    scene: str | None = None
 
 
 class EmbeddingError(Exception):
@@ -178,6 +184,16 @@ class EmbeddingScorer:
             "encoding_format": "float",
         }
         headers = {"Authorization": f"Bearer {self._config.api_key}"} if self._config.api_key else {}
+        # 计量归因头：只按**非空**维度追加；取不到的发头会伪造租户，故一律省略。
+        # 头名字面量写死 —— 本模块要能脱离 `jonex_core` 独立运行。
+        for header_name, value in (
+            ("X-Jonex-Tenant-Id", self._config.tenant_id),
+            ("X-Jonex-Kb-Id", self._config.kb_id),
+            ("X-Jonex-Doc-Id", self._config.doc_id),
+            ("X-Jonex-Scene", self._config.scene),
+        ):
+            if value:
+                headers[header_name] = value
 
         try:
             # 客户端上绑的 `timeout` 是**每批**预算；这一层套的是**这一次请求实际能用

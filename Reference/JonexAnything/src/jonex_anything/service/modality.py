@@ -75,12 +75,28 @@ class ModalityStats:
     tokenizer_available: bool = True
 
 
-def _vlm_config(settings: Settings) -> VlmConfig:
+# VLM 图像识别的计量 scene（固定值，不随部署变）：`raganything_vlm` 已被
+# Rag-anything 占用，复用会丢失引擎区分度。
+_VLM_SCENE = "jonex_anything_vlm"
+
+
+def _vlm_config(
+    settings: Settings,
+    *,
+    tenant_id: str | None = None,
+    kb_id: str | None = None,
+    doc_id: str | None = None,
+    scene: str | None = None,
+) -> VlmConfig:
     return VlmConfig(
         base_url=settings.vlm_base_url,
         model=settings.vlm_model,
         api_key=settings.vlm_api_key,
         timeout=settings.vlm_timeout,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_id=doc_id,
+        scene=scene,
     )
 
 
@@ -173,7 +189,15 @@ async def enrich_modality(
 
     # 资产段已确认能写 aext 的（没有资产段时是空 dict）
     uploaded: dict[int, str] = getattr(asset_outcome, "uploaded", {}) or {}
-    vlm_cfg = _vlm_config(cfg)
+    # 作用域来自本次调用的入参（与写回用的是同一组），直接带进 VLM 配置 ——
+    # 网关据此记 Token 归属；缺失维度由客户端侧不发头。
+    vlm_cfg = _vlm_config(
+        cfg,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_id=doc_id,
+        scene=_VLM_SCENE,
+    )
     semaphore = asyncio.Semaphore(max(1, cfg.vlm_concurrency))
 
     async def _prepare(target: ModalityTarget):

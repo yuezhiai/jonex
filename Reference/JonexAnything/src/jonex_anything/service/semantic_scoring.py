@@ -58,8 +58,17 @@ _PROVIDER_REASONS: dict[str, str] = {
 }
 
 
+# 语义向量化的计量 scene（固定值）。
+_EMBED_SCENE = "jonex_anything_embed"
+
+
 async def prepare_semantic_provider(
-    spans: Sequence[SpanRecord], *, settings: Settings | None = None
+    spans: Sequence[SpanRecord],
+    *,
+    settings: Settings | None = None,
+    tenant_id: str | None = None,
+    kb_id: str | None = None,
+    doc_id: str | None = None,
 ) -> SemanticOutcome:
     """spans → unit 流 → 分数 → 语义 provider。**任何一步失败都返回分类过的 `reason`。**
 
@@ -94,6 +103,10 @@ async def prepare_semantic_provider(
                 timeout=config.semantic_timeout,
                 batch_size=config.semantic_batch_size,
                 total_timeout=config.semantic_total_timeout,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                doc_id=doc_id,
+                scene=_EMBED_SCENE,
             )
         ),
     )

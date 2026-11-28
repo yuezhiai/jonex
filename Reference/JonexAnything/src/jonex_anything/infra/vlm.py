@@ -55,6 +55,13 @@ class VlmConfig:
     model: str
     api_key: str
     timeout: float
+    # 计量归因维度：网关按这四个头记 Token 归属。全部可选 ——
+    # 取不到就不发对应请求头（由网关落 `unknown`），**绝不填默认值/编造租户**。
+    # `scene` 由调用方给稳定值（`jonex_anything_vlm` / `jonex_anything_audio`）。
+    tenant_id: str | None = None
+    kb_id: str | None = None
+    doc_id: str | None = None
+    scene: str | None = None
 
 
 def _new_client(base_url: str, timeout: float) -> httpx.AsyncClient:
@@ -82,6 +89,16 @@ async def _chat(config: VlmConfig, messages: list[dict], *, max_tokens: int) -> 
         "messages": messages,
     }
     headers = {"Authorization": f"Bearer {config.api_key}"} if config.api_key else {}
+    # 计量归因头：只按**非空**维度追加；取不到的维度不发头（网关落 `unknown`），
+    # 绝不写 "unknown"/空串。头名字面量写死 —— 本模块要能脱离 `jonex_core` 独立运行。
+    for header_name, value in (
+        ("X-Jonex-Tenant-Id", config.tenant_id),
+        ("X-Jonex-Kb-Id", config.kb_id),
+        ("X-Jonex-Doc-Id", config.doc_id),
+        ("X-Jonex-Scene", config.scene),
+    ):
+        if value:
+            headers[header_name] = value
 
     try:
         async with _new_client(config.base_url.rstrip("/"), config.timeout) as client:

@@ -136,7 +136,13 @@ async def _real_parse(path: Path, *, preset: str | None, media_kind: MediaKind) 
 
 
 async def _real_parse_audio(
-    path: Path, *, file_name: str, enrich: bool
+    path: Path,
+    *,
+    file_name: str,
+    enrich: bool,
+    tenant_id: str | None = None,
+    kb_id: str | None = None,
+    doc_id: str | None = None,
 ) -> ParseResult:
     """audio 档的解析出口：ASR → 分组 → 摘要 → payload（`service/audio.py`）。
 
@@ -146,7 +152,14 @@ async def _real_parse_audio(
     形状 = `ParseResult` 的 audio 档：`images={}` / `converted_pdf=None`
     （音频没有位图、没有预览 PDF —— 资产/预览段因此天然空转，spec §2.7）。
     """
-    payload = await build_audio_payload(path, file_name=file_name, enrich=enrich)
+    payload = await build_audio_payload(
+        path,
+        file_name=file_name,
+        enrich=enrich,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_id=doc_id,
+    )
     return ParseResult(
         content_list=payload, media_kind="audio", images={}, converted_pdf=None
     )
@@ -301,8 +314,15 @@ async def run_ingest(task_id: str, *, deps: IngestDeps, session_factory) -> None
         if media_kind == "audio":
             # `file_name or ""`：audio 档只可能由**后缀档**判出（MIME 档在任务行
             # 路径恒 None），file_name 必有值 —— 这层兜底只防类型上的 None。
+            # 作用域从任务行快照来（与后续投影/富化同源），音频摘要链据此发
+            # `X-Jonex-Tenant-Id/Kb-Id/Doc-Id`。
             parsed = await deps.parse_audio(
-                temp_path, file_name=file_name or "", enrich=enrich
+                temp_path,
+                file_name=file_name or "",
+                enrich=enrich,
+                tenant_id=scope["tenant_id"],
+                kb_id=scope["kb_id"],
+                doc_id=scope["doc_id"],
             )
         else:
             parsed = await deps.parse(temp_path, preset=preset, media_kind=media_kind)

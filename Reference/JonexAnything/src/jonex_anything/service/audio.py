@@ -70,12 +70,27 @@ def _asr_config(settings: Settings) -> AsrConfig:
     )
 
 
-def _vlm_config(settings: Settings) -> VlmConfig:
+# 音频摘要链的计量 scene（固定值）：与图像路分开，便于按请求类型观察用量。
+_AUDIO_SCENE = "jonex_anything_audio"
+
+
+def _vlm_config(
+    settings: Settings,
+    *,
+    tenant_id: str | None = None,
+    kb_id: str | None = None,
+    doc_id: str | None = None,
+    scene: str | None = None,
+) -> VlmConfig:
     return VlmConfig(
         base_url=settings.vlm_base_url,
         model=settings.vlm_model,
         api_key=settings.vlm_api_key,
         timeout=settings.vlm_timeout,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_id=doc_id,
+        scene=scene,
     )
 
 
@@ -200,6 +215,9 @@ async def build_audio_payload(
     enrich: bool,
     transcribe: TranscribeFn | None = None,
     ask: AskTextFn | None = None,
+    tenant_id: str | None = None,
+    kb_id: str | None = None,
+    doc_id: str | None = None,
 ) -> dict:
     """音频 → payload（spec §4.6 契约）。`enrich=False` ⇒ 零 LLM 调用（纯转写链路）。
 
@@ -234,13 +252,25 @@ async def build_audio_payload(
     entity_type: str | None = None
     global_state = "none"
     if enrich:
+        # 两份 config 各自构造（组摘要 / 全局综合），两个构造点都要带同一组作用域 ——
+        # 漏一处，那一次调用的 Token 就落 `unknown`。
         summaries, summary_failed = await _summarize_groups(
-            groups, language=result.language, ask=ask, config=_vlm_config(settings),
+            groups, language=result.language, ask=ask,
+            config=_vlm_config(
+                settings,
+                tenant_id=tenant_id, kb_id=kb_id, doc_id=doc_id,
+                scene=_AUDIO_SCENE,
+            ),
             concurrency=settings.vlm_concurrency,
         )
         summary_text, entity_type, global_state = await _reduce_summary(
             summaries, language=result.language, duration=result.duration,
-            ask=ask, config=_vlm_config(settings),
+            ask=ask,
+            config=_vlm_config(
+                settings,
+                tenant_id=tenant_id, kb_id=kb_id, doc_id=doc_id,
+                scene=_AUDIO_SCENE,
+            ),
         )
 
     logger.info(

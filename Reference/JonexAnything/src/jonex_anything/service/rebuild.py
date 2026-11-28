@@ -269,7 +269,13 @@ async def rebuild_chunks(
     )
     # 与 `ingest_projection` **同形**的三行（这是「两条路径静默漂移」的高危点，
     # 故写法逐字一致）。见那里的注释。
-    outcome = await prepare_semantic_provider(records, settings=settings)
+    outcome = await prepare_semantic_provider(
+        records,
+        settings=settings,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_id=doc_id,
+    )
     chunks, stats = build_chunks(
         records,
         tenant_id=tenant_id,

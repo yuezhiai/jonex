@@ -93,7 +93,13 @@ async def ingest_projection(
     # 只搬一次：前置步与切片必须看到**同一批** `SpanRecord`（写成两次内联调用
     # 也等价，但那样两处会各搬一遍，将来任一处漏字段就静默分叉）。
     records = drafts_to_records(drafts)
-    outcome = await prepare_semantic_provider(records, settings=settings)
+    outcome = await prepare_semantic_provider(
+        records,
+        settings=settings,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        doc_id=doc_id,
+    )
     chunks, stats = build_chunks(
         records,
         tenant_id=tenant_id,
