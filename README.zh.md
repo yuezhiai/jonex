@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <strong>AI 多模态领域知识引擎</strong><br />
-  面向企业Agent · 支持Jonex Wiki 与 Graph 本体模式双引擎驱动
+  <strong>基于本体的企业上下文引擎</strong><br />
+  面向企业Agent · 本体知识编译
 </p>
 
 <hr />
@@ -288,9 +288,9 @@ curl -X POST "http://localhost/api/v1/knowledge-base/search/ontology" \
 
 <div align="center">
 
-### **Jonex 悦溪** —— AI 多模态领域知识引擎
+### **基于本体的企业上下文引擎**
 
-*为企业 Agent 提供可推理、可溯源、可调用的本体知识服务*
+*为企业Agent 上下文提供可推理、可溯源、可调用、可演进的本体上下文服务*
 
 <br/>
 

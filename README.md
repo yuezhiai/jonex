@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <strong>AI Multimodal Domain Knowledge Engine</strong><br />
-  Built for Enterprise Agents · Powered by the Dual Engines of Jonex Wiki and Graph Ontology
+  <strong>Ontology-Based Enterprise Context Engine</strong><br />
+  Built for Enterprise Agents · Ontology-based Knowledge Compilation
 </p>
 
 <hr />
@@ -288,9 +288,9 @@ This repository is licensed under the [Jonex Open Source License](LICENSE), base
 
 <div align="center">
 
-### **Jonex** — AI Multimodal Domain Knowledge Engine
+### **Ontology-Based Enterprise Context Engine**
 
-*Providing enterprise Agents with ontology-powered knowledge services that are reasoning-ready, traceable, and callable.*
+*Provide reasoning-ready, traceable, callable, and evolvable ontology-based knowledge service for Enterprise Agents*
 
 <br/>
 
