@@ -1,0 +1,132 @@
+/* ── 抽屉通用 ── */
+.open-api-key-drawer-title {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  color: var(--yx-brand-dark);
+}
+
+.open-api-key-drawer-title-main {
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.open-api-key-drawer-title-sub {
+  margin-top: 2px;
+  color: var(--yx-text-muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.open-api-key-drawer-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 12px;
+}
+
+.open-api-key-hint {
+  margin-bottom: 12px;
+  font-size: 12px;
+}
+
+/* 第二步的授权分区之间留出统一间距（SectionCard 自身不带外边距） */
+.open-api-key-grant-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* ── 详情 ── */
+.open-api-key-detail-head {
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--yx-border-light);
+}
+
+.open-api-key-detail-name {
+  margin-bottom: 8px;
+  color: var(--yx-brand-dark);
+  font-size: 18px;
+  font-weight: 600;
+  word-break: break-word;
+}
+
+.open-api-key-detail-section {
+  margin-top: 22px;
+}
+
+.open-api-key-detail-section-title {
+  margin-bottom: 10px;
+  color: var(--yx-text-muted);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.open-api-key-detail-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.open-api-key-detail-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--yx-text-primary);
+  font-size: 13.5px;
+}
+
+/* 领域服务授权：每个服务一块，授权级别与接口地址同卡展示 */
+.open-api-key-detail-service-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.open-api-key-detail-service-card {
+  padding: 10px 12px;
+  border: 1px solid var(--yx-border-light);
+  border-radius: 8px;
+}
+
+.open-api-key-detail-service-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 6px;
+}
+
+.open-api-key-detail-service-name {
+  color: var(--yx-text-primary);
+  font-size: 13.5px;
+  font-weight: 600;
+  word-break: break-word;
+}
+
+.open-api-key-detail-service-endpoint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+/* 长地址必须可折行，否则会把卡片撑出抽屉 */
+.open-api-key-detail-service-endpoint .ant-typography {
+  word-break: break-all;
+}
+
+.open-api-key-detail-service-auth {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.open-api-key-detail-service-empty {
+  font-size: 12px;
+}

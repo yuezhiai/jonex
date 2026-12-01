@@ -7,6 +7,7 @@ import {
   AppstoreAddOutlined,
   FileTextOutlined,
   ClusterOutlined,
+  ApiOutlined,
 } from '@ant-design/icons';
 
 /** 侧边栏菜单项 */
@@ -36,6 +37,7 @@ export const IconMap: Record<string, ComponentType> = {
   AppstoreAddOutlined,
   FileTextOutlined,
   ClusterOutlined,
+  ApiOutlined,
 };
 
 interface MenuRoute {

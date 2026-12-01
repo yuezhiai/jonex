@@ -21,6 +21,12 @@ export interface McpServiceItem {
   is_published: boolean; // 是否已发布
   /** 服务本体是否可用（1=启用，0=停用），与 is_published 独立 */
   enabled: number;
+  /**
+   * 服务本体状态（'active' | 'inactive'），来自 knowledge_base.services.status。
+   * 注意与上方 status（MCP 发布态 published/unpublished/stopped）区分：
+   * 开放 API 的可调用判据只看 service_status 与 enabled，不看发布态。
+   */
+  service_status?: string;
   published_at: string | null; // 发布时间（ISO 8601）
   published_by: string | null; // 发布人
   last_call_at: string | null; // 最后调用时间
@@ -31,8 +37,10 @@ export interface McpServiceItem {
 export interface ApiAccessInfo {
   endpoint: string;
   method: string;
-  /** 认证方式：固定 'api-key'（领域服务 API Key） */
+  /** 认证方式：开放运行时为 'bearer'（Authorization: Bearer yxa_...） */
   auth: string;
+  /** 认证头示例（后端下发，如 'Authorization: Bearer yxa_...'） */
+  auth_header?: string | null;
   sample_payload: Record<string, unknown>;
 }
 

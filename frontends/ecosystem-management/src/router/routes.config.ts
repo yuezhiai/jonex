@@ -10,6 +10,7 @@ const BusinessMarketplace = loadableComponent(() => import('@/pages/BusinessMark
 const Skills = loadableComponent(() => import('@/pages/Skills'));
 const TemplateDomains = loadableComponent(() => import('@/pages/TemplateDomains'));
 const McpServiceDirectory = loadableComponent(() => import('@/pages/McpServiceDirectory'));
+const OpenApiKeys = loadableComponent(() => import('@/pages/OpenApiKeys'));
 const TemplateScenarios = loadableComponent(() => import('@/pages/TemplateScenarios'));
 const TemplateObjects = loadableComponent(() => import('@/pages/TemplateObjects'));
 const TemplateRelations = loadableComponent(() => import('@/pages/TemplateRelations'));
@@ -37,6 +38,12 @@ export function getRoutes(mode: 'standalone' | 'hosted' = 'standalone') {
           title: 'navigation.mcpServiceDirectory',
           // MCP 相关端点后端已收严为仅管理员可调（2026-08-17 决策），菜单按 permissionCode 过滤避免无权用户看到入口后 403
           menu: { icon: 'ClusterOutlined', order: 2, permissionCode: 'mcp:service:view' },
+        },
+        {
+          path: 'open-api-keys',
+          element: OpenApiKeys,
+          title: 'navigation.openApiKeys',
+          menu: { icon: 'ApiOutlined', order: 3, permissionCode: 'openapi:key:view' },
         },
         {
           path: 'business-marketplace',

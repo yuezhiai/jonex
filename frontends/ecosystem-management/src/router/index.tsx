@@ -15,7 +15,13 @@ import i18next from 'i18next';
 import { getRoutes } from './routes.config';
 import { getMenuFromRoutes } from '@/router/menu';
 import AppLayout from '@/components/AppLayout';
-import { readAccessToken, readCachedUser, clearAuthStorage, redirectToLogin } from '@jonex/shell-sdk';
+import {
+  readAccessToken,
+  readCachedUser,
+  clearAuthStorage,
+  redirectToLogin,
+  saveResumeLocation,
+} from '@jonex/shell-sdk';
 
 interface RouteConfigItem {
   path?: string;
@@ -100,6 +106,8 @@ const createAuthLoader =
     if (!readAccessToken()) {
       if (whiteList.includes(path)) return null;
       if (typeof window !== 'undefined') {
+        const cached = readCachedUser<{ id?: string; tenantId?: string }>();
+        saveResumeLocation(cached?.tenantId, cached?.id);
         clearAuthStorage({ keepLocale: true });
         redirectToLogin({ loginUrl: VITE_LOGIN || '/login', appId: VITE_APP_ID });
       }

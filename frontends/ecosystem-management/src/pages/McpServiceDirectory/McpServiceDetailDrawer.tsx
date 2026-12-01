@@ -1,5 +1,6 @@
 import React, { useState, useImperativeHandle, forwardRef, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useNavigate } from 'react-router-dom';
 import {
   Drawer,
   Descriptions,
@@ -23,6 +24,7 @@ import {
   type SaveToolConfigParams,
 } from '@/api/mcpServices';
 import type { McpServiceItem, AuthorizedKeyItem, ServiceAccessInfo } from '@/api/mcpServices';
+import { getAuthorizedKeySummary, type AuthorizedKeySummary } from '@/api/openApiKeys';
 import { formatDateTime, usePermission } from '@jonex/shared-lib';
 import './index.css';
 
@@ -42,6 +44,7 @@ interface McpServiceDetailDrawerProps {
 const McpServiceDetailDrawer = forwardRef<McpServiceDetailDrawerHandle, McpServiceDetailDrawerProps>(
   ({ onGoToKeys, onSaved }, ref) => {
     const { t } = useTranslation();
+    const navigate = useNavigate();
     // 权限（shell 下发）：与列表页同一套 usePermission，写操作要求 mcp:service:manage
     const { permissions: userPermissions } = usePermission();
     const canManage = userPermissions.includes('mcp:service:manage');
@@ -50,6 +53,7 @@ const McpServiceDetailDrawer = forwardRef<McpServiceDetailDrawerHandle, McpServi
     const [keys, setKeys] = useState<AuthorizedKeyItem[]>([]);
     const [loadingKeys, setLoadingKeys] = useState(false);
     const [access, setAccess] = useState<ServiceAccessInfo | null>(null);
+    const [keySummary, setKeySummary] = useState<AuthorizedKeySummary | null>(null);
     const [savingTool, setSavingTool] = useState(false);
     const [toolForm] = Form.useForm<SaveToolConfigParams>();
 
@@ -113,6 +117,16 @@ const McpServiceDetailDrawer = forwardRef<McpServiceDetailDrawerHandle, McpServi
       }
     };
 
+    /** 已授权 Key 数量（MCP + 开放 API）；缺 openapi:key:view 时静默降级 */
+    const loadKeySummary = async (serviceId: string) => {
+      try {
+        setKeySummary(await getAuthorizedKeySummary(serviceId));
+      } catch (err: unknown) {
+        console.warn('[McpServiceDetailDrawer] 加载授权 Key 数量失败', err);
+        setKeySummary(null);
+      }
+    };
+
     // 对外暴露打开方法：立即渲染列表数据，并异步拉取授权 Key 与接入信息
     useImperativeHandle(
       ref,
@@ -121,9 +135,11 @@ const McpServiceDetailDrawer = forwardRef<McpServiceDetailDrawerHandle, McpServi
           setRecord(rec);
           setKeys([]);
           setAccess(null);
+          setKeySummary(null);
           setOpen(true);
           loadAuthorizedKeys(rec.id);
           loadAccess(rec.id);
+          loadKeySummary(rec.id);
         },
       }),
       [],
@@ -288,6 +304,7 @@ const McpServiceDetailDrawer = forwardRef<McpServiceDetailDrawerHandle, McpServi
                 {isSystem ? t('mcpServiceDirectory.accessApiOnlyMcp') : t('mcpServiceDirectory.accessApiNoInfo')}
               </Typography.Text>
             ) : (
+              <>
               <Descriptions column={1} size="small" colon={false}>
                 <Descriptions.Item label={t('mcpServiceDirectory.accessApiEndpoint')}>
                   <Typography.Text code>{api.endpoint}</Typography.Text>
@@ -296,8 +313,17 @@ const McpServiceDetailDrawer = forwardRef<McpServiceDetailDrawerHandle, McpServi
                   <Tag color="blue">{api.method}</Tag>
                 </Descriptions.Item>
                 <Descriptions.Item label={t('mcpServiceDirectory.accessApiAuth')}>
-                  <Tag color="geekblue">{t('mcpServiceDirectory.accessAuthApiKey')}</Tag>
+                  <Tag color="geekblue">
+                    {api.auth === 'bearer'
+                      ? t('mcpServiceDirectory.accessAuthBearerApiKey')
+                      : t('mcpServiceDirectory.accessAuthApiKey')}
+                  </Tag>
                 </Descriptions.Item>
+                {api.auth_header && (
+                  <Descriptions.Item label={t('mcpServiceDirectory.accessApiAuthHeader')}>
+                    <Typography.Text code>{api.auth_header}</Typography.Text>
+                  </Descriptions.Item>
+                )}
                 <Descriptions.Item label={t('mcpServiceDirectory.accessApiSamplePayload')}>
                   <pre
                     style={{
@@ -314,6 +340,33 @@ const McpServiceDetailDrawer = forwardRef<McpServiceDetailDrawerHandle, McpServi
                   </pre>
                 </Descriptions.Item>
               </Descriptions>
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 12,
+                  marginTop: 12,
+                }}
+              >
+                <Typography.Text type="secondary">
+                  {keySummary
+                    ? t('mcpServiceDirectory.authorizedKeyBreakdown', {
+                        open: keySummary.open_api_key_count,
+                        mcp: keySummary.mcp_key_count,
+                      })
+                    : t('mcpServiceDirectory.apiKeyCountHint')}
+                </Typography.Text>
+                <Typography.Link
+                  onClick={() => {
+                    setOpen(false);
+                    navigate('/open-api-keys');
+                  }}
+                >
+                  {t('mcpServiceDirectory.goToOpenApiKeys')}
+                </Typography.Link>
+              </div>
+              </>
             )}
 
             {/* MCP 接入（详情接口 access.mcp；server_url 由后端 MCP_SERVER_PUBLIC_URL 配置下发） */}

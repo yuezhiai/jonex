@@ -8,7 +8,13 @@ import { usePermission } from '@jonex/shared-lib';
 import { getMenuFromRoutes, IconMap } from '@/router/menu';
 import type { MenuItem } from '@/router/menu';
 import { getRoutes } from '@/router/routes.config';
-import { clearAuthStorage, finishLogout, revokeServerSession } from '@jonex/shell-sdk';
+import {
+  clearAuthStorage,
+  finishLogout,
+  readCachedUser,
+  revokeServerSession,
+  saveResumeLocation,
+} from '@jonex/shell-sdk';
 import { AppLayout } from '@jonex/platform-theme';
 import type { LayoutNavItem } from '@jonex/platform-theme';
 
@@ -52,6 +58,9 @@ const BasicLayout = () => {
     : [];
 
   const handleLogout = async () => {
+    // 恢复点必须在 clearAuthStorage 之前写：user 缓存随后会被删掉。
+    const cached = readCachedUser<{ id?: string; tenantId?: string }>();
+    saveResumeLocation(cached?.tenantId, cached?.id);
     // SSO 会话返回 sso_logout_url 时由 finishLogout 走顶层导航到 Keycloak 结束会话
     const ssoLogoutUrl = await revokeServerSession();
     clearAuthStorage({ keepLocale: true });
