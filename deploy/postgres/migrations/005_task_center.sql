@@ -99,6 +99,7 @@ CREATE TABLE IF NOT EXISTS task_center.task_attempts (
     task_id character varying(64) NOT NULL,
     attempt integer NOT NULL,
     status character varying(16) DEFAULT 'pending'::character varying NOT NULL,
+    start_reason character varying(32) DEFAULT 'initial'::character varying NOT NULL,
     error_message text,
     started_at timestamp without time zone,
     finished_at timestamp without time zone,
@@ -203,7 +204,7 @@ CREATE TABLE IF NOT EXISTS task_center.tasks (
     error_code character varying(128),
     error_params jsonb,
     task_source character varying(64),
-    CONSTRAINT ck_tc_task_source CHECK (((task_source)::text = ANY ((ARRAY['knowledge_base.file.manual_upload'::character varying, 'knowledge_base.file.api_pull'::character varying, 'knowledge_base.file.api_push'::character varying, 'knowledge_base.file.storage_upload'::character varying])::text[]))),
+    CONSTRAINT ck_tc_task_source CHECK (((task_source)::text = ANY ((ARRAY['knowledge_base.file.manual_upload'::character varying, 'knowledge_base.file.api_pull'::character varying, 'knowledge_base.file.api_push'::character varying, 'knowledge_base.file.storage_upload'::character varying, 'task_center.task.manual_run'::character varying])::text[]))),
     CONSTRAINT ck_tc_task_status CHECK (((status)::text = ANY ((ARRAY['pending'::character varying, 'running'::character varying, 'completed'::character varying, 'failed'::character varying, 'stopped'::character varying])::text[])))
 );
 

@@ -39,12 +39,6 @@ VALUES
 ON CONFLICT (id) DO NOTHING;
 
 
--- 测试 API Key
-INSERT INTO platform.api_keys (tenant_id, api_key, name, rate_limit)
-VALUES ('tenant_jonex_demo', 'jonex_test_key', '示例 API Key', 1000)
-ON CONFLICT (api_key) DO NOTHING;
-
-
 -- 管理员用户 (password: admin123)
 INSERT INTO platform.users (tenant_id, username, password_hash, display_name, role)
 VALUES ('tenant_jonex_demo', 'admin',
@@ -255,7 +249,12 @@ INSERT INTO platform.permissions (code, name, resource, action, description, sco
     ('mcp:service:view', '查看 MCP 服务', 'service', 'view', 'MCP 服务目录与详情查看', 'tenant'),
     ('mcp:service:manage', '管理 MCP 服务', 'service', 'manage', 'MCP 服务发布/取消发布/停用/启用', 'tenant'),
     ('mcp:key:view', '查看 MCP Key', 'key', 'view', '本租户 MCP Key 脱敏信息与授权查看', 'tenant'),
-    ('mcp:key:manage', '管理 MCP Key', 'key', 'manage', '本租户 MCP Key 创建/停用/启用/撤销/重新创建/删除', 'tenant')
+    ('mcp:key:manage', '管理 MCP Key', 'key', 'manage', '本租户 MCP Key 创建/停用/启用/撤销/重新创建/删除', 'tenant'),
+    -- 开放 API Key：与 MCP Key 是两套凭证，权限码刻意不复用（避免共享授权口径）。
+    -- grant 从 manage 中拆出，用于「变更服务与知识库授权」这一更高风险的写操作。
+    ('openapi:key:view', '查看开放 API Key', 'open_api_key', 'view', '本租户开放 API Key 脱敏信息与授权查看', 'tenant'),
+    ('openapi:key:manage', '管理开放 API Key', 'open_api_key', 'manage', '本租户开放 API Key 创建/编辑/停用/启用/撤销/重新创建', 'tenant'),
+    ('openapi:key:grant', '分配开放 API Key 授权', 'open_api_key', 'grant', '变更开放 API Key 的服务与知识库授权', 'tenant')
 ON CONFLICT (code) DO NOTHING;
 
 
@@ -442,6 +441,8 @@ INSERT INTO platform.menus (id, parent_id, name, path, icon, app_id, sort_order,
     (22, 0, 'navigation.integrationExtension', NULL, 'GlobalOutlined', NULL, 3, NULL),
     -- (18, 22, 'navigation.adapterList', '/apps/ecosystem-management/adapter-management', 'BlockOutlined', NULL, 1, 'adapter:read'), -- 适配器目录：已注释隐藏，恢复时放开本行
     (19, 22, 'navigation.mcpServiceDirectory', '/apps/ecosystem-management/mcp-service-directory', 'ClusterOutlined', NULL, 2, 'mcp:service:view'),
+    -- 开放 API Key 管理：与 MCP Key 是两套凭证；挂在集成扩展分组下、MCP生态之后
+    (36, 22, 'navigation.openApiKeys', '/apps/ecosystem-management/open-api-keys', 'ApiOutlined', NULL, 2, 'openapi:key:view'),
     -- 工具目录：租户启用 / 停用可执行工具；平台管理员在页内另有「目录管理」页签。存量库见 update/082_ontology_skill_action_tools.sql
     (23, 22, 'navigation.skillCatalog', '/apps/ecosystem-management/skills', 'ThunderboltOutlined', NULL, 3, 'skill:read'),
     -- 平台管理分组 → 数据运营（直接项，按需求排在「账号与权限」之前）
@@ -1079,11 +1080,11 @@ ON CONFLICT (id) DO NOTHING;
 -- 领域服务种子数据
 -- ============================================================
 
-INSERT INTO knowledge_base.services (id, tenant_id, space_id, name, description, domain_type, status, api_key_encrypted)
+INSERT INTO knowledge_base.services (id, tenant_id, space_id, name, description, domain_type, status)
 VALUES
-    ('svc_demo_internet', 'tenant_jonex_demo', 'space_demo_test', '互联网领域服务', '互联网领域服务', '', 'active', 'sk-baseline-0123456789abcdef0123456789abcdef'),
-    ('svc_demo_credit', 'tenant_jonex_demo', 'space_demo_test', '信贷风控领域服务', '信贷风控领域服务', '金融', 'active', 'sk-credit-0123456789abcdef0123456789abcdef'),
-    ('svc_demo_medical', 'tenant_jonex_demo', 'space_demo_test', '医疗领域服务', '医疗病历解析领域服务', '医疗', 'active', 'sk-medical-0123456789abcdef0123456789abcdef')
+    ('svc_demo_internet', 'tenant_jonex_demo', 'space_demo_test', '互联网领域服务', '互联网领域服务', '', 'active'),
+    ('svc_demo_credit', 'tenant_jonex_demo', 'space_demo_test', '信贷风控领域服务', '信贷风控领域服务', '金融', 'active'),
+    ('svc_demo_medical', 'tenant_jonex_demo', 'space_demo_test', '医疗领域服务', '医疗病历解析领域服务', '医疗', 'active')
 ON CONFLICT (id) DO NOTHING;
 
 
@@ -1114,11 +1115,11 @@ VALUES
 ON CONFLICT (id) DO NOTHING;
 
 
-INSERT INTO knowledge_base.services (id, tenant_id, space_id, name, description, domain_type, status, api_key_encrypted)
+INSERT INTO knowledge_base.services (id, tenant_id, space_id, name, description, domain_type, status)
 VALUES
     ('svc_demo_openkb', 'tenant_jonex_demo', 'space_demo_test', 'llm-wiki 编译服务',
      'llm-wiki 知识库',
-     'knowledge_compiler', 'active', '')
+     'knowledge_compiler', 'active')
 ON CONFLICT (id) DO NOTHING;
 
 
@@ -1128,27 +1129,27 @@ VALUES
 ON CONFLICT (id) DO NOTHING;
 
 
-INSERT INTO knowledge_base.service_api_keys (id, tenant_id, service_id, key_prefix, key_encrypted, expires_at, is_active)
+INSERT INTO knowledge_base.service_api_keys (id, tenant_id, service_id, key_prefix, key_hash, key_hint, expires_at, is_active)
 VALUES
-    ('sak_openkb_main', 'tenant_jonex_demo', 'svc_demo_openkb', 'sk', 'sk-openkb-0123456789abcdef0123456789abcdef', '2027-12-31'::timestamp, 1)
+    ('sak_openkb_main', 'tenant_jonex_demo', 'svc_demo_openkb', 'sk', encode(sha256('sk-openkb-0123456789abcdef0123456789abcdef'::bytea), 'hex'), '****' || right('sk-openkb-0123456789abcdef0123456789abcdef', 6), '2027-12-31'::timestamp, 1)
 ON CONFLICT (id) DO NOTHING;
 
 
 -- 测试用 API Key
-INSERT INTO knowledge_base.service_api_keys (id, tenant_id, service_id, key_prefix, key_encrypted, expires_at, is_active)
+INSERT INTO knowledge_base.service_api_keys (id, tenant_id, service_id, key_prefix, key_hash, key_hint, expires_at, is_active)
 VALUES
     -- 互联网
-    ('sak_internet_main', 'tenant_jonex_demo', 'svc_demo_internet', 'sk', 'sk-baseline-0123456789abcdef0123456789abcdef', '2027-12-31'::timestamp, 1),
-    ('sak_internet_readonly', 'tenant_jonex_demo', 'svc_demo_internet', 'sk', 'sk-ro-a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6', '2026-12-31'::timestamp, 1),
-    ('sak_internet_expired', 'tenant_jonex_demo', 'svc_demo_internet', 'sk', 'sk-expired-00000000000000000000000000000000', '2026-01-01'::timestamp, 0),
+    ('sak_internet_main', 'tenant_jonex_demo', 'svc_demo_internet', 'sk', encode(sha256('sk-baseline-0123456789abcdef0123456789abcdef'::bytea), 'hex'), '****' || right('sk-baseline-0123456789abcdef0123456789abcdef', 6), '2027-12-31'::timestamp, 1),
+    ('sak_internet_readonly', 'tenant_jonex_demo', 'svc_demo_internet', 'sk', encode(sha256('sk-ro-a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6'::bytea), 'hex'), '****' || right('sk-ro-a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6', 6), '2026-12-31'::timestamp, 1),
+    ('sak_internet_expired', 'tenant_jonex_demo', 'svc_demo_internet', 'sk', encode(sha256('sk-expired-00000000000000000000000000000000'::bytea), 'hex'), '****' || right('sk-expired-00000000000000000000000000000000', 6), '2026-01-01'::timestamp, 0),
     -- 信贷风控
-    ('sak_credit_main', 'tenant_jonex_demo', 'svc_demo_credit', 'sk', 'sk-credit-0123456789abcdef0123456789abcdef', '2027-12-31'::timestamp, 1),
-    ('sak_credit_readonly', 'tenant_jonex_demo', 'svc_demo_credit', 'sk', 'sk-ro-credit-a1b2c3d4e5f6a7b8c9d0e1f2a3b4', '2026-12-31'::timestamp, 1),
-    ('sak_credit_expired', 'tenant_jonex_demo', 'svc_demo_credit', 'sk', 'sk-expired-credit-0000000000000000000000', '2026-01-01'::timestamp, 0),
+    ('sak_credit_main', 'tenant_jonex_demo', 'svc_demo_credit', 'sk', encode(sha256('sk-credit-0123456789abcdef0123456789abcdef'::bytea), 'hex'), '****' || right('sk-credit-0123456789abcdef0123456789abcdef', 6), '2027-12-31'::timestamp, 1),
+    ('sak_credit_readonly', 'tenant_jonex_demo', 'svc_demo_credit', 'sk', encode(sha256('sk-ro-credit-a1b2c3d4e5f6a7b8c9d0e1f2a3b4'::bytea), 'hex'), '****' || right('sk-ro-credit-a1b2c3d4e5f6a7b8c9d0e1f2a3b4', 6), '2026-12-31'::timestamp, 1),
+    ('sak_credit_expired', 'tenant_jonex_demo', 'svc_demo_credit', 'sk', encode(sha256('sk-expired-credit-0000000000000000000000'::bytea), 'hex'), '****' || right('sk-expired-credit-0000000000000000000000', 6), '2026-01-01'::timestamp, 0),
     -- 医疗
-    ('sak_medical_main', 'tenant_jonex_demo', 'svc_demo_medical', 'sk', 'sk-medical-0123456789abcdef0123456789abcdef', '2027-12-31'::timestamp, 1),
-    ('sak_medical_readonly', 'tenant_jonex_demo', 'svc_demo_medical', 'sk', 'sk-ro-medical-a1b2c3d4e5f6a7b8c9d0e1f2a', '2026-12-31'::timestamp, 1),
-    ('sak_medical_expired', 'tenant_jonex_demo', 'svc_demo_medical', 'sk', 'sk-expired-medical-000000000000000000000', '2026-01-01'::timestamp, 0)
+    ('sak_medical_main', 'tenant_jonex_demo', 'svc_demo_medical', 'sk', encode(sha256('sk-medical-0123456789abcdef0123456789abcdef'::bytea), 'hex'), '****' || right('sk-medical-0123456789abcdef0123456789abcdef', 6), '2027-12-31'::timestamp, 1),
+    ('sak_medical_readonly', 'tenant_jonex_demo', 'svc_demo_medical', 'sk', encode(sha256('sk-ro-medical-a1b2c3d4e5f6a7b8c9d0e1f2a'::bytea), 'hex'), '****' || right('sk-ro-medical-a1b2c3d4e5f6a7b8c9d0e1f2a', 6), '2026-12-31'::timestamp, 1),
+    ('sak_medical_expired', 'tenant_jonex_demo', 'svc_demo_medical', 'sk', encode(sha256('sk-expired-medical-000000000000000000000'::bytea), 'hex'), '****' || right('sk-expired-medical-000000000000000000000', 6), '2026-01-01'::timestamp, 0)
 ON CONFLICT (id) DO NOTHING;
 
 
@@ -1707,9 +1708,9 @@ ON CONFLICT (id) DO NOTHING;
 
 
 -- 领域服务
-INSERT INTO knowledge_base.services (id, tenant_id, space_id, name, description, domain_type, status, api_key_encrypted)
+INSERT INTO knowledge_base.services (id, tenant_id, space_id, name, description, domain_type, status)
 VALUES
-    ('svc_demo_hw_inet_finance', 'tenant_jonex_demo', 'space_demo_test', '硬件互联网财报领域服务', '硬件互联网财报解析领域服务', '硬件互联网', 'active', 'sk-hwfin-0123456789abcdef0123456789abcdef')
+    ('svc_demo_hw_inet_finance', 'tenant_jonex_demo', 'space_demo_test', '硬件互联网财报领域服务', '硬件互联网财报解析领域服务', '硬件互联网', 'active')
 ON CONFLICT (id) DO NOTHING;
 
 
@@ -1721,11 +1722,11 @@ ON CONFLICT (id) DO NOTHING;
 
 
 -- 测试用 API Key
-INSERT INTO knowledge_base.service_api_keys (id, tenant_id, service_id, key_prefix, key_encrypted, expires_at, is_active)
+INSERT INTO knowledge_base.service_api_keys (id, tenant_id, service_id, key_prefix, key_hash, key_hint, expires_at, is_active)
 VALUES
-    ('sak_hwfin_main', 'tenant_jonex_demo', 'svc_demo_hw_inet_finance', 'sk', 'sk-hwfin-0123456789abcdef0123456789abcdef', '2027-12-31'::timestamp, 1),
-    ('sak_hwfin_readonly', 'tenant_jonex_demo', 'svc_demo_hw_inet_finance', 'sk', 'sk-ro-hwfin-a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6', '2026-12-31'::timestamp, 1),
-    ('sak_hwfin_expired', 'tenant_jonex_demo', 'svc_demo_hw_inet_finance', 'sk', 'sk-expired-hwfin-00000000000000000000000000', '2026-01-01'::timestamp, 0)
+    ('sak_hwfin_main', 'tenant_jonex_demo', 'svc_demo_hw_inet_finance', 'sk', encode(sha256('sk-hwfin-0123456789abcdef0123456789abcdef'::bytea), 'hex'), '****' || right('sk-hwfin-0123456789abcdef0123456789abcdef', 6), '2027-12-31'::timestamp, 1),
+    ('sak_hwfin_readonly', 'tenant_jonex_demo', 'svc_demo_hw_inet_finance', 'sk', encode(sha256('sk-ro-hwfin-a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6'::bytea), 'hex'), '****' || right('sk-ro-hwfin-a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6', 6), '2026-12-31'::timestamp, 1),
+    ('sak_hwfin_expired', 'tenant_jonex_demo', 'svc_demo_hw_inet_finance', 'sk', encode(sha256('sk-expired-hwfin-00000000000000000000000000'::bytea), 'hex'), '****' || right('sk-expired-hwfin-00000000000000000000000000', 6), '2026-01-01'::timestamp, 0)
 ON CONFLICT (id) DO NOTHING;
 
 
@@ -2434,9 +2435,9 @@ ON CONFLICT (id) DO NOTHING;
 
 
 -- 领域服务
-INSERT INTO knowledge_base.services (id, tenant_id, space_id, name, description, domain_type, status, api_key_encrypted)
+INSERT INTO knowledge_base.services (id, tenant_id, space_id, name, description, domain_type, status)
 VALUES
-    ('svc_demo_llm_tech_report', 'tenant_jonex_demo', 'space_demo_test', 'AI大模型技术报告领域服务', 'AI大模型技术报告解析领域服务', 'AI大模型', 'active', 'sk-llmtr-0123456789abcdef0123456789abcdef')
+    ('svc_demo_llm_tech_report', 'tenant_jonex_demo', 'space_demo_test', 'AI大模型技术报告领域服务', 'AI大模型技术报告解析领域服务', 'AI大模型', 'active')
 ON CONFLICT (id) DO NOTHING;
 
 
@@ -2448,11 +2449,11 @@ ON CONFLICT (id) DO NOTHING;
 
 
 -- 测试用 API Key
-INSERT INTO knowledge_base.service_api_keys (id, tenant_id, service_id, key_prefix, key_encrypted, expires_at, is_active)
+INSERT INTO knowledge_base.service_api_keys (id, tenant_id, service_id, key_prefix, key_hash, key_hint, expires_at, is_active)
 VALUES
-    ('sak_llmtr_main', 'tenant_jonex_demo', 'svc_demo_llm_tech_report', 'sk', 'sk-llmtr-0123456789abcdef0123456789abcdef', '2027-12-31'::timestamp, 1),
-    ('sak_llmtr_readonly', 'tenant_jonex_demo', 'svc_demo_llm_tech_report', 'sk', 'sk-ro-llmtr-a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6', '2026-12-31'::timestamp, 1),
-    ('sak_llmtr_expired', 'tenant_jonex_demo', 'svc_demo_llm_tech_report', 'sk', 'sk-expired-llmtr-000000000000000000000000', '2026-01-01'::timestamp, 0)
+    ('sak_llmtr_main', 'tenant_jonex_demo', 'svc_demo_llm_tech_report', 'sk', encode(sha256('sk-llmtr-0123456789abcdef0123456789abcdef'::bytea), 'hex'), '****' || right('sk-llmtr-0123456789abcdef0123456789abcdef', 6), '2027-12-31'::timestamp, 1),
+    ('sak_llmtr_readonly', 'tenant_jonex_demo', 'svc_demo_llm_tech_report', 'sk', encode(sha256('sk-ro-llmtr-a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6'::bytea), 'hex'), '****' || right('sk-ro-llmtr-a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6', 6), '2026-12-31'::timestamp, 1),
+    ('sak_llmtr_expired', 'tenant_jonex_demo', 'svc_demo_llm_tech_report', 'sk', encode(sha256('sk-expired-llmtr-000000000000000000000000'::bytea), 'hex'), '****' || right('sk-expired-llmtr-000000000000000000000000', 6), '2026-01-01'::timestamp, 0)
 ON CONFLICT (id) DO NOTHING;
 
 
@@ -2842,7 +2843,7 @@ INSERT INTO knowledge_base.knowledge_info (id, tenant_id, space_id, "name", desc
 INSERT INTO knowledge_base.knowledge_data_sources (id, tenant_id, knowledge_base_id, access_method_id, access_type, "name", config_json, sync_mode, cron_expr, schedule_task_id, status, last_sync_at, last_sync_status, last_sync_message, document_count, is_deleted, created_at, updated_at) VALUES('fda83241-9ec4-439d-bf71-b351c3d6db49', 'tenant_jonex_demo', 'b11dd30de0994178a3a4e388e6cf816e', 'dam_demo_file', 'file', '文件上传', '{}', 'manual', NULL, NULL, 'active', NULL, NULL, NULL, 1, 0, '2026-07-23 05:08:49.340', '2026-07-23 05:08:49.340');
 
 
-INSERT INTO knowledge_base.services (id, tenant_id, space_id, "name", description, domain_type, status, api_key_encrypted, created_at, updated_at, is_deleted) VALUES('68bb7dd208c54f45ac31b6fbb5d655f5', 'tenant_jonex_demo', 'space_demo_test', '金融开源数据集服务', NULL, NULL, 'active', NULL, '2026-07-23 06:14:29.743', '2026-07-23 06:14:29.743', 0);
+INSERT INTO knowledge_base.services (id, tenant_id, space_id, "name", description, domain_type, status, created_at, updated_at, is_deleted) VALUES('68bb7dd208c54f45ac31b6fbb5d655f5', 'tenant_jonex_demo', 'space_demo_test', '金融开源数据集服务', NULL, NULL, 'active', '2026-07-23 06:14:29.743', '2026-07-23 06:14:29.743', 0);
 
 
 INSERT INTO knowledge_base.service_knowledge_bases (id, tenant_id, service_id, kb_id, created_at, updated_at, is_deleted) VALUES('0fc886a5083646e188e7e1c84a95b7f7', 'tenant_jonex_demo', '68bb7dd208c54f45ac31b6fbb5d655f5', 'b11dd30de0994178a3a4e388e6cf816e', '2026-07-23 06:14:29.748', '2026-07-23 06:14:29.748', 0);
@@ -2951,6 +2952,10 @@ ON CONFLICT DO NOTHING;
 --
 -- 数据怎么传：`document` 从任务入参取（开始节点的文件变量，派活前已收成文档 ID），
 -- 下游的 `document_id` 取上一步产出；`knowledge_id` 全程取任务入参。
+--
+-- 重试口径：内置定义**有意配 `max_retries=0`（不启用编排级自动重试）**。派活失败或
+-- 下游提交失败即终局（parse→文档 FAILED，compile→编译状态 failed），由用户重新解析/
+-- 重新编译；这是明确取舍，调大这里来兜瞬时故障不在内置编排的设计范围内。
 -- ------------------------------------------------------------
 INSERT INTO task_center.task_definitions
   (id, scope, tenant_id, space_id, name, description, status, current_version_no) VALUES

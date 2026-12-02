@@ -45,12 +45,25 @@ RUN if [ "$USE_OVERSEAS_MIRROR" != "true" ]; then \
 # Agent direct reading needs the pinned CLI and ordinary file/sandbox tools.
 # The container still fails closed if its runtime cannot pass the sandbox preflight.
 ARG JONEX_CODEX_CLI_VERSION=0.149.0
+# 工具链与 npm 包分两层：apt 依赖很少变，codex 版本会跟随引擎升级，
+# 拆开后改版本号不会重跑一次 apt（ffmpeg/poppler 加起来是分钟级）。
+# bubblewrap 保留安装：codex 启动时探测它，运行期由 compose 把它覆盖成
+# /dev/null，迫使走不挂 procfs 的降级沙盒（见 deploy/offline/docker-compose.yml）。
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ffmpeg poppler-utils nodejs npm ripgrep bubblewrap \
-    && npm install --global "@openai/codex@${JONEX_CODEX_CLI_VERSION}" \
-    && npm cache clean --force \
-    && codex --version \
     && rm -rf /var/lib/apt/lists/*
+
+# npm 直连 registry.npmjs.org 在客户内网会 ECONNRESET（2026-11 实测），
+# 国内构建改走 npmmirror；用 --registry 而非 npm config set，避免把 .npmrc 留在镜像里。
+RUN if [ "$USE_OVERSEAS_MIRROR" = "true" ]; then \
+        npm install --global --registry=https://registry.npmjs.org \
+            "@openai/codex@${JONEX_CODEX_CLI_VERSION}"; \
+    else \
+        npm install --global --registry=https://registry.npmmirror.com \
+            "@openai/codex@${JONEX_CODEX_CLI_VERSION}"; \
+    fi \
+    && npm cache clean --force \
+    && codex --version
 
 # 引擎依赖（pydantic v2 生态；含 alembic 迁移 src/jonex_wiki/storage/migrations）
 COPY Reference/JonexWiki/pyproject.toml ./pyproject.toml

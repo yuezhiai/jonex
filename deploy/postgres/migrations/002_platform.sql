@@ -2,30 +2,6 @@
 -- 平台库：登录、RBAC、菜单、应用注册、审计、MCP 密钥
 -- ============================================================================
 
-CREATE TABLE IF NOT EXISTS platform.api_keys (
-    id bigint NOT NULL,
-    tenant_id character varying(64) NOT NULL,
-    api_key character varying(128) NOT NULL,
-    name character varying(255),
-    description text,
-    status smallint DEFAULT 1,
-    rate_limit integer DEFAULT 100,
-    expire_time timestamp without time zone,
-    last_used_at timestamp without time zone,
-    created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
-    updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
-    is_deleted smallint DEFAULT 0
-);
-
-CREATE SEQUENCE IF NOT EXISTS platform.api_keys_id_seq
-    START WITH 1
-    INCREMENT BY 1
-    NO MINVALUE
-    NO MAXVALUE
-    CACHE 1;
-
-ALTER SEQUENCE platform.api_keys_id_seq OWNED BY platform.api_keys.id;
-
 CREATE TABLE IF NOT EXISTS platform.application_routes (
     id bigint NOT NULL,
     app_id bigint NOT NULL,
@@ -288,6 +264,60 @@ CREATE SEQUENCE IF NOT EXISTS platform.menus_id_seq
 
 ALTER SEQUENCE platform.menus_id_seq OWNED BY platform.menus.id;
 
+CREATE TABLE IF NOT EXISTS platform.open_api_key_kb_grants (
+    api_key_id character varying(64) NOT NULL,
+    service_id character varying(64) NOT NULL,
+    knowledge_base_id character varying(64) NOT NULL,
+    can_write smallint DEFAULT 0 NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS platform.open_api_key_service_grants (
+    api_key_id character varying(64) NOT NULL,
+    service_id character varying(64) NOT NULL,
+    permission_level character varying(16) DEFAULT 'call'::character varying NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS platform.open_api_keys (
+    id character varying(64) NOT NULL,
+    tenant_id character varying(64) NOT NULL,
+    name character varying(255) DEFAULT ''::character varying NOT NULL,
+    note character varying(512),
+    key_prefix character varying(32) DEFAULT ''::character varying NOT NULL,
+    key_hash character varying(64) NOT NULL,
+    space_id character varying(64) NOT NULL,
+    client_request_id character varying(64),
+    created_by character varying(128),
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    expires_at timestamp with time zone,
+    disabled_at timestamp with time zone,
+    revoked_at timestamp with time zone,
+    revoked_by character varying(128),
+    last_used_at timestamp with time zone,
+    last_used_ip character varying(64),
+    review_status character varying(16) DEFAULT 'normal'::character varying NOT NULL,
+    is_deleted integer DEFAULT 0 NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS platform.open_api_operations (
+    operation_id character varying(64) NOT NULL,
+    tenant_id character varying(64) NOT NULL,
+    service_id character varying(64) NOT NULL,
+    key_id character varying(64) NOT NULL,
+    idempotency_key character varying(128),
+    request_hash character varying(64),
+    status character varying(16) DEFAULT 'pending'::character varying NOT NULL,
+    progress integer DEFAULT 0 NOT NULL,
+    result_json jsonb,
+    error_code character varying(64),
+    error_message text,
+    internal_task_id character varying(64),
+    document_id character varying(64),
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    finished_at timestamp with time zone,
+    expires_at timestamp with time zone
+);
+
 CREATE TABLE IF NOT EXISTS platform.permissions (
     id bigint NOT NULL,
     code character varying(128) NOT NULL,
@@ -489,8 +519,6 @@ CREATE SEQUENCE IF NOT EXISTS platform.users_id_seq
 
 ALTER SEQUENCE platform.users_id_seq OWNED BY platform.users.id;
 
-ALTER TABLE ONLY platform.api_keys ALTER COLUMN id SET DEFAULT nextval('platform.api_keys_id_seq'::regclass);
-
 ALTER TABLE ONLY platform.application_routes ALTER COLUMN id SET DEFAULT nextval('platform.application_routes_id_seq'::regclass);
 
 ALTER TABLE ONLY platform.applications ALTER COLUMN id SET DEFAULT nextval('platform.applications_id_seq'::regclass);
@@ -524,12 +552,6 @@ ALTER TABLE ONLY platform.tenant_security_configs ALTER COLUMN id SET DEFAULT ne
 ALTER TABLE ONLY platform.user_roles ALTER COLUMN id SET DEFAULT nextval('platform.user_roles_id_seq'::regclass);
 
 ALTER TABLE ONLY platform.users ALTER COLUMN id SET DEFAULT nextval('platform.users_id_seq'::regclass);
-
-ALTER TABLE ONLY platform.api_keys
-    ADD CONSTRAINT api_keys_api_key_key UNIQUE (api_key);
-
-ALTER TABLE ONLY platform.api_keys
-    ADD CONSTRAINT api_keys_pkey PRIMARY KEY (id);
 
 ALTER TABLE ONLY platform.application_routes
     ADD CONSTRAINT application_routes_pkey PRIMARY KEY (id);
@@ -582,6 +604,21 @@ ALTER TABLE ONLY platform.mcp_service_publish
 ALTER TABLE ONLY platform.menus
     ADD CONSTRAINT menus_pkey PRIMARY KEY (id);
 
+ALTER TABLE ONLY platform.open_api_key_kb_grants
+    ADD CONSTRAINT open_api_key_kb_grants_pkey PRIMARY KEY (api_key_id, service_id, knowledge_base_id);
+
+ALTER TABLE ONLY platform.open_api_key_service_grants
+    ADD CONSTRAINT open_api_key_service_grants_pkey PRIMARY KEY (api_key_id, service_id);
+
+ALTER TABLE ONLY platform.open_api_keys
+    ADD CONSTRAINT open_api_keys_key_hash_key UNIQUE (key_hash);
+
+ALTER TABLE ONLY platform.open_api_keys
+    ADD CONSTRAINT open_api_keys_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY platform.open_api_operations
+    ADD CONSTRAINT open_api_operations_pkey PRIMARY KEY (operation_id);
+
 ALTER TABLE ONLY platform.permissions
     ADD CONSTRAINT permissions_code_key UNIQUE (code);
 
@@ -623,10 +660,6 @@ ALTER TABLE ONLY platform.user_roles
 
 ALTER TABLE ONLY platform.users
     ADD CONSTRAINT users_pkey PRIMARY KEY (id);
-
-CREATE INDEX IF NOT EXISTS idx_api_keys_key ON platform.api_keys USING btree (api_key);
-
-CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON platform.api_keys USING btree (tenant_id);
 
 CREATE INDEX IF NOT EXISTS idx_ar_app ON platform.application_routes USING btree (app_id);
 
@@ -682,6 +715,18 @@ CREATE INDEX IF NOT EXISTS idx_mk_sv_mapping_key ON platform.mcp_key_service_map
 
 CREATE INDEX IF NOT EXISTS idx_mk_sv_mapping_service ON platform.mcp_key_service_mappings USING btree (service_id);
 
+CREATE INDEX IF NOT EXISTS idx_oak_kb_grants_kb ON platform.open_api_key_kb_grants USING btree (knowledge_base_id);
+
+CREATE INDEX IF NOT EXISTS idx_oak_svc_grants_service ON platform.open_api_key_service_grants USING btree (service_id);
+
+CREATE INDEX IF NOT EXISTS idx_open_api_keys_space ON platform.open_api_keys USING btree (space_id);
+
+CREATE INDEX IF NOT EXISTS idx_open_api_keys_tenant_active ON platform.open_api_keys USING btree (tenant_id) WHERE (revoked_at IS NULL);
+
+CREATE INDEX IF NOT EXISTS idx_open_api_ops_expires ON platform.open_api_operations USING btree (expires_at);
+
+CREATE INDEX IF NOT EXISTS idx_open_api_ops_tenant_status ON platform.open_api_operations USING btree (tenant_id, status);
+
 CREATE INDEX IF NOT EXISTS idx_roles_tenant ON platform.roles USING btree (tenant_id);
 
 CREATE INDEX IF NOT EXISTS idx_rp_perm ON platform.role_permissions USING btree (permission_id);
@@ -715,6 +760,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_identity_integration_config_tenant ON platf
 CREATE UNIQUE INDEX IF NOT EXISTS uq_identity_sync_tasks_running ON platform.identity_sync_tasks USING btree (tenant_id) WHERE ((status)::text = 'running'::text);
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_mcp_keys_tenant_reqid ON platform.mcp_keys USING btree (tenant_id, client_request_id) WHERE (client_request_id IS NOT NULL);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_open_api_keys_tenant_reqid ON platform.open_api_keys USING btree (tenant_id, client_request_id) WHERE (client_request_id IS NOT NULL);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_open_api_ops_tenant_idem ON platform.open_api_operations USING btree (tenant_id, idempotency_key) WHERE (idempotency_key IS NOT NULL);
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_role_permissions ON platform.role_permissions USING btree (tenant_id, role_id, permission_id);
 

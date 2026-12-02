@@ -1012,7 +1012,8 @@ CREATE TABLE IF NOT EXISTS knowledge_base.service_api_keys (
     tenant_id character varying(64) NOT NULL,
     service_id character varying(64) NOT NULL,
     key_prefix character varying(16) DEFAULT 'sk'::character varying NOT NULL,
-    key_encrypted character varying(512) NOT NULL,
+    key_hash character varying(64) NOT NULL,
+    key_hint character varying(16) DEFAULT ''::character varying NOT NULL,
     expires_at timestamp without time zone,
     is_active smallint DEFAULT 1,
     created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
@@ -1050,7 +1051,7 @@ CREATE TABLE IF NOT EXISTS knowledge_base.services (
     description text,
     domain_type character varying(64),
     status character varying(32) DEFAULT 'active'::character varying,
-    api_key_encrypted character varying(512),
+    api_key_hash character varying(64),
     enabled smallint DEFAULT 1,
     created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
     updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
@@ -1109,6 +1110,9 @@ CREATE TABLE IF NOT EXISTS knowledge_base.task_center_documents (
     rag_task_id character varying(128),
     -- 三态：NULL = 未知（升级前老行 / 老运行方），看门狗回落「compile 才算最后一步」
     last_step boolean DEFAULT NULL,
+    -- 这一步的超时秒数（2026-11-27 加）：由派活报文的 `timeout_seconds`（编排值）落下来。
+    -- NULL = 老行 / 老任务中心没带 —— 看门狗回落本地硬超时 `TC_STEP_HARD_TIMEOUT_SEC`。
+    step_timeout_seconds integer,
     step_started_at timestamp without time zone,
     submit_attempts integer DEFAULT 0 NOT NULL,
     error_message text,

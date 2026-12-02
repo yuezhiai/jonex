@@ -217,9 +217,17 @@ services:
       #    healthz 持续 Unhealthy 而拖垮 up（实测 2026-10-15）。
       MINIO_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minioadmin}
       MINIO_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      # ⚠️ 日志级别：Milvus 默认 log.level=info
+      LOG_LEVEL: warn
     volumes:
       - jonex-milvus-data:/var/lib/milvus
     command: ["milvus", "run", "standalone"]
+    # 日志上限：仓库里其它服务都还没有 logging 配置，Docker 默认 json-file **不轮转**，
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "3"
     depends_on:
       etcd:
         condition: service_healthy
@@ -762,6 +770,8 @@ services:
       # ⚠️ 必须 ≤ 本服务的 GATEWAY_SIDECAR_TIMEOUT，且本地联调要 < dev-gateway 的 60s
       IMAGE_QUERY_GATEWAY_TIMEOUT: ${IMAGE_QUERY_GATEWAY_TIMEOUT:-55}
       IMAGE_QUERY_VIEW_TOKEN_TTL: ${IMAGE_QUERY_VIEW_TOKEN_TTL:-900}
+      # 图片代理单张上限（字节）：超限回 413；文档下载走 302，不受此限。
+      MCP_ASSET_PROXY_MAX_BYTES: ${MCP_ASSET_PROXY_MAX_BYTES:-20971520}
     volumes:
       - jonex-logs:/app/logs
       - jonex-rag-inputs:/app/inputs             # 与 atomic-rag 共享上传文件（named volume）
@@ -1165,7 +1175,7 @@ services:
       # ---- LightRAG Server 连接 ----
       LIGHTRAG_API_URL: http://lightrag:9621
       LIGHTRAG_API_KEY: ${LIGHTRAG_API_KEY}
-      LIGHTRAG_API_TIMEOUT: "300"                 # LightRAG 入库超时（秒）
+      RAG_HTTP_TIMEOUT: "300"                     # LightRAG 单次调用上限（秒；v2 客户端读取的变量）
       # 容器内地址（与 sidecar 的同名变量一致）：compiled schema 客户端经
       # knowledge-base 的 /invoke 读取（内部服务 JWT 守卫），**不是** 容器 REST 层。
       # ⚠️ 必须用服务名 + 容器端口 8000；不要写宿主映射端口（8003 已不再发布）。
@@ -1595,6 +1605,13 @@ services:
       postgres:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      # read_source 依赖 KB 的 get_raw_view_url（经 gateway 转发）。
+      # 新 MCP + 旧 KB 会在调用时 400，必须先等前置服务就绪；
+      # 旧 MCP + 新 KB 兼容，反向升级不受影响。
+      gateway:
+        condition: service_healthy
+      knowledge-base-service:
         condition: service_healthy
 
   # ============================================================

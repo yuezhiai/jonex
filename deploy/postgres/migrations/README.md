@@ -90,7 +90,7 @@ bash deploy/postgres/verify_schema_parity.sh --keep     # 保留临时库便于�
 
 `verify_schema_parity.sh` 是**唯一权威判据**：它真建一个库、真跑这 12 份文件、再把
 `information_schema.columns` / `pg_constraint` / `pg_index` / 视图定义逐条比对，差异非 0
-就退非 0。历史教训：只靠「读文件」「起服务看崩溃」都不够 —— 曾连着三轮分别漏了 7 张表、
+就退非 0（已跳过下文「生产库漂移」「环境独有对象」两节登记的对象）。历史教训：只靠「读文件」「起服务看崩溃」都不够 —— 曾连着三轮分别漏了 7 张表、
 28 个列、12 个索引 + 4 个 CHECK，都是真建库才发现的。
 
 守门测试分工：
@@ -123,9 +123,22 @@ bash deploy/postgres/verify_schema_parity.sh --keep     # 保留临时库便于�
 | `business_domain.uq_prompt_template_name_space` | 有 | 无 | 同上 |
 | `business_domain.prompt_templates.current_version` 默认值 | `'1.0'` | `'1'` | 旧 `005_business_domain.sql` 里是 `DEFAULT '1'` |
 
-结论：`verify_schema_parity.sh` 的比对基准是**升级链建出的库**（`jonex`），不是生产库；
-与生产库比会稳定多这 2 个索引、差这 1 个默认值。要把这 2 个索引收编，就另开一个
-`update/` 增量单元（幂等 `CREATE UNIQUE INDEX IF NOT EXISTS`），两处同时补，再更新本表。
+结论：`verify_schema_parity.sh` 的比对基准是**升级链建出的库**（`jonex`），不是生产库。
+上表 3 项在任何带生产血统的环境里都会稳定出现，脚本已按名称 / 默认值跳过，因此
+「退出码 0」仍然可用；这不代表仓库缺口。要把这 2 个索引收编，就另开一个 `update/`
+增量单元（幂等 `CREATE UNIQUE INDEX IF NOT EXISTS`），两处同时补，再更新本表。
+
+## 环境独有对象（运维产物，同样不纳入比对）
+
+一次性运维操作会在目标库里留下脚本链之外的对象。当前已知一项：
+
+| 对象 | 来源 | 处理 |
+| --- | --- | --- |
+| `metering.attribution_backfill_audit` | 2026-11-23 未归因调用回填的审计 / 回滚表，见 `docs/monitor/backfill-unattributed-to-demo-tenant.md`；代码零引用 | 不进 `migrations/`；`verify_schema_parity.sh` 按表名跳过 |
+
+判读原则：**脚本排除的是「环境独有对象」，不是仓库缺口**。新加应用表 / 列 / 索引仍然必须
+「终态 DDL + `update/` 增量」两条路都改；排除清单只收「脚本链里从来没有过、且应用不依赖」
+的对象，新增一项要在本表留依据。
 
 ## 历史：为什么不再「建表 + 末尾补丁块」
 
@@ -167,5 +180,11 @@ psql -U jonex -d jonex -f migrations/003_knowledge_base.sql
 | `008_task_center.sql` | `005_task_center.sql` |
 | `010_data_governance.sql` / `019_data_governance_assets.sql` | `008_data_governance.sql` |
 
-`tests/unit/migration_sections.py` 的 `section("<旧文件名>")` 会按 `LEGACY_TO_FILE` 返回
-映射到的整份库文件（旧测试按旧名取内容时不至于消失）。
+旧测试按旧文件名取内容时走 `deploy/postgres/tools/migration_sections.py` 的
+`section("<旧文件名>")`（`pytest.ini` 的 `pythonpath` 已把该目录加入导入路径）：
+
+- 名字本身就是现文件（`002_platform.sql`、`001_schemas.sql` 等）→ 直接返回该文件；
+- 已并入其它文件的段（`006_seed_data.sql`、`037_nl2sql_observability.sql` 等）→
+  按段标记 `-- >>> 并入 <旧文件名>` 在工作文件里截出该段（到下一个段标记或文件末尾）。
+
+新增合并段时，除了内容本身，还要保留 `-- >>> 并入 <旧文件名>` 标记行，否则旧名取不到内容。

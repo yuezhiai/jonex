@@ -23,6 +23,9 @@
 | 图书出版 | `nanfang_publishing.yaml` | `nanfang_publishing.rules.yaml` | 书系 / 分卷 / 单册、图版与画作、出版流程、版权 |
 | 奥特莱斯零售 | `sasseur_fashion.yaml` | `sasseur_fashion.rules.yaml` | 商场 / 楼层 / 门店、品牌与活动、促销、服装与穿搭 |
 | 硬件互联网财报 | `hardware_internet_finance.yaml` | `hardware_internet_finance.rules.yaml` | 上市公司 / 子公司 / 分部 / 产品线、财务与运营指标、ESG、风险 |
+| 项目管理 | `project_management.yaml` | `project_management.rules.yaml` | 项目经营与交付治理：评审、风险问题、变更、需求迭代、技术评审、测试质量、发布上线、度量 |
+| 证券经营问数 | `guotou_securities.yaml` | `guotou_securities.rules.yaml` | 公司、分支机构、营业部、客户资产、证券交易、收入利润、人力效能、排名得分与市场份额 |
+| 证券经营 NL2SQL 对齐 | `guotou_securities_nl2sql_tbox.yaml` | — | 国投问数结构化 POC 的 8 个查询实体、中文别名与字段语义，用于抽象 Schema 导入和数据源落点对齐 |
 
 `default.yaml` 仍是抽取兜底本体，保持轻量、不承载层级；本目录新增的通用层需要显式导入。
 

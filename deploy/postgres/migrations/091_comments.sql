@@ -494,9 +494,9 @@ COMMENT ON COLUMN monitor.call_log.mcp_tool IS 'MCP 工具名（仅 protocol=mcp
 
 COMMENT ON COLUMN monitor.call_log.call_scope IS '调用边界：external(外部依赖)/internal(内部互调)/open(开放能力)；与 direction 正交';
 
-COMMENT ON COLUMN ontology_compile.compile_tasks.content_generation IS 'compile 提交时的文档代次（fencing）：KB 对账代次栅栏与 doc.content_generation 比较；0=未提供';
+COMMENT ON COLUMN monitor.call_log.key_id IS '开放 API Key 标识（仅开放 API 链路有值）；按 Key 排障与计量';
 
-COMMENT ON TABLE platform.api_keys IS 'API Key 管理表';
+COMMENT ON COLUMN ontology_compile.compile_tasks.content_generation IS 'compile 提交时的文档代次（fencing）：KB 对账代次栅栏与 doc.content_generation 比较；0=未提供';
 
 COMMENT ON TABLE platform.application_routes IS '应用路由表';
 

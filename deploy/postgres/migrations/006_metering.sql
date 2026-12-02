@@ -31,6 +31,9 @@ CREATE TABLE IF NOT EXISTS metering.llm_usage_log (
     is_stream boolean DEFAULT false,
     is_estimated boolean DEFAULT false,
     call_count integer DEFAULT 1 NOT NULL,
+    -- [jonex] 归因冲突标记：调用方声明 payload 锚点与请求级租户不一致 / 混合 / 非法。
+    -- 成本归属口径下仍记请求级租户，本列只显性化"这行有冲突"，不改变归因。
+    attribution_conflict boolean DEFAULT false,
     created_at timestamp with time zone DEFAULT now()
 );
 

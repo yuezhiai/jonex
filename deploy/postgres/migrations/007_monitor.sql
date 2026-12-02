@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS monitor.call_log (
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     mcp_tool character varying(128),
     call_scope character varying(16),
+    key_id character varying(64),
     CONSTRAINT ck_monitor_call_log_direction CHECK (((direction)::text = ANY ((ARRAY['outbound'::character varying, 'inbound'::character varying])::text[]))),
     CONSTRAINT ck_monitor_call_log_final_status CHECK (((final_status)::text = ANY ((ARRAY['success'::character varying, 'failed'::character varying, 'cancelled'::character varying, 'running'::character varying, 'unknown'::character varying])::text[]))),
     CONSTRAINT ck_monitor_call_log_scope CHECK (((call_scope IS NULL) OR (((direction)::text = 'inbound'::text) AND ((call_scope)::text = 'open'::text)) OR (((direction)::text = 'outbound'::text) AND ((call_scope)::text = ANY ((ARRAY['external'::character varying, 'internal'::character varying])::text[]))))),

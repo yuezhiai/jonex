@@ -10,6 +10,10 @@
 #   * 索引（名称 + 定义）
 #   * 视图（名称 + 定义）
 #
+# 比对会跳过「环境独有对象」：生产库人工加的两个唯一索引、`prompt_templates.current_version`
+# 的默认值，以及一次性运维产物 `metering.attribution_backfill_audit`。这些在脚本链里从来
+# 不存在，纳入会让任何真实环境都非 0。判读口径见 migrations/README.md「生产库漂移」。
+#
 # 用法：
 #   bash deploy/postgres/verify_schema_parity.sh                  # 与本机 jonex 库比
 #   bash deploy/postgres/verify_schema_parity.sh --target jonex   # 指定目标库
@@ -41,15 +45,24 @@ psql_target() { docker exec -i "$CONTAINER" psql -U "$PG_USER" -d "$TARGET_DB" -
 psql_scratch() { docker exec -i "$CONTAINER" psql -U "$PG_USER" -d "$SCRATCH_DB" -tA "$@"; }
 psql_admin() { docker exec -i "$CONTAINER" psql -U "$PG_USER" -d postgres -tA "$@"; }
 
-# 只比「我们要建」的 schema；排除升级过程留下的备份表与外部引擎自建的对象
+# 只比「我们要建」的 schema；排除升级过程留下的备份表、外部引擎自建的对象，
+# 以及「环境独有、脚本链里从来没有」的运维产物（见 migrations/README.md 漂移章节）。
 SCHEMAS="('platform','knowledge_base','business_domain','task_center','metering','monitor','data_governance','ontology_compile')"
-EXCLUDE_TABLE_REGEX="(_bak_[0-9]+$|mcp_keys_pre_|mcp_write_keys_archive|_pre_[a-z_]+$)"
+EXCLUDE_TABLE_REGEX="(_bak_[0-9]+$|mcp_keys_pre_|mcp_write_keys_archive|_pre_[a-z_]+$|attribution_backfill_audit$)"
 
 cat > /tmp/_parity_queries.sql <<SQL
 \pset footer off
 -- 列
+-- prompt_templates.current_version 的默认值生产库是 '1.0'、脚本口径是 '1'，
+-- 属「环境独有漂移」；这里把默认值归一化，但仍比较类型与可空性。
 SELECT c.table_schema||'.'||c.table_name||'.'||c.column_name||' :: '||
-       c.data_type||' null='||c.is_nullable||' default='||coalesce(c.column_default,'-')
+       c.data_type||' null='||c.is_nullable||' default='||
+       CASE
+         WHEN c.table_schema = 'business_domain'
+          AND c.table_name = 'prompt_templates'
+          AND c.column_name = 'current_version' THEN '-'
+         ELSE coalesce(c.column_default, '-')
+       END
 FROM information_schema.columns c
 WHERE c.table_schema IN $SCHEMAS
   AND (c.table_schema||'.'||c.table_name) !~ '$EXCLUDE_TABLE_REGEX'
@@ -70,6 +83,8 @@ JOIN pg_namespace n ON n.oid = c.relnamespace
 JOIN pg_class i ON i.oid = x.indexrelid
 WHERE n.nspname IN $SCHEMAS
   AND (n.nspname||'.'||c.relname) !~ '$EXCLUDE_TABLE_REGEX'
+  -- 生产库人工加过、脚本链里从不存在的唯一索引（见 migrations/README.md）
+  AND i.relname NOT IN ('uq_space_name_tenant', 'uq_prompt_template_name_space')
 ORDER BY 1;
 -- 视图
 SELECT n.nspname||'.'||c.relname||' :: '||md5(pg_get_viewdef(c.oid, true))

@@ -18,6 +18,7 @@ from fastapi import FastAPI, Depends
 from jonex_core.capability import get_capability_registry
 from jonex_core.common.exception_handler import register_exception_handlers
 from jonex_core.common.i18n import install_locale_middleware
+from jonex_core.common.timeout_budget import install_budget_middleware
 from jonex_core.common.monitor_collector import get_monitor_collector
 from jonex_core.discovery import get_service_registry, HeartbeatManager, ServiceInstance
 from jonex_core.security import verify_internal_service
@@ -191,6 +192,7 @@ app = FastAPI(
 )
 register_exception_handlers(app)
 install_locale_middleware(app)
+install_budget_middleware(app)
 
 
 # 健康检查端点

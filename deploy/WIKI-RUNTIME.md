@@ -20,7 +20,9 @@ make wiki-check
 
 随后执行 `make build && make up`。Wiki 本机配置和内部密钥放在 `deploy/.wiki-runtime/`，不加入 Git。Wiki 解析、编译和阻塞线程池的默认并发为 15，Bundle 默认保留当前版和一个历史版。写作额度在启动前按新版模板与既有有效设置取较大值，默认单次请求输入 2 MiB、每批总时长 900 秒、无响应时长 300 秒和 200 次调用，单轮输出 16,384 token。有效额度记录在 `compile-limits.yml`。
 
-整库 Agent 搜索、阅读和常规写作的累计输入预算默认 600 万 token，由 `deploy/.env.jonex_wiki` 的 `JONEX_WIKI_AGENT_COMPILE_MAX_INPUT_TOKENS` 控制。最终综合的累计输入预算独立设置为 24 万 token，每个待补批次最多请求一次。可在同一文件调整 `JONEX_WIKI_AGENT_COMPILE_FINAL_INPUT_TOKENS`。短时收尾使用封存的证据摘录，失败时采用来源综述。发布结果仍包含完整原文、表格和图片。
+每个原始主题批次默认有 600 万累计输入 token 的写作额度，另有 24 万短综合额度。拆分和续编共用原批账本。Agent 先整理短证据清单，再用新会话写正文。额度由服务器 `deploy/.env.jonex_wiki` 的 `JONEX_WIKI_AGENT_COMPILE_BATCH_MAX_INPUT_TOKENS` 和 `JONEX_WIKI_AGENT_COMPILE_BATCH_FINAL_INPUT_TOKENS` 控制。
+
+升级已有环境时，若只设了旧变量 `JONEX_WIKI_AGENT_COMPILE_MAX_INPUT_TOKENS` 或 `JONEX_WIKI_AGENT_COMPILE_FINAL_INPUT_TOKENS`，该值按原始批次数平分。此前已把旧主额度明确用作每批额度的环境，部署前应把其值显式迁入新主额度变量。新变量优先。模板随源码更新，服务器已有的 `deploy/.env.jonex_wiki` 保留原值。用既有部署入口更新容器后，核对实际环境及首个任务的每批用量。并发仍由 `JONEX_WIKI_API_COMPILE_CONCURRENCY` 和 `JONEX_WIKI_COMPILE_CONCURRENCY` 约束。
 
 如果用户命名空间上限小于 64，`make up` 会提示由管理员先运行 `make wiki-runtime-setup`。管理员入口可以通过 `sudo` 写入 `/etc/sysctl.d/90-jonex-wiki.conf` 并应用设置。该设置对整个宿主机生效。已有内容不同的同名文件交由管理员处理。以部署用户运行命令即可，脚本只在设置主机参数时调用 sudo。
 
