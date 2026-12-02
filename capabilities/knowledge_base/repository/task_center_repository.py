@@ -366,6 +366,7 @@ class TaskCenterDocumentRepository(BaseRepository[TaskCenterDocument]):
         step_code: str,
         execution_id: str,
         last_step: bool | None = None,
+        step_timeout_seconds: int | None = None,
     ) -> bool:
         """本步开始：写 `current_step` / `execution_id` / `step_started_at`。
 
@@ -397,6 +398,8 @@ class TaskCenterDocumentRepository(BaseRepository[TaskCenterDocument]):
                 # 看门狗收口时据此决定要不要把接管行置 `released`，
                 # 不再写死「只有 compile 才是最后一步」。
                 last_step=last_step,
+                # 编排给的超时（2026-11-27）：运行方据此自己判超时；None = 老任务中心没带
+                step_timeout_seconds=step_timeout_seconds,
                 step_started_at=datetime.now(),
                 # **必须清掉上一轮的下游任务号**：`task_stopped` 通知丢失等情况下，
                 # 行仍带着旧 `execution_id + rag_task_id` 被新一次派活接手；不清的话，
@@ -675,6 +678,38 @@ class TaskCenterDocumentRepository(BaseRepository[TaskCenterDocument]):
             update(TaskCenterDocument)
             .where(*conditions)
             .values(**values)
+        )
+        result = await self.session.execute(stmt)
+        await self.session.flush()
+        return (result.rowcount or 0) > 0
+
+    async def mark_stop_after_current_step(
+        self, document_id: str, *, expect_execution_id: str
+    ) -> bool:
+        """用户停止任务、**当前步还在跑**：标成「这一步收口后就交还」，别的都不动。
+
+        背景（2026-12-01 用户口径）：停止只该停「还没开始的」步骤；正在跑的那一步
+        （比如解析）等它完成、按真实结果收口 —— 解析不依赖后面的编译，把它按弃单
+        判死是错的。
+
+        做法是复用行的 `last_step` 列（与派活报文 `is_last_step` 同一语义）：
+        `task_watch_service._finish_step` 收口时按它决定「交还还是等下一步派活」，
+        置 `True` 之后，这一步跑完就自然交还 + 写文档状态，不会再等一个永远不来的
+        下一步派活（那会落进 `TC_NO_DISPATCH_SEC` 的兜底，白等 30 分钟）。
+
+        ⚠️ **不能在这里 `mark_released`**：交还会清掉 `execution_id` / `rag_task_id`，
+        看门狗从此看不到这单活 —— 等于弃单，正是这次要改掉的行为。
+        ⚠️ **带 `execution_id` 的 CAS**：读 → 写之间这一步可能已经收口、甚至被新一轮
+        执行接手（用户停完又重试）。条件不符就返回 `False`，调用方不再处置。
+        """
+        stmt = (
+            update(TaskCenterDocument)
+            .where(
+                TaskCenterDocument.document_id == document_id,
+                TaskCenterDocument.state.in_(list(ACTIVE_STATES)),
+                TaskCenterDocument.execution_id == expect_execution_id,
+            )
+            .values(last_step=True)
         )
         result = await self.session.execute(stmt)
         await self.session.flush()

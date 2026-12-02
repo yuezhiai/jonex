@@ -55,6 +55,9 @@ class DocumentResponse(BaseModel):
     rag_task_id: Optional[str] = None
     rag_doc_ids: list[str] = Field(default_factory=list)
     error_message: Optional[str] = None
+    # 失败原因代号 + 参数（2026-11-27）：前端按当前语言渲染（如超时），缺省回落 error_message
+    error_code: Optional[str] = None
+    error_params: Optional[dict[str, Any]] = None
     ontology_status: str
     ontology_error: Optional[str] = None
     ontology_retry_count: int = 0

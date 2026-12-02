@@ -142,6 +142,50 @@ def _multihop_degraded(req: "OntologyNeighborRequest", reason: str) -> dict:
     }
 
 
+async def _load_closure_counter(tenant_id: str, kb_id: str, *, kind: str):
+    """层级扩展开启时返回「类型 → 闭包内精确计数之和」的取值函数。
+
+    类型/关系列表的 ``instance_count`` 必须与实例/关系列表的展开口径一致
+    （浏览父类型时列表会带出后代实例），所以这里复用同一个
+    ``expand_entity_types`` / ``expand_relation_types``：每项实体/关系只带一个
+    类型标记，闭包计数 = 后代类型精确计数之和，无需额外查 Neo4j。
+
+    开关关闭或读取上下文失败时返回 ``None``，调用方退回精确计数。
+    """
+    from .ontology_reasoning.expand import (
+        expand_entity_types,
+        expand_relation_types,
+        hierarchy_expansion_enabled,
+    )
+
+    if not hierarchy_expansion_enabled():
+        return None
+
+    from .ontology_reasoning.context import resolve_reasoning_context
+    from .ontology_reasoning.view import build_reasoning_view
+
+    ctx = await resolve_reasoning_context(tenant_id, kb_id)
+    view = build_reasoning_view(ctx)
+    schema_ctx = ctx.schema_context
+    if kind == "entity":
+        expand = expand_entity_types
+        resolve = schema_ctx.resolve_entity
+        pool = schema_ctx.entities
+    else:
+        expand = expand_relation_types
+        resolve = schema_ctx.resolve_relation
+        pool = schema_ctx.relations
+
+    def count_for(type_name, counts: dict) -> int:
+        if not type_name:
+            return 0
+        key = resolve(type_name)
+        canonical = (pool.get(key) or {}).get("name") or type_name
+        return sum(counts.get(v, 0) for v in expand(view, [canonical]).values)
+
+    return count_for
+
+
 class OntologyQueryService:
     """kb 维度统计 / 本体实例列表 / 本体关系列表查询服务。"""
 
@@ -370,12 +414,28 @@ class OntologyQueryService:
         if not req.include_unknown:
             counts.pop("unknown", None)
 
+        # 计数口径对齐实例列表：层级展开开启时按「类型 + 后代类型」闭包求和，
+        # 否则卡片显示的直接实例数会和下钻后的列表条数不一致。
+        closure_count = None
+        if not degraded:
+            try:
+                closure_count = await _load_closure_counter(
+                    tenant_id, kb_id, kind="entity",
+                )
+            except Exception as e:  # noqa: BLE001 — 扩展失败退回精确计数
+                logger.warning(
+                    "[ontology] 实体类型计数层级扩展失败，退回精确计数 kb=%s err=%s",
+                    kb_id, e,
+                )
+
         items = []
         known = set()
         for et in schema.get("entity_types", []):
             name = et["name"]
             known.add(name)
             cnt = counts.get(name, 0)
+            if closure_count is not None:
+                cnt = closure_count(name, counts)
             # 降级时计数不可信，文档级过滤会把类型目录清空，故跳过该过滤
             if not degraded and req.document_id and cnt == 0:
                 continue
@@ -392,10 +452,12 @@ class OntologyQueryService:
         # schema 未定义但 Neo4j 已存在的游离类型
         for t, c in counts.items():
             if t not in known:
+                # 游离类型没有可追溯的层级声明，闭包即自身
+                cnt = closure_count(t, counts) if (closure_count and t) else c
                 items.append({
                     "name": t, "display_name": t, "description": "",
                     "status": "unschematized", "build_status": "built",
-                    "instance_count": c, "attributes": [], "source_object_id": None,
+                    "instance_count": cnt, "attributes": [], "source_object_id": None,
                 })
         result = {"items": items, "total": len(items)}
         if degraded:
@@ -578,12 +640,27 @@ class OntologyQueryService:
             for et in schema.get("entity_types", [])
         }
 
+        # 与关系列表的层级展开口径一致（见 _load_closure_counter）。
+        closure_count = None
+        if not degraded:
+            try:
+                closure_count = await _load_closure_counter(
+                    tenant_id, kb_id, kind="relation",
+                )
+            except Exception as e:  # noqa: BLE001 — 扩展失败退回精确计数
+                logger.warning(
+                    "[ontology] 关系类型计数层级扩展失败，退回精确计数 kb=%s err=%s",
+                    kb_id, e,
+                )
+
         items = []
         known = set()
         for rt in schema.get("relation_types", []):
             name = rt["name"]
             known.add(name)
             cnt = counts.get(name, 0)
+            if closure_count is not None:
+                cnt = closure_count(name, counts)
             # 降级时计数不可信，文档级过滤会把类型目录清空，故跳过该过滤
             if not degraded and req.document_id and cnt == 0:
                 continue
@@ -604,13 +681,15 @@ class OntologyQueryService:
             })
         for t, c in counts.items():
             if t not in known:
+                # 游离关系类型没有可追溯的层级声明，闭包即自身
+                cnt = closure_count(t, counts) if (closure_count and t) else c
                 items.append({
                     "name": t, "display_name": t, "description": "",
                     "source": None, "target": None,
                     "source_display_name": None, "target_display_name": None,
                     "cardinality": "custom",
                     "status": "unschematized", "build_status": "built",
-                    "instance_count": c, "source_relation_id": None,
+                    "instance_count": cnt, "source_relation_id": None,
                 })
         result = {"items": items, "total": len(items)}
         if degraded:

@@ -20,6 +20,7 @@ from jonex_core.capability.atomic.jonex_anything.client import (
 from jonex_core.capability.atomic.rag.client import get_rag_client
 from jonex_core.common.audit import schedule_emit
 from jonex_core.common.audit_enums import ResourceType
+from jonex_core.common.crypto import generate_view_token
 from jonex_core.common.database import get_db_session
 from jonex_core.common.file_source_util import classify_media, parse_file_source
 from jonex_core.common.exceptions import (
@@ -88,6 +89,20 @@ from .source_spans import anchors_match, normalize_spans  # [jonex] 引用 bbox 
 from jonex_core.common.quota import classify_quota_category
 
 logger = logging.getLogger(__name__)
+
+
+def _audit_user_id(value: Optional[str]) -> Optional[int]:
+    """审计条目 user_id 归一化为 int（ingest DTO 要求 Optional[int]）。
+
+    MCP 链路没有用户身份，占位空串会让 ingest 整体 422，连带丢掉
+    ``mcp_key_id``/``client_ip`` 等关键审计字段；拿不到合法整数时直接置 None。
+    """
+    if value in (None, ""):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 async def clear_document_similarity_state(
@@ -425,6 +440,11 @@ def reset_document_for_rerun(doc: Any, *, is_llm_wiki: bool) -> Dict[str, Any]:
         extra["openkb_compile_status"] = "stale"
         extra.pop("openkb_compile_error", None)
         extra.pop("openkb_compile_warnings", None)
+    # 失败原因代号 + 参数**和 error_message 同生命周期**（2026-11-27）：不清的话，
+    # 上一轮「步骤 X 超时」的代号会残留，下一次失败若走的是不写代号的遗留路径，
+    # 前端「代号优先」就会把旧原因渲染成这一轮的原因。
+    extra.pop("error_code", None)
+    extra.pop("error_params", None)
     # [jonex] R2-a0: 提交锚点（同 flush 写入，无额外 DB 写）
     # [jonex] P1-1: 统一用 datetime.now()（naive 本地时间），与 patrol 口径一致
     extra["submit_started_at"] = datetime.now().isoformat()
@@ -1494,6 +1514,7 @@ class DocumentService:
                     "storage_key": preview_key,
                     "mime_type": "application/pdf",
                     "file_name": doc.file_name,
+                    "file_size": doc.file_size,
                     "presigned_url": presigned,
                 }
             # 存量 office 文档无 preview（入库早于本方案）→ 回退原始文件下载
@@ -1515,6 +1536,8 @@ class DocumentService:
             "storage_key": doc.storage_key,
             "mime_type": doc.mime_type or "application/octet-stream",
             "file_name": doc.file_name,
+            # MCP 代理限额预检用；Web 链路忽略该字段。
+            "file_size": doc.file_size,
             "presigned_url": presigned or "",
         }
 
@@ -1613,7 +1636,7 @@ class DocumentService:
         url = await storage.presigned_url(doc.storage_key, tenant_id, expires=300)
         schedule_emit({
             "tenant_id": tenant_id,
-            "user_id": user_id or "",
+            "user_id": _audit_user_id(user_id),
             "username": username or "",
             "ip": ip or "",
             "log_type": "OPERATION",
@@ -1628,6 +1651,72 @@ class DocumentService:
             },
         })
         return url
+
+    async def get_raw_view_url(self, tenant_id: str, knowledge_base_id: str = "",
+                               document_id: str = "", user_id: Optional[str] = None,
+                               username: Optional[str] = None, ip: Optional[str] = None,
+                               mcp_key_id: Optional[str] = None,
+                               client_ip: Optional[str] = None) -> dict:
+        """签发原文查看票据并返回平台内相对 URL（MCP ``read_source`` 用）。
+
+        与 :meth:`get_raw_url` 的区别：**不返回对象存储预签名地址**，只返回带
+        300s 票据的平台下载路径，由网关同源代理（``proxy=1``）流式取字节。
+        票据不绑用户（拿链接的人不带身份，绑了也验证不了）；``client_ip`` 合法时
+        写入票据，下载端可比对发起端 IP，防止链接被转发到其他网络。
+
+        ``client_ip`` 来自 MCP 服务按入站请求头解析的真实客户端 IP；非法值忽略
+        （不阻断取原文），但会记 debug 日志。
+        """
+        import ipaddress
+
+        tenant_id = require_tenant(tenant_id)
+        async with get_db_session() as session:
+            repo = KnowledgeDocumentRepository(session)
+            doc = await repo.get_required(document_id, tenant_id)
+        if knowledge_base_id and doc.knowledge_base_id != knowledge_base_id:
+            raise PermissionDeniedError(
+                message=f"文档 {document_id} 不属于知识库 {knowledge_base_id}",
+                details={"document_id": document_id, "knowledge_base_id": knowledge_base_id,
+                         "actual_kb": doc.knowledge_base_id},
+            )
+        bind_ip: Optional[str] = None
+        if client_ip:
+            try:
+                bind_ip = str(ipaddress.ip_address(str(client_ip).strip()))
+            except ValueError:
+                logger.debug("get_raw_view_url: 忽略非法 client_ip=%r", client_ip)
+        ttl = 300
+        token = generate_view_token(
+            tenant_id, doc.id, ttl=ttl, client_ip=bind_ip, mcp_key_id=mcp_key_id,
+        )
+        schedule_emit({
+            "tenant_id": tenant_id,
+            "user_id": _audit_user_id(user_id),
+            "username": username or "",
+            "ip": ip or "",
+            "log_type": "OPERATION",
+            "action": "document.download",
+            "outcome": "SUCCESS",
+            "service_name": "knowledge_base",
+            "resource": ResourceType.DOCUMENT.value,
+            "resource_id": str(document_id),
+            "request_params": {
+                "knowledge_base_id": knowledge_base_id,
+                "mcp_key_id": mcp_key_id,
+                "client_ip": bind_ip,
+                "issue": "view_ticket",
+            },
+        })
+        return {
+            "url": (
+                f"/api/v1/knowledge-base/documents/{doc.id}/raw"
+                f"?token={token}"
+            ),
+            "expires_in": ttl,
+            "document_id": str(doc.id),
+            "file_name": doc.file_name,
+            "mime_type": doc.mime_type,
+        }
 
     async def get_raw_content(self, tenant_id: str, knowledge_base_id: str = "", document_id: str = "",
                               user_id: Optional[str] = None, username: Optional[str] = None,
@@ -1653,7 +1742,7 @@ class DocumentService:
         raw = await storage.get_bytes(doc.storage_key)
         schedule_emit({
             "tenant_id": tenant_id,
-            "user_id": user_id or "",
+            "user_id": _audit_user_id(user_id),
             "username": username or "",
             "ip": ip or "",
             "log_type": "OPERATION",
@@ -3379,11 +3468,9 @@ class DocumentService:
     ) -> dict:
         tenant_id = require_tenant(tenant_id)
         req = DocumentScopeRequest(**_payload(request))
-        # 删完文档后要级联清掉它在任务中心的任务（2026-11-17 加）：文档是源头，
-        # 源头没了，任务再留着只会占列表、让历史脏数据牵着来。先记下 task_id，
-        # 真正调用排在软删提交之后（出站不跨事务）。
-        task_center_task_id: Optional[str] = None
-        cascade_task_id: Optional[str] = None
+        # 2026-12-02：**不再级联删任务中心的任务**。文档是源头，但任务行是审计/
+        # 排障历史；删掉它会让「这条任务当时跑成什么样」永久消失。任务保留原状，
+        # 文档删除也不再多一次 `3 × 30s` 的 remove_task 出站（那是删除慢的主因）。
         # Delete routing must not fall back to LightRAG when a KB disappears.
         # Retain the actual type throughout this operation, including retries.
         kb_type = await get_kb_type_or_none(tenant_id, req.knowledge_base_id)
@@ -3438,12 +3525,22 @@ class DocumentService:
                         fallback="知识文档正在解析/入库中，请等待完成后再删除",
                     )
                 )
-            # 走到这里说明没有**在途**任务，但接管行可能还在（已交还 `released` /
-            # 历史行）。记下 task_id，删完文档后级联清掉任务中心那一行。
-            row = await TaskCenterDocumentRepository(session).read(
-                document_id, tenant_id
-            )
-            task_center_task_id = row.task_id if row is not None else None
+            # ⚠️ **`released` 不等于任务结束**（2026-12-02）：看门狗交还接管行后，
+            # 任务中心那条链可能还在排队/运行（典型：compile 等全局并发名额，
+            # 30 分钟没派出去）。这时删文档会让任务指向一份已删除的源，后续派活/编译
+            # 只能失败并留下孤儿。所以「没有在途接管行」之外，再确认一次
+            # 「已交还但任务仍 pending/running」也不存在。
+            if await TaskCenterDocumentRepository(
+                session
+            ).exists_released_with_active_task(document_id, tenant_id):
+                raise ResourceConflictError(
+                    message=translate(
+                        "err.doc.parsing_cannot_delete",
+                        fallback="知识文档正在解析/入库中，请等待完成后再删除",
+                    )
+                )
+            # 走到这里说明没有**在途**任务；接管行（历史行）保留不动 —— 它和任务
+            # 一起作为「这份文档曾经怎么跑过」的记录。
             if not _resume_deleting:
                 await repo.set_status(doc, DocStatus.DELETING)
             rag_doc_ids = list(doc.rag_doc_ids or [])
@@ -3453,11 +3550,12 @@ class DocumentService:
             storage_backend = doc.storage_backend
 
         try:
-            rag_doc_ids = await self._resolve_rag_doc_ids(
-                tenant_id=tenant_id, document_id=document_id, kb_id=kb_id,
-                file_name=file_name, rag_doc_ids=rag_doc_ids,
-                allow_filename_fallback=allow_filename_fallback,
-            )
+            if kb_type != "jonex_wiki":
+                rag_doc_ids = await self._resolve_rag_doc_ids(
+                    tenant_id=tenant_id, document_id=document_id, kb_id=kb_id,
+                    file_name=file_name, rag_doc_ids=rag_doc_ids,
+                    allow_filename_fallback=allow_filename_fallback,
+                )
             # Wiki removal can be committed remotely even if the response is lost.
             indexes_ok = await self._remove_document_indexes(
                 tenant_id=tenant_id, document_id=document_id, kb_id=kb_id,
@@ -3568,23 +3666,7 @@ class DocumentService:
             doc.archived_at = None
             await repo.set_status(doc, DocStatus.DELETED)
             await repo.delete_soft(doc, tenant_id)
-            # **与软删同一事务落 outbox**：下面那次出站删任务失败时，
-            # task_id 不能只留在日志里（后台 30 秒循环按这张表补删）。
-            #
-            # ⚠️ 2026-11-19 第二轮审计：开头那次读接管行可能早于「懒建接管行」的
-            # 派活（upload-only 文档的接管行只在首次派活时才建）。那段窗口里任务
-            # 已经建好、接管行也写进去了，而这里还拿着旧的 None → 漏级联、无 outbox。
-            # 软删提交前**再读一次**，以最新值为准。
-            fresh_row = await TaskCenterDocumentRepository(session).read(
-                document_id, tenant_id
-            )
-            cascade_task_id = (
-                fresh_row.task_id if fresh_row is not None else task_center_task_id
-            )
-            if cascade_task_id:
-                await TaskCenterDocumentRepository(session).enqueue_cleanups(
-                    tenant_id, [cascade_task_id]
-                )
+            # 2026-12-02：不再为「删任务」落 outbox。任务行保留，软删提交即可。
             # 相似建议/签名随文档删除一并清理；savepoint 隔离，失败不影响删除主流程
             await safe_clear_document_similarity_state(
                 session, tenant_id, document_id,
@@ -3607,49 +3689,8 @@ class DocumentService:
             audit_payload["request_params"] = {"source": "destroy"}
         schedule_emit(audit_payload)
 
-        # 文档（源头）已经删了：把任务中心那一行也清掉。best-effort —— 任务中心
-        # 不可用不能反过来让删文档失败（残留只是一条列表记录，且它若已是终态就
-        # 不再占并发名额；真正危险的是 running 孤儿，那条路由停用文档的闸挡着）。
-        if cascade_task_id:
-            await self._delete_task_center_task(tenant_id, cascade_task_id)
-
+        # 任务中心的任务**不删**：保留原始终态供审计/排障；删文档不再有出站级联。
         return {"id": document_id, "deleted": True}
-
-    async def _delete_task_center_task(
-        self, tenant_id: str, task_id: str
-    ) -> None:
-        """删掉一条已经失去源头（文档）的任务（2026-11-17 加）。
-
-        与 `KnowledgeInfoService._delete_task_center_tasks` 同一套纪律：删完源头
-        之后调用、`force=True`（文档都没了，任务在不在跑都不再重要）、失败只记
-        `error` 不让删文档失败。单条版本不做切片。
-        """
-        from jonex_core.capability.business.task_center import (
-            get_task_center_client,
-        )
-
-        try:
-            result = await get_task_center_client().delete_task(
-                tenant_id, task_id, force=True
-            )
-        except Exception:
-            logger.error(
-                "删文档级联清任务中心失败 task=%s", task_id, exc_info=True
-            )
-            return
-        if not result.success:
-            logger.error(
-                "删文档级联清任务中心被拒 task=%s code=%s: %s",
-                task_id, result.code, result.message,
-            )
-            return
-        # 删成功才清 outbox；失败保留，由后台 30 秒循环补。
-        async with get_db_session() as session:
-            await TaskCenterDocumentRepository(session).clear_cleanup(
-                tenant_id, task_id
-            )
-            await session.commit()
-        logger.info("删文档级联清任务中心 task=%s", task_id)
 
     # ── 第 3 期生命周期：索引清理 / 归档 / 恢复 / 销毁 ──
 
@@ -3728,6 +3769,9 @@ class DocumentService:
         **已软删**的文档与 KB 行，按行反查会拿到空值（文档行读不到 → 默认 rag；
         KB 行已删 → kb_type 查不到），必须用删除前的快照值。
         """
+        if kb_type is None:
+            kb_type = await self._get_kb_type(tenant_id, kb_id)
+
         # 引擎投影只在引擎库：先按文档行粘性值判定是否要清 jxa 投影。
         # 这一步必须在文档行仍可见时读（delete_document 在本函数之后才软删）。
         if doc_backend is None:
@@ -3776,7 +3820,7 @@ class DocumentService:
                 logger.warning(
                     "RAG batch delete failed for doc %s", document_id, exc_info=True,
                 )
-        else:
+        elif kb_type != "jonex_wiki":
             logger.warning(
                 "No LightRAG doc_ids found for document %s (file_name=%s), "
                 "LightRAG cleanup will be skipped",
@@ -3784,8 +3828,8 @@ class DocumentService:
             )
 
         # ── [jonex] kb_type 分流 ──
-        if kb_type is None:
-            kb_type = await self._get_kb_type(tenant_id, kb_id)
+        if kb_type == "jonex_wiki" and batch_failed:
+            raise RuntimeError("Wiki 文档的历史 LightRAG 切片清理失败")
 
         if kb_type == "openkb":
             from .openkb_service import KnowledgeCompilerService  # [jonex] lazy import 避免循环依赖
@@ -3809,6 +3853,15 @@ class DocumentService:
                     kb_name=kb_id, document_id=document_id,
                     tenant_id=tenant_id, kb_id=kb_id,
                 )
+            except ResourceNotFoundError as exc:
+                # Some platform uploads have no engine row. Only accept the
+                # exact response for this document; preserve other failures.
+                if (
+                    exc.details.get("engine_error_code") != "not_found"
+                    or exc.message != f"文档 {document_id} 不存在"
+                ):
+                    raise
+                logger.info("Jonex Wiki document %s is absent from the engine", document_id)
             except Exception:
                 ok = False
                 logger.warning("Failed to remove Jonex Wiki document %s", document_id, exc_info=True)
@@ -4682,13 +4735,15 @@ class DocumentService:
             kb_id = doc.knowledge_base_id or ""
             file_name = doc.file_name or ""
 
-        rag_doc_ids = await self._resolve_rag_doc_ids(
-            tenant_id=tenant_id,
-            document_id=document_id,
-            kb_id=kb_id,
-            file_name=file_name,
-            rag_doc_ids=rag_doc_ids,
-        )
+        kb_type = await get_kb_type_or_none(tenant_id, kb_id)
+        if kb_type != "jonex_wiki":
+            rag_doc_ids = await self._resolve_rag_doc_ids(
+                tenant_id=tenant_id,
+                document_id=document_id,
+                kb_id=kb_id,
+                file_name=file_name,
+                rag_doc_ids=rag_doc_ids,
+            )
         # ⚠️ 归档也要看清理结果（2026-11-19 审计）：清理失败却把 rag_doc_ids 清空，
         # 残留切片既仍可被检索、又失去后续清理的锚点，补偿器也不会再碰它。
         # 失败时保留 rag_doc_ids，交给 `IndexCleanupScheduler` / `purge_stale_chunks`
@@ -4699,6 +4754,7 @@ class DocumentService:
             kb_id=kb_id,
             file_name=file_name,
             rag_doc_ids=rag_doc_ids,
+            **({"kb_type": kb_type} if kb_type == "jonex_wiki" else {}),
         )
         if not indexes_ok:
             logger.warning(

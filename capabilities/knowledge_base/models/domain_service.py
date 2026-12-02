@@ -20,7 +20,8 @@ class DomainService(TenantMixin, TimestampMixin, SoftDeleteMixin, Base):
     description = Column(Text)
     domain_type = Column(String(64))
     status = Column(String(32), default="active")
-    api_key_encrypted = Column(String(512))
+    # 只存调用凭证的 sha256 指纹；明文仅在轮换响应中出现一次，不落库。
+    api_key_hash = Column(String(64))
     enabled = Column(SmallInteger, default=1)
 
     def to_dict(self, include_kb_ids: list[str] | None = None, space_name: str = "", kb_names: dict[str, str] | None = None, kb_types: list[str] | None = None):
@@ -31,7 +32,6 @@ class DomainService(TenantMixin, TimestampMixin, SoftDeleteMixin, Base):
             "name": self.name, "description": self.description,
             "domain_type": self.domain_type,
             "status": self.status,
-            "api_key_encrypted": self.api_key_encrypted,
             "enabled": self.enabled,
             "kb_ids": kb_ids,
             "kb_types": kb_types if kb_types is not None else [],
@@ -60,7 +60,9 @@ class ServiceApiKey(TenantMixin, TimestampMixin, SoftDeleteMixin, Base):
     id = Column(String(64), primary_key=True, default=lambda: uuid.uuid4().hex)
     service_id = Column(String(64), nullable=False, index=True)
     key_prefix = Column(String(16), nullable=False, default="sk")
-    key_encrypted = Column(String(512), nullable=False)
+    # 凭证只以 sha256 指纹落库；key_hint 仅供列表展示脱敏串（**** + 后 6 位）
+    key_hash = Column(String(64), nullable=False)
+    key_hint = Column(String(16), nullable=False, default="")
     expires_at = Column(DateTime, nullable=True)
     is_active = Column(SmallInteger, default=1)
 
@@ -71,7 +73,7 @@ class ServiceApiKey(TenantMixin, TimestampMixin, SoftDeleteMixin, Base):
             "key_prefix": self.key_prefix,
             "expires_at": self.expires_at.isoformat() if self.expires_at else None,
             "is_active": self.is_active,
-            "key_encrypted": self.key_encrypted,
+            "key_hint": self.key_hint,
             "created_at": self.created_at.isoformat() if self.created_at else None,
         }
 
@@ -85,4 +87,3 @@ class ServiceConfig(TenantMixin, TimestampMixin, SoftDeleteMixin, Base):
     config_key = Column(String(128), nullable=False)
     config_value = Column(Text)
     description = Column(String(512))
-

@@ -222,6 +222,11 @@ class TaskCenterDocument(Base, TenantMixin, TimestampMixin):
     #: `None` = 未知（升级前的老行 / 老运行方），看门狗回落「compile 才算最后一步」。
     last_step = Column(Boolean, nullable=True, default=None)
 
+    #: 这一步的超时秒数（2026-11-27 加，任务中心派活报文 `timeout_seconds`，取自编排）。
+    #:
+    #: 运行方据此**自己判超时**（提交前 / 轮询收尾 / 成功收口前各判一次），超时照常上报。
+    #: `None` = 老行 / 老任务中心没带 → 回落本地硬超时 `TC_STEP_HARD_TIMEOUT_SEC`。
+    step_timeout_seconds = Column(Integer, nullable=True)
     #: 看门狗的计时基准。**不是 `created_at`** —— 那个是「接管开始」的时刻，
     #: 而每步的活是从「本步开始」算的，共用一个基准会把前一步的耗时算到后一步头上。
     #:
@@ -245,6 +250,7 @@ class TaskCenterDocument(Base, TenantMixin, TimestampMixin):
             "state": self.state,
             "current_step": self.current_step,
             "last_step": None if self.last_step is None else bool(self.last_step),
+            "step_timeout_seconds": self.step_timeout_seconds,
             "execution_id": self.execution_id,
             "handled_execution_id": self.handled_execution_id,
             "rag_task_id": self.rag_task_id,

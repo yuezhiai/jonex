@@ -186,6 +186,13 @@ _JONEX_WIKI_STALE_DOCS_SQL = """
      WHERE tenant_id = :tenant AND knowledge_base_id = :kb AND is_deleted = 0
        AND status = 'ready'
        AND (llm_wiki_compile_status = 'stale' OR llm_wiki_compile_status IS NULL)
+       -- 2026-12-01：编排的最后一步就是 parse（last_step=True + current_step='parse'）
+       -- ⇒ 这条链**本来就没打算编译**，补投巡检不许替它编译（文档停在「待编译」）。
+       -- 老任务中心 last_step 为 NULL → 不命中这条，维持原有的补投兜底。
+       AND NOT EXISTS (SELECT 1 FROM knowledge_base.task_center_documents tcd_po
+            WHERE tcd_po.document_id = d.id AND tcd_po.tenant_id = d.tenant_id
+              AND tcd_po.current_step = 'parse'
+              AND tcd_po.last_step IS TRUE)
        AND NOT EXISTS (SELECT 1 FROM knowledge_base.task_center_documents tcd
             WHERE tcd.document_id = d.id AND tcd.tenant_id = :tenant
               -- 2026-11-19 审计：排除条件从「有 released 行」改成「行仍归任务中心在管」。
@@ -2089,14 +2096,17 @@ class ReconciliationService:
                 ingest_backend.backend_for_document(doc) == "jonex_anything"
                 and ont_status != "completed"
             ):
-                # [jonex] P3a：**解析链收尾**（没有本体结果）才直接标 READY。
-                # ⚠️ 任务中心 compile 步也会给 jxa 文档抽本体：那时
-                # `ont_status=completed`，必须走下面的写图/失败分支 —— 无条件
-                # READY 会把写图失败或 schema fencing 整个吞掉，并让 compile 谎报成功。
-                await repo.set_ontology_status(doc, OntologyStatus.READY)
+                # [jonex] P3a（2026-11-27 更正）：**解析链收尾没有本体结果 ≠ 编译完成**。
+                # 这里以前直接置 READY，与 `task_watch_service` 里同一处旧逻辑一起，把
+                # 「解析完成待编译」冒充成「编译完成」（单步 parse 编排的 Ontology 库必现）。
+                # 现在保持 pending（本分支不写任何值，落到链尾即维持原状态）：只有
+                # compile 步真正抽出本体、或明确回报「空本体」时才会置 READY。
+                # 任务中心文档即便停在 pending 也不会被对账的**发起型**扫描捡走——
+                # 那趟已用 `MANAGED_STATES`（含 `released`）排除它们；无接管行的旧链路
+                # 文档则保持「解析完自动抽本体」的原有行为。
                 logger.info(
-                    "P3a 新链路解析收尾（无本体结果），直接标 READY: doc_id=%s task=%s",
-                    doc.id, doc.rag_task_id,
+                    "P3a 解析链收尾（无本体结果），保持 ontology_status 不变: doc_id=%s task=%s status=%s",
+                    doc.id, doc.rag_task_id, ont_status or "pending",
                 )
             elif ont_status == "completed" and neo4j_ok:
                 # [jonex] P1-E：写图成功后记录已应用的 schema 版本/hash，
@@ -3696,6 +3706,15 @@ class ReconciliationService:
                                            AND owner.execution_id IS NULL
                                            AND owner.handled_execution_id IS NOT NULL))))
                ))
+               -- 2026-12-01：编排的最后一步就是 parse（last_step=True + current_step='parse'）
+               -- ⇒ 这条链本来就没打算编译，补投巡检不许替它编译（文档停在「待编译」）。
+               AND NOT EXISTS (
+                   SELECT 1 FROM knowledge_base.task_center_documents tcd_po
+                    WHERE tcd_po.document_id = d.id
+                      AND tcd_po.tenant_id = d.tenant_id
+                      AND tcd_po.current_step = 'parse'
+                      AND tcd_po.last_step IS TRUE
+               )
                AND NOT EXISTS (
                    SELECT 1 FROM knowledge_base.task_center_documents tcd
                     WHERE tcd.document_id = d.id

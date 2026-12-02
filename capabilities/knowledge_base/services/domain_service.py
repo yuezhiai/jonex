@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import httpx
 import logging
 import uuid
@@ -32,6 +33,23 @@ from ..models.domain_service import (
 from .kb_type_service import DEFAULT_KB_TYPE, get_kb_types
 
 logger = logging.getLogger(__name__)
+
+
+def _hash_key(raw: str) -> str:
+    """凭证指纹：sha256 hex。
+
+    随机 Key（`uuid4().hex`，128 bit 熵）不可枚举，无盐 sha256 足以防反推，
+    且数据库迁移脚本可用 `encode(sha256(...), 'hex')` 算出同样结果。
+    """
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _mask_key(raw: str) -> str:
+    """列表展示用的脱敏串：`****` + 后 6 位。
+
+    保留后 6 位是为了让使用者能区分不同 Key；前缀不可还原。
+    """
+    return "****" + raw[-6:]
 
 
 class DomainServiceService:
@@ -356,9 +374,10 @@ class DomainServiceService:
             repo = DomainServiceRepository(session)
             await repo.get_required(service_id, tenant_id)
             new_key = uuid.uuid4().hex
-            await repo.update(service_id, tenant_id, api_key_encrypted=new_key)
+            await repo.update(service_id, tenant_id, api_key_hash=_hash_key(new_key))
             await session.commit()
-            return {"api_key": new_key}
+            # 明文仅在本次响应出现一次，不落库、不入审计
+            return {"key_plaintext": new_key, "key_hint": _mask_key(new_key)}
 
     # ── API Key multi-key management ──
 
@@ -394,12 +413,14 @@ class DomainServiceService:
                 tenant_id=tenant_id,
                 service_id=service_id,
                 key_prefix=prefix,
-                key_encrypted=new_key,
+                key_hash=_hash_key(new_key),
+                key_hint=_mask_key(new_key),
                 expires_at=expires_at,
                 is_active=1,
             )
             await session.commit()
-            return obj.to_dict()
+            # 明文仅在创建响应出现一次；列表后续只返回 key_hint
+            return {**obj.to_dict(), "key_plaintext": new_key}
 
     async def delete_api_key(self, key_id: str, service_id: str, tenant_id: str) -> bool:
         tenant_id = require_tenant(tenant_id)

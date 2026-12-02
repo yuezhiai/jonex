@@ -127,6 +127,11 @@ class KnowledgeDocument(Base, TenantMixin, TimestampMixin, SoftDeleteMixin):
             "rag_task_id": self.rag_task_id,
             "rag_doc_ids": self.rag_doc_ids or [],
             "error_message": self.error_message,
+            # 失败原因代号 + 参数（2026-11-27）：与任务中心同一套「存代号、读时渲染」。
+            # 由运行方判死时写进 `extra_metadata`（如超时）；前端按当前语言渲染，
+            # 缺省才回落上面那句 `error_message`。
+            "error_code": (self.extra_metadata or {}).get("error_code"),
+            "error_params": (self.extra_metadata or {}).get("error_params"),
             "ontology_status": self.ontology_status,
             "ontology_error": self.ontology_error,
             "ontology_retry_count": self.ontology_retry_count or 0,

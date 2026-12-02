@@ -81,8 +81,19 @@ from capabilities.knowledge_base.dtos import (
     TagCreateRequest,
     TagUpdateRequest,
 )
-from jonex_core.common import CapabilityInvokeError, InvalidApiKeyError, InvalidParameterError, JonexException
-from jonex_core.common import get_config, get_logger, success_response, transmit_locale_header
+from jonex_core.common import CapabilityInvokeError, CapabilityTimeoutError, InvalidApiKeyError, InvalidParameterError, JonexException, PayloadTooLargeError
+from jonex_core.common import (
+    BUDGET_HEADER,
+    MIN_ATTEMPT_MS,
+    BudgetContext,
+    budget_enabled,
+    get_config,
+    get_logger,
+    http_timeout,
+    prepare_attempt,
+    success_response,
+    transmit_locale_header,
+)
 from jonex_core.common.i18n import translate
 from jonex_core.common.file_source_util import parse_file_source
 from jonex_core.common.tenant import extract_tenant_id
@@ -129,7 +140,6 @@ def _safe_inline_media_type(mime: str | None) -> str:
     return _media_type_with_charset(mime)
 
 
-
 def _capability_error_keys(capability_id: str) -> tuple[str, str]:
     """能力错误 i18n 键分流:atomic-rag 与 knowledge-base 各用一套文案。"""
     if capability_id == "atomic.rag.lightrag.v1":
@@ -156,8 +166,14 @@ async def _invoke_sidecar_capability(
     tenant_id: Optional[str] = None,
     timeout: Optional[float] = None,
     http_client: Optional[httpx.AsyncClient] = None,
+    retry_transport: bool = True,
 ) -> dict:
-    """经 Sidecar invoke 转发到指定能力服务(Gateway 唯一能力调用出口)。"""
+    """经 Sidecar invoke 转发到指定能力服务(Gateway 唯一能力调用出口)。
+
+    `retry_transport=False` 关掉瞬态连接错误的自动重发（默认开）。**非幂等动作
+    必须关**：重发可能让同一个动作做两遍，第二次还会以业务错（如内容判重 1003）
+    的形式返回，把「第一次其实已经成功」掩盖成失败。调用方自己决定怎么补偿。
+    """
     config = get_config()
     tenant_id = tenant_id or extract_tenant_id(request)
     request_id = getattr(request.state, "request_id", "")
@@ -190,6 +206,8 @@ async def _invoke_sidecar_capability(
 
     # Sidecar 瞬态连接错误（重启/DNS/端口未就绪）做指数退避 + 全抖动重试
     max_retries = int(os.getenv("GATEWAY_SIDECAR_RETRIES", "2"))
+    if not retry_transport:
+        max_retries = 0
     base_delay = float(os.getenv("GATEWAY_SIDECAR_BASE_DELAY", "1.0"))
     max_delay = float(os.getenv("GATEWAY_SIDECAR_MAX_DELAY", "8.0"))
     timeout = timeout if timeout is not None else float(os.getenv("GATEWAY_SIDECAR_TIMEOUT", "180"))
@@ -197,6 +215,18 @@ async def _invoke_sidecar_capability(
     last_exc: BaseException | None = None
     wait_before_ms: Optional[int] = None
     for attempt in range(max_retries + 1):
+        # [jonex] 请求级超时预算：**每次尝试前重算**。重试和退避 sleep 都会消耗
+        # 时间，循环外算一次会让三次重试各拿到一份完整时限（最坏 3×180s）。
+        # 显式 timeout（图片识别 55s、RAG 抽取 600s 等）是本路由的上限。
+        attempt_timeout, remaining_ms = prepare_attempt(timeout, headers)
+        if remaining_ms is not None and remaining_ms <= MIN_ATTEMPT_MS:
+            raise CapabilityTimeoutError(
+                message=translate(
+                    _capability_error_keys(capability_id)[0],
+                    fallback="能力调用超时",
+                ),
+                details={"action": action, "capability_id": capability_id},
+            )
         # N2 物理 Attempt 埋点（监控旁路）。kb / rag 两条链路共用本循环，故一处埋点即覆盖两条。
         with attempt_span(
             request_id=request_id,
@@ -207,7 +237,7 @@ async def _invoke_sidecar_capability(
             wait_before_ms=wait_before_ms,
         ) as att:
             try:
-                async with _sidecar_client(timeout, http_client) as client:
+                async with _sidecar_client(http_timeout(attempt_timeout), http_client) as client:
                     response = await client.post(
                         f"{config.SIDECAR_URL}/invoke",
                         json=sidecar_payload,
@@ -274,17 +304,20 @@ async def _call_kb_capability(
     tenant_id: Optional[str] = None,
     timeout: Optional[float] = None,
     http_client: Optional[httpx.AsyncClient] = None,
+    retry_transport: bool = True,
 ) -> dict:
     """知识库能力 invoke 转发(向后兼容委托,capability_id 固定 business.knowledge_base.v1)。
 
     `timeout` 原样交给 `_invoke_sidecar_capability`：长操作（演化试跑 / 采纳）按请求
     放宽，不走全局 `GATEWAY_SIDECAR_TIMEOUT`。缺省 `None` = 沿用全局默认。
+    `retry_transport` 见 `_invoke_sidecar_capability` 的同名参数。
     """
     return await _invoke_sidecar_capability(
         request, action, payload,
         capability_id="business.knowledge_base.v1",
         user_id=user_id, tenant_id=tenant_id,
         timeout=timeout, http_client=http_client,
+        retry_transport=retry_transport,
     )
 
 
@@ -1630,6 +1663,21 @@ async def search_documents_stream(
     _RESPONSE_RE = re.compile(r'"response"\s*:\s*"((?:[^"\\]|\\.)*)"')
     # 急切捕获 locale：流式生成器 body 在中间件 reset 后迭代，惰性读会拿到 None
     _locale = getattr(request.state, "locale", None)
+    # 同理急切捕获预算：流式生成器在中间件 reset 之后才迭代，这里先算好。
+    # 流式预算只约束「两次收包的最大间隔」（首字节与中途卡住），不约束整个流的时长。
+    _stream_timeout_cap = float(os.getenv("GATEWAY_SIDECAR_TIMEOUT", "180"))
+    _remaining_ms = BudgetContext.remaining_ms() if budget_enabled() else None
+    if _remaining_ms is not None:
+        _budget_ms: Optional[int] = max(
+            1, min(int(_stream_timeout_cap * 1000), int(_remaining_ms))
+        )
+    else:
+        _budget_ms = int(_stream_timeout_cap * 1000) if budget_enabled() else None
+    # 客户端超时必须与下发给下游的预算一致：以前固定 120s 而下发 180s，
+    # 等于网关比侧车先断，预算再合理也没用。
+    _stream_client_timeout = (
+        _budget_ms / 1000.0 if _budget_ms is not None else _stream_timeout_cap
+    )
 
     async def _generate():
         chunk_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
@@ -1646,9 +1694,13 @@ async def search_documents_stream(
         }
         if _locale:
             _stream_headers["X-Lang"] = _locale
+        if _budget_ms is not None:
+            _stream_headers[BUDGET_HEADER] = str(_budget_ms)
 
         try:
-            async with httpx.AsyncClient(timeout=120.0) as client:
+            async with httpx.AsyncClient(
+                timeout=http_timeout(_stream_client_timeout)
+            ) as client:
                 async with client.stream(
                     "GET",
                     f"{sidecar_url}/invoke/stream/rag",
@@ -2881,7 +2933,6 @@ async def disable_service(request: Request, service_id: str):
     """停用指定领域服务"""
     result = await _call_kb_capability(request, "disable_service", {"service_id": service_id})
     return success_response(data=result, message="领域服务已停用")
-
 
 
 @router.get("/services/{service_id}/api-keys", summary="获取 API Key 列表")
@@ -5825,6 +5876,37 @@ async def ingest_lineage_event(
         ds_id, ingest_key, body))
 
 
+# ── 图片代理上限 ──────────────────────────────────────────────
+# 图片资产仍由网关同源代理（S3/MinIO 的预签名地址浏览器不可达）；
+# 按上游 Content-Length 封顶，避免大扫描件占用网关带宽。
+MCP_ASSET_PROXY_MAX_BYTES = int(
+    os.getenv("MCP_ASSET_PROXY_MAX_BYTES", str(20 * 1024 * 1024))
+)
+
+
+def _request_client_ip(request: Request) -> str:
+    """真实客户端 IP：X-Real-IP → XFF 首段 → TCP 对端（nginx 已透传前两者）。"""
+    real = (request.headers.get("x-real-ip") or "").strip()
+    if real:
+        return real
+    forwarded = request.headers.get("x-forwarded-for") or ""
+    first = forwarded.split(",")[0].strip()
+    if first:
+        return first
+    client = getattr(request, "client", None)
+    return client.host if client else ""
+
+
+def _normalize_ip(value: str) -> str:
+    """与签票侧口径对齐：合法 IP 归一化（IPv6 压缩写法），非法值原样返回。"""
+    import ipaddress
+
+    try:
+        return str(ipaddress.ip_address((value or "").strip()))
+    except ValueError:
+        return (value or "").strip()
+
+
 @ingest_router.get("/documents/{document_id}/raw", summary="原文查看（token 或 JWT 鉴权；302 / 本地流式 / 同源代理）")
 async def get_raw_document(
     request: Request,
@@ -5847,10 +5929,24 @@ async def get_raw_document(
 
     - ``download=1``：响应头改为 attachment + 原文件名（浏览器触发下载）；对象存储直连场景由预签名 URL 的 response-content-disposition 参数承载。
     """
+    is_mcp_ticket = False
     if token:
         info = verify_view_token(token)
         if not info or info.get("doc_id") != document_id:
             raise InvalidApiKeyError(message=translate("err.kb.view_ticket_invalid", fallback="查看票据无效或已过期"))
+        # MCP read_source 票据可绑发起端 IP：换网络后链接即失效，防转发。
+        if info.get("client_ip") and info["client_ip"] != _normalize_ip(
+            _request_client_ip(request)
+        ):
+            raise InvalidApiKeyError(message=translate(
+                "err.kb.view_ticket_ip_mismatch",
+                fallback="查看票据与当前网络不匹配，请重新获取",
+            ))
+        is_mcp_ticket = bool(info.get("mcp_key_id") or info.get("client_ip"))
+        if is_mcp_ticket:
+            # MCP 票据一律 302：字节由客户端直接向对象存储取，不经过网关。
+            # 客户端可以改 query，这里强制覆盖，防止主动要求网关代取。
+            proxy = False
         tenant_id = info["tenant_id"]
     else:
         # 兼容旧路径：无票据时必须能解出用户。仅凭 X-Tenant-ID 不能证明用户身份
@@ -6063,12 +6159,12 @@ async def get_wiki_resource_media(request: Request, object_id: str,
     return StreamingResponse(body(), status_code=upstream.status_code, headers=response_headers)
 
 
-@ingest_router.get("/documents/{document_id}/assets/{image_idx}", summary="图片资产查看（token 或 JWT 鉴权；302 / 本地流式）")
 async def _proxy_presigned_stream(presigned: str, request: Request, media_type: str):
     """同源代理一个预签名 URL 的字节（Range 透传）—— 图片/资产端点共用。
 
     与 `/documents/{id}/raw?proxy=1` 的代理同口径：`local_address="0.0.0.0"` 强制
     IPv4（容器 DNS 可能同时给 IPv6，httpx 优先拨 IPv6 且不 fallback）。
+    按上游 Content-Length 封顶（``MCP_ASSET_PROXY_MAX_BYTES``），超限回 413。
     """
     range_header = request.headers.get("range")
     upstream_headers = {"Range": range_header} if range_header else {}
@@ -6085,6 +6181,20 @@ async def _proxy_presigned_stream(presigned: str, request: Request, media_type: 
     except Exception:
         await client.aclose()
         raise
+    size = int(upstream.headers.get("content-length") or 0)
+    if size and size > MCP_ASSET_PROXY_MAX_BYTES:
+        await upstream.aclose()
+        await client.aclose()
+        raise PayloadTooLargeError(
+            message=translate(
+                "err.kb.mcp_proxy_too_large",
+                params={"max_mb": MCP_ASSET_PROXY_MAX_BYTES // (1024 * 1024)},
+                fallback=(
+                    f"图片超过代理上限（{MCP_ASSET_PROXY_MAX_BYTES // (1024 * 1024)} MB）"
+                ),
+            ),
+            details={"file_size": size, "max_bytes": MCP_ASSET_PROXY_MAX_BYTES},
+        )
 
     async def _stream():
         try:

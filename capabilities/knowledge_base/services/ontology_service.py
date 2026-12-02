@@ -26,6 +26,68 @@ logger = logging.getLogger(__name__)
 
 
 class OntologyService:
+    async def _require_compile_step_in_task(
+        self, *, tenant_id: str, document_id: str
+    ) -> None:
+        """用户点「重新编译」前**只读**确认任务里真的有 `compile_1`（2026-12-02）。
+
+        jonex_wiki 的用户路径会先做「解析身份预检 + 自愈」，而自愈会直接调
+        `compile_documents`。如果编排里没有编译步骤，那一步会先把文档编译成功、
+        之后任务中心才拒绝——现象是「编译中→编译完成」，与预期相反。
+        所以这里先按 `task_id + compile_1` 只读问一次：没有就 1003，不触发自愈。
+
+        只读、不改任何任务状态；任务中心不可用/查不到时同样按「不能确认有编译步骤」
+        拒绝，宁可不编译也不做一次绕过编排的编译。
+        """
+        async with get_db_session() as session:
+            row = await TaskCenterDocumentRepository(session).read(
+                document_id, tenant_id
+            )
+        if row is None:
+            raise ResourceConflictError(
+                message=translate(
+                    "err.kb.task_center.no_task",
+                    fallback=(
+                        "这份文档没有任务中心任务，无法重跑它的步骤；"
+                        "请重新上传这份文档后再试"
+                    ),
+                ),
+                details={"document_id": document_id},
+            )
+
+        from jonex_core.capability.business.task_center import (
+            get_task_center_client,
+        )
+
+        from .task_runner_service import NODE_COMPILE
+
+        try:
+            result = await get_task_center_client().get_subtask(
+                tenant_id, row.task_id, NODE_COMPILE
+            )
+        except Exception as exc:  # noqa: BLE001 —— 查不到就不编译，不让异常跳过检查
+            reason = f"无法确认任务 {row.task_id} 的编译步骤"
+            raise ResourceConflictError(
+                message=translate(
+                    "err.kb.task_center.recompile_not_accepted",
+                    params={"reason": reason},
+                    fallback=f"任务中心未受理这次重新编译：{reason}",
+                ),
+                details={"document_id": document_id, "task_id": row.task_id},
+            ) from exc
+        if not result.success:
+            # **不把内部节点名（compile_1）暴露给用户**：对用户来说就是「这条任务
+            # 没有编译这个步骤」，节点名是编排内部实现。
+            reason = f"任务 {row.task_id} 里没有编译节点"
+            raise ResourceConflictError(
+                message=translate(
+                    "err.kb.task_center.recompile_not_accepted",
+                    params={"reason": reason},
+                    fallback=f"任务中心未受理这次重新编译：{reason}",
+                ),
+                details={"document_id": document_id, "task_id": row.task_id},
+            )
+
     async def _reroute_compile_to_task_center(
         self, *, tenant_id: str, document_id: str, operator_id: Optional[str] = None,
     ) -> dict:
@@ -257,6 +319,15 @@ class OntologyService:
             # 的前置校验（它不抽本体、没有 ontology schema），这也是它必须在这里分流、
             # 不能落到下面 lightrag 那段的原因。
             if not strict:
+                # ⚠️ **先只读确认任务里真的有 compile_1，再做自愈**（2026-12-02）：
+                # `assert_kb_parsed_sources_current` 的 `refresh_stale_sources` 会直接
+                # 调 `compile_documents` 编译。如果编排里根本没有编译步骤，这一步会
+                # 先把文档编译成功，之后任务中心才拒绝——用户看到「编译中→编译完成」，
+                # 与「没有编译步骤就拒绝」的预期相反。没有 compile_1 就当场 1003，
+                # 不做任何自愈/编译。
+                await self._require_compile_step_in_task(
+                    tenant_id=tenant_id, document_id=document_id
+                )
                 # ── [jonex] 整库解析身份预检 + 自愈（只走用户这条路）──
                 # 编译是整库级：本库任何一份产物的解析身份过期，引擎就会在取源材料阶段
                 # 硬失败。不预检的话，用户点「重新编译」→ 任务中心排队 → compile 步跑

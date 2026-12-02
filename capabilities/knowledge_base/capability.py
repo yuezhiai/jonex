@@ -47,6 +47,7 @@ from jonex_core.common.quota import get_system_quota
 from jonex_core.common.security_guards import assert_secure_jwt_secret
 from jonex_core.common.tenant import require_tenant
 from jonex_core.common.tenant_status import require_active_tenant
+from jonex_core.common.timeout_budget import spawn_detached
 
 from .repository.ontology_graph_repository import OntologyGraphRepository
 from .dtos.ontology_crud import (
@@ -123,6 +124,8 @@ _REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "upload_document": ("knowledge_base_id",),
     # 2026-11-18 加（任务定义执行配套）：只落文件、不触发解析/编译。
     "upload_document_only": ("knowledge_base_id",),
+    # 2026-11-27 加：执行前置的文件类型预检（只读，不落盘/不建行）。
+    "preview_parser_preset": ("knowledge_base_id", "file_name"),
     "list_documents": ("knowledge_base_id",),
     "documents_stats": ("knowledge_base_id",),
     "search": ("query",),
@@ -342,10 +345,23 @@ _REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "get_service_configs": ("service_id",),
     "update_service_configs": ("service_id",),
     "search_service": ("service_id", "query"),
+    # ── 开放 API 运行时（/open/v1）──
+    # 授权不来自用户身份，而来自 Sidecar 注入的 open_api_grants；四个动作必须与
+    # Sidecar 的 OPEN_API_ALLOWED_ACTIONS **逐字一致**（改名两边一起改）。
+    "open_api_search": ("service_id", "query"),
+    "open_api_submit_document": (
+        "service_id", "knowledge_base_id", "file_name", "staging_key",
+    ),
+    "open_api_request_upload": (
+        "service_id", "knowledge_base_id", "file_name", "file_size",
+    ),
+    "open_api_get_operation": ("operation_id",),
+    "open_api_list_knowledge_bases": ("service_id",),
     "set_document_folder": ("document_id", "knowledge_base_id"),
     "batch_set_document_folder": ("knowledge_base_id", "document_ids"),
     "generate_upload_url": ("knowledge_base_id", "file_name"),
     "get_raw_url": ("document_id",),
+    "get_raw_view_url": ("document_id",),
     "get_raw_content": ("document_id",),
     "get_raw_location": ("document_id",),
     # [jonex] §image-refs P2-3: 图片资产原文位置（ext 可选——缺省时按
@@ -1115,6 +1131,14 @@ _SPACE_EXEMPT_ACTIONS = frozenset({
     # Sidecar invoke 调用，报文只有 `scenario_id`、没有用户身份，也解析不出空间。
     # 与 execute/remove_task 同款：豁免的是「是不是这个空间的成员」，**不是租户闸**。
     "mark_template_scenario_published", "list_impacted_knowledge_bases",
+    # [jonex] 开放 API 运行时：调用方是**机器身份**（没有 user_id / 空间成员），
+    # 授权完全由 Key 的 open_api_grants 决定，判定在 `OpenApiService` 内完成。
+    # 放进空间判定只会因「解析不到空间/不是成员」误拒；**不是**跳过租户闸 ——
+    # 上面 `require_active_tenant` 对所有 action 都生效。
+    # ⚠ 同样不能放进 `_SEARCH_ACTIONS`：那条分组用的是用户可见性过滤，
+    #    对开放 Key 恒为空，会把已授权范围裁光。
+    "open_api_search", "open_api_submit_document", "open_api_request_upload",
+    "open_api_get_operation", "open_api_list_knowledge_bases",
 }) | _EVOLUTION_ACTIONS
 
 # 空间级管理：仅 owner 或租户管理员（tenant:write）。
@@ -1286,11 +1310,14 @@ _SPACE_READ_ACTIONS = frozenset({
     # capability 只认「你能不能进这个空间」，service 才认「这个空间里哪些 KB 归你」。
     "get_knowledge_info", "list_knowledge_info",
     "get_document",
+    # 执行前置：文件类型能否被该库的解析器接住（只读，按 KB 解析器配置判定）
+    "preview_parser_preset",
     "get_document_status", "get_document_quality_report",
     "get_document_quality_reports",
     "get_document_provenance",  # [jonex] 第2期 · 任务5/6：数据治理血缘读取
     "get_document_chunks", "get_document_parse_result",
     "get_chunk", "get_raw_content", "get_raw_location", "get_raw_url",
+    "get_raw_view_url",  # MCP read_source：签平台票据（不返回对象存储地址）
     "get_asset_raw_location",  # [jonex] §image-refs P2-3
     "get_document_source_spans",  # 引用 bbox 定位（只读，成员可见）
     # 文档版本链（只读）：与 get_document / get_raw_url 同口径，成员可见
@@ -1498,6 +1525,25 @@ class KnowledgeBaseCapability(BaseCapability):
     """Knowledge Base capability adapter."""
 
     _INTERNAL_ACTIONS = {"ingest_push", "ingest_lineage_event"}
+
+    # [jonex] 开放 API 运行时四个动作的必填校验归 `OpenApiService`。
+    # `_REQUIRED_FIELDS` 的通用校验只能回「参数验证失败」这种无指向文案，且返回
+    # 的是 HTTP 语义的 `code=400`（不是 JonexException 码段）；服务层都有逐字段
+    # 判定，能给出「缺少 service_id 或 query」这类可行动文案。
+    _OPEN_API_RUNTIME_ACTIONS = frozenset({
+        "open_api_search",
+        "open_api_submit_document",
+        "open_api_request_upload",
+        "open_api_get_operation",
+        "open_api_list_knowledge_bases",
+    })
+
+    async def __call__(self, request: CapabilityRequest) -> CapabilityResponse:
+        """开放 API 运行时动作跳过通用必填校验（见 ``_OPEN_API_RUNTIME_ACTIONS``）。"""
+        action = (request.payload or {}).get("action")
+        if action in self._OPEN_API_RUNTIME_ACTIONS:
+            return await self.execute(request)
+        return await super().__call__(request)
 
     # 任务中心 → 运行方的四个动作：报文里自带 `tenant_id`，运行方 handler 直接
     # 拿它构造 `ExecutionDispatch` / `RemoveTaskDispatch`。**必须与认证上下文比对**，
@@ -2035,6 +2081,10 @@ class KnowledgeBaseCapability(BaseCapability):
         ms = self.service.model_settings
         s = self._space
         sv = self._domain_service
+        # 开放 API 运行时（/open/v1）：授权来自 Sidecar 注入的 open_api_grants。
+        from .services.open_api_service import OpenApiService  # noqa: PLC0415
+
+        open_api = OpenApiService()
         quota = QuotaService()
         analytics = AnalyticsService()
         dsc = DataSourceConnectionService()
@@ -2256,6 +2306,8 @@ class KnowledgeBaseCapability(BaseCapability):
             "upload_document": lambda r, d: docs.upload_document(r.tenant_id, d, user_id=r.user_id, username=r.username, ip=r.ip),
             # 只落文件、不触发处理（任务定义执行时用）：文档行 PENDING，不建接管行、不提交任务。
             "upload_document_only": lambda r, d: docs.upload_document(r.tenant_id, d, user_id=r.user_id, username=r.username, ip=r.ip, trigger_processing=False),
+            # 执行前置：按该库解析器配置判「这个文件类型收不收」（只读，不落盘）
+            "preview_parser_preset": lambda r, d: self._preview_parser_preset(r, d),
             "list_documents": lambda r, d: docs.list_documents(r.tenant_id, d),
             "documents_stats": lambda r, d: docs.documents_stats(r.tenant_id, d),
             "get_document": lambda r, d: docs.get_document(r.tenant_id, d["document_id"], d),
@@ -2330,6 +2382,13 @@ class KnowledgeBaseCapability(BaseCapability):
                 d.get("file_size") or None,
             ),
             "get_raw_url": lambda r, d: _url_result(docs.get_raw_url(r.tenant_id, d.get("knowledge_base_id", ""), d["document_id"], user_id=r.user_id, username=r.username, ip=r.ip, mcp_key_id=(r.context or {}).get("mcp_key_id"))),
+            # MCP read_source：签 300s 平台票据、回相对路径；client_ip 用于下载端比对
+            "get_raw_view_url": lambda r, d: docs.get_raw_view_url(
+                r.tenant_id, d.get("knowledge_base_id", ""), d["document_id"],
+                user_id=r.user_id, username=r.username, ip=r.ip,
+                mcp_key_id=(r.context or {}).get("mcp_key_id"),
+                client_ip=d.get("client_ip"),
+            ),
             "get_raw_content": lambda r, d: docs.get_raw_content(r.tenant_id, d.get("knowledge_base_id", ""), d["document_id"], user_id=r.user_id, username=r.username, ip=r.ip, mcp_key_id=(r.context or {}).get("mcp_key_id")),
             "get_raw_location": lambda r, d: docs.get_raw_location(
                 r.tenant_id, d.get("knowledge_base_id", ""), d["document_id"],
@@ -3039,6 +3098,13 @@ class KnowledgeBaseCapability(BaseCapability):
                 d["service_id"], r.tenant_id, d["query"],
                 actor_user_id=r.user_id, trace_id=r.request_id,
             ),
+            # ── 开放 API 运行时（/open/v1）──
+            # 授权/资源校验都在 OpenApiService 内完成（空间判定已豁免）。
+            "open_api_search": open_api.search,
+            "open_api_submit_document": open_api.submit_document,
+            "open_api_request_upload": open_api.request_upload,
+            "open_api_get_operation": open_api.get_operation,
+            "open_api_list_knowledge_bases": open_api.list_knowledge_bases,
             # ── 引用富化 ──
             "resolve_references": lambda r, d: search.resolve_references(
                 r.tenant_id,
@@ -3283,6 +3349,39 @@ class KnowledgeBaseCapability(BaseCapability):
             dispatch[action] = lambda r, d, op=operation: parse.query_wiki_graph(r.tenant_id, op, d)
         dispatch.update(self.service.task_runner.bind())
         return dispatch
+
+    async def _preview_parser_preset(
+        self, request, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        """预检「这个文件能不能进这个库」：按 KB 的解析器配置解析后缀，不落盘、不建行。
+
+        与 `upload_document` 内部那次解析**同一份实现**（`_resolve_parser_preset`）：
+        后缀 → KB 已选中的 active 解析器声明的 `file_types`，定位不到就 1001。
+        任务中心执行接口在**写对象存储之前**调它，避免不支持的类型先落一份字节再失败。
+        """
+        from .services.document_service import _file_ext
+        from .services.kb_type_service import get_kb_type_or_none
+
+        kb_id = str(data["knowledge_base_id"]).strip()
+        file_name = str(data.get("file_name") or "")
+        # KB 不存在 → 1002（与上传路径的可预期错误一致），不要报成「没有可用解析器」
+        if await get_kb_type_or_none(request.tenant_id, kb_id) is None:
+            raise ResourceNotFoundError(
+                message=translate(
+                    "err.kb.not_found", fallback="知识库不存在或无权访问"
+                ),
+                details={"knowledge_base_id": kb_id},
+            )
+        parser_config_id, prompt_config_id = await self.service.documents._resolve_parser_preset(
+            request.tenant_id, kb_id, file_name
+        )
+        return {
+            "knowledge_base_id": kb_id,
+            "file_name": file_name,
+            "file_ext": _file_ext(file_name),
+            "parser_config_id": parser_config_id,
+            "prompt_config_id": prompt_config_id,
+        }
 
     async def _resolve_service_id_to_kb_ids(self, data: dict, tenant_id: str) -> list[str]:
         """从 service_id 解析 knowledge_base_ids 列表。
@@ -4922,7 +5021,8 @@ def _schedule_evolution_run(tenant_id: str, run_id: str) -> None:
             # never retrieved」。
             logger.warning("演化运行后台执行失败 run=%s: %s", run_id, exc)
 
-    task = asyncio.create_task(_run())
+    # 后台任务远晚于请求返回，必须脱离请求预算（否则每跳只剩 ~1ms 超时）。
+    task = spawn_detached(_run())
     _EVOLUTION_TASKS.add(task)
     task.add_done_callback(_EVOLUTION_TASKS.discard)
 
@@ -5009,7 +5109,8 @@ def _schedule_evolution_adopt(tenant_id: str, run_id: str,
             logger.warning("演化采纳后台执行失败 run=%s: %s", run_id, exc)
             await _mark_adopt_failed(tenant_id, run_id, str(exc) or repr(exc))
 
-    task = asyncio.create_task(_run())
+    # 后台任务远晚于请求返回，必须脱离请求预算（否则每跳只剩 ~1ms 超时）。
+    task = spawn_detached(_run())
     _EVOLUTION_TASKS.add(task)
     task.add_done_callback(_EVOLUTION_TASKS.discard)
 
@@ -5092,7 +5193,8 @@ def _schedule_evolution_batch_adopt(tenant_id: str,
             except asyncio.CancelledError:
                 pass
 
-    task = asyncio.create_task(_run())
+    # 后台任务远晚于请求返回，必须脱离请求预算（否则每跳只剩 ~1ms 超时）。
+    task = spawn_detached(_run())
     _EVOLUTION_TASKS.add(task)
     task.add_done_callback(_EVOLUTION_TASKS.discard)
 
@@ -5135,7 +5237,8 @@ def _schedule_landing_run(tenant_id: str, kb_id: str, run_id: str,
             )
             await _mark_landing_run_failed(tenant_id, run_id, exc)
 
-    task = asyncio.create_task(_run())
+    # 后台任务远晚于请求返回，必须脱离请求预算（否则每跳只剩 ~1ms 超时）。
+    task = spawn_detached(_run())
     _LANDING_TASKS.add(task)
     task.add_done_callback(_LANDING_TASKS.discard)
 

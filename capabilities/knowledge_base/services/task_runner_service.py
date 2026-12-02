@@ -150,7 +150,7 @@ from jonex_core.task_runtime import (
 
 from . import ingest_backend, kb_model_config, task_intent
 from .engine_chunk_reader import read_all_engine_chunks
-from ..models import DocStatus
+from ..models import DocStatus, OntologyStatus
 from ..models.task_center import (
     ACTIVE_STATES,
     TaskCenterDocState,
@@ -488,12 +488,14 @@ def _ensure_task_runtime() -> None:
 
 
 def _is_transient_engine_error(exc: BaseException) -> bool:
-    """下游引擎的瞬时故障（连接/超时）—— 这类失败**抛出**让任务中心重发。
+    """下游引擎的瞬时故障（连接/超时）。
 
-    2026-11-19 第二轮审计：原来所有提交失败都回 `ApiResponse.fail`，任务中心判
-    `REJECTED`（终态、不重派）—— atomic-rag 重启 10 秒就会把文档永久置 FAILED，
-    一次重试都没有。瞬时故障的正确处置是让传送层判 `DELIVERY_UNKNOWN`，
-    用**同一个 execution_id** 重发（引擎侧幂等键复用同一任务行）。
+    ⚠️ **它只决定失败原因怎么措辞，不决定抛不抛**：2026-12-01 起下游提交失败一律
+    **当场收口**（交还接管行 + 文档/编译状态落失败）。是否重试由任务中心按编排的
+    `max_retries` 决定，但**内置知识库编排有意配 0**（见 `090_seed_data.sql` 的
+    `version-kb-document-parse-compile-v3`）：提交失败即终局，不做编排级自动重试，
+    重试由用户重新解析/重新编译触发。从前这里用来「抛出 → 传送层判 DELIVERY_UNKNOWN
+    重发」，但 `RunnerBase.execute` 会先兜住异常，那条路实际不生效，还跳过了失败收尾。
     """
     import httpx
 
@@ -571,39 +573,46 @@ class TaskRunnerService(RunnerBase):
         try:
             rag_task_id = await self._submit_downstream(step_code, snapshot)
         except Exception as exc:  # noqa: BLE001
-            # 瞬时故障（连接/超时）→ 抛出让传送层判 DELIVERY_UNKNOWN 重发。
-            if _is_transient_engine_error(exc):
+            # 下游没送到 → **两边都失败**：
+            #   · 知识库这边：当场交还接管行、把失败落到文档/编译状态轴上，并回显式拒；
+            #   · 任务中心那边：按 REJECTED 判死，再按编排配置的 `max_retries` 决定重试
+            #     （重试由任务中心新开一次运行承担，与运行方无关）。**内置知识库编排
+            #     有意配 `max_retries=0`**，所以现役配置下这条路径就是终局：重试＝用户
+            #     重新解析/重新编译，不是平台自动重跑。
+            #
+            # ⚠️ **不再 raise**。从前瞬时故障会抛出、想让传送层判 `DELIVERY_UNKNOWN`
+            # 重发，但 `RunnerBase.execute` 的 `except Exception` 会先把它兜成失败壳
+            # —— 那条「重发」设计实际不生效，反而跳过了下面的失败收尾，文档卡在
+            # `PARSING` 直到看门狗 10 分钟后才解开。现在把重试整个交给任务中心的
+            # attempt 机制，失败原因也能完整落到这一步与文档上。
+            transient = _is_transient_engine_error(exc)
+            error_code = (
+                "err.kb.task_center.downstream_unreachable"
+                if transient
+                else "err.kb.task_center.downstream_submit_failed"
+            )
+            error_params = {"step": step_code, "error": str(exc)[:500]}
+            err_text = translate(
+                error_code,
+                params=error_params,
+                fallback=(
+                    f"{step_code} 步骤连接下游引擎失败（瞬时故障）：{exc}"
+                    if transient
+                    else f"{step_code} 步骤未能提交下游任务：{exc}"
+                ),
+            )
+            if transient:
                 logger.warning(
-                    "任务中心 %s 步提交下游遇到瞬时故障，交给派活侧重发: doc=%s execution=%s err=%s",
+                    "任务中心 %s 步提交下游遇到瞬时故障（按失败收口；内置编排 max_retries=0，不自动重试）: "
+                    "doc=%s execution=%s err=%s",
                     step_code, snapshot.document_id, ctx.execution_id, exc,
                 )
-                raise
-            # 发失败 → **显式拒**（子任务直接终态 failed，不回退 pending 重试）。
-            # 回退重试在这里没有意义：下游到底是「没建」还是「建了但响应丢了」我们
-            # 分不清，重来一次分不清的还是分不清。
-            # ⚠️ 但「重来一次」**确实会发生**，只是不由这个失败壳触发：管理方把
-            # `success=false` 判成 `REJECTED`（子任务终态、不再重派），可要是这个失败壳
-            # 本身没送达（传送层挂了），它判的是 `DELIVERY_UNKNOWN` —— 当轮原地重发同一个
-            # `execution_id` 最多 3 次。那几次会重新进 `begin_step`、重新调下游，
-            # 由幂等键 `task-execution:{execution_id}` 收口（引擎侧同键复用同一任务行）。
-            logger.exception(
-                "任务中心 %s 步提交下游失败: doc=%s execution=%s",
-                step_code, snapshot.document_id, ctx.execution_id,
-            )
+            else:
+                logger.exception(
+                    "任务中心 %s 步提交下游失败: doc=%s execution=%s",
+                    step_code, snapshot.document_id, ctx.execution_id,
+                )
             async with get_db_session() as session:
-                # ── ⚠️ 顺手把文档也落成 `FAILED`（`compile` 步除外，见下）──
-                # 这一步已经判死、不会再重试，可文档要是留在 `PARSING`，用户看到的是
-                # 「任务失败、文档还在解析中」，**而且两个出口都走不通**：
-                # `reparse_document` 与 `delete_document` 的守卫都按 `parsing` 拒
-                # （「文档正在解析/入库中，请等待完成后再…」），他只能等既有巡检兜底
-                # （软 1 小时探活 / 硬 6 小时判死）。落 `FAILED` 之后：用户马上看到真实
-                # 状态，而且 `FAILED` 是**可以重新解析、也可以删除**的（那两条守卫只拦
-                # 解析中 / 入库中）。
-                #
-                # 口径与看门狗的 `_fail_step` 一致：**`compile` 步不动文档状态**
-                # （本体 / Wiki 编译失败时文档本身仍是可用的，缺的只是图或 Wiki）。
-                # 落库失败只告警、绝不拦住交还（交还是用户的解封点，与看门狗同一条纪律）。
-                err_text = f"{step_code} 步骤未能提交下游任务：{exc}"
                 # **先 CAS 交还，命中才写文档**：出站可能耗时数十秒，期间新执行
                 # 可能已经接手这张卡并重置了文档。旧执行的失败不能把新执行正在
                 # 解析的文档标成 FAILED —— 交还落空 = 这张卡已不属于我。
@@ -620,8 +629,8 @@ class TaskRunnerService(RunnerBase):
                         report={
                             "status": "failed",
                             "error_message": err_text[:2000],
-                            "error_code": "err.kb.task_center.downstream_submit_failed",
-                            "error_params": {"step": step_code, "error": str(exc)[:500]},
+                            "error_code": error_code,
+                            "error_params": error_params,
                         },
                     )
                 except Exception:  # noqa: BLE001
@@ -629,26 +638,17 @@ class TaskRunnerService(RunnerBase):
                         "任务中心 %s 步失败后交还接管行没成功: doc=%s",
                         step_code, snapshot.document_id, exc_info=True,
                     )
-                if released and step_code != STEP_COMPILE:
-                    try:
-                        doc = await KnowledgeDocumentRepository(session).get_by_id(
-                            snapshot.document_id, snapshot.tenant_id,
-                        )
-                        if doc is not None:
-                            await KnowledgeDocumentRepository(session).set_status(
-                                doc, DocStatus.FAILED, error_message=err_text[:2000],
-                            )
-                    except Exception:  # noqa: BLE001
-                        logger.warning(
-                            "任务中心 %s 步失败后落文档状态没成功（不影响交还）: doc=%s",
-                            step_code, snapshot.document_id, exc_info=True,
-                        )
+                if released:
+                    await self._mark_doc_submit_failed(
+                        session,
+                        snapshot=snapshot,
+                        step_code=step_code,
+                        error_code=error_code,
+                        error_params=error_params,
+                        err_text=err_text,
+                    )
             return ApiResponse.fail(
-                translate(
-                    "err.kb.task_center.downstream_submit_failed",
-                    params={"step": step_code, "error": str(exc)},
-                    fallback=f"{step_code} 步骤未能提交下游任务：{exc}",
-                )
+                translate(error_code, params=error_params, fallback=err_text)
             )
 
         # ── 第三段事务：回写下游任务号 ──
@@ -854,6 +854,72 @@ class TaskRunnerService(RunnerBase):
             "（doc=%s task=%s step=%s 新代次=%s）",
             document_id, task_id, step_code, doc.content_generation,
         )
+
+    async def _mark_doc_submit_failed(
+        self,
+        session: Any,
+        *,
+        snapshot: "_StepSnapshot",
+        step_code: str,
+        error_code: str,
+        error_params: Dict[str, Any],
+        err_text: str,
+    ) -> None:
+        """下游提交失败后，把「失败」落到文档对应的状态轴上。
+
+        - `parse`：文档整体置 `FAILED` —— 用户马上看到真实状态，且可以重新解析/删除
+          （那两个守卫只拦解析中 / 入库中，卡在 `PARSING` 反而两个出口都走不通）。
+        - `compile`：**只标编译失败**，文档本身仍可用：本体库写 `ontology_status=failed`，
+          openkb / jonex_wiki 写 `llm_wiki_compile_status=failed`。与看门狗
+          `_fail_step(mark_compile_failed=...)` 同一口径。
+
+        写之前做代次 fencing：旧执行的失败不能覆盖新执行重置后的文档（同看门狗）。
+        落库失败只告警，绝不拦住交还（交还是用户的解封点）。
+
+        ⚠️ **现役内置编排不做编排级重试**（`max_retries=0`）：这里落下的失败就是终局，
+        用户需要手动重新解析/重新编译；不要指望下游异常后平台会自动再跑一遍。
+        """
+        try:
+            repo = KnowledgeDocumentRepository(session)
+            doc = await repo.get_by_id(snapshot.document_id, snapshot.tenant_id)
+            if doc is None:
+                return
+            if (
+                snapshot.content_generation is not None
+                and getattr(doc, "content_generation", None) != snapshot.content_generation
+            ):
+                logger.info(
+                    "下游提交失败跳过文档写回（代次已推进）: doc=%s snap_gen=%s cur_gen=%s",
+                    snapshot.document_id,
+                    snapshot.content_generation,
+                    getattr(doc, "content_generation", None),
+                )
+                return
+            # 代号 + 参数落 `extra_metadata`：知识库前端按当前语言渲染（同看门狗口径）。
+            meta = dict(doc.extra_metadata or {})
+            meta["error_code"] = error_code
+            meta["error_params"] = error_params
+            doc.extra_metadata = meta
+            if step_code == STEP_COMPILE:
+                if snapshot.kb_type in (_KB_TYPE_OPENKB, _KB_TYPE_JONEX_WIKI):
+                    doc.llm_wiki_compile_status = "failed"
+                    doc.llm_wiki_compile_error = err_text[:1000]
+                    await session.flush()
+                else:
+                    await repo.set_ontology_status(
+                        doc, OntologyStatus.FAILED, error=err_text[:1000],
+                    )
+            else:
+                await repo.set_status(
+                    doc, DocStatus.FAILED, error_message=err_text[:2000],
+                )
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "任务中心 %s 步失败后落文档状态没成功（不影响交还）: doc=%s",
+                step_code,
+                snapshot.document_id,
+                exc_info=True,
+            )
 
     async def _prepare_step(
         self, execution: ExecutionDispatch, step_code: str, tenant_id: str
@@ -1211,6 +1277,8 @@ class TaskRunnerService(RunnerBase):
                 execution_id=execution.execution_id,
                 # 三态透传：None = 老运行方没带（看门狗回落 compile 判定）
                 last_step=getattr(execution, "is_last_step", None),
+                # 编排给的超时（2026-11-27）：本步判定与看门狗判死都按它，None 回落本地硬超时
+                step_timeout_seconds=getattr(execution, "timeout_seconds", None),
             )
             if not started:
                 # 从上面读到写之间接管行变了（被删任务 / 被看门狗交还）—— 这次派活
@@ -1792,19 +1860,29 @@ class TaskRunnerService(RunnerBase):
         return ApiResponse.ok()
 
     async def task_stopped(
-        self, tenant_id: str, space_id: str, task_id: str
+        self,
+        tenant_id: str,
+        space_id: str,
+        task_id: str,
+        *,
+        reason: Optional[str] = None,
+        step: Optional[str] = None,
+        execution_id: Optional[str] = None,
     ) -> ApiResponse[None]:
         """管理方**通知**：这条任务被用户停了（§4.1 ③，2026-09-30 加）。
 
-        **我们怎么回应**：把那张接管行交还出去 —— **那正是解开文档锁的那一步**。
+        **我们怎么回应**（2026-12-01 口径修订）—— 分两种形态：
 
-        为什么非要有它：`task.stop` **只在任务中心内部办**（判死还没开始的步骤 + 把任务
-        就地收成 `failed`）—— **2026-09-30 之前它不出站、也不通知运行方**。所以在那之前我们
-        压根不知道这条任务已经
-        终止 —— 看门狗继续盯着那份被接管的文档、继续等一个已经不会再有下一步派活的任务；
-        而用户此时想**重新解析 / 删除文档 / 整库重置**，三个入口**全被拦**（它们都按
-        「文档正在处理中」拒），要等那个还在跑的活自己结束（再等 30 分钟兜底）、
-        或最长到 **6 小时硬超时**。用户看到的是「任务页说已停、文档页说还在处理中」。
+        * **当前步还在跑**（`execution_id` 非空）：**不弃单、不交还**。把接管行标成
+          「这一步收口后就交还」（`last_step=True`），让看门狗等它按真实结果收口 ——
+          解析跑完照样报成功、文档照样置 READY；编译步那侧由任务中心自己置停。
+          **不再替在途步骤报「运行方主动弃单」的失败**：解析不依赖编译，停止只该停
+          「还没开始的」步骤（用户 2026-12-01 定的口径）。
+          代价：文档在解析结束前仍然锁着（`reparse_document` / `delete_document` 按
+          「解析中」拒）—— 这是用户明确接受的取舍。
+        * **两步之间**（`execution_id` 为空）：任务中心那侧本来就是 `pending`、已判停，
+          这里**直接交还**接管行 —— 那正是解开文档锁的那一步（原 2026-09-30 的初衷：
+          否则文档要等 30 分钟兜底/6 小时硬超时才解开）。
 
         ── 与 `remove_task` 三条相同的纪律（理由逐条见那边）──
 
@@ -1816,23 +1894,44 @@ class TaskRunnerService(RunnerBase):
            `READY` 是稳定态）。置 FAILED 等于让一次**管理侧**的操作把好数据打成失败，
            而原因与这份文档毫无关系。
         3. **不取消 atomic-rag 的活**：`RAGClient` 根本没有取消任务的接口（只有
-           `delete` / `delete_orphan_chunk` / `delete_batch`），所以在跑的那个会跑完 ——
-           但结果落不到任何地方（接管行已 `released`、看门狗不再上报）。
-
-        ⚠️ **交还**这一步**不带** `only_if_idle`（与 `remove_task` 同）：卡上多半正挂着
-        一个在途执行（那正是在跑的那一步），而**就是要把它交还掉**、让文档解锁 ——
-        与「运行方自己放弃一张没收下的卡」那种场景不是一回事（那种才需要那道闸）。
+           `delete` / `delete_orphan_chunk` / `delete_batch`），所以在跑的那个会跑完。
 
         ⚠️ **别把这条通知当成一定会到**：管理方发失败只记 warning（不让用户的「停止」
-        失败），**收不到是可能的** —— 真到不了时，今天那条 30 分钟的看门狗兜底
-        （`TC_NO_DISPATCH_SEC` 那个分支）仍然在。
+        失败），**收不到是可能的** —— 真到不了时，看门狗自己的超时判定与
+        `TC_NO_DISPATCH_SEC` 兜底仍然在（只是更慢）。
         """
-        from jonex_core.task_protocol.results import TerminalSubmitDisposition
-        from jonex_core.task_runtime import (
-            ExecutionContext,
-            TerminalReport,
-            get_task_runtime,
-        )
+        # ── 平台判超时（2026-11-27）：直接按超时收口，不等那个杀不掉的下游任务 ──
+        # ⚠️ **超时这一档必须把结算结果说清楚**（2026-12-02）：任务中心要靠这个回执
+        # 决定「开不开新运行」。原来任何异常都吞掉、无条件回 ok，等于把「没收拾干净」
+        # 也报成「已收口」—— 平台随后开新运行，旧 compile 还在 compiling，重演
+        # 「正在编译」互斥。用户停止（reason=None）保持原口径：尽力而为、回成功。
+        if reason == "timeout":
+            try:
+                from .task_watch_service import TaskWatchService
+
+                outcome = await TaskWatchService().settle_timeout(
+                    tenant_id, task_id, step=step, execution_id=execution_id
+                )
+            except Exception as exc:  # noqa: BLE001 —— 超时这档要如实回失败
+                logger.exception(
+                    "平台通知超时，运行方收口失败: task=%s step=%s",
+                    task_id, step,
+                )
+                return ApiResponse.fail(message=f"超时收口失败：{exc}"[:2000])
+            if outcome in ("settled", "already_released"):
+                logger.warning(
+                    "平台通知超时，运行方已收口: task=%s outcome=%s step=%s execution=%s",
+                    task_id, outcome, step, execution_id,
+                )
+                return ApiResponse.ok(data={"outcome": outcome})
+            logger.warning(
+                "平台通知超时，运行方未能收口，不能开新运行: "
+                "task=%s outcome=%s step=%s execution=%s",
+                task_id, outcome, step, execution_id,
+            )
+            return ApiResponse.fail(message=f"超时收口未完成：{outcome}")
+
+        from jonex_core.task_runtime import ExecutionContext
 
         from ..models.task_center import TaskCenterDocState as _State
 
@@ -1850,8 +1949,6 @@ class TaskRunnerService(RunnerBase):
                 # 已是终态，直接收工（第 1 条）。
                 return ApiResponse.ok()
             doc_id = row.document_id
-            # `input_refs` 要的两个上下文事实（步骤在下面 carrier 里已经有了）
-            kb_id = row.knowledge_base_id
             carrier = ExecutionContext(
                 tenant_id=row.tenant_id,
                 space_id=row.space_id,
@@ -1860,71 +1957,54 @@ class TaskRunnerService(RunnerBase):
                 execution_id=row.execution_id or "",
             )
 
-        # ── ② 上报（**不占事务、不拿锁**）——⚠️ 绝不能再包进上一段的 `async with` 里 ──
-        # 这条纪律同文件 `_handle_step` 明写着：「不能让一笔事务跨越那个 HTTP 调用」。
-        # 上报最长 3 次 × `TASK_CENTER_RUNNER_TIMEOUT`（默认 30 秒）≈ 91 秒，包在事务里
-        # 会把数据库连接和事务一起吊住那么久（而且那段里 handler 可能正在写这一行）。
+        # ── ② 当前步还在跑：**不弃单、不交还** —— 等它跑完按真实结果收口 ──
+        # 用户口径（2026-12-01）：停止只该停「还没开始的」步骤（比如编译）；正在跑的
+        # 解析**等它完成** —— 解析不依赖编译，把在跑的活按失败判死是错的。
         #
-        # **顺序不能反**：本模块与 `task_watch_service` 都写着同一条纪律（那边
-        # `_finish_step` 有一整段注释）——**上报由看门狗发、不由干活的那一步发**，而
-        # `mark_released` 会把这一行清成不在途、**从此再也进不了看门狗视野**。所以先交还
-        # 的话，这一步的成败就**永远没人上报**：任务中心那侧它一直挂在 `running`，直到
-        # 编排超时（预置 25200 秒 ≈ 7 小时）被超时巡检判死；这 7 小时里用户在文档页点
-        # 「重新解析 / 重新编译」还会被拒（那一步没结束），理由看不出是停止造成的。
+        # 做法：把接管行标成「本步即最后一步」（`last_step=True`）。看门狗收口那一刻
+        # 按它决定**直接交还**，不会再等一个永远不来的下一步派活（那会落进
+        # `TC_NO_DISPATCH_SEC` 的兜底，白等 30 分钟）。**不报失败、不清在途痕迹** ——
+        # `mark_released` 会把 `execution_id` / `rag_task_id` 清掉，看门狗从此看不到
+        # 这单活，等于弃单，正是这次要改掉的行为。
         #
-        # ⚠️ **只报「有派活在途」的行**（`execution_id` 非空）：它等同于「任务中心那侧这一步
-        # 还是 `running`」（`execution_id` 是派活抢占时写上的）。`execution_id` 为空的行是
-        # 「两步之间、正等下一步派活」，任务中心那侧本来就是 `pending`、**已经被
-        # `task.stop` 判死过了**，没什么可报的。
-        #
-        # ⚠️ 报了失败之后任务中心会走一遍 `_aggregate`；任务快照那时已经是终态
-        # （`task.stop` 收的口），`_aggregate` 开头那道闸直接返回 —— 不会把「用户手动停止」
-        # 这个原因改写掉。
+        # ⚠️ 代价（用户已知）：文档在解析结束前**一直锁着**（`reparse_document` /
+        # `delete_document` 仍按「解析中」拒）。原来那条「停止就立刻解锁」的路径，
+        # 现在只覆盖「两步之间」（`execution_id` 为空，见下面 ③）。
         if carrier.execution_id:
-            reason = "用户停止了这条任务，本步不再等待结果（运行方主动弃单）"
-            # 失败也带输入引用（2026-10-16 用户点名「失败肯定还是要上报的」）：用户看这一步
-            # 为什么停的时候，同样想知道它当时吃的是哪份东西。与看门狗那两处**共用同一份
-            # 构造**（`build_input_refs`），不在这里另写一套分派规则。
-            in_refs = build_input_refs(
-                knowledge_base_id=kb_id,
-                current_step=carrier.step_code,
-                document_id=doc_id,
-                document_name=await load_document_name(
-                    require_tenant(tenant_id), doc_id
-                ),
-            )
-            result = await get_task_runtime().report_terminal(
-                carrier,
-                TerminalReport.failed(
-                    reason,
-                    input_refs=in_refs,
-                    # 代号 + 参数：这句原来是**硬编码中文**（库里那批就这么进去的），
-                    # 带上代号之后管理方就能按读的人的语言渲染它。
-                    error_code="err.kb.task_center.runner_abandoned",
-                ),
-            )
-            # **没被持久受理也照样往下走**（与 `_finish_step` 的处置不同，理由不同）：
-            # 那一步在任务中心已经是「任务已停止」的一部分，最坏退回原来的样子
-            # （挂到超时巡检），而**文档必须解锁**才是这次通知的全部意义。
-            if result.disposition is not TerminalSubmitDisposition.DURABLY_ACCEPTED:
-                logger.warning(
-                    "task_stopped 上报未被持久受理（不影响交还）: task=%s step=%s "
-                    "execution=%s disposition=%s",
-                    task_id, carrier.step_code, carrier.execution_id, result.disposition,
+            async with get_db_session() as session:
+                repo = TaskCenterDocumentRepository(session)
+                fresh = await repo.read_by_task_id(task_id, require_tenant(tenant_id))
+                if fresh is None or fresh.state == _State.RELEASED.value:
+                    return ApiResponse.ok()
+                if fresh.execution_id != carrier.execution_id:
+                    # ① → 这里之间这一步已经收口（或换了新一轮执行）：按「不在途」处置。
+                    # `only_if_idle` 保证换了新执行时一个字节都不动。
+                    await repo.mark_released(
+                        fresh.document_id, only_if_idle=True, keep_report=True,
+                    )
+                    return ApiResponse.ok()
+                changed = await repo.mark_stop_after_current_step(
+                    fresh.document_id, expect_execution_id=carrier.execution_id,
                 )
+            logger.info(
+                "任务中心 task_stopped: task=%s doc=%s 当前步仍在跑，标记为收口后交还: changed=%s",
+                task_id, doc_id, changed,
+            )
+            return ApiResponse.ok()
 
-        # ── ③ 一个写事务收尾：**重读这一行** → 把在途任务号交给文档行 → 交还 ──
-        # ⚠️ **重读不是多余的**：② 那一段最长 91 秒，期间那个 handler 可能刚
-        # `set_rag_task_id` 写下在途任务号（它正卡在「发下游」那一步）。拿 ① 那份旧快照去
-        # `mark_released`，会把 handler 刚写的任务号**顺手清成 NULL** —— 文档于是
-        # 「在途、却没有任务号」，对账 90 秒后按「任务确认丢失」把它判死（一份之后还会被
-        # 推进切片的文档被打成坏的）。重读一行就消掉这个窗口。
+        # ── ③ 不在途（上一步已收口、正等下一步派活）：重读 → 交任务号 → 交还 ──
+        # 重读一行：① 到这里的宽度里，另一次派活 / 另一次收口可能刚动过这行。
         async with get_db_session() as session:
             repo = TaskCenterDocumentRepository(session)
             fresh = await repo.read_by_task_id(task_id, require_tenant(tenant_id))
             if fresh is None or fresh.state == _State.RELEASED.value:
-                # ② 那一段里被别的路交还了（或行没了）→ 已经不用我们交，收工。
+                # ① 之后被别的路交还了（或行没了）→ 已经不用我们交，收工。
                 return ApiResponse.ok()
+            if fresh.execution_id is not None:
+                # ① 之后冒出了在途执行（新一轮派活刚接手）→ 不是「两步之间」，
+                # 一个字节都不能动（尤其别把它的任务号抄到文档行上）。
+                return ApiResponse.ok()
+
             # 交任务号与交还**同一个事务、且顺序不能反**：`mark_released` 会清掉行上的
             # `rag_task_id`，先交还就再也抄不出来了（理由见 `hand_over_in_flight_task_id`）。
             await hand_over_in_flight_task_id(
@@ -1937,27 +2017,11 @@ class TaskRunnerService(RunnerBase):
             await repo.mark_released(
                 fresh.document_id,
                 error_message="任务被用户停止，接管交还给既有对账",
-                # ⚠️ **也得写失败报文**（2026-10-11 补）：用户点停止时，运行方是**真弃单**
-                # （`runner_abandoned`），不是「这活不归我」。而这条通知是**单发、不重发、
-                # 失败只记 warning** 的 —— 如果那次上报丢了，本该由管理方的对账兜住；
-                # 不写报文的话对账只能问出 `unknown`，管理方按**配置错**处置、不塞收件箱，
-                # 那一步就要挂到硬超时（还占着本目录共用的并发名额）。
-                # ⚠️ **CAS 用 phase① 的快照执行号，不是重读到的 `fresh`**：
-                # `fresh` 是出站之后才读的，上报那 90 秒里新执行可能已经接手
-                # （`begin_step` 会把 execution_id 换成新的）。拿 `fresh` 当期望值
-                # 等于「匹配我自己刚读到的行」，会把新执行的卡拆掉。
-                expect_execution_id=carrier.execution_id or None,
-                only_if_idle=not carrier.execution_id,
-                keep_report=not carrier.execution_id,
-                report=(
-                    {
-                        "status": "failed",
-                        "error_message": "任务被用户停止，接管交还给既有对账",
-                        "error_code": "err.kb.task_center.runner_abandoned",
-                    }
-                    if carrier.execution_id
-                    else None
-                ),
+                # 走到这里的行**没有在途执行**（上一步已收口、正等下一步派活），
+                # 交还它就是解开文档锁；`keep_report=True` 保留上一份成功报文，
+                # 管理方补拉那一步时拿到的仍是真实结论，而不是 `unknown`。
+                only_if_idle=True,
+                keep_report=True,
             )
             doc_id = fresh.document_id
         logger.info(

@@ -27,6 +27,7 @@ from jonex_core.common.object_storage import (
     get_object_storage_for,
 )
 from jonex_core.common.tenant import require_tenant
+from jonex_core.common.timeout_budget import spawn_detached
 
 from . import ingest_backend
 from .document_service import DocumentService, _audit_user_id, schedule_emit
@@ -983,7 +984,8 @@ async def schedule_similarity_scan(
             "相似检测等待文本超时（交给回填重试） doc=%s", document_id,
         )
 
-    task = asyncio.create_task(_run())
+    # 后台任务比请求活得久：必须摘掉请求预算，否则预算耗尽后每一跳都只有 ~1ms。
+    task = spawn_detached(_run())
     _pending_scan_tasks.add(task)
     task.add_done_callback(_pending_scan_tasks.discard)
 
@@ -1008,7 +1010,8 @@ def schedule_backfill_once() -> None:
         except Exception:
             logger.warning("相似签名回填失败", exc_info=True)
 
-    task = asyncio.create_task(_run())
+    # 回填由「打开开关」的请求触发，但执行远晚于该请求返回：必须摘掉请求预算。
+    task = spawn_detached(_run())
     _backfill_task = task
     _pending_scan_tasks.add(task)
 

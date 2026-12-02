@@ -335,7 +335,7 @@ class IndexCleanupScheduler:
             try:
                 svc = _service()
                 rag_doc_ids = list(row.get("rag_doc_ids") or [])
-                if not rag_doc_ids:
+                if not rag_doc_ids and row.get("kb_type") != "jonex_wiki":
                     # 与删除链路同口径反查（doc= 锚点优先，不按文件名兜底：
                     # 删库后同 KB 同名文档可能已不在，兜底只会误伤）。
                     rag_doc_ids = await svc._resolve_rag_doc_ids(

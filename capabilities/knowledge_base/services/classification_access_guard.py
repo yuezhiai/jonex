@@ -40,6 +40,7 @@ _DOC_ACTIONS = frozenset({
     "get_document_tags",
     "get_chunk",
     "get_raw_url",
+    "get_raw_view_url",
     "get_raw_content",
     "get_raw_location",
     "get_asset_raw_location",
