@@ -15,6 +15,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import time
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -33,6 +34,7 @@ from jonex_core.sidecar.hooks import (
     get_metering,
     get_circuit_breaker,
     get_audit_forwarder,
+    get_open_api_key_cache,
 )
 from jonex_core.common.audit_enums import _ACTION_TO_RESOURCE, _RESOURCE_TO_ID_FIELD
 from jonex_core.common.monitor_collector import attempt_span, get_monitor_collector
@@ -45,9 +47,11 @@ from jonex_core.common.monitor_models import (
     Protocol,
 )
 from jonex_core.common import (
+    BudgetContext,
     error_response,
     register_exception_handlers,
     install_locale_middleware,
+    install_budget_middleware,
     passthrough_upstream_response,
     MissingApiKeyError,
     CapabilityInvokeError,
@@ -58,7 +62,15 @@ from jonex_core.common import (
     setup_logging,
 )
 from jonex_core.common.tenant import require_test_token_allowed
-from jonex_core.common.exceptions import RateLimitExceededError
+from jonex_core.common.exceptions import (
+    CapabilityTimeoutError,
+    InvalidApiKeyError,
+    PermissionDeniedError,
+    RateLimitExceededError,
+    ServiceUnavailableError,
+)
+from jonex_core.common.crypto import hash_mcp_key
+from jonex_core.security.internal_auth import get_internal_auth
 from jonex_core.common.config import get_config
 from jonex_core.common.security_guards import (
     assert_secure_jwt_secret,
@@ -79,6 +91,174 @@ def _trusted_body_identity(auth: dict) -> bool:
     `tenant:admin` 等权限码，架空空下游所有权限守卫（2026-11-19 审计确认）。
     """
     return (auth or {}).get("auth_type") in ("apikey", "test")
+
+
+# ==================== 开放 API（yxa_）认证链 ====================
+
+#: 外部 Key 明文前缀。Sidecar 只在 Authorization 里认这个前缀，不拿它解 JWT。
+OPEN_API_KEY_BEARER_PREFIX = "yxa_"
+
+#: 开放运行时允许的动作。开放 API Key **只能**调这些 —— 否则一个外部 Key
+#: 就成了能调任意 capability action 的超级令牌，绕过全站权限闸门。
+OPEN_API_ALLOWED_ACTIONS = frozenset({
+    "open_api_search",
+    "open_api_submit_document",
+    "open_api_request_upload",
+    "open_api_get_operation",
+    "open_api_list_knowledge_bases",
+})
+
+
+def open_api_key_prefix(plaintext: Optional[str]) -> str:
+    """日志/审计允许出现的 Key 标识：明文前 8 位（与库里 ``key_prefix`` 同口径）。"""
+    if not plaintext or not plaintext.startswith(OPEN_API_KEY_BEARER_PREFIX):
+        return ""
+    return plaintext[:8]
+
+
+def _first_client_ip(*values: Optional[str]) -> Optional[str]:
+    """取第一个可用 IP；``X-Forwarded-For`` 只取最左一段。"""
+    for value in values:
+        if not value:
+            continue
+        candidate = value.split(",")[0].strip()
+        if candidate:
+            return candidate
+    return None
+
+
+async def _introspect_open_api_key(key_hash: str, client_ip: Optional[str]) -> dict:
+    """调 platform 自省端点，返回 ``{key_id, tenant_id, status, grants}``。
+
+    platform 能力没有 invoke dispatch，自省与登录代理走同一通道：Sidecar →
+    platform 内部 REST（内部服务 JWT，短超时）。**任何失败都 fail-closed**：
+    超时、连接失败、非 2xx、返回体不符合契约，一律 503，绝不放行业务请求。
+    也不能走 Sidecar 自己的 ``/platform/{path}`` 代理 —— 那条路由挂的是
+    ``verify_any_auth`` 且不转发 ``X-API-Key``，拿到的身份不对。
+    """
+    config = get_config()
+    url = f"{config.PLATFORM_URL}/api/v1/platform/open-api-keys:introspect"
+    timeout = float(os.getenv("OPEN_API_INTROSPECT_TIMEOUT", "3"))
+    payload: dict[str, Any] = {"key_hash": key_hash}
+    if client_ip:
+        payload["ip"] = client_ip
+    headers = {
+        "Authorization": f"Bearer {get_internal_auth().generate_token('sidecar')}",
+        "Content-Type": "application/json",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.post(url, json=payload, headers=headers)
+        response.raise_for_status()
+        body = response.json()
+    except Exception as exc:  # noqa: BLE001 - 自省故障必须 fail-closed
+        logger.error(
+            "开放 API Key 自省调用失败，按 fail-closed 拒绝: %s",
+            type(exc).__name__,
+        )
+        raise ServiceUnavailableError(
+            message=translate(
+                "err.open_api.introspect_unavailable",
+                fallback="开放 API 认证暂时不可用，请稍后重试",
+            ),
+            cause=exc,
+        )
+    data = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(data, dict) or not data.get("status"):
+        logger.error("开放 API Key 自省返回体不符合契约，按 fail-closed 拒绝")
+        raise ServiceUnavailableError(
+            message=translate(
+                "err.open_api.introspect_unavailable",
+                fallback="开放 API 认证暂时不可用，请稍后重试",
+            )
+        )
+    return data
+
+
+def _raise_open_api_key_denied(status: str) -> None:
+    """统一 401：对外不区分「不存在」与「已撤销/过期/停用」，避免枚举探测。
+
+    拒绝原因只落服务端日志；日志里不出现 Key 明文、哈希或 Authorization 原文。
+    """
+    logger.warning("开放 API Key 认证被拒绝: reason=%s", status)
+    raise InvalidApiKeyError()
+
+
+async def _resolve_open_api_auth(token: str, client_ip: Optional[str]) -> dict:
+    """``Authorization: Bearer yxa_...`` → 内部身份。
+
+    缓存 30s（正向）/ 短 TTL（负结果）；未命中才调自省。租户只来自 Key，
+    客户端传的 ``X-Tenant-ID`` 与 body ``tenant_id`` 一律丢弃。
+    """
+    key_hash = hash_mcp_key(token)
+    cache = get_open_api_key_cache()
+    data, negative_status = await cache.get(key_hash)
+    if negative_status is not None:
+        _raise_open_api_key_denied(negative_status)
+    if data is None:
+        data = await _introspect_open_api_key(key_hash, client_ip)
+        if data.get("status") == "active":
+            await cache.set_positive(key_hash, data)
+        else:
+            await cache.set_negative(key_hash, str(data.get("status") or "KEY_INVALID"))
+    if data.get("status") != "active":
+        _raise_open_api_key_denied(str(data.get("status")))
+    key_id = data.get("key_id")
+    if not key_id:
+        logger.error("开放 API Key 自省结果缺少 key_id，按 fail-closed 拒绝")
+        raise ServiceUnavailableError(
+            message=translate(
+                "err.open_api.introspect_unavailable",
+                fallback="开放 API 认证暂时不可用，请稍后重试",
+            )
+        )
+    return {
+        "auth_type": "open_api",
+        "tenant_id": require_tenant(data.get("tenant_id")),
+        "key_id": key_id,
+        "key_prefix": open_api_key_prefix(token),
+        "grants": data.get("grants") or {},
+    }
+
+
+def resolve_open_api_invoke_tenant(auth: dict) -> str:
+    """开放 API 的租户**只**来自 Key。
+
+    签名里故意不接 ``X-Tenant-ID`` / body ``tenant_id``：外部集成方本来就不该
+    知道真实租户，报错也只会泄露判定逻辑，所以客户端传来的租户一律丢弃。
+    """
+    return require_tenant((auth or {}).get("tenant_id"))
+
+
+def _assert_open_api_dispatch(auth: dict, action: Optional[str]) -> None:
+    """开放 API 的双向闸门。
+
+    - 开放 Key 只能调开放运行时的动作（否则一个 ``yxa_`` Key 就是能调任意
+      capability action 的超级令牌）；
+    - 反过来，开放动作只接受开放 Key —— 用户 JWT 打到 ``/open/v1`` 的对外入口，
+      经网关透传到 ``/invoke`` 时会落到这里，按 401 拒绝而不是当普通业务调用执行。
+    """
+    is_open_api = (auth or {}).get("auth_type") == "open_api"
+    if is_open_api and action not in OPEN_API_ALLOWED_ACTIONS:
+        raise PermissionDeniedError(
+            message=translate(
+                "err.open_api.action_not_allowed",
+                fallback="该开放 API Key 无权调用此动作",
+            )
+        )
+    if not is_open_api and action in OPEN_API_ALLOWED_ACTIONS:
+        raise InvalidApiKeyError()
+
+
+def _reject_open_api_stream(auth: dict) -> None:
+    """开放 API 只有 4 个非流式端点；流式口对 Key 一律关闭。"""
+    if (auth or {}).get("auth_type") == "open_api":
+        raise PermissionDeniedError(
+            message=translate(
+                "err.open_api.stream_not_allowed",
+                fallback="该开放 API Key 不支持流式调用",
+            )
+        )
 
 
 class CapabilityInvokeRequest(BaseModel):
@@ -607,6 +787,7 @@ def _monitor_n1_fields(
     final_status: Optional[str] = None,
     mcp_tool: Optional[str] = None,
     is_mcp: bool = False,
+    key_id: Optional[str] = None,
 ) -> dict:
     """拼一次 ``/invoke`` 的 N1（``monitor.call_log``）字段。
 
@@ -644,6 +825,8 @@ def _monitor_n1_fields(
         "call_scope": CallScope.OPEN.value,
         # 工具名只属于 MCP 链路；误传到其它链路的工具名一律不落库。
         "mcp_tool": mcp_tool if is_mcp else None,
+        # 开放 API Key 标识：只有开放 API 链路（Key 认证）才有，其余链路恒空。
+        "key_id": key_id or None,
         "trigger_type": trigger_type,
         "logical_started_at": datetime.fromtimestamp(start_time, timezone.utc),
         "final_ended_at": datetime.now(timezone.utc),
@@ -942,6 +1125,8 @@ class SidecarApp:
         register_exception_handlers(self.app)
         # 国际化 locale 中间件（X-Lang 解析 + contextvars 上下文）
         install_locale_middleware(self.app)
+        # 请求级超时预算（X-Request-Budget-Ms 解析 + contextvars 上下文）
+        install_budget_middleware(self.app)
 
     def _setup_lifecycle(self):
         """启动/关闭钩子：启停 AuditForwarder 定时 flush。
@@ -1011,10 +1196,14 @@ class SidecarApp:
             api_key: Optional[str] = Depends(api_key_header),
             authorization: Optional[str] = Header(None),
             x_tenant_id: Optional[str] = Header(None),
+            x_forwarded_for: Optional[str] = Header(None),
         ) -> dict:
             """二选一认证：优先 Authorization，其次 X-API-Key。
 
             API Key 只负责认证调用方，不从 key 文本推导业务租户。
+
+            ``Authorization: Bearer yxa_...`` 是**外部开放 API Key**，走自省链
+            换身份；它与用户 JWT 互斥 —— 用户 JWT 不能当 Key 用，Key 也不解 JWT。
             """
             if authorization and authorization.startswith("Bearer "):
                 # 与网关 require_auth_header / identity._decode 同口径：
@@ -1022,6 +1211,11 @@ class SidecarApp:
                 token = extract_bearer_token(authorization)
                 if not token:
                     raise MissingApiKeyError()
+                if token.startswith(OPEN_API_KEY_BEARER_PREFIX):
+                    return await _resolve_open_api_auth(
+                        token,
+                        _first_client_ip(x_forwarded_for),
+                    )
                 if token.startswith("jonex_test_"):
                     require_test_token_allowed()
                     return {
@@ -1195,6 +1389,10 @@ class SidecarApp:
             start_time = time.time()
             # 系统级 invoke action（如入站推送 ingest_push）：租户由 Gateway 从 ingest key 解析传入
             _action = (invoke_request.payload or {}).get("action")
+            # 外部开放 API Key：只能调开放运行时的动作，租户只认 Key。
+            # 反向同样生效：用户 JWT 打开放动作按 401 拒绝（见 _assert_open_api_dispatch）。
+            _is_open_api = auth.get("auth_type") == "open_api"
+            _assert_open_api_dispatch(auth, _action)
             # 从 invoke payload 的 data 中提取 resource_id
             _resource = _ACTION_TO_RESOURCE.get(_action) if _ACTION_TO_RESOURCE else None
             _resource_id = None
@@ -1216,7 +1414,9 @@ class SidecarApp:
             )
             if _audit_schema_action:
                 _resource_id = _payload_data.get("knowledge_base_id")
-            if _action in _SYSTEM_INVOKE_ACTIONS:
+            if _is_open_api:
+                tenant_id = resolve_open_api_invoke_tenant(auth)
+            elif _action in _SYSTEM_INVOKE_ACTIONS:
                 tenant_id = invoke_request.tenant_id or _resolve_invoke_tenant_optional(invoke_request, auth, x_tenant_id)
                 if not tenant_id:
                     raise CapabilityInvokeError(message=translate("err.ingest.cannot_resolve_tenant", fallback="ingest key 无效，无法解析租户信息，请重新生成 API Key"))
@@ -1281,9 +1481,18 @@ class SidecarApp:
             # 监控采集：真实调用方 + 触发方。「来源服务」列记发起方本人，
             # 来源列记真实调用方，不记内部中转站。
             _monitor_source, _monitor_trigger = _caller_from_auth(auth, user_id)
+            # 开放 API：把 Key 标识带进调用记录，按 Key 排障与计量才有依据。
+            # 其余链路（用户 JWT / 内部调用 / MCP）没有这个概念，恒为空。
+            _monitor_key_id = (
+                (str(auth.get("key_id") or "") or None) if _is_open_api else None
+            )
             # MCP 链路：网关在 context 里写 source="mcp" 与工具名（可选）。采集侧据此
             # 把协议记为 mcp、写入工具名；非 MCP 链路完全沿用真实调用方的历史口径。
-            _invoke_context = getattr(invoke_request, "context", None) or {}
+            # 开放 API 的上下文由 Sidecar 构造，这里不吃客户端 body 里的
+            # source/mcp_tool —— 否则外部 Key 可以把调用伪装成 MCP 链路。
+            _invoke_context = (
+                {} if _is_open_api else (getattr(invoke_request, "context", None) or {})
+            )
             # MCP 判定只看上下文来源，监控 source 列仍记真实调用方（MCP 为 apikey）。
             _monitor_is_mcp = _invoke_context.get("source") == "mcp"
             _monitor_mcp_tool = (
@@ -1301,9 +1510,15 @@ class SidecarApp:
             # limit, including calls forwarded by the gateway's service key.
             internal_hop = (auth.get("auth_type") == "apikey" and not user_id
                             and invoke_request.capability_id.startswith("atomic."))
-            bucket = f"internal:{service_name}" if internal_hop else "invoke"
-            allowed, retry_after = await limiter.check(
-                tenant_id, invoke_request.capability_id, user_id, bucket=bucket)
+            if _is_open_api:
+                # 开放 API 按 Key 独立限流（默认 60 次/分），不占租户桶。
+                allowed, retry_after = await limiter.check_open_api_key(
+                    str(auth.get("key_id"))
+                )
+            else:
+                bucket = f"internal:{service_name}" if internal_hop else "invoke"
+                allowed, retry_after = await limiter.check(
+                    tenant_id, invoke_request.capability_id, user_id, bucket=bucket)
             if not allowed:
                 resp = error_response(
                     code=RateLimitExceededError.code,
@@ -1343,7 +1558,22 @@ class SidecarApp:
                         # 2026-11-19 第二轮审计：报文里的 context 是**调用方可写**的
                         # （其中 `mcp_key_id` 会让 KB 跳过空间权限检查）——用户 JWT
                         # 直连时一律不采信，只保留内部受信调用方的值。
-                        context=(invoke_request.context if _trusted_body_identity(auth) else None),
+                        context=(
+                            # 开放 API：上下文由 Sidecar 构造（不是客户端可写的 body），
+                            # 授权摘要给能力侧把 KB 范围收敛到已授权集合。
+                            {
+                                "source": "open_api",
+                                "open_api_key_id": auth.get("key_id"),
+                                "open_api_key_prefix": auth.get("key_prefix"),
+                                "open_api_grants": auth.get("grants") or {},
+                            }
+                            if _is_open_api
+                            else (
+                                invoke_request.context
+                                if _trusted_body_identity(auth)
+                                else None
+                            )
+                        ),
                     )
 
                     latency = (time.time() - start_time) * 1000
@@ -1397,6 +1627,7 @@ class SidecarApp:
                         error_message=result.get("message"),
                         mcp_tool=_monitor_mcp_tool,
                         is_mcp=_monitor_is_mcp,
+                        key_id=_monitor_key_id,
                     )
 
                     logger.info(
@@ -1453,7 +1684,12 @@ class SidecarApp:
                         error_message=str(e),
                         mcp_tool=_monitor_mcp_tool,
                         is_mcp=_monitor_is_mcp,
+                        key_id=_monitor_key_id,
                     )
+                    # 超时语义必须保留：能力服务/预算超时是 504（2003），
+                    # 统一包装成 500（2002）会让网关与前端把「慢」误判成「坏」。
+                    if isinstance(e, CapabilityTimeoutError):
+                        raise
                     msg = str(e)
                     cid = invoke_request.capability_id
                     if "Name or service not known" in msg:
@@ -1478,6 +1714,7 @@ class SidecarApp:
             from fastapi.responses import StreamingResponse
 
             start_time = time.time()
+            _reject_open_api_stream(auth)
             tenant_id = _resolve_invoke_tenant(invoke_request, auth, x_tenant_id)
             if _trusted_body_identity(auth):
                 user_id = invoke_request.user_id or str(auth.get("user_id", ""))
@@ -1510,6 +1747,8 @@ class SidecarApp:
                         impersonated=impersonated,
                         perms=perms,
                         original_tenant_id=original_tenant_id,
+                        # 在中间件 reset 之前急切捕获：流式生成器之后才迭代
+                        budget_ms=BudgetContext.remaining_ms(),
                     ),
                     request_id=request_id,
                     trace_id=trace_id,
@@ -1536,6 +1775,7 @@ class SidecarApp:
             from fastapi.responses import StreamingResponse
 
             start_time = time.time()
+            _reject_open_api_stream(auth)
             tenant_id = _assert_tenant_matches(
                 x_tenant_id,
                 _candidate_tenant(auth.get("tenant_id"), "auth"),
@@ -1555,8 +1795,13 @@ class SidecarApp:
             return StreamingResponse(
                 _monitored_stream(
                     self.proxy.stream_rag_query(
-                        query=query, tenant_id=tenant_id, mode=mode, top_k=top_k,
-                        knowledge_base_id=knowledge_base_id, request_id=_trace_id,
+                        query=query,
+                        tenant_id=tenant_id,
+                        mode=mode,
+                        top_k=top_k,
+                        knowledge_base_id=knowledge_base_id,
+                        request_id=_trace_id,
+                        budget_ms=BudgetContext.remaining_ms(),
                     ),
                     request_id=_request_id,
                     trace_id=_trace_id,

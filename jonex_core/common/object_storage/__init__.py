@@ -44,6 +44,31 @@ def build_object_key(
     return f"{prefix}/kb/{tenant_id}/{knowledge_base_id}/{doc_id}/{doc_id}_{safe}"
 
 
+def build_staging_key(
+    upload_id: str, file_name: str | None = None, tenant_id: str | None = None
+) -> str:
+    """暂存区对象键。
+
+    - 传入 ``tenant_id``：``{prefix}/kb/{tenant_id}/_staging/{upload_id}/{safe}``
+    - 不传：``{prefix}/staging/{upload_id}/{safe}``
+
+    **两条前缀不是风格差异，是权限约束**：预签名上传用的是按租户收敛的 STS 临时
+    密钥（policy 只覆盖 ``{prefix}/kb/{tenant_id}/*``），写到全局 ``staging/`` 会被
+    COS 直接 403。所以谁生成 URL 谁就必须用租户内前缀。
+
+    multipart 入口走全局前缀，是因为那一侧的写方是**网关**——它只拿到 ``yxa_`` Key，
+    租户由 Sidecar 解析，网关本身不知道租户；而它用永久密钥写入，不受 STS policy 限制。
+
+    两条前缀都必须配置对象存储生命周期规则按天数清理，覆盖「落了暂存、再没来确认」
+    的孤儿对象（三家云的生命周期都是异步的，不能当即时回收用）。
+    """
+    prefix = os.getenv("COS_KEY_PREFIX", "jonex").strip("/")
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", file_name or "unnamed")
+    if tenant_id:
+        return f"{prefix}/kb/{tenant_id}/_staging/{upload_id}/{upload_id}_{safe}"
+    return f"{prefix}/staging/{upload_id}/{upload_id}_{safe}"
+
+
 
 # [jonex] §image-refs P1-1: 文档内嵌资产（图片等）扩展名白名单。
 # aext 经 file_source 字符串旁路，理论上可被构造值注入——白名单化保证

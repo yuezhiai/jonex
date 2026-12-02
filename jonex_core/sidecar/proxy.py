@@ -12,8 +12,20 @@ from contextlib import asynccontextmanager
 import httpx
 from typing import AsyncGenerator, Optional, Dict
 
-from jonex_core.common import get_config, get_logger, require_tenant, transmit_locale_header
+from jonex_core.common import (
+    get_config,
+    get_logger,
+    require_tenant,
+    transmit_locale_header,
+)
 from jonex_core.common.i18n import LocaleContext, translate
+from jonex_core.common.timeout_budget import (
+    BUDGET_HEADER,
+    MIN_ATTEMPT_MS,
+    budget_timeout_from,
+    http_timeout,
+    prepare_attempt,
+)
 from jonex_core.common.exceptions import (
     CapabilityIdFormatError,
     CapabilityNotFoundError,
@@ -58,7 +70,7 @@ class CapabilityProxy:
                     timeout=timeout, limits=httpx.Limits(max_connections=16, max_keepalive_connections=8))
             yield self._wiki_progress_client
         else:
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            async with httpx.AsyncClient(timeout=http_timeout(timeout)) as client:
                 yield client
 
     async def close_wiki_progress_client(self):
@@ -112,7 +124,22 @@ class CapabilityProxy:
             f"request_id={request_id}, tenant={tenant_id}"
         )
 
-        timeout = float(os.getenv("SIDECAR_PROXY_TIMEOUT", "180"))
+        # 有预算时取 min(本层上限, 剩余)；无预算沿用固定值（见 timeout_budget）。
+        # 下发给能力侧的头也必须是「本跳实际等待的时间」而不是剩余预算：本跳只等
+        # min(cap, 剩余)，若把更大的剩余量写下去，Sidecar 先断、能力侧仍按更长预算
+        # 安排工作，倒挂又回来了（流式路径一直是按本跳 timeout 写的）。
+        timeout, remaining_ms = prepare_attempt(
+            float(os.getenv("SIDECAR_PROXY_TIMEOUT", "180"))
+        )
+        if remaining_ms is not None and remaining_ms <= MIN_ATTEMPT_MS:
+            raise CapabilityTimeoutError(
+                message=translate(
+                    "err.capability.timeout",
+                    params={"capability_id": capability_id},
+                    fallback=f"能力服务调用超时: {capability_id}",
+                ),
+                details={"endpoint": endpoint},
+            )
         async with self._invoke_client(capability_id, payload, timeout) as client:
             try:
                 # 生成内部服务认证 Token
@@ -124,6 +151,8 @@ class CapabilityProxy:
                     "Authorization": f"Bearer {internal_token}",
                 }
                 transmit_locale_header(_headers)
+                if remaining_ms is not None and timeout is not None:
+                    _headers[BUDGET_HEADER] = str(max(1, int(timeout * 1000)))
                 response = await client.post(
                     f"{endpoint}/invoke",
                     json={
@@ -186,8 +215,16 @@ class CapabilityProxy:
                     hint = msg
                 logger.error(f"能力服务不可用: {capability_id} -> {endpoint}, {hint}")
                 raise ServiceUnavailableError(
-                    message=translate("err.capability.unavailable", params={"service_name": service_name}, fallback=f"能力服务不可用: {service_name}"),
-                    details={"service": service_name, "endpoint": endpoint, "hint": hint},
+                    message=translate(
+                        "err.capability.unavailable",
+                        params={"service_name": service_name},
+                        fallback=f"能力服务不可用: {service_name}",
+                    ),
+                    details={
+                        "service": service_name,
+                        "endpoint": endpoint,
+                        "hint": hint,
+                    },
                     cause=e,
                 )
 
@@ -203,8 +240,13 @@ class CapabilityProxy:
         impersonated: bool = False,
         perms: Optional[list] = None,
         original_tenant_id: Optional[str] = None,
+        budget_ms: Optional[int] = None,
     ):
-        """流式转发能力调用，逐行 yield NDJSON"""
+        """流式转发能力调用，逐行 yield NDJSON
+
+        ``budget_ms``：调用方在中间件 reset 之前急切捕获的剩余预算。流式生成器
+        本身在 reset 之后才迭代，这里不能用 BudgetContext 惰性读。
+        """
         tenant_id = require_tenant(tenant_id)
         service_name = self._extract_service_name(capability_id)
         endpoint = await self._get_capability_endpoint(service_name)
@@ -214,10 +256,14 @@ class CapabilityProxy:
             f"request_id={request_id}, tenant={tenant_id}"
         )
 
-        timeout = float(os.getenv("SIDECAR_PROXY_TIMEOUT", "180"))
+        timeout = budget_timeout_from(
+            budget_ms,
+            float(os.getenv("SIDECAR_PROXY_TIMEOUT", "180")),
+            reserve_ms=1000,
+        )
         # 急切捕获 locale：流式生成器在中间件 reset 后迭代，惰性读会拿到 None
         _locale = LocaleContext.get()
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=http_timeout(timeout)) as client:
             internal_token = self.auth.generate_token("sidecar")
             _stream_headers = {
                 "X-Request-ID": request_id or "",
@@ -226,6 +272,12 @@ class CapabilityProxy:
             }
             if _locale:
                 _stream_headers["X-Lang"] = _locale
+            if budget_ms is not None:
+                # 下发值与本次实际超时一致（min(上限, 剩余-预留)），
+                # 不再用「入口剩余 - 固定 1s」这种没扣实际耗时的估算。
+                _stream_headers[BUDGET_HEADER] = str(
+                    max(1, int(timeout * 1000))
+                )
             async with client.stream(
                 "POST",
                 f"{endpoint}/invoke",
@@ -257,8 +309,12 @@ class CapabilityProxy:
         user_id: Optional[str] = None,
         knowledge_base_id: str = "",
         request_id: Optional[str] = None,
+        budget_ms: Optional[int] = None,
     ) -> AsyncGenerator[str, None]:
-        """流式 RAG 查询，直接调用能力服务的流式查询端点 /query/stream"""
+        """流式 RAG 查询，直接调用能力服务的流式查询端点 /query/stream
+
+        ``budget_ms`` 同 ``stream_invoke``：由调用方在中间件 reset 之前急切捕获。
+        """
         tenant_id = require_tenant(tenant_id)
         endpoint = await self._get_capability_endpoint("rag.lightrag")
 
@@ -267,8 +323,17 @@ class CapabilityProxy:
             f"query={query[:80]}, tenant={tenant_id}, kb={knowledge_base_id}"
         )
 
-        timeout = float(os.getenv("SIDECAR_PROXY_TIMEOUT", "180"))
-        params = {"query": query, "mode": mode, "top_k": str(top_k), "tenant_id": tenant_id}
+        timeout = budget_timeout_from(
+            budget_ms,
+            float(os.getenv("SIDECAR_PROXY_TIMEOUT", "180")),
+            reserve_ms=1000,
+        )
+        params = {
+            "query": query,
+            "mode": mode,
+            "top_k": str(top_k),
+            "tenant_id": tenant_id,
+        }
         # 知识库作用域：透传给 atomic /query/stream，由其按 (tenant, kb) 注入
         # LIGHTRAG-WORKSPACE 实现按知识库隔离检索，避免跨库串库。
         if knowledge_base_id:
@@ -281,7 +346,7 @@ class CapabilityProxy:
 
         # 急切捕获 locale：流式生成器在中间件 reset 后迭代，惰性读会拿到 None
         _locale = LocaleContext.get()
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=http_timeout(timeout)) as client:
             internal_token = self.auth.generate_token("sidecar")
             _rag_headers = {
                 "X-Request-ID": request_id or "",
@@ -290,6 +355,9 @@ class CapabilityProxy:
             }
             if _locale:
                 _rag_headers["X-Lang"] = _locale
+            if budget_ms is not None:
+                # 与本次实际超时一致（见 stream_invoke 同款说明）。
+                _rag_headers[BUDGET_HEADER] = str(max(1, int(timeout * 1000)))
             async with client.stream(
                 "GET",
                 f"{endpoint}/query/stream",

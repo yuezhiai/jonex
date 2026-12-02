@@ -100,6 +100,9 @@ def parse_file_source(raw: str) -> dict[str, Any]:
 
     file_seg = kv.get("file")  # COS 后端=storage_key；local 后端=本地路径
     return {
+        # [jonex] tenant= 是 file_source 的既有键（写入侧见 build_file_source）；
+        # 计量归因与回写前的一致性校验需要它，故与 kb_id/doc_id 一同透出。
+        "tenant_id": kv.get("tenant") or None,
         "kb_id": kv.get("kb"),
         "doc_id": kv.get("doc") or None,
         "storage_key": file_seg,       # 新语义：对象键（D10）

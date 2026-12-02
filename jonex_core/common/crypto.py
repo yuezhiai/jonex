@@ -109,6 +109,21 @@ def generate_mcp_key() -> str:
     return f"yxm_{secrets.token_urlsafe(32)}"
 
 
+def generate_open_api_key() -> str:
+    """生成开放 API Key（yxa_ 前缀 + 32 字节 URL-safe 随机串）。
+
+    与 yxm_（MCP）、yxk_（入站推送）同属一套命名体系，便于日志与人工识别。
+    哈希统一走 hash_mcp_key()（前缀无关）；调用方自行截取前 8 位作为 key_prefix。
+
+    随机串首字符避开 ``_``：``key_prefix`` 取明文前 8 位（``yxa_`` + 4 字符），
+    若随机串以下划线开头会展示成 ``yxa__abcd``，看起来像格式错误。
+    """
+    body = secrets.token_urlsafe(32)
+    while body.startswith("_"):
+        body = secrets.token_urlsafe(32)
+    return f"yxa_{body}"
+
+
 def generate_write_key() -> str:
     """生成知识写入 Key（yxm_ 前缀 + 32 字节 URL-safe 随机串）。
 
@@ -197,10 +212,23 @@ def _verify_payload(data: str, stored_hash: str) -> bool:
 _VIEW_TOKEN_SCOPE = "kb_raw_view"
 
 
-def generate_view_token(tenant_id: str, doc_id: str, ttl: int = 300) -> str:
+def generate_view_token(
+    tenant_id: str,
+    doc_id: str,
+    ttl: int = 300,
+    client_ip: str | None = None,
+    mcp_key_id: str | None = None,
+) -> str:
     """签发只读、单文档、短时效的原文查看 token。
 
     用于 ``<video>/<audio>`` 等无法携带 Authorization 头的直连场景。
+
+    ``client_ip`` / ``mcp_key_id`` 可选：
+    - ``client_ip``（claim ``cip``）：仅 MCP ``read_source`` 这类「票据由 MCP 服务
+      按发起端 IP 签发」的链路使用，下载端可比对来源 IP；
+    - ``mcp_key_id``（claim ``mkid``）：审计线索，不参与校验。
+
+    不传时与旧票据完全一致，``verify_view_token`` 对旧票据回传 None。
     """
     import time
 
@@ -212,6 +240,10 @@ def generate_view_token(tenant_id: str, doc_id: str, ttl: int = 300) -> str:
         "doc": doc_id,
         "exp": int(time.time()) + int(ttl),
     }
+    if client_ip:
+        payload["cip"] = client_ip
+    if mcp_key_id:
+        payload["mkid"] = mcp_key_id
     cfg = get_config()
     return jwt.encode(payload, cfg.JWT_SECRET, algorithm=cfg.JWT_ALGORITHM)
 
@@ -269,7 +301,10 @@ def verify_query_image_token(token: str) -> dict | None:
 
 
 def verify_view_token(token: str) -> dict | None:
-    """校验查看 token，返回 ``{"tenant_id", "doc_id"}``，无效返回 None。"""
+    """校验查看 token，返回 ``{"tenant_id", "doc_id", "client_ip", "mcp_key_id"}``。
+
+    ``client_ip`` / ``mcp_key_id`` 对旧票据为 None；无效 token 返回 None。
+    """
     if not token:
         return None
     import jwt
@@ -285,7 +320,12 @@ def verify_view_token(token: str) -> dict | None:
     doc = payload.get("doc")
     if not tid or not doc:
         return None
-    return {"tenant_id": tid, "doc_id": doc}
+    return {
+        "tenant_id": tid,
+        "doc_id": doc,
+        "client_ip": payload.get("cip") or None,
+        "mcp_key_id": payload.get("mkid") or None,
+    }
 
 
 __all__ = [

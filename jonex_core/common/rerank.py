@@ -12,6 +12,8 @@ from typing import Optional
 
 import httpx
 
+from jonex_core.common.timeout_budget import budget_timeout, http_timeout
+
 logger = logging.getLogger(__name__)
 
 _BASE = os.getenv("RERANK_BINDING_HOST", "http://llm-gateway:8787/v1")
@@ -66,7 +68,8 @@ async def rerank(
     if top_n is not None:
         payload["top_n"] = top_n
     try:
-        async with httpx.AsyncClient(timeout=_TIMEOUT) as cli:
+        # 有请求预算时取 min(30s, 剩余)；无预算时保持原来的 30s。
+        async with httpx.AsyncClient(timeout=http_timeout(budget_timeout(_TIMEOUT))) as cli:
             resp = await cli.post(f"{_BASE}/rerank", json=payload, headers=headers)
             resp.raise_for_status()
             results = resp.json().get("results") or []

@@ -522,7 +522,8 @@ class AppSettings(BaseSettings):
     # 检索链路（ontology_qa / rag_fusion 等）由用户提问触发，归 user。
     # 新场景上线后在此补一行即可，不必改代码。
     MONITOR_SYSTEM_SCENES: str = (
-        "lightrag_embed,ontology_embed,ontology_extract,lightrag_extract"
+        "lightrag_embed,ontology_embed,ontology_extract,lightrag_extract,"
+        "jonex_anything_vlm,jonex_anything_audio,jonex_anything_embed"
     )
     # 明细表保留期（天）。<= 0 = 不清理（0 不是「立即删除」）。
     # 与 AUDIT_RETENTION_DAYS 对齐：监控明细同属运维数据，保留 90 天。
@@ -799,6 +800,13 @@ class TaskCenterSettings(BaseSettings):
     # ⚠️ **这个数只管降噪，不管正确性**：真正的「该不该收口」由 Python 侧那把唯一的尺子判
     # （`_run_settled`）。所以调大只是少查几次、调小只是多查几次，**两种都不会判错**。
     TASK_CENTER_SETTLE_STALE_SEC: int = 60
+    # 超时巡检先问运行方；它答「还在跑」时**再等多久**（秒，从超时时刻起算）。
+    #
+    # 目的（2026-12-01 用户口径）：把收口的优先权让给运行方自己的看门狗 —— 它判超时后
+    # 走「上报 → 任务中心收口」，不会出现「平台判死 + 新派活」与旧执行并发。宽限期
+    # 内每拍照常问；过期仍答「还在跑」才由平台判超时（之后照常按 `max_retries` 决定
+    # 是否重试）。默认 60 秒 ≈ 运行方看门狗两拍。
+    TASK_CENTER_TIMEOUT_RUNNING_GRACE_SEC: int = 60
     # 一轮里各扫多少条，防止一个副本一口气把整库的活都揽下。
     # ⓪ 触发抢占 / ① 派活 / ② 消化上报各自用这个上限，默认各 15 条（不是三者相加）；
     # ① 里的「防僵尸」和 ③ 超时巡检**都不受它约束**（一次全清）。
@@ -898,7 +906,9 @@ class TaskCenterSettings(BaseSettings):
     TASK_CENTER_CAS_ATTEMPTS: int = 3
 
     # 任务锁（§7.2）：Redis `SET NX PX` + UUID token，键 `task_center:lock:task:{task_id}`。
-    # 租约时长（毫秒）—— 锁**不跨出站调用**，所以只要盖住一次事务就够，不需要很长。
+    # 这是 watchdog 的**基础租约**（毫秒）：`task_lock` 默认 lease_time=-1，每 1/3 租期
+    # 自动续期；显式 lease_time>0 时才是固定租期。锁仍不跨出站（唯一例外是超时巡检的
+    # 「先收口再重派」，见 `scheduler_service._timeout_one`）。
     TASK_CENTER_LOCK_TIMEOUT: int = 30000
     # 抢锁的**短重试**：3 次 × 50ms（§7.2 ①）。仍拿不到就按调用方分**三类**处置：
     #   ① 调度循环里「本轮跳过、下轮还会扫到」的那些（派活抢占 / 超时巡检
@@ -1375,6 +1385,25 @@ class LineageSettings(BaseSettings):
     LINEAGE_STALE_AFTER_DAYS: int = 30
 
 
+# ==================== Jonex Wiki 流式检索会话 ====================
+class WikiSearchSettings(BaseSettings):
+    """Jonex Wiki 流式检索后台任务的时长上限。
+
+    Wiki 检索在 HTTP 请求返回后由后台任务继续推进（`WikiSearchSessionService.start`），
+    它比请求活得久，所以**不能继承请求预算**（继承的话请求一返回，每一跳就只剩约 1ms）。
+    这个上限替代原先「误打误撞」借来的请求预算（网关默认 180s）。
+
+    取 1200s 与 `SESSION_TTL` 对齐：SSE 只观察 1200s，超过这个窗口即使跑完也没人看。
+    超时后任务写 `status=failed`，引擎侧查询由
+    `RemoteJonexWikiClient.query` 的 `except BaseException` 收口并 `cancel_query`。
+
+    ⚠️ 这里只限**总时长**；单跳 HTTP 仍受 `SIDECAR_PROXY_TIMEOUT` / `WIKI_*` 约束。
+    """
+
+    #: 单次 Wiki 检索后台任务的总时长上限（秒）；`0` 表示不设上限（不推荐）。
+    WIKI_SEARCH_TASK_TIMEOUT: int = 1200
+
+
 # ==================== Jonex Wiki 列式浏览（MCP） ====================
 class WikiBrowseSettings(BaseSettings):
     """Jonex Wiki 列式浏览的全库语义图「图源安全网」上限。
@@ -1622,6 +1651,7 @@ class Settings(
     TaskCenterSettings,
     NL2SqlSettings,          # ← 新增（② NL→SQL 分源查询）
     LineageSettings,         # ← 新增（血缘 / ETL 来源）
+    WikiSearchSettings,      # ← 新增（Jonex Wiki 流式检索任务时长上限）
     WikiBrowseSettings,      # ← 新增（Jonex Wiki 列式浏览图源上限）
     AbstractConstructSettings,  # ← 新增（抽象 schema「自动构造」）
     MetricAgentSettings,     # ← 新增（指标构建 agent）

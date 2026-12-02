@@ -27,6 +27,18 @@ class ObjectStorage(Protocol):
         """将对象下载到本地临时文件，返回 dst_path。"""
         ...
 
+    async def put_from_path(self, src_path: str, key: str, *, content_type: str | None = None) -> str:
+        """从本地文件上传到指定对象键（按块流式读，不整体进内存），返回 key。"""
+        ...
+
+    async def copy_object(self, src_key: str, dst_key: str) -> str:
+        """服务端复制对象（对象存储不经过本进程搬运字节），返回 dst_key。"""
+        ...
+
+    async def head_object_size(self, key: str) -> int | None:
+        """返回对象字节数（读存储元数据，不下载内容）；对象不存在返回 None。"""
+        ...
+
     async def presigned_url(self, key: str, tenant_id: str, *, expires: int = 900) -> str:
         """生成预签名 GET URL（调用前需校验租户归属）。"""
         ...

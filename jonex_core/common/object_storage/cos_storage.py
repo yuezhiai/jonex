@@ -126,6 +126,26 @@ class CosObjectStorage:
         )
         return key
 
+    async def copy_object(self, src_key: str, dst_key: str) -> str:
+        """服务端复制对象（COS 内部搬运，不经本进程）。
+
+        用于开放 API 的「暂存区 → 正式目录」转正：文件先落到无租户信息的
+        ``staging/`` 前缀，能力层拿到租户上下文后再复制到规范键位。
+        """
+        bucket, _, appid = self._bucket.rpartition("-")
+        await asyncio.to_thread(
+            _client().copy_object,
+            Bucket=self._bucket,
+            Key=dst_key,
+            CopySource={
+                "Appid": appid,
+                "Bucket": bucket or self._bucket,
+                "Region": os.getenv("COS_REGION", ""),
+                "Key": src_key,
+            },
+        )
+        return dst_key
+
     async def get_bytes(self, key: str) -> bytes:
         """获取对象字节内容（完整读取）。
 

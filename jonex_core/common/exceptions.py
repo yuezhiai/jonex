@@ -99,6 +99,16 @@ class InvalidParameterError(JonexException):
     default_message = "请求参数无效"
 
 
+class PayloadTooLargeError(InvalidParameterError):
+    """请求体/下载内容超过上限（HTTP 413）。
+
+    沿用 1001 错误码，仅用 HTTP 状态区分「太大」与「格式不对」，
+    让调用方知道改参重试无意义。
+    """
+    status_code = 413
+    default_message = "请求内容过大"
+
+
 class ResourceNotFoundError(JonexException):
     """资源未找到"""
     code = 1002

@@ -293,6 +293,31 @@ class CacheUtil:
 
     @staticmethod
     @redis_retry(max_retries=3)
+    async def extend_lock(lock_key: str, lock_id: str, lock_timeout: int) -> bool:
+        """续期分布式锁（仅当 token 仍是自己的）。
+
+        与 `release_lock` 同一套「先比对 token 再动」的 Lua：只有当前值等于自己的
+        `lock_id` 才 `PEXPIRE`，否则返回 0 —— 锁已经过期/被别人持有时**绝不去续别人的锁**。
+        返回 False 表示「这把锁已经不属于我」，调用方的 watchdog 应停止续期。
+        """
+        lua_script = """
+           if redis.call("get", KEYS[1]) == ARGV[1] then
+               return redis.call("pexpire", KEYS[1], ARGV[2])
+           else
+               return 0
+           end
+           """
+        client = get_redis_client()
+        try:
+            result = await client.eval(
+                lua_script, 1, lock_key, lock_id, int(lock_timeout)
+            )
+            return result == 1
+        finally:
+            await client.aclose()
+
+    @staticmethod
+    @redis_retry(max_retries=3)
     async def release_lock(lock_key: str, lock_id: str) -> bool:
         """
         释放 Redis 分布式锁（使用 Lua 脚本保证原子性）

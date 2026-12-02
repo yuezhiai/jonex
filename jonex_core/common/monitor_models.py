@@ -145,6 +145,9 @@ class CallLog(TenantMixin, Base):
     # MCP 工具名：仅 protocol='mcp' 时由 Sidecar 采集写入，其余链路恒 NULL。
     # 读侧「对外对象标识」取 COALESCE(mcp_tool, target)，保留 target 的能力标识语义。
     mcp_tool = Column(String(128))
+    # 开放 API Key 标识：仅开放 API 链路（Sidecar 认证为 open_api）写入，
+    # 其余链路恒 NULL。可空是滚动发布安全：先上列的库能被旧采集器写入。
+    key_id = Column(String(64))
     # 触发方：user（用户直接发起）/ system（系统后台批量，如入库向量化）。
     # 「调用记录」列表按此列筛选；采集侧按场景标签自动分类，DDL 侧写 CHECK。
     trigger_type = Column(
@@ -262,6 +265,11 @@ class LlmUsageLog(TenantMixin, Base):
     latency_ms = Column(Integer)
     is_stream = Column(Boolean, default=False)
     is_estimated = Column(Boolean, default=False)
+    # [jonex] 归因冲突标记：payload 锚点与请求级租户不一致 / mixed / 非法时置真。
+    # 成本归属口径下仍归请求级租户，本列只用于显性化"这行有冲突"。
+    attribution_conflict = Column(
+        Boolean, default=False, server_default=text("false")
+    )
     call_count = Column(Integer, nullable=False, default=1, server_default=text("1"))
 
     created_at = Column(DateTime(timezone=True), server_default=text("NOW()"))

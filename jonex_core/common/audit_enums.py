@@ -111,6 +111,7 @@ class ResourceType(str, Enum):
     # ---- 通用 ----
     HTTP = "http"
     MCP_KEY = "mcp_key"
+    OPEN_API_KEY = "open_api_key"
 
     @property
     def label_zh(self) -> str:
@@ -225,6 +226,7 @@ _RESOURCE_LABEL_ZH: dict[str, str] = {
     # ---- 通用 ----
     "http": "HTTP 请求",
     "mcp_key": "MCP Key",
+    "open_api_key": "开放 API Key",
 }
 
 _RESOURCE_LABEL_EN: dict[str, str] = {
@@ -304,6 +306,7 @@ _RESOURCE_LABEL_EN: dict[str, str] = {
     # ---- 通用 ----
     "http": "HTTP Request",
     "mcp_key": "MCP Key",
+    "open_api_key": "Open API Key",
 }
 
 # ============ Action → ResourceType 映射 ============
@@ -648,6 +651,15 @@ _ACTION_TO_RESOURCE: dict[str, str] = {
     "mcp_key.recreate": "mcp_key",
     "mcp_key.delete": "mcp_key",
     "mcp_key.update": "mcp_key",
+    # ---- 开放 API Key → OPEN_API_KEY ----
+    "openapi_key.create": "open_api_key",
+    "openapi_key.update": "open_api_key",
+    "openapi_key.enable": "open_api_key",
+    "openapi_key.disable": "open_api_key",
+    "openapi_key.revoke": "open_api_key",
+    "openapi_key.recreate": "open_api_key",
+    "openapi_key.grant_change": "open_api_key",
+    "openapi_key.review": "open_api_key",
     # ---- 账号停用/启用 → user ----
     "user.disable": "user",
     "user.enable": "user",
@@ -787,6 +799,8 @@ _RESOURCE_NAME_LOOKUP: dict[str, tuple[str, str, str, str]] = {
     "application": ("platform", "applications", "id", "name"),
     "system_config": ("platform", "system_configs", "id", "config_key"),
     "task_schedule": ("platform", "task_schedules", "id", "name"),
+    # 只读展示用名称列；open_api_keys 的 key_hash 等凭据列不得出现在这里
+    "open_api_key": ("platform", "open_api_keys", "id", "name"),
     # ---- Knowledge Base ----
     "space": ("knowledge_base", "spaces", "id", "name"),
     "knowledge_info": ("knowledge_base", "knowledge_info", "id", "name"),

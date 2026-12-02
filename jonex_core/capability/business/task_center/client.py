@@ -157,7 +157,14 @@ class TaskCenterClient(ABC):
 
     @abstractmethod
     async def task_stopped(
-        self, tenant_id: str, space_id: str, task_id: str
+        self,
+        tenant_id: str,
+        space_id: str,
+        task_id: str,
+        *,
+        reason: Optional[str] = None,
+        step: Optional[str] = None,
+        execution_id: Optional[str] = None,
     ) -> ApiResponse[None]:
         """**通知**运行方：这条任务被用户停了（§4.1 ③，2026-09-30 加）。
 
@@ -607,7 +614,14 @@ class _TaskCenterActions(ABC):
         return self._wrong_direction("remove_task")
 
     async def task_stopped(
-        self, tenant_id: str, space_id: str, task_id: str
+        self,
+        tenant_id: str,
+        space_id: str,
+        task_id: str,
+        *,
+        reason: Optional[str] = None,
+        step: Optional[str] = None,
+        execution_id: Optional[str] = None,
     ) -> ApiResponse[None]:
         return self._wrong_direction("task_stopped")
 

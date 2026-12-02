@@ -7,6 +7,7 @@ D3/D9：local 后端下 presigned_url 返回空（前端需从 download 端点�
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
 from pathlib import Path
@@ -45,6 +46,22 @@ class LocalObjectStorage:
         logger.debug("local_storage: put %s (%d bytes)", key, len(data))
         return key
 
+    async def put_from_path(self, src_path: str, key: str, *, content_type: str | None = None) -> str:
+        """把本地文件复制到对象键位（分块复制，不整体读入内存）。"""
+        dst = self._resolve(key)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(shutil.copyfile, src_path, str(dst))
+        logger.debug("local_storage: put_from_path %s -> %s", src_path, key)
+        return key
+
+    async def copy_object(self, src_key: str, dst_key: str) -> str:
+        """本地后端「服务端复制」即文件系统复制。"""
+        src = self._resolve(src_key)
+        dst = self._resolve(dst_key)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(shutil.copyfile, str(src), str(dst))
+        return dst_key
+
     async def get_bytes(self, key: str) -> bytes:
         path = self._resolve(key)
         return path.read_bytes()
@@ -72,6 +89,14 @@ class LocalObjectStorage:
         """本地后端不支持预签名直传，返回空字符串（前端降级走 multipart 上传）。"""
         logger.debug("local_storage: presigned_put_url not supported (local backend)")
         return ""
+
+    async def head_object_size(self, key: str) -> int | None:
+        """返回对象字节数；不存在返回 None（与 COS/S3 口径一致）。"""
+        path = self._resolve(key)
+        try:
+            return path.stat().st_size
+        except OSError:
+            return None
 
     async def delete(self, key: str) -> bool:
         path = self._resolve(key)

@@ -711,11 +711,15 @@ class RemoteRAGClient(RAGClient):
     ) -> None:
         import httpx
 
-        timeout = float(os.getenv("RAG_CLIENT_TIMEOUT", "120"))
+        # 330 不是「目标等待时间」，而是单次调用的上限：真正的等待由请求预算决定
+        # （见 jonex_core/common/timeout_budget.py）。上限必须 ≥ 最大预算，否则它总是
+        # 先于预算触发 —— 旧的 120 就是这样把 180s 的深度检索提前掐断的。
+        timeout = float(os.getenv("RAG_CLIENT_TIMEOUT", "330"))
+        self._timeout_cap = float((options or {}).get("timeout", timeout))
         self._client = httpx.AsyncClient(
             base_url=endpoint.rstrip("/"),
             headers={"X-API-Key": get_config().GATEWAY_API_KEY},
-            timeout=(options or {}).get("timeout", timeout),
+            timeout=self._timeout_cap,
         )
         self._capability_id = capability_id
         logger.info(f"RAG Client 初始化：REMOTE 模式，endpoint={endpoint}")
@@ -1247,7 +1251,15 @@ class RemoteRAGClient(RAGClient):
             "tenant_id": tenant_id,
         }
         from jonex_core.common.sidecar_client import post_sidecar
-        resp = await post_sidecar(self._client, body, tenant_id)
+
+        # 上限交给 post_sidecar：它在每次尝试前用自己的剩余预算取 min，
+        # 重试与退避消耗的时间不会被忽略。
+        resp = await post_sidecar(
+            self._client,
+            body,
+            tenant_id,
+            timeout_cap=self._timeout_cap,
+        )
         return resp.json()
 
     @staticmethod

@@ -36,6 +36,8 @@ class UsageRecord:
     request_id: str
     latency_ms: int
     trace_id: Optional[str] = None
+    # [jonex] 调用方声明的归因冲突标记（成本归属口径下仍按 tenant_id 记账）
+    attribution_conflict: bool = False
 
 
 class Recorder:
@@ -141,6 +143,7 @@ class Recorder:
                         "kb_id": r.kb_id, "doc_id": r.doc_id,
                         "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
                         "call_count": 0, "is_estimated": False,
+                        "attribution_conflict": False,
                     }
                     agg_map[key] = agg
                 agg["prompt_tokens"] += r.prompt_tokens
@@ -148,6 +151,9 @@ class Recorder:
                 agg["total_tokens"] += r.total_tokens
                 agg["call_count"] += 1
                 agg["is_estimated"] = agg["is_estimated"] or r.estimated
+                agg["attribution_conflict"] = (
+                    agg["attribution_conflict"] or r.attribution_conflict
+                )
             else:
                 normal.append(r)
 
@@ -159,11 +165,13 @@ class Recorder:
                 INSERT INTO metering.llm_usage_log
                     (request_id, tenant_id, user_id, scene, model,
                      kb_id, doc_id, prompt_tokens, completion_tokens,
-                     total_tokens, latency_ms, is_stream, is_estimated, trace_id)
+                     total_tokens, latency_ms, is_stream, is_estimated, trace_id,
+                     attribution_conflict)
                 VALUES
                     (:request_id, :tenant_id, :user_id, :scene, :model,
                      :kb_id, :doc_id, :prompt_tokens, :completion_tokens,
-                     :total_tokens, :latency_ms, :is_stream, :is_estimated, :trace_id)
+                     :total_tokens, :latency_ms, :is_stream, :is_estimated, :trace_id,
+                     :attribution_conflict)
                 ON CONFLICT (request_id) DO NOTHING
             """)
             # 聚合行：合成稳定键日级累加。trace/user/latency 不适用（累加汇总），留空。
@@ -171,17 +179,18 @@ class Recorder:
                 INSERT INTO metering.llm_usage_log
                     (request_id, tenant_id, scene, model, kb_id, doc_id,
                      prompt_tokens, completion_tokens, total_tokens, call_count,
-                     is_estimated, created_at)
+                     is_estimated, attribution_conflict, created_at)
                 VALUES
                     (:request_id, :tenant_id, :scene, :model, :kb_id, :doc_id,
                      :prompt_tokens, :completion_tokens, :total_tokens, :call_count,
-                     :is_estimated, now())
+                     :is_estimated, :attribution_conflict, now())
                 ON CONFLICT (request_id) DO UPDATE SET
-                    prompt_tokens     = metering.llm_usage_log.prompt_tokens     + EXCLUDED.prompt_tokens,
-                    completion_tokens = metering.llm_usage_log.completion_tokens + EXCLUDED.completion_tokens,
-                    total_tokens      = metering.llm_usage_log.total_tokens      + EXCLUDED.total_tokens,
-                    call_count        = metering.llm_usage_log.call_count        + EXCLUDED.call_count,
-                    is_estimated      = metering.llm_usage_log.is_estimated      OR EXCLUDED.is_estimated
+                    prompt_tokens         = metering.llm_usage_log.prompt_tokens         + EXCLUDED.prompt_tokens,
+                    completion_tokens     = metering.llm_usage_log.completion_tokens     + EXCLUDED.completion_tokens,
+                    total_tokens          = metering.llm_usage_log.total_tokens          + EXCLUDED.total_tokens,
+                    call_count            = metering.llm_usage_log.call_count            + EXCLUDED.call_count,
+                    is_estimated          = metering.llm_usage_log.is_estimated          OR EXCLUDED.is_estimated,
+                    attribution_conflict  = metering.llm_usage_log.attribution_conflict OR EXCLUDED.attribution_conflict
             """)
 
             async with get_db_session() as session:
@@ -201,6 +210,7 @@ class Recorder:
                         "is_stream": r.stream,
                         "is_estimated": r.estimated,
                         "trace_id": r.trace_id,
+                        "attribution_conflict": r.attribution_conflict,
                     })
                 for agg in agg_map.values():
                     await session.execute(upsert_agg, agg)

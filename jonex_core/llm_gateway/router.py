@@ -407,6 +407,7 @@ def _record_usage(
         request_id=request_id,
         latency_ms=latency_ms,
         trace_id=ctx.trace_id,
+        attribution_conflict=ctx.attribution_conflict,
     )
     recorder = get_recorder()
     asyncio.create_task(recorder.record(rec))

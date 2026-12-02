@@ -22,6 +22,12 @@ test_no_raganything_dependency.py 的红线守卫）。
 迁移纪律：除上述内联与 docstring 重写外，搬入的代码**逐字不动** ——
 `_get` 里 `{"params": params} if params else {}` 的写法与
 `batch_track_status` 的并发信号量都是真实生产故障的止损点，不许顺手清理。
+
+⚠️ 唯一的例外是熔断记账修复（2026-11-24）：`record_success()` 原先在
+`raise_for_status()` 之前，5xx 因此永远累计不到阈值；`_get` 不判状态、其
+`except HTTPStatusError` 分支从未可达。该修复必须与
+`Reference/Rag-anything/raganything/service/http_lightrag_client.py`
+（atomic-rag 生产容器加载的那一份）**同提交同步修改**，否则两份实现漂移。
 """
 
 from __future__ import annotations
@@ -35,7 +41,12 @@ from typing import Any, Literal
 
 import httpx
 
-from jonex_core.common.file_source_util import lightrag_workspace
+from jonex_core.common.file_source_util import lightrag_workspace, parse_file_source
+from jonex_core.common.timeout_budget import (
+    MIN_ATTEMPT_MS,
+    BudgetContext,
+    budget_timeout,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +179,56 @@ def _map_lightrag_error(exc: httpx.HTTPStatusError) -> Exception:
 # ── HttpLightRagClient ──────────────────────────────────────────────────
 
 
+def _validate_custom_kg_scopes(
+    entities: list[dict],
+    relationships: list[dict],
+    *,
+    tenant_id: str,
+    kb_id: str,
+) -> None:
+    """[jonex] 回写前校验 payload 锚点一致性（成本归属，2026-11-23）。
+
+    正常路径下同一请求的所有 ``file_path`` 指向同一 ``(tenant, kb, doc)``。
+    出现多个三元组、或锚点租户/知识库与请求参数不一致，说明数据错乱：
+    拒绝回写，避免把 A 租户的 Token 记到 B 租户账上。无锚点的裸路径不参与校验。
+    """
+    triples: set[tuple[str, str, str]] = set()
+    for item in list(entities or []) + list(relationships or []):
+        if not isinstance(item, dict):
+            continue
+        raw = item.get("file_path")
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        fs = parse_file_source(raw)
+        triple = (
+            (fs.get("tenant_id") or "").strip(),
+            (fs.get("kb_id") or "").strip(),
+            (fs.get("doc_id") or "").strip(),
+        )
+        if any(triple):
+            triples.add(triple)
+
+    if len(triples) > 1:
+        raise LightRAGError(
+            400,
+            "custom-kg 的 file_path 锚点指向多个 (tenant, kb, doc) 三元组，"
+            f"拒绝回写：{sorted(triples)}",
+        )
+    if not triples:
+        return
+    payload_tenant, payload_kb, _ = next(iter(triples))
+    if payload_tenant and payload_tenant != tenant_id:
+        raise LightRAGError(
+            400,
+            f"custom-kg 锚点租户 {payload_tenant!r} 与请求租户 {tenant_id!r} 不一致，拒绝回写",
+        )
+    if payload_kb and payload_kb != kb_id:
+        raise LightRAGError(
+            400,
+            f"custom-kg 锚点知识库 {payload_kb!r} 与请求知识库 {kb_id!r} 不一致，拒绝回写",
+        )
+
+
 class HttpLightRagClient:
     """HTTP client for the LightRAG Server (:9621) — P2 剪裁面。
 
@@ -184,9 +245,11 @@ class HttpLightRagClient:
     def __init__(self):
         self.base_url = os.getenv("LIGHTRAG_API_URL", "http://lightrag:9621").rstrip("/")
         self.api_key = os.getenv("LIGHTRAG_API_KEY", "")
+        # 单次调用上限；实际等待由请求预算决定（见 jonex_core/common/timeout_budget.py）。
+        self._timeout_cap = float(os.getenv("RAG_HTTP_TIMEOUT", "300"))
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(
-                float(os.getenv("RAG_HTTP_TIMEOUT", "300")),
+                self._timeout_cap,
                 connect=float(os.getenv("RAG_HTTP_CONNECT_TIMEOUT", "5")),
             ),
             limits=httpx.Limits(
@@ -198,11 +261,13 @@ class HttpLightRagClient:
             fail_threshold=int(os.getenv("RAG_HTTP_CB_FAIL_THRESHOLD", "5")),
             cooldown_seconds=float(os.getenv("RAG_HTTP_CB_COOLDOWN_SECONDS", "30")),
         )
-        # Per-request retry for transient errors
-        self._max_retries = int(os.getenv("RAG_HTTP_RETRIES", "3"))
+        # 默认不重试：外层有请求预算兜底，重试会让一次慢调用吃掉整份预算。
+        self._max_retries = int(os.getenv("RAG_HTTP_RETRIES", "1"))
         # [jonex] track_status 轮询并发度，避免大文档数百 chunk 同时建 HTTP 连接
         try:
-            self._track_poll_concurrency = int(os.getenv("RAG_TRACK_POLL_CONCURRENCY", "8"))
+            self._track_poll_concurrency = int(
+                os.getenv("RAG_TRACK_POLL_CONCURRENCY", "8")
+            )
         except ValueError:
             self._track_poll_concurrency = 8
         if self._track_poll_concurrency <= 0:
@@ -214,6 +279,30 @@ class HttpLightRagClient:
 
     # ── Internal: HTTP helpers ────────────────────────────────────────
 
+    def _attempt_budget(self) -> tuple[float, bool]:
+        """每次尝试前取本次超时，并判断这次等待是否被请求预算压低。
+
+        剩余预算不足一次往返（``MIN_ATTEMPT_MS``）时直接抛
+        ``LightRAGTimeoutError``：不发请求，也**不记熔断失败** —— 那是我们自己的
+        截止时间到了，不是 LightRAG 故障。把预算型超时记成服务端失败，会在预算
+        普遍偏短时误开熔断。
+
+        返回 ``(timeout_seconds, budget_bounded)``。``budget_bounded`` 为真表示
+        这次超时是预算先到，调用方应把它当「主动放弃」，不记账、不重试。
+        """
+        remaining_ms = BudgetContext.remaining_ms()
+        if remaining_ms is not None and remaining_ms <= MIN_ATTEMPT_MS:
+            raise LightRAGTimeoutError(
+                f"LightRAG request budget exhausted ({remaining_ms}ms left)"
+            )
+        timeout_s = budget_timeout(self._timeout_cap)
+        if timeout_s is None:
+            timeout_s = self._timeout_cap
+        budget_bounded = (
+            remaining_ms is not None and timeout_s < self._timeout_cap - 1e-6
+        )
+        return timeout_s, budget_bounded
+
     def _headers(self, tenant_id: str, kb_id: str) -> dict[str, str]:
         """Build request headers with workspace + API key."""
         h: dict[str, str] = {}
@@ -222,6 +311,13 @@ class HttpLightRagClient:
         ws = lightrag_workspace(tenant_id, kb_id)
         if ws:
             h["LIGHTRAG-WORKSPACE"] = ws
+        # [jonex] 写请求补计量维度：LightRAG Server 中间件据此建立 contextvar，
+        # 供 custom-kg 回写等路径的 embedding 调用透传到 llm-gateway。
+        # tenant/kb 即本方法入参，来源安全；空值不发头（不伪造租户）。
+        if tenant_id:
+            h["X-Jonex-Tenant-Id"] = tenant_id
+        if kb_id:
+            h["X-Jonex-Kb-Id"] = kb_id
         return h
 
     async def _post(
@@ -236,20 +332,34 @@ class HttpLightRagClient:
 
         last_exc: Exception | None = None
         for attempt in range(1, self._max_retries + 1):
+            timeout_s, budget_bounded = self._attempt_budget()
             try:
-                resp = await self._client.post(url, headers=headers, json=body or {})
-                self._breaker.record_success()
-                resp.raise_for_status()
-                return resp.json()
-            except httpx.TimeoutException:
-                self._breaker.record_failure()
-                last_exc = LightRAGTimeoutError(
-                    f"LightRAG timeout after {self._client.timeout.read}s"
+                resp = await self._client.post(
+                    url,
+                    headers=headers,
+                    json=body or {},
+                    timeout=timeout_s,
                 )
+                # 先判状态再记成功：5xx 必须在 record_success 之前暴露，否则每次
+                # 失败都先清零连续失败计数，熔断永远打不开。
+                resp.raise_for_status()
+                data = resp.json()
+                self._breaker.record_success()
+                return data
+            except httpx.PoolTimeout:
+                # 本进程连接池打满，不是上游健康信号：不记账，重试可让连接释放。
+                last_exc = LightRAGTimeoutError("LightRAG client pool exhausted")
+            except httpx.TimeoutException:
+                if budget_bounded:
+                    # 预算是限制因素：这是我们主动放弃，不是 LightRAG 变慢。
+                    raise LightRAGTimeoutError(
+                        f"LightRAG timeout after {timeout_s:.1f}s (budget-bounded)"
+                    ) from None
+                self._breaker.record_failure()
+                last_exc = LightRAGTimeoutError(f"LightRAG timeout after {timeout_s:.1f}s")
             except httpx.HTTPStatusError as e:
-                # 4xx → not a server fault, don't retry
-                if 400 <= e.response.status_code < 500:
-                    self._breaker.record_success()
+                # 3xx/4xx 是调用方或配置问题，不重试、不计服务端失败。
+                if e.response.status_code < 500:
                     raise _map_lightrag_error(e) from e
                 # 5xx → server fault, retry
                 self._breaker.record_failure()
@@ -280,6 +390,7 @@ class HttpLightRagClient:
 
         last_exc: Exception | None = None
         for attempt in range(1, self._max_retries + 1):
+            timeout_s, budget_bounded = self._attempt_budget()
             try:
                 # 这里**不能**写 `params or {}`：httpx 0.28 在拿到一个（哪怕是空的）
                 # `params` 字典时会用它**重建** query，于是 path 里自带的 query 被整个
@@ -288,15 +399,29 @@ class HttpLightRagClient:
                 # `Query(...)` 必填，直接回 422，本体抽取在「读回 chunk」这一步就死了。
                 # 传 `None` 时不 merge，URL 原样发出。
                 _req_params = {"params": params} if params else {}
-                resp = await self._client.get(url, headers=headers, **_req_params)
+                resp = await self._client.get(
+                    url,
+                    headers=headers,
+                    timeout=timeout_s,
+                    **_req_params,
+                )
+                # 状态判定必须留在本方法内：httpx 的 get 不会自己抛状态异常，
+                # 原先「except HTTPStatusError」分支因此从未执行过，5xx 被当成成功
+                # 返回。现在 5xx 记失败并重试，3xx/4xx 映射后交给上层。
+                resp.raise_for_status()
                 self._breaker.record_success()
                 return resp
+            except httpx.PoolTimeout:
+                last_exc = LightRAGTimeoutError("LightRAG client pool exhausted")
             except httpx.TimeoutException:
+                if budget_bounded:
+                    raise LightRAGTimeoutError(
+                        f"LightRAG GET timeout after {timeout_s:.1f}s (budget-bounded)"
+                    ) from None
                 self._breaker.record_failure()
-                last_exc = LightRAGTimeoutError("LightRAG GET timeout")
+                last_exc = LightRAGTimeoutError(f"LightRAG GET timeout after {timeout_s:.1f}s")
             except httpx.HTTPStatusError as e:
-                if 400 <= e.response.status_code < 500:
-                    self._breaker.record_success()
+                if e.response.status_code < 500:
                     raise _map_lightrag_error(e) from e
                 self._breaker.record_failure()
                 last_exc = _map_lightrag_error(e)
@@ -560,6 +685,10 @@ class HttpLightRagClient:
         与 LightRAG 自抽路径同构）；full_doc_id 不传（平台文档与 LightRAG
         doc key 无一对一映射）。重试/熔断语义由 _post 统一承担。
         """
+        # [jonex] 防御前移：锚点不一致直接拒绝，脏请求不进引擎（比事后告警更早止损）。
+        _validate_custom_kg_scopes(
+            entities, relationships, tenant_id=tenant_id, kb_id=kb_id
+        )
         body: dict[str, Any] = {
             "chunks": [],
             "entities": entities,

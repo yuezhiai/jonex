@@ -76,6 +76,7 @@ _CALL_LOG_FIELDS = frozenset(
         "protocol",
         "call_scope",
         "mcp_tool",
+        "key_id",
         "trigger_type",
         "logical_started_at",
         "final_ended_at",
@@ -157,6 +158,8 @@ _STRING_LIMITS = {
     "target": 128,
     # MCP 工具名：与列宽 VARCHAR(128) 对齐；字符集由网关校验，采集侧只做长度兜底。
     "mcp_tool": 128,
+    # 开放 API Key 标识：与列宽 VARCHAR(64) 对齐
+    "key_id": 64,
     "protocol": 32,
     "error_code": 64,
     "direction": 16,
@@ -347,6 +350,12 @@ def _normalize_with_reason(
         # 调用边界兜底（**不进必填集**）：显式声明优先，绝不被兜底覆盖。
         # 漏标的行按方向 + 协议保守归类，保证「外部依赖页」口径不丢也不虚增。
         row["call_scope"] = _fallback_call_scope(row)
+
+    if kind == _KIND_CALL_LOG and "key_id" not in row:
+        # 键集合补齐成 NULL（**不进必填集**）：同批多行 VALUES 的列集以首行为准，
+        # 批内一行带 key_id、另一行不带会直接编译失败（整批静默丢失）。
+        # 未接开放 API 的产者（任务运行时 / llm-gateway）由此统一成 NULL。
+        row["key_id"] = None
 
     if kind == _KIND_CALL_ATTEMPT and not row.get("attempt_id"):
         # attempt_id 后台生成（uuid4 hex）

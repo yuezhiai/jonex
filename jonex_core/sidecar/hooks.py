@@ -6,7 +6,9 @@ Sidecar 横切关注点 hook — 限流、计量、熔断、审计采集（占�
 """
 
 import asyncio
+import json
 import logging
+import os
 import re
 import time
 from typing import Any, Dict, List, Optional
@@ -31,6 +33,51 @@ except ImportError:
     _LABEL_ZH = None
     _AUDIT_ACTION_VALUES = frozenset()
 logger = logging.getLogger(__name__)
+
+#: 脱敏后统一写这个占位符，绝不留原文
+REDACTED = "***"
+
+#: 命中即整体脱敏的请求头（小写）
+_SENSITIVE_HEADERS = frozenset({"authorization", "x-api-key", "cookie", "set-cookie"})
+
+#: 对外开放 API Key 的明文前缀（``yxa_`` + 32 字节 URL-safe 随机串）
+_OPEN_API_KEY_PREFIX = "yxa_"
+
+
+def redact_authorization(value: Optional[str]) -> str:
+    """把 ``Authorization`` 头收敛成可安全落日志的形式。
+
+    开放 API Key（``yxa_``）只保留 ``key_prefix``（明文前 8 位，与库里
+    ``key_prefix`` 列同口径）；其他凭据（用户 JWT、网关 Key）一律抹成 ``***``。
+    返回空串而不是 ``None``，方便直接拼日志。
+    """
+    if not value:
+        return ""
+    scheme, _, credential = value.partition(" ")
+    credential = credential.strip()
+    if not credential:
+        return REDACTED
+    if credential.startswith(_OPEN_API_KEY_PREFIX):
+        return f"{scheme} {credential[:8]}" if scheme else credential[:8]
+    return f"{scheme} {REDACTED}" if scheme else REDACTED
+
+
+def redact_headers(headers: Any) -> Dict[str, Any]:
+    """脱敏后的请求头副本，供日志与异常上下文使用。
+
+    只处理敏感头，其余原样保留；入参可以是 headers 对象或普通 dict。
+    """
+    result: Dict[str, Any] = {}
+    for key, value in dict(headers or {}).items():
+        if str(key).lower() in _SENSITIVE_HEADERS:
+            result[key] = (
+                redact_authorization(value)
+                if str(key).lower() == "authorization"
+                else REDACTED
+            )
+        else:
+            result[key] = value
+    return result
 
 
 class RateLimiter:
@@ -59,25 +106,32 @@ class RateLimiter:
         return self._redis
 
     async def check(self, tenant_id: str, api_path: str, user_id: Optional[str] = None,
-                    *, bucket: str = "invoke") -> tuple[bool, int]:
+                    *, bucket: str = "invoke", prefix: Optional[str] = None,
+                    limit: Optional[int] = None) -> tuple[bool, int]:
         """
         检查是否允许请求。返回 (allowed, retry_after_seconds)。
 
         Fixed Window 算法：同一分钟窗口内统计 tenant_id 维度请求数，
-        超过 RATE_LIMIT_TENANT_PER_MINUTE 阈值时拒绝。
+        超过阈值时拒绝；阈值默认取 ``RATE_LIMIT_TENANT_PER_MINUTE``，
+        传 ``limit`` 可覆盖（开放 API 的按 Key 桶用它）。
+
+        ``prefix`` / ``bucket`` 决定 Redis 键形状：默认
+        ``rate_limit:tenant:{tenant_id}:{bucket}:{window}``；开放 API 传
+        ``prefix="rate_limit:openapi:key"`` 得到按 Key 的独立桶。
 
         Internal capability hops use a separate bounded bucket so one incoming
         business request is not charged repeatedly against the ingress quota.
 
         Redis 故障时降级放行（fail-open）：记录 ERROR 日志并返回 (True, 0)，
-        避免 Redis 不可达导致全站 500。
+        避免 Redis 不可达导致全站 500。**只有限流**是这个口径；开放 API 的
+        Key 自省故障必须 fail-closed，不在这里处理。
         """
         if not self.config.RATE_LIMIT_ENABLED:
             return (True, 0)
 
-        limit = self.config.RATE_LIMIT_TENANT_PER_MINUTE
+        limit = self.config.RATE_LIMIT_TENANT_PER_MINUTE if limit is None else limit
         window = int(time.time() / 60)
-        key = f"{self.KEY_PREFIX}:{tenant_id}:{bucket}:{window}"
+        key = f"{prefix or self.KEY_PREFIX}:{tenant_id}:{bucket}:{window}"
 
         try:
             redis = await self._get_redis()
@@ -102,6 +156,22 @@ class RateLimiter:
 
         return (allowed, retry_after)
 
+    async def check_open_api_key(self, key_id: str) -> tuple[bool, int]:
+        """开放 API 的按 Key 限流桶：``rate_limit:openapi:key:{key_id}``。
+
+        与租户桶并存但互不影响：一个 Key 超限不牵连同租户的其他 Key，
+        也不记账到租户配额上。阈值由 ``OPEN_API_KEY_RATE_LIMIT_PER_MINUTE``
+        控制，默认 60 次/分。
+        """
+        limit = int(os.getenv("OPEN_API_KEY_RATE_LIMIT_PER_MINUTE", "60"))
+        return await self.check(
+            key_id,
+            "open_api",
+            bucket="openapi",
+            prefix="rate_limit:openapi:key",
+            limit=limit,
+        )
+
     async def close(self) -> None:
         """释放 Redis 连接池与客户端"""
         if self._redis is not None:
@@ -109,6 +179,96 @@ class RateLimiter:
             self._redis = None
             self._pool = None
             logger.info("RateLimiter Redis 连接池已关闭")
+
+
+class OpenApiKeyCache:
+    """开放 API Key 自省结果的 Redis 缓存。
+
+    - 键：``openapi:key:{hash_prefix}``，``hash_prefix`` 取 HMAC 前 32 位；
+    - 正向 TTL 30s（``OPEN_API_KEY_CACHE_TTL``）：撤销/过期/停用的生效窗口上限；
+    - 负结果单独短 TTL（``OPEN_API_KEY_NEGATIVE_TTL``，默认 5s，且不超过正向 TTL），
+      避免刚创建/刚恢复的 Key 被旧负结果挡住；
+    - Redis 故障一律当作未命中（回落到真实自省），**绝不因缓存故障放行请求**。
+    """
+
+    KEY_PREFIX = "openapi:key"
+
+    def __init__(self):
+        self.config = get_config()
+        self._redis: aioredis.Redis | None = None
+        self._pool: aioredis.ConnectionPool | None = None
+
+    async def _get_redis(self) -> aioredis.Redis:
+        """Lazy init Redis 连接池与客户端。"""
+        if self._redis is None:
+            redis_url = self.config.REDIS_URL or "redis://redis:6379/0"
+            self._pool = aioredis.ConnectionPool.from_url(
+                redis_url,
+                max_connections=self.config.REDIS_MAX_CONNECTIONS,
+                decode_responses=True,
+                socket_connect_timeout=self.config.REDIS_CONNECT_TIMEOUT,
+                socket_keepalive=True,
+            )
+            self._redis = aioredis.Redis.from_pool(self._pool)
+            logger.info("OpenApiKeyCache Redis 连接池已初始化: %s", redis_url)
+        return self._redis
+
+    @staticmethod
+    def _positive_ttl() -> int:
+        return max(1, int(os.getenv("OPEN_API_KEY_CACHE_TTL", "30")))
+
+    @staticmethod
+    def _negative_ttl() -> int:
+        ttl = max(1, int(os.getenv("OPEN_API_KEY_NEGATIVE_TTL", "5")))
+        return min(ttl, OpenApiKeyCache._positive_ttl())
+
+    @classmethod
+    def _cache_key(cls, key_hash: str) -> str:
+        return f"{cls.KEY_PREFIX}:{key_hash[:32]}"
+
+    async def get(self, key_hash: str) -> tuple[Optional[dict], Optional[str]]:
+        """返回 ``(正向数据, 负结果状态码)``；未命中或 Redis 故障都是 ``(None, None)``。"""
+        try:
+            redis = await self._get_redis()
+            raw = await redis.get(self._cache_key(key_hash))
+        except Exception as exc:  # noqa: BLE001 - 缓存故障不得影响认证判定
+            logger.warning("OpenApiKeyCache 读取失败，回落到真实自省: %s", exc)
+            return (None, None)
+        if raw is None:
+            return (None, None)
+        try:
+            payload = json.loads(raw)
+        except Exception:  # noqa: BLE001 - 脏数据按未命中处理
+            return (None, None)
+        if not isinstance(payload, dict):
+            return (None, None)
+        if payload.get("negative"):
+            return (None, str(payload.get("status") or "KEY_INVALID"))
+        data = payload.get("data")
+        return (data if isinstance(data, dict) else None, None)
+
+    async def set_positive(self, key_hash: str, data: dict) -> None:
+        """缓存自省通过的结果，TTL 为撤销生效窗口（默认 30s）。"""
+        await self._set(key_hash, {"data": data}, self._positive_ttl())
+
+    async def set_negative(self, key_hash: str, status: str) -> None:
+        """缓存拒绝结果，TTL 短于正向，避免挡住刚创建/刚恢复的 Key。"""
+        await self._set(key_hash, {"negative": True, "status": status}, self._negative_ttl())
+
+    async def _set(self, key_hash: str, payload: dict, ttl: int) -> None:
+        try:
+            redis = await self._get_redis()
+            await redis.set(self._cache_key(key_hash), json.dumps(payload), ex=ttl)
+        except Exception as exc:  # noqa: BLE001 - 写缓存失败只影响命中率
+            logger.warning("OpenApiKeyCache 写入失败（忽略）: %s", exc)
+
+    async def close(self) -> None:
+        """释放 Redis 连接池与客户端。"""
+        if self._redis is not None:
+            await self._redis.aclose()
+            self._redis = None
+            self._pool = None
+            logger.info("OpenApiKeyCache Redis 连接池已关闭")
 
 
 class MeteringCollector:
@@ -466,3 +626,13 @@ def get_circuit_breaker() -> CircuitBreaker:
     if _circuit_breaker is None:
         _circuit_breaker = CircuitBreaker()
     return _circuit_breaker
+
+
+_open_api_key_cache: Optional[OpenApiKeyCache] = None
+
+
+def get_open_api_key_cache() -> OpenApiKeyCache:
+    global _open_api_key_cache
+    if _open_api_key_cache is None:
+        _open_api_key_cache = OpenApiKeyCache()
+    return _open_api_key_cache

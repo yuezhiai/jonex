@@ -140,6 +140,16 @@ class S3ObjectStorage:
         )
         return key
 
+    async def copy_object(self, src_key: str, dst_key: str) -> str:
+        """服务端复制对象（S3 内部搬运，不经本进程）。"""
+        await asyncio.to_thread(
+            self._client.copy_object,
+            Bucket=self._bucket,
+            Key=dst_key,
+            CopySource={"Bucket": self._bucket, "Key": src_key},
+        )
+        return dst_key
+
     async def get_bytes(self, key: str) -> bytes:
         resp = await asyncio.to_thread(
             self._client.get_object,

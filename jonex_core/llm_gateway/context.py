@@ -66,6 +66,20 @@ class MeteringContext:
     doc_id: Optional[str] = None
     trace_id: Optional[str] = None
     request_id: Optional[str] = None
+    # 调用方声明的归因冲突标记（X-Jonex-Attribution-Conflict: 1）。成本归属口径下
+    # 仍按 tenant_id 记账，本字段只落库为审计信号，不改变归因结果。
+    attribution_conflict: bool = False
+
+
+def _parse_bool(raw: Optional[str]) -> bool:
+    """把 ``X-Jonex-Attribution-Conflict`` 解析为布尔。
+
+    只有明确的真值才算冲突标记；其余（缺省、空串、乱写）一律 False ——
+    这个头只影响审计列，不能因为拼写错误把它当成冲突刷满全表。
+    """
+    if raw is None:
+        return False
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _token_fingerprint(request: Request) -> str:
@@ -140,6 +154,9 @@ def parse_ctx(request: Request) -> MeteringContext:
             or request.headers.get("X-Request-ID")
         ),
         request_id=request.headers.get("X-Jonex-Request-Id"),
+        attribution_conflict=_parse_bool(
+            request.headers.get("X-Jonex-Attribution-Conflict")
+        ),
     )
     _log_unattributed(request, ctx)
     return ctx
