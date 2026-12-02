@@ -125,6 +125,10 @@ def create_compile_runner(session_factory, settings, layout: Layout, gw, executo
             )
             task = await s.get(TaskRow, row.task_id)
             saved = (task.summary or {}) if task is not None else {}
+            # A queued task can carry bounded editorial context, independent of
+            # the prompts and cache identity used to understand source passages.
+            article_guidance = str(saved.get('article_guidance') or '')
+            article_preference = '\n\n'.join(part for part in (suffix, article_guidance) if part)
             snapshot = saved.get("source_snapshot")
             if (input_restart_count == 0 and snapshot is not None
                     and saved.get("compile_manifest") == manifest
@@ -164,8 +168,8 @@ def create_compile_runner(session_factory, settings, layout: Layout, gw, executo
                 kb_id, tenant_id, manifest,
                 sources=sources, model=model, store=store, progress=progress,
                 artifact_attempt_id=row.task_id, cancel=cancel,
-                compile_main_prompt=compile_main_prompt,
-                article_preference=suffix,
+                compile_main_prompt=COMPILE_MAIN_SKELETON,
+                article_preference=article_preference,
                 previous_bundle=previous_candidate or prev_ref,
                 publication_parent_revision=publication_parent,
                 telemetry=recorder,

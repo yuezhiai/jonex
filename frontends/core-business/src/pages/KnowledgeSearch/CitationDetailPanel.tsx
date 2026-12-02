@@ -137,9 +137,27 @@ export default function CitationDetailPanel({
       : ''),
     [reference.doc_id, viewToken, activeImage?.image_idx, activeImage?.asset_ext],
   );
-  const imageUrl = assetProxyUrl
-    || activeImage?.asset_url
-    || (isImage ? rawProxyUrl || reference.raw_url || '' : '');
+  // 画面地址按优先级排队：同源代理优先，挂了再退到预签名直链 / 原文代理。
+  // 只取第一个非空地址会让「资产存在但代理失败」直接落到「图片加载失败」，
+  // 队列让下一条候选顶上（本地/对象存储两种部署都能出图）。
+  const imageCandidates = React.useMemo(() => {
+    const list: string[] = [];
+    if (assetProxyUrl) list.push(assetProxyUrl);
+    if (activeImage?.asset_url) list.push(activeImage.asset_url);
+    if (isImage && rawProxyUrl) list.push(rawProxyUrl);
+    if (isImage && reference.raw_url) list.push(reference.raw_url);
+    return [...new Set(list.filter(Boolean))];
+  }, [assetProxyUrl, activeImage?.asset_url, isImage, rawProxyUrl, reference.raw_url]);
+  const [imageCandidate, setImageCandidate] = React.useState(0);
+  const imageUrl = imageCandidates[imageCandidate] ?? '';
+  /** 当前地址加载失败时顺延到下一条候选；全挂了才显示失败态 */
+  const handleImageError = (): void => {
+    if (imageCandidate + 1 < imageCandidates.length) {
+      setImageCandidate((prev) => prev + 1);
+      return;
+    }
+    setImageState('error');
+  };
 
   // 媒体类引用的文本详情进 meta 列表（位置行之后），内容区只留画面；
   // 画面确实出不来（两个 URL 都没有）时才把文字留在内容区，不当成「详情」重复一份
@@ -148,10 +166,13 @@ export default function CitationDetailPanel({
   const locationText = describeLocation(loc, t);
   const kbLabel = reference.kb_name || reference.kb_id;
   const positionText = locationText;
-  // 图片地址变化时清掉上一条的加载失败态（面板内切换到下一条引用时复用同一实例）
+  // 候选地址集合变化（切到另一条引用）时回到第一条候选并清掉失败态；
+  // 同一条引用内部顺延候选时不重置，否则会一直在第一条上打转
+  const candidateKey = imageCandidates.join('|');
   React.useEffect(() => {
+    setImageCandidate(0);
     setImageState('ready');
-  }, [imageUrl]);
+  }, [candidateKey]);
 
   // 视频画面：后端不产封面图，前端取 raw 的**同源代理**地址自己解一帧出来
   // （预签名直链的域名浏览器解析不了，见上方注释；取不到票才回退直连）。
@@ -270,7 +291,7 @@ export default function CitationDetailPanel({
               rootClassName={styles.imagePreview}
               src={imageUrl}
               alt={imageDescription || reference.file_name}
-              onError={() => setImageState('error')}
+              onError={handleImageError}
               preview={{ open: previewOpen, onOpenChange: setPreviewOpen }}
             />
           )

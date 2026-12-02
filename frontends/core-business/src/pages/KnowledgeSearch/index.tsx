@@ -1612,7 +1612,9 @@ const KnowledgeSearch = function KnowledgeSearch() {
 
   const handleHistoryClick = useCallback(
     async (item: KnowledgeSearchHistoryItem, index: number) => {
-      setQuery(item.query);
+      // [jonex] 以图问知识：`query` 存的是识别产出的检索文本，不是用户输入。
+      // 点击这类历史时输入框保持空白，避免把识别结果当成用户原话回填。
+      setQuery(item.queryImages?.length ? '' : item.query);
       setActiveHistoryIndex(index);
       if (item.wiki) setSearchMode('wiki');
       if (item.domainId && visibleDomains.some((d) => d.id === item.domainId)) setSelectedDomain(item.domainId);

@@ -52,9 +52,12 @@ with a level-one title. The compiler generates the article index from these file
 Each article should have useful headings, substantive prose,
 and relative links to supporting original files, readable tables and related
 authored articles. Write in an encyclopedic voice for a reader: organize the
-source-supported information by subject, and explain meaningful uncertainty in
-plain language. Do not present claims, model relationship proposals, discovery
-steps, or references to concept and evidence pages as article content. Put
+source-supported information around questions or tasks a reader can understand
+from the page. Choose headings and the placement of examples, figures, formulas
+and procedures from what the sources support and what the reader needs. Explain
+meaningful uncertainty in plain language. Do not present claims, model
+relationship proposals, discovery steps, or references to concept and evidence
+pages as article content. Put
 unexamined leads and notes about the writing process in coverage.md instead.
 Include source, scope, period, units and conditions when relevant. Provide a
 brief description and link to a complete logical table, including its title and
@@ -64,6 +67,18 @@ and context support the placement; do not insert every picture. Link other
 images for discovery, and do not claim visual inspection without actually seeing
 the pixels. Do not present unresolved leads or unread material as established
 facts.
+
+Use the assigned subjects and the relevant source headings to check coverage as
+you write. Preserve distinct, useful facts and material differences across
+sources, including applicable steps, conditions, limits and exceptions. Combine
+overlapping passages; give a distinct subject its own section or link to the
+article that covers it. List any remaining subject or specific unread or
+incomplete material in `coverage.md`.
+
+Use the source's established terms in the title or relevant headings. Keep
+verified alternate names, clause or item identifiers, and exact terms readers
+may search for in the prose where they apply. Use headings that name the
+actual subject and keep precise terms close to the evidence that explains them.
 
 Read a single small table with `cat` and the default output budget. Check the
 tool response for truncation even if the shell printed the whole file. For a

@@ -462,10 +462,21 @@ class WikiApplication:
                     raise ValidationError(f"content_list.json 无法解析: {source_path}") from exc
                 if not isinstance(items, list):
                     raise ValidationError(f"content_list.json 必须是数组: {source_path}")
+                native_inventory = None
                 if receipt and Path(receipt["original_path"]).suffix == ".docx":
                     from jonex_wiki.domain.engine.compile.source_prep.docx_native import supplement_docx
-                    items, native_inventory = await asyncio.to_thread(supplement_docx, items,
-                        full.parent / receipt["original_path"], raw_dir)
+                    try:
+                        items, native_inventory = await asyncio.to_thread(supplement_docx, items,
+                            full.parent / receipt["original_path"], raw_dir)
+                    except (BadZipFile, KeyError, ValueError) as exc:
+                        # [jonex] 原生补充是增强步骤，不是编译前置条件：原件不是合法
+                        # OOXML 时降级为只用 content_list，并留下可检索的 warning。
+                        log.warning(
+                            "[jonex] 原件不是合法 OOXML，跳过 docx 原生补充: doc=%s err=%s",
+                            row.document_id, exc,
+                        )
+                        native_inventory = {"objects": {}, "gaps": [],
+                            "warnings": [f"supplement_skipped:{type(exc).__name__}"], "alignment": []}
                 if receipt and settings.pdf_table_repair_enabled and Path(receipt["original_path"]).suffix.lower()==".pdf":
                     from jonex_wiki.domain.parsing.pdf_tables import supplement_pdf
                     items, _ = await asyncio.to_thread(supplement_pdf,items,raw_dir/receipt["original_path"],raw_dir,
@@ -995,6 +1006,7 @@ class WikiApplication:
         pub = self._published_dir(tenant_id, kb_id)
         await self._ensure_read_visible(tenant_id, kb_id, pub)
         result = await asyncio.to_thread(_read_page, pub, page_id)
+        source_links = result.pop("source_link_documents", None)
         from jonex_wiki.adapters.bundle_view import DirectoryBundleView
         from jonex_wiki.domain.reading.image_service import page_images
         image_view = DirectoryBundleView(tenant_id=tenant_id, context_id=kb_id, revision_dir=pub)
@@ -1003,7 +1015,8 @@ class WikiApplication:
                 from jonex_wiki.domain.reading.authored_articles import bind_article_images
                 body, images, total = await asyncio.to_thread(
                     bind_article_images, image_view, result["path"], result["body"],
-                    [ref["document_id"] for ref in result.get("references", [])])
+                    [ref["document_id"] for ref in result.get("references", [])],
+                    source_links=source_links)
             else:
                 body, images, total = await asyncio.to_thread(page_images, image_view,
                     result.get("merged_paths") or [result["path"]], result["body"])

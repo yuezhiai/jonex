@@ -70,22 +70,32 @@ export function ColumnShell({
           background: 'linear-gradient(180deg, #fff, #f9fbfe)',
         }}
       >
-        <span
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            minHeight: 20,
-            padding: '0 7px',
-            borderRadius: 4,
-            color: '#2f72df',
-            background: '#eaf2ff',
-            fontSize: 10,
-            fontWeight: 700,
-            letterSpacing: '0.08em',
-          }}
-        >
-          {kicker}
-        </span>
+        {/* 列头标签可能很长（实体类型 display_name / 邻居节点名），
+            限宽后省略，全文交给 Tooltip；否则会被列容器的 overflow:hidden 直接裁掉 */}
+        <Tooltip title={kicker} placement="top">
+          <span
+            style={{
+              display: 'inline-block',
+              boxSizing: 'border-box',
+              maxWidth: '100%',
+              minHeight: 20,
+              padding: '0 7px',
+              borderRadius: 4,
+              color: '#2f72df',
+              background: '#eaf2ff',
+              fontSize: 10,
+              fontWeight: 700,
+              letterSpacing: '0.08em',
+              lineHeight: '20px',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+              verticalAlign: 'middle',
+            }}
+          >
+            {kicker}
+          </span>
+        </Tooltip>
         <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
           <h3 style={{ margin: 0, color: '#18365f', fontSize: 15, fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
             {title}
@@ -339,4 +349,3 @@ export function ColumnError({ message, onRetry }: { message: string; onRetry: ()
 export function ColumnEmpty({ text }: { text: string }) {
   return <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={text} style={{ marginTop: 20 }} />;
 }
-

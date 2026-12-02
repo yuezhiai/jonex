@@ -2,17 +2,58 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
 import shutil
 import tempfile
+import zipfile
 from pathlib import Path
 from typing import Any
 
 SCHEMA = "jonex.wiki.input.v1"
-ADAPTER_VERSION = "2"
+ADAPTER_VERSION = "3"
 MEDIA_SUFFIXES = {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".mp4", ".mov", ".mkv", ".webm"}
+_OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+
+
+def _detect_original_format(original: bytes | Path) -> str:
+    """按内容而不是文件名判断原件的真实容器格式。
+
+    上传方把 `.doc` 改成 `.docx` 时，文件名会骗过下游按后缀分支的引擎
+    （jonex_wiki 的 `supplement_docx` 会拿 zipfile 去开 OLE2）。这里在读原件的
+    同一趟里嗅探，让交付回执写真实后缀，下游不需要再猜。
+
+    只用于决定原件的交付后缀，不改变解析产物；返回值是
+    `ole2_doc` / `ooxml_docx` / `ooxml_xlsx` / `ooxml_pptx` / `zip_other` / `unknown`。
+    """
+    try:
+        if isinstance(original, Path):
+            with original.open("rb") as stream:
+                head = stream.read(8)
+        else:
+            head = bytes(original[:8])
+    except OSError:
+        return "unknown"
+    if head == _OLE2_MAGIC:
+        return "ole2_doc"
+    if not head.startswith(b"PK"):
+        return "unknown"
+    try:
+        archive = (zipfile.ZipFile(original) if isinstance(original, Path)
+                   else zipfile.ZipFile(io.BytesIO(original)))
+        with archive:
+            names = set(archive.namelist())
+    except (OSError, zipfile.BadZipFile):
+        return "unknown"
+    if "word/document.xml" in names:
+        return "ooxml_docx"
+    if "xl/workbook.xml" in names:
+        return "ooxml_xlsx"
+    if "ppt/presentation.xml" in names:
+        return "ooxml_pptx"
+    return "zip_other"
 
 
 def _json(value: Any) -> bytes:
@@ -67,7 +108,17 @@ def publish_input_bundle(*, root: Path, tenant_id: str, kb_id: str, document_id:
     suffix = Path(file_name).suffix.lower()
     if not re.fullmatch(r"\.[a-z0-9]{1,10}", suffix):
         suffix = ".bin"
+    declared_suffix = suffix
+    detected_format = _detect_original_format(original)
+    # 只纠正 .doc/.docx 这一对：其余格式即使发现不符也保持原后缀，
+    # 避免改变媒体/表格等已有多分支的走向。
+    if detected_format == "ole2_doc" and suffix == ".docx":
+        suffix = ".doc"
+    elif detected_format == "ooxml_docx" and suffix == ".doc":
+        suffix = ".docx"
     gaps = []
+    if suffix != declared_suffix:
+        gaps.append(f"declared_extension_mismatch:{declared_suffix}->{suffix}")
     context_gaps = (source_context or {}).get("quality_gaps") or []
     if not isinstance(context_gaps, list):
         raise ValueError("WIKI_INPUT_QUALITY_GAPS_INVALID")
@@ -122,6 +173,7 @@ def publish_input_bundle(*, root: Path, tenant_id: str, kb_id: str, document_id:
     receipt = {"schema": SCHEMA, "adapter_version": ADAPTER_VERSION,
         "tenant_id": tenant_id, "kb_id": kb_id, "document_id": document_id,
         "content_generation": generation, "source_name": file_name,
+        "declared_suffix": declared_suffix, "detected_format": detected_format,
         "original_path": "original" + suffix, "original_sha256": original_sha,
         "parsed_sha256": sha(parsed), "input_path": "original" + suffix if native else "content_list.json",
         "parser_delivery": {"kind": "jxa" if snapshot is not None else "legacy_shared_artifact",

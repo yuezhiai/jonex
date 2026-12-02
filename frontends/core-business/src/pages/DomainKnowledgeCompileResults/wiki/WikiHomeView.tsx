@@ -6,12 +6,10 @@
  */
 import React, { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Alert, Button, Card, Empty, Popconfirm, Tag } from 'antd';
+import { Alert, Button, Card, Empty, Tag } from 'antd';
 import {
   BulbOutlined,
   FileTextOutlined,
-  ReloadOutlined,
-  RobotOutlined,
   ThunderboltOutlined,
 } from '@ant-design/icons';
 import type { WikiOutline, WikiReaderPage } from '@/types/domainKnowledge';
@@ -27,7 +25,6 @@ interface WikiHomeViewProps {
   onOpenTopic: (nodeId: string) => void;
   onOpenPage: (path: string) => void;
   onDraft: () => void;
-  onAdjust: () => void;
 }
 
 export default function WikiHomeView({
@@ -40,7 +37,6 @@ export default function WikiHomeView({
   onOpenTopic,
   onOpenPage,
   onDraft,
-  onAdjust,
 }: WikiHomeViewProps) {
   const { t } = useTranslation();
   const [expandedCategory, setExpandedCategory] = useState<string>('');
@@ -101,20 +97,6 @@ export default function WikiHomeView({
               style={{ marginBottom: 14, borderRadius: 8 }}
               message={t('domainKnowledge.wikiReader.staleTitle')}
               description={t('domainKnowledge.wikiReader.staleDesc')}
-              action={
-                canWrite ? (
-                  <Popconfirm
-                    title={t('domainKnowledge.wikiReader.regenerateConfirm')}
-                    onConfirm={onDraft}
-                    okText={t('common.confirm')}
-                    cancelText={t('common.cancel')}
-                  >
-                    <Button size="small" icon={<ReloadOutlined />} loading={busy}>
-                      {t('domainKnowledge.wikiReader.regenerate')}
-                    </Button>
-                  </Popconfirm>
-                ) : undefined
-              }
             />
           )}
 
@@ -268,16 +250,6 @@ export default function WikiHomeView({
         </div>
       )}
 
-      {outline && canWrite && (
-        <div style={{ marginTop: 18 }}>
-          <Button icon={<RobotOutlined />} onClick={onAdjust} loading={busy}>
-            {t('domainKnowledge.wikiReader.adjust')}
-          </Button>
-          <span style={{ fontSize: 12, color: 'var(--yx-text-muted)', marginLeft: 10 }}>
-            {t('domainKnowledge.wikiReader.adjustHint')}
-          </span>
-        </div>
-      )}
     </div>
   );
 }

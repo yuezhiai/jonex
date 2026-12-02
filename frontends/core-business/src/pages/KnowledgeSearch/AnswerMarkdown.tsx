@@ -1,12 +1,16 @@
 import React from 'react';
 import { XMarkdown } from '@ant-design/x-markdown';
+import Latex from '@ant-design/x-markdown/plugins/Latex';
 import type { XMarkdownProps } from '@ant-design/x-markdown';
 import CiteBadge from './CiteBadge';
 import { injectCitationBadges } from './citationIndex';
 import MarkdownTable, { markdownTableCell } from '@/components/MarkdownTable';
+import { normalizeAnswerMath } from '@/components/wikiMarkdownMath';
+import 'katex/dist/katex.min.css';
 
 /** 取包自身的 `components` 值类型 —— 手写一份 props 接口会随包版本漂移 */
 type MarkdownComponents = NonNullable<XMarkdownProps['components']>;
+const wikiMathConfig = { extensions: Latex({ katexOptions: { trust: false, throwOnError: false, output: 'htmlAndMathml' } }) };
 
 /**
  * [jonex] 答案正文渲染器（2026-10-16 接入 Ant Design X）。
@@ -34,6 +38,7 @@ export interface AnswerMarkdownProps {
   onCitation?: (index: number | null) => void;
   /** 正文是否仍在产出 —— 决定 XMarkdown 是否处于流式模式 */
   streaming?: boolean;
+  wikiMath?: boolean;
   /** 标签渲染覆盖，由调用方按自己的排版口径传入；`sup` 始终由本组件接管，不可覆盖 */
   components?: MarkdownComponents;
 }
@@ -44,10 +49,12 @@ export default function AnswerMarkdown({
   activeCitationIndex = null,
   onCitation,
   streaming = false,
+  wikiMath = false,
   components,
 }: AnswerMarkdownProps) {
   // 角标注入是纯字符串变换，只在正文变化时重算；打字机每 tick 都会变，但代价是一次正则扫描
-  const processed = React.useMemo(() => injectCitationBadges(content), [content]);
+  const processed = React.useMemo(() => injectCitationBadges(wikiMath ? normalizeAnswerMath(content) : content),
+    [content, wikiMath]);
 
   const mergedComponents = React.useMemo<MarkdownComponents>(
     () => ({
@@ -74,6 +81,7 @@ export default function AnswerMarkdown({
   return (
     <XMarkdown
       content={processed}
+      config={wikiMath ? wikiMathConfig : undefined}
       components={mergedComponents}
       // 表格的默认样式让位给 `@/components/MarkdownTable`：包自带的 `index.css` 会把
       // `table` 设成 `display:block; border-collapse:collapse`、`th/td` 设成 `padding:.85em 1em`，

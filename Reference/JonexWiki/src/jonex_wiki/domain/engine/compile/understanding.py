@@ -75,7 +75,7 @@ UNDERSTANDING_NAMESPACE = "source-understanding"
 #: changes shape, so checkpoints written under an older, *insufficient*
 #: identity can never answer for the new one; they stay in the store, isolated
 #: under their own keys, instead of being silently trusted.
-UNDERSTANDING_IDENTITY_VERSION = "source-understanding-identity-v2"
+UNDERSTANDING_IDENTITY_VERSION = "source-understanding-identity-v3"
 #: The scene name sent to the gateway.  One constant, so the identity cannot
 #: drift from what the model port actually receives.
 UNDERSTANDING_SCENE = "jonex_wiki_source_understanding"
@@ -391,7 +391,7 @@ def _asset_digest(artifact: SourceArtifact) -> str:
     metadata = artifact.source_metadata or {}
     material: List[Any] = []
     for key in sorted(metadata):
-        if key in {"source_reading_materials", "contextual_text", "file_name"}:
+        if key in {"consumer_receipt", "source_reading_materials", "contextual_text", "file_name"}:
             continue
         if key.endswith("_local_path"):
             material.append([key, local_asset_identity(key, artifact)])
@@ -558,14 +558,18 @@ def _instructions() -> str:
 
 def passage_payload(passage: Any, *, active_constraints: Sequence[str] = ()) -> Dict[str, Any]:
     """The model input: the passage and its own context, nothing global."""
-    metadata = dict(getattr(passage, "source_metadata", {}) or {})
-    context = metadata.pop("contextual_text", None)
-    # The archive retains these provenance fields; the model already has text.
-    metadata.pop("snapshot_text", None)
-    metadata.pop("source_locations", None)
-    for key in tuple(metadata):
-        if key.endswith("_local_path"):
-            metadata.pop(key, None)
+    source_metadata = getattr(passage, "source_metadata", {}) or {}
+    # Delivery receipts, whole-source reading structures and transport metadata
+    # stay in the archive. The passage already carries the source evidence.
+    metadata = {key: source_metadata[key] for key in (
+        "artifact_type", "block_type", "file_name", "source_name", "section_path", "heading_path",
+        "page_number", "page_start", "page_end", "time_start", "time_end", "start_ms", "end_ms", "table_id",
+        "table_title", "caption", "image_caption", "media_caption", "sheet_name",
+        "cell_range", "compile_table_values",
+    ) if key in source_metadata}
+    page_number = getattr(passage, "page_number", None)
+    if page_number is not None:
+        metadata.setdefault("page_number", page_number)
     return {
         "stage": "understand_source",
         "instructions": _instructions(),
@@ -576,7 +580,7 @@ def passage_payload(passage: Any, *, active_constraints: Sequence[str] = ()) -> 
             "chunk_id": passage.chunk_id,
             "position": getattr(passage, "position", None),
             "text": passage.text,
-            "context_text": context,
+            "context_text": source_metadata.get("contextual_text"),
             "source_metadata": metadata,
         },
         "active_constraints": list(active_constraints),

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { CaretDownOutlined, CaretRightOutlined, FileTextOutlined } from '@ant-design/icons';
 import type { KnowledgeReference } from '@/types/knowledgeSearch';
@@ -12,14 +12,13 @@ import styles from './WikiSearch.module.scss';
  * 检索轨迹已迁到 `WikiTrace.tsx`（流式与历史回放同一份数据、同一套渲染），
  * 这里只保留「来源 / 引用」这一块，避免一个文件同时管轨迹和证据两件事。
  */
-function WikiSourceCard({ items, activeIndex, onSelect, onOpen }: {
+function WikiSourceCard({ items, activeIndex, onOpen }: {
   items: { ref: KnowledgeReference; index: number }[]; activeIndex?: number | null;
-  onSelect: (index: number) => void; onOpen: (reference: KnowledgeReference) => void;
+  onOpen: (reference: KnowledgeReference) => void;
 }) {
   const { t } = useTranslation();
-  const [selected, setSelected] = useState(items[0].index);
-  const active = items.find((item) => item.index === activeIndex)
-    ?? items.find((item) => item.index === selected) ?? items[0];
+  // 卡片不再展示「证据 N」切换按钮：展示哪条片段只跟着答案里的内联引用走
+  const active = items.find((item) => item.index === activeIndex) ?? items[0];
   const reference = active.ref;
   const snippet = snippetLocation(reference)?.text ?? '';
   const extension = reference.file_name.split('.').pop()?.toUpperCase();
@@ -33,23 +32,15 @@ function WikiSourceCard({ items, activeIndex, onSelect, onOpen }: {
         {t('knowledgeSearch.viewOriginal')}
       </button>
     </header>
-    <nav className={styles.sourceCitations} aria-label={t('knowledgeSearch.citationDetail')}>
-      {items.map(({ ref, index }) => <button type="button" key={index}
-        className={active.index === index ? styles.selectedCitation : undefined}
-        aria-pressed={active.index === index}
-        onClick={() => { setSelected(index); onSelect(index); }}>
-        {t('knowledgeSearch.wikiEvidenceNumber', { number: index + 1 })}
-      </button>)}
-    </nav>
     {snippet && <div className={styles.sourceExcerpt}>
       <WikiReferenceSnippet reference={reference} />
     </div>}
   </article>;
 }
 
-export function WikiSources({ references, expanded, onToggle, onOpen, onSelect, activeIndex }: {
+export function WikiSources({ references, expanded, onToggle, onOpen, activeIndex }: {
   references: KnowledgeReference[]; expanded: boolean; onToggle: () => void;
-  onOpen: (reference: KnowledgeReference) => void; onSelect: (index: number) => void; activeIndex?: number | null;
+  onOpen: (reference: KnowledgeReference) => void; activeIndex?: number | null;
 }) {
   const { t } = useTranslation();
   const groups = useMemo(() => {
@@ -68,6 +59,6 @@ export function WikiSources({ references, expanded, onToggle, onOpen, onSelect, 
       <span>{t('knowledgeSearch.relatedDocs', { count: groups.length })}</span>
     </button>
     {expanded && <div className={styles.sourceList}>{groups.map(([key, items]) =>
-      <WikiSourceCard key={key} items={items} activeIndex={activeIndex} onSelect={onSelect} onOpen={onOpen} />)}</div>}
+      <WikiSourceCard key={key} items={items} activeIndex={activeIndex} onOpen={onOpen} />)}</div>}
   </section>;
 }

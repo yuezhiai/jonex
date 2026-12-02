@@ -151,7 +151,52 @@ class OutlineService:
             payload["document_id"] = document_id
             # 文档级：目录是知识库级的投影，过期/重新生成都只在知识库级有意义
             payload["stale"] = False
+        else:
+            usage = await asyncio.to_thread(self._compile_usage, tenant_id, kb_id)
+            if usage is not None:
+                payload["compile_usage"] = usage
         return payload
+
+    def _compile_usage(self, tenant_id: str, kb_id: str) -> dict | None:
+        from jonex_wiki.adapters.bundle_view import DirectoryBundleView
+
+        path = self.layout.resolve_published(tenant_id, kb_id)
+        if path is None:
+            return None
+        try:
+            view = DirectoryBundleView(tenant_id=tenant_id, context_id=kb_id, revision_dir=path)
+            if "compile_agent.json" not in view.list_entries("compile_agent.json"):
+                return None
+            summary = json.loads(view.read_text("compile_agent.json"))
+        except (OSError, ValueError, KeyError):
+            log.warning("Cannot read compile usage kb=%s version=%s", kb_id, path.name)
+            return None
+        work = summary.get("compile_gateway_work") or {}
+        if "compile_gateway_work" not in summary:
+            return None
+        recovered = summary.get("recovered_batches") or []
+        batch_inputs = summary.get("batch_accounted_input_tokens") or []
+        final_inputs = summary.get("batch_finalization_input_tokens") or []
+        estimated_inputs = summary.get("batch_estimated_input_tokens") or []
+        estimated_final = summary.get("batch_finalization_estimated_tokens") or []
+        batch_limit = summary.get("batch_input_token_budget")
+        final_limit = summary.get("batch_final_input_token_budget")
+        if type(batch_limit) is not int or type(final_limit) is not int:
+            return None
+        return {
+            "understanding_input": work.get("compile_understanding_gateway_prompt_tokens", 0),
+            "understanding_unknown_requests": work.get("compile_understanding_gateway_missing_usage", 0),
+            "writing_input": sum(batch_inputs) + sum(final_inputs),
+            "batch_input_limit": batch_limit,
+            "batch_final_input_limit": final_limit,
+            "batches": [{
+                "name": f"batch-{index + 1:05d}", "input": used,
+                "estimated_input": estimated_inputs[index] if index < len(estimated_inputs) else 0,
+                "final_input": final_inputs[index] if index < len(final_inputs) else 0,
+                "estimated_final_input": estimated_final[index] if index < len(estimated_final) else 0,
+            } for index, used in enumerate(batch_inputs)],
+            "recovered": [{key: item.get(key) for key in ("batch", "mode", "reason")} for item in recovered],
+        }
 
     async def draft(self, tenant_id: str, kb_id: str, request: dict,
                     *, user_id: Optional[str] = None) -> dict:

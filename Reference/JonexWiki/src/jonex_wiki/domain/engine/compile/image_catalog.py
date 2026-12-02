@@ -35,6 +35,19 @@ def raw_items(metadata):
     return [{**item, "position": p} for p, item in sorted(items.items())]
 
 
+def source_image_caption(item):
+    """Read an original caption from parser fields or the persisted image span."""
+    if item.get("evidence_kind") == "native_image_unread":
+        return plain(item.get("source_caption"))
+    caption = plain(item.get("source_caption") or item.get("image_caption") or item.get("img_caption")
+                    or item.get("chart_caption") or item.get("caption"))
+    if not caption and item.get("processor") == "jonex_anything.persisted_span":
+        # Delivery puts the image span's observed caption and footnote in text.
+        # description contains the separately generated image description.
+        return plain(item.get("text"))
+    return caption
+
+
 def _image_info(path):
     from PIL import Image
 
@@ -143,14 +156,7 @@ def build_catalog(pub: Path, resolve_asset, reuse_assets=None):
                             shutil.copyfile(original, destination)
                     else:
                         shutil.copyfile(original, destination)
-                caption = plain(
-                    item.get("source_caption")
-                    or item.get("image_caption")
-                    or item.get("chart_caption")
-                    or item.get("caption")
-                )
-                if item.get("evidence_kind") == "native_image_unread":
-                    caption = plain(item.get("source_caption"))
+                caption = source_image_caption(item)
                 marker = image_anchor(source_name, position, relative)
                 context_parts = [
                     plain(near.get("text"), 300)

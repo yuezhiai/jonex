@@ -1,6 +1,6 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { Alert, Card, Button, Popconfirm, Radio, Input, Spin, message, Image, Typography } from 'antd';
+import { Card, Button, Popconfirm, Radio, Input, Spin, message, Image, Typography } from 'antd';
 import {
   SearchOutlined,
   StopOutlined,
@@ -1601,18 +1601,8 @@ export default function SessionCard({
                 {isWiki ? wikiKbNames : t('knowledgeSearch.knowledgeAnalysis', { domain: domainName })}
               </span>
             </div>
-            {session.queryOutcomes?.some((item) => item.incomplete) && (
-              <Alert type="warning" showIcon style={{ marginBottom: 12 }}
-                message={t('knowledgeSearch.wikiIncomplete')}
-                description={<div>{(session.queryOutcomes || []).filter((item) => item.incomplete).map((item) => (
-                  <div key={item.kb_id}>
-                    {item.incomplete_reason && <div>{item.incomplete_reason}</div>}
-                    {item.recovery_notes && <div>{item.recovery_notes}</div>}
-                  </div>
-                ))}</div>} />
-            )}
             {isWiki ? <WikiAnswerContent content={responseBody} referenceCount={referenceCount}
-              activeIndex={activeCitationIndex} onCitation={setActiveCitationIndex} />
+              activeIndex={activeCitationIndex} onCitation={setActiveCitationIndex} streaming={running} />
             : <div style={{ fontSize: 15, color: 'var(--yx-text-body)', lineHeight: 1.85 }}>
               <AnswerMarkdown
                 content={responseBody || (running ? t('knowledgeSearch.analyzing') : '')}
@@ -1744,7 +1734,7 @@ export default function SessionCard({
 
       {isWiki && (session.references?.length ?? 0) > 0 && <WikiSources references={session.references!}
         expanded={refsExpanded} onToggle={() => onToggleRefs(session.id)} onOpen={onOpenReference}
-        activeIndex={activeCitationIndex} onSelect={setActiveCitationIndex} />}
+        activeIndex={activeCitationIndex} />}
       {/* References */}
       {!isWiki && (session.references?.length ?? 0) > 0 && (
         <div

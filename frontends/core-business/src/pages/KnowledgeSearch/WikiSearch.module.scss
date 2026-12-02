@@ -40,6 +40,10 @@
   :global(strong) { color: var(--yx-brand-dark); }
   :global(blockquote) { margin: 16px 0; padding: 6px 16px; border-left: 3px solid var(--yx-accent); color: #475569; background: var(--yx-bg-subtle); }
   :global(pre) { overflow: auto; padding: 12px 16px; background: var(--yx-bg-subtle); border-radius: 6px; font-size: 13px; }
+  :global(.katex-display) { overflow: auto hidden; padding-block: 3px; }
+  :global(.inline-katex .katex-display) { display: inline; margin: 0; overflow: visible; }
+  :global(.inline-katex .katex-display > .katex),
+  :global(.inline-katex .katex-display > .katex > .katex-html) { display: inline; }
 }
 .sources { background: var(--yx-bg-subtle); border-left: 3px solid var(--yx-accent); border-radius: 0 8px 8px 0; padding: 14px 18px; margin: 18px 0; }
 .sourcesSummary {
@@ -56,11 +60,6 @@
 .fileFormat { color: var(--yx-text-secondary); background: var(--yx-bg-muted); border-radius: 4px; padding: 2px 7px; font-size: 11px; }
 .sourceKb { color: #8492a6; font-size: 12px; }
 .openSource { margin-left: auto; flex-shrink: 0; color: var(--yx-accent); background: none; border: 0; padding: 2px 0; font-size: 12px; cursor: pointer; }
-.sourceCitations {
-  display: flex; gap: 6px; flex-wrap: wrap; margin: 10px 0;
-  button { border: 1px solid var(--yx-border); color: var(--yx-text-secondary); border-radius: 5px; padding: 3px 8px; background: #fff; font-size: 11px; cursor: pointer; }
-  button.selectedCitation { border-color: #bfd8ff; color: #2563eb; background: var(--yx-info-bg); }
-}
 .sourceExcerpt { background: #fafcff; border-radius: 6px; padding: 12px 14px; max-height: 240px; overflow: auto; font-size: 13px; line-height: 1.8; }
 .plainExcerpt { white-space: pre-wrap; overflow-wrap: anywhere; color: #475569; }
 .evidenceHeader { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 20px; strong { overflow-wrap: anywhere; } span { color: var(--yx-text-secondary); } }
@@ -69,7 +68,7 @@
 .tableViewport { overflow: auto; max-height: 55vh; margin: 16px 0; }
 .sourceTable { border-collapse: collapse; font-size: 13px; th, td { border: 1px solid var(--yx-border); padding: 7px 10px; min-width: 68px; white-space: pre-wrap; } th { background: var(--yx-bg-subtle); } }
 .hitCell { background: #fff0b3; outline: 2px solid #e5ac27; outline-offset: -2px; }
-.progressSummary:focus-visible, .sourcesSummary:focus-visible, .openSource:focus-visible, .sourceCitations button:focus-visible { outline: 2px solid var(--yx-accent); outline-offset: 3px; }
+.progressSummary:focus-visible, .sourcesSummary:focus-visible, .openSource:focus-visible { outline: 2px solid var(--yx-accent); outline-offset: 3px; }
 @media (max-width: 600px) {
   .answer { padding: 16px; }
   .answerHeading { flex-wrap: wrap; span { width: 100%; margin-left: 22px; } }

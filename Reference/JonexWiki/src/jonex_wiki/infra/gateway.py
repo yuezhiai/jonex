@@ -6,6 +6,7 @@ import httpx
 from openai import AsyncOpenAI
 
 from jonex_wiki.infra.settings import current_llm_model
+from jonex_wiki.kernel.telemetry import count_work
 
 log = logging.getLogger(__name__)
 
@@ -197,7 +198,8 @@ class GwClient:
     async def complete(self, messages, *, scene, tenant_id, kb_id, trace_id,
                        schema=None, json_mode=False, max_tokens=4096, model=None,
                        doc_id=None, tools=None, thinking=None, reasoning_effort=None,
-                       request_timeout=_DEFAULT_REQUEST_TIMEOUT, max_attempts=3) -> dict:
+                       request_timeout=_DEFAULT_REQUEST_TIMEOUT, max_attempts=3,
+                       compile_phase=None) -> dict:
         """契约:返回 dict 且 content 恒为 str(JSON 文本或原始文本);调用方经 parse_json_content 解析。
 
         json_mode=True 时请求 response_format=json_object(强制模型输出 JSON);
@@ -248,7 +250,9 @@ class GwClient:
         last: Exception | None = None
         if not 1 <= max_attempts <= 3:
             raise ValueError("max_attempts must be between 1 and 3")
+        phase = compile_phase or ("understanding" if scene == "jonex_wiki_source_understanding" else None)
         for attempt in range(max_attempts):
+            usage = None
             try:
                 resp = await self.llm.chat.completions.create(**kwargs)
                 choice = resp.choices[0]
@@ -305,6 +309,19 @@ class GwClient:
                 log.warning("llm complete attempt %d failed: %s", attempt + 1, e)
                 if attempt + 1 < max_attempts:
                     await asyncio.sleep(self._backoff[attempt])
+            finally:
+                if phase:
+                    prefix = f"compile_{phase}_gateway"
+                    count_work(f"{prefix}_attempts")
+                    if attempt:
+                        count_work(f"{prefix}_retries")
+                    if not usage or usage.get("prompt_tokens") is None:
+                        count_work(f"{prefix}_missing_usage")
+                    else:
+                        count_work(f"{prefix}_prompt_tokens", usage["prompt_tokens"])
+                        count_work(f"{prefix}_completion_tokens", usage.get("completion_tokens") or 0)
+                        details = usage.get("prompt_tokens_details") or {}
+                        count_work(f"{prefix}_cached_tokens", details.get("cached_tokens") or 0)
         raise RuntimeError(
             "llm complete 重试耗尽(model={}, 尝试 {} 次): {}".format(resolved_model, max_attempts, last)
         ) from last

@@ -5,7 +5,9 @@ import logging
 import uuid
 
 from jonex_core.common.cache import get_redis_client
+from jonex_core.common.config import config
 from jonex_core.common.exceptions import ResourceNotFoundError
+from jonex_core.common.timeout_budget import spawn_detached
 from jonex_core.common.wiki_search_session import SESSION_TTL, session_key
 
 logger = logging.getLogger(__name__)
@@ -128,10 +130,16 @@ class WikiSearchSessionService:
         await redis.hset(key, mapping={"owner": str(user_id), "status": "running"})
         await redis.expire(key, SESSION_TTL)
 
+        # 请求返回后本任务继续跑，所以它比请求活得久：总时长上限只能用会话级配置。
+        # 原先它靠继承来的请求预算被动截断（约 180s），既不是产品想要的上限，
+        # 也会让每一跳 `RemoteJonexWikiClient` 调用只剩约 1ms 超时。
+        limit = config.WIKI_SEARCH_TASK_TIMEOUT
+
         async def run():
             try:
-                result = await search.search_jonex_wiki(
+                call = search.search_jonex_wiki(
                     tenant_id, user_id, payload, trace_id=trace_id, progress_session=session_id)
+                result = await (asyncio.wait_for(call, timeout=limit) if limit and limit > 0 else call)
                 # Cancellation wins a race with the final result, without reviving a session.
                 await redis.eval("""
                   if redis.call('HGET', KEYS[1], 'status') == 'running' then
@@ -141,7 +149,9 @@ class WikiSearchSessionService:
                 """, 1, key, json.dumps(result, ensure_ascii=False))
             except asyncio.CancelledError:
                 pass
-            except Exception:
+            except Exception as exc:
+                reason = f"timeout after {limit}s" if isinstance(exc, asyncio.TimeoutError) else exc
+                logger.warning("Wiki search session %s failed: %s", session_id, reason)
                 await redis.eval("""
                   if redis.call('HGET', KEYS[1], 'status') == 'running' then
                     redis.call('HSET', KEYS[1], 'status', 'failed', 'error', ARGV[1])
@@ -151,7 +161,7 @@ class WikiSearchSessionService:
             finally:
                 self._tasks.pop(key, None)
 
-        self._tasks[key] = asyncio.create_task(run())
+        self._tasks[key] = spawn_detached(run(), name=f"wiki-search-{session_id}")
         return {"session_id": session_id}
 
     async def poll(self, tenant_id, user_id, session_id):

@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Form, Modal, Button, Input, Select, Alert, message } from 'antd';
+import { Form, Modal, Button, Input, Select, Alert, Tooltip, message } from 'antd';
 import { SaveOutlined, CloseOutlined } from '@ant-design/icons';
 
 interface EditOntologyModalProps {
@@ -307,32 +307,56 @@ export default function EditOntologyModal({
                     style={{
                       display: 'flex',
                       alignItems: 'center',
-                      justifyContent: 'space-between',
-                      padding: '4px 10px',
+                      gap: 8,
+                      padding: '5px 10px',
                       borderRadius: 6,
                       background: '#fff',
                       border: '1px solid var(--yx-border)',
                       fontSize: 13,
                     }}
                   >
-                    <span style={{ fontWeight: 500, color: 'var(--yx-brand-dark)' }}>{k}</span>
-                    <span
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 8,
-                      }}
-                    >
-                      <span style={{ color: 'var(--yx-text-secondary)' }}>{v}</span>
-                      <CloseOutlined
+                    {/* 左右布局：键名在左、值在右；两边都是单行省略，悬停看全文，不换行不撑破弹窗 */}
+                    <Tooltip title={k} placement="topLeft">
+                      <span
                         style={{
-                          fontSize: 10,
-                          cursor: 'pointer',
-                          color: 'var(--yx-text-muted)',
+                          flex: '0 1 auto',
+                          maxWidth: '40%',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                          fontWeight: 500,
+                          color: 'var(--yx-brand-dark)',
+                          lineHeight: '20px',
                         }}
-                        onClick={() => removeAttributeItem(k)}
-                      />
-                    </span>
+                      >
+                        {k}
+                      </span>
+                    </Tooltip>
+                    <Tooltip title={v} placement="topRight">
+                      <span
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                          textAlign: 'right',
+                          color: 'var(--yx-text-secondary)',
+                          lineHeight: '20px',
+                        }}
+                      >
+                        {v}
+                      </span>
+                    </Tooltip>
+                    <CloseOutlined
+                      style={{
+                        flex: '0 0 auto',
+                        fontSize: 10,
+                        cursor: 'pointer',
+                        color: 'var(--yx-text-muted)',
+                      }}
+                      onClick={() => removeAttributeItem(k)}
+                    />
                   </div>
                 ))}
               </div>

@@ -118,8 +118,11 @@ class Settings(BaseSettings):
     agent_compile_batch_timeout_seconds: float = Field(default=900.0, gt=0, le=3600, allow_inf_nan=False)
     agent_compile_batch_idle_seconds: float = Field(default=300.0, gt=0, le=3600, allow_inf_nan=False)
     agent_compile_batch_max_input_bytes: int = Field(default=2 * 1024 * 1024, ge=64 * 1024, le=4 * 1024 * 1024)
-    agent_compile_max_input_tokens: int = Field(default=6_000_000, ge=100_000, le=100_000_000)
-    agent_compile_final_input_tokens: int = Field(default=240_000, ge=4_000, le=10_000_000)
+    agent_compile_batch_max_input_tokens: int | None = Field(default=None, ge=100_000, le=100_000_000)
+    agent_compile_batch_final_input_tokens: int | None = Field(default=None, ge=4_000, le=10_000_000)
+    # Explicit old settings retain a run-wide upper bound until migrated.
+    agent_compile_max_input_tokens: int | None = Field(default=None, ge=100_000, le=100_000_000)
+    agent_compile_final_input_tokens: int | None = Field(default=None, ge=4_000, le=10_000_000)
     agent_compile_turn_max_output_tokens: int = Field(default=16_384, ge=1024, le=65_536)
     compile_input_max_restarts: int = Field(default=1, ge=0, le=10)
     # Optional private diagnostic recording. Empty means no raw request log.

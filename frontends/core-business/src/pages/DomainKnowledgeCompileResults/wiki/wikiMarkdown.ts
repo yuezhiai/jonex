@@ -9,7 +9,7 @@
  *
  * 页面身份 = canonical 引擎路径，全链路（目录 / 链接 / 阅读 / References）统一。
  */
-import type { WikiOutlineNode, WikiReaderPage } from '@/types/domainKnowledge';
+import type { WikiOutlineNode, WikiPageContent, WikiReaderPage } from '@/types/domainKnowledge';
 
 /** 正文里的 wikilink：[[target]] / [[target|alias]] */
 const WIKILINK_RE = /\[\[([^\]|]+)(?:\|([^\]]*))?\]\]/g;
@@ -33,10 +33,12 @@ export interface WikiLinkResolution {
 }
 
 /** Leave hidden fragment names as text, while keeping article/table and original-document links. */
-export function hideFragmentLinks(markdown: string, visiblePaths: Set<string>): string {
+export function hideFragmentLinks(markdown: string, visiblePaths: Set<string>, sourceLinks?: WikiPageContent['sourceLinks']): string {
   return markdown.replace(/\[([^\]\n]+)\]\(#wiki\/([^\s)]+)\)/g, (original, label: string, encoded: string) => {
+    const source = sourceLinks?.['#wiki/' + encoded];
+    if (source) return `[${label}](#wiki-source/${encodeURIComponent(source.document_id)})`;
     try {
-      return visiblePaths.has(decodeURIComponent(encoded)) ? original : label;
+      return visiblePaths.has(decodeURIComponent(encoded).split('#', 1)[0]) ? original : label;
     } catch {
       return label;
     }
@@ -120,13 +122,17 @@ export function resolveWikiLinks(markdown: string, resolve: (target: string) => 
     resolved += 1;
     if (!resolvedPaths.includes(path)) resolvedPaths.push(path);
   };
+  const withSection = (path: string, target: string) => {
+    const hash = target.indexOf('#');
+    return hash < 0 ? path : path + target.slice(hash);
+  };
 
   let out = (markdown || '').replace(WIKILINK_RE, (_match, target: string, alias?: string) => {
     const text = (alias || target || '').trim();
     const hit = resolve(target);
     if (hit) {
       remember(hit);
-      return `[${text}](${encodeWikiHref(hit)})`;
+      return `[${text}](${encodeWikiHref(withSection(hit, target.split('|', 1)[0]))})`;
     }
     unresolved.push((target || '').trim());
     return text; // 纯文本降级
@@ -144,7 +150,7 @@ export function resolveWikiLinks(markdown: string, resolve: (target: string) => 
     const hit = resolve(href);
     if (hit) {
       remember(hit);
-      return `[${text}](${encodeWikiHref(hit)})`;
+      return `[${text}](${encodeWikiHref(withSection(hit, href))})`;
     }
     unresolved.push(href);
     return text;

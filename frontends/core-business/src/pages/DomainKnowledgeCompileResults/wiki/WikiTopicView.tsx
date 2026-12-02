@@ -15,15 +15,12 @@ interface WikiTopicViewProps {
   node: WikiOutlineNode;
   pagesByPath: Map<string, WikiReaderPage>;
   onOpenPage: (path: string) => void;
-  /** 目录允许调整时展示「调整目录」引导 */
-  onRequestAdjust?: () => void;
 }
 
 export default function WikiTopicView({
   node,
   pagesByPath,
   onOpenPage,
-  onRequestAdjust,
 }: WikiTopicViewProps) {
   const { t } = useTranslation();
   // 编号在整个主题内连续（跨小节不重置），与课本目录一致
@@ -139,11 +136,6 @@ export default function WikiTopicView({
           showIcon
           style={{ marginTop: 12, borderRadius: 8 }}
           message={t('domainKnowledge.wikiReader.unclassifiedHint')}
-          action={
-            onRequestAdjust ? (
-              <a onClick={onRequestAdjust}>{t('domainKnowledge.wikiReader.adjust')}</a>
-            ) : undefined
-          }
         />
       )}
 

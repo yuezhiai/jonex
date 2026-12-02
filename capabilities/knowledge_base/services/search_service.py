@@ -10,8 +10,10 @@ import os
 import re
 import time
 from typing import Any, Awaitable, Callable
+from urllib.parse import quote
 
 from jonex_core.capability.atomic.rag.client import get_rag_client
+from jonex_core.common.crypto import generate_view_token
 from jonex_core.common.model_config import resolve_llm_model
 from .openkb_service import KnowledgeCompilerService  # [jonex]
 from .jonex_wiki_service import JonexWikiService  # [jonex]
@@ -919,6 +921,21 @@ RAG_UNIFIED_SCORE_MIN_COVERAGE = min(
 # `score_kind` 取值（§3.2）：候选上必须显式标记分数语义。
 _SCORE_KIND_RERANK = "rerank"            # rerank 分可用，是真相关性
 _SCORE_KIND_ORDER_DECAY = "order_decay"  # rerank 缺项 → 位次衰减，**只排序不判阈值**
+
+
+def _asset_view_url(tenant_id: str, doc_id: str, image_idx: int, ext: str) -> str:
+    """图片资产的平台短链（供 MCP 收口后使用）。
+
+    与 ``asset_url``（对象存储预签名）并排返回：Web 仍走预签名直连，MCP 层剥离
+    ``asset_url`` 后用本字段并补绝对前缀。只绑租户 + 文档 + 过期（默认 900s），
+    **不绑 IP** —— 网页检索链路在网关侧拿不到用户真实 IP，绑了会让网页图片 403。
+    """
+    ttl = int(os.getenv("RAW_ASSET_VIEW_TOKEN_TTL", "900"))
+    token = generate_view_token(tenant_id, doc_id, ttl=ttl)
+    return (
+        f"/api/v1/knowledge-base/documents/{doc_id}/assets/{image_idx}"
+        f"?ext={quote(str(ext), safe='')}&token={token}&proxy=1"
+    )
 
 
 def _img_structural(cand: tuple) -> bool:
@@ -2556,6 +2573,10 @@ class SearchService:
                 return_exceptions=True,
             )
             for (_did, loc, _ext), res in zip(asset_jobs, results):
+                # 平台短链与预签名并排返回：MCP 收口后剥 asset_url、留本字段。
+                loc["asset_view_url"] = _asset_view_url(
+                    tenant_id, _did, loc["image_idx"], _ext,
+                )
                 if isinstance(res, str):
                     loc["asset_url"] = res
                 else:

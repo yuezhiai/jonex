@@ -34,7 +34,14 @@ def extract_docx(path: Path, output_dir: Path | None = None) -> tuple[list[dict]
         # Reject expanding archives before parsing; macros and embedded objects never execute.
         if sum(i.file_size for i in archive.infolist()) > 256 * 1024 * 1024:
             raise ValueError("DOCX_UNCOMPRESSED_SIZE_LIMIT")
-        document = ET.fromstring(archive.read("word/document.xml"))
+        # [jonex] 老 .doc 改名成 .docx 时，包可能仍是 zip（内嵌 OOXML 绘图包），
+        # 但没有 Word 正文。显式归为单文档校验失败，避免裸 KeyError 打断整批入库。
+        if "word/document.xml" not in archive.namelist():
+            raise ValueError("DOCX_DOCUMENT_PART_MISSING")
+        try:
+            document = ET.fromstring(archive.read("word/document.xml"))
+        except ET.ParseError as exc:
+            raise ValueError("DOCX_DOCUMENT_XML_INVALID") from exc
         relationships = {}
         if "word/_rels/document.xml.rels" in archive.namelist():
             for rel in ET.fromstring(archive.read("word/_rels/document.xml.rels")):

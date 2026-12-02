@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import deque
 from functools import lru_cache
+import hashlib
 import logging
 import posixpath
 import re
@@ -19,6 +20,7 @@ from jonex_wiki.domain.reading.article_links import (
     resolve_link as _target,
 )
 from jonex_wiki.domain.reading.direct_file_evidence import _BundleEvidenceAccess, _metadata
+from jonex_wiki.domain.reading.article_source_location import locate_article_source
 
 log = logging.getLogger(__name__)
 _ROOT_INDEX = 'articles/authored/index.md'
@@ -226,7 +228,7 @@ def read_authored(pub: Path, page_id: str) -> dict | None:
     # The document viewer still performs the platform's authorization check.
     from urllib.parse import quote
     owners = _source_paths(access)
-    source_documents = {path: doc for path, (_, doc) in owners.items()
+    source_documents = {path: (sid, doc) for path, (sid, doc) in owners.items()
                         if path.startswith('sources/articles/') and doc in item['document_ids']}
     # Existing table pages provide the bounded human-readable table projection.
     # Only map a registered full-table file when its source and table identity
@@ -256,17 +258,37 @@ def read_authored(pub: Path, page_id: str) -> dict | None:
                 if table in owners:
                     table_pages.setdefault(table, []).append(page)
 
+    source_link_documents = {}
+    source_links = {}
+    source_items = {}
+
     def source_link(match):
         target = _target(page_id, match.group(2))
-        document = source_documents.get(target)
-        if document:
-            return f"[{match.group(1)}](#wiki-source/{quote(document, safe='')})"
         pages = table_pages.get(target) or []
         if len(pages) == 1:
             return f"[{match.group(1)}](#wiki/{quote(pages[0], safe='')})"
-        if _linked_source_owners(access, target):
-            return f"[{match.group(1)}](#wiki/{quote(target.removeprefix('wiki/'), safe='')})"
-        return match.group(0)
+        direct = source_documents.get(target)
+        linked = {direct} if direct else _linked_source_owners(access, target)
+        if len(linked) != 1:
+            return match.group(0)
+        sid, document = next(iter(linked))
+        if document not in item['document_ids']:
+            return match.group(0)
+        try:
+            location = locate_article_source(access, sid, target, match.group(2), match.group(1), source_items)
+        except (OSError, ValueError, TypeError, AttributeError):
+            location = {}
+        if not location and target.startswith('wiki/source-evidence/'):
+            href = '#wiki/' + quote(target.removeprefix('wiki/'), safe='')
+            source_link_documents[href] = document
+            source_links[href] = {'document_id': document, 'label': match.group(1)}
+            return f"[{match.group(1)}]({href})"
+        href = '#wiki-source/' + quote(document, safe='')
+        if location:
+            href += '#ref=' + hashlib.sha256(match.group(0).encode()).hexdigest()[:16]
+            source_links[href] = {'document_id': document, 'label': match.group(1), **location}
+        source_link_documents[href] = document
+        return f"[{match.group(1)}]({href})"
 
     body = _LINK.sub(source_link, body)
     return {
@@ -274,18 +296,21 @@ def read_authored(pub: Path, page_id: str) -> dict | None:
         'index': {'title': item['title'], 'description': item['description']},
         'page': {'version': 0, 'related_pages': [], 'links': item['links'], 'source_ids': item['source_ids']},
         'body': body, 'content': body,
+        'source_link_documents': source_link_documents,
+        'source_links': source_links,
         'references': [{'document_id': doc, 'excerpts': [], 'claim_count': 0} for doc in item['document_ids']],
     }
 
 
-def bind_article_images(view, page_id: str, body: str, document_ids: list[str], limit: int = 6):
-    """Bind explicit authored image choices to unambiguous registered assets.
+def bind_article_images(view, page_id: str, body: str, document_ids: list[str], limit: int = 6, *,
+                        source_links=None):
+    """Bind authors' image choices and supplement precisely cited numbered figures.
 
-    An author's link is an illustration choice, not visual evidence. Other
-    source images remain discoverable through the separate picture search.
+    The bound pictures are illustrations. Other images remain available in picture search.
     """
     import json
     from contextlib import closing
+    from jonex_wiki.domain.reading.article_figures import supplement_article_figures
     from jonex_wiki.domain.reading.image_service import ASSET_ID, INDEX, _validate_index, open_index
 
     if INDEX not in view.list_entries() or not document_ids:
@@ -342,4 +367,6 @@ def bind_article_images(view, page_id: str, body: str, document_ids: list[str], 
                     if count:
                         break
                 body = ''.join(parts)
+        body = supplement_article_figures(
+            view, db, body, source_links, selected, min(2, limit - len(selected)))
     return body, selected, len(selected)

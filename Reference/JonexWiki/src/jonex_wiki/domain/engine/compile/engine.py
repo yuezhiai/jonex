@@ -517,6 +517,7 @@ class LLMWikiV1Engine:
         async def finish_articles(candidate, view, counts):
             from hashlib import sha256
             from jonex_wiki.domain.engine.compile.coherent_catalog import digest
+            from jonex_wiki.domain.reading.article_links import authored_link_targets
             from jonex_wiki.domain.reading.authored_articles import check_authored_table_links
 
             if progress:
@@ -535,6 +536,22 @@ class LLMWikiV1Engine:
             summary["files"], issues = check_authored_table_links(view, summary["files"])
             if issues:
                 summary["table_link_issues"] = issues
+            source_entries = set(view.list_entries())
+            summary["article_source_dependencies"] = {
+                path: sorted({target for target in authored_link_targets(path, content.decode("utf-8"))
+                              if target in source_entries})
+                for path, content in summary["files"].items()
+                if path.rsplit("/", 1)[-1] not in {"index.md", "coverage.md"}
+            }
+            # Writers may read any source in this sealed publication, including
+            # sources they don't link. Citation dependencies alone cannot prove reuse.
+            summary["writer_source_inventory_digest"] = source_inventory.digest
+            if telemetry is not None:
+                summary["compile_gateway_work"] = {
+                    key: value for key, value in telemetry.work_counts.items()
+                    if key.startswith(("compile_understanding_gateway_", "compile_evidence_gateway_",
+                                       "compile_writing_gateway_", "compile_finalization_gateway_"))
+                }
             files_digest = [(path, sha256(data).hexdigest()) for path, data in sorted(summary["files"].items())]
             authored_revision = digest([view.revision_id, agent_compiler.RULE, files_digest])
             counts["synthesized_articles"] = sum(
@@ -614,15 +631,14 @@ class LLMWikiV1Engine:
                         view = await asyncio.to_thread(store.open_revision, previous_bundle)
                         if parent_revision is None:
                             parent_revision = view.revision_id
-                        fingerprints = view.manifest.get("fingerprints") or {}
                         published_manifest = await asyncio.to_thread(
                             lambda: json.loads(view.read_text("manifest.json")))
                         if (
                             not omission_confirmations
                             and view.tenant_id == tenant_id
                             and view.context_id == context_id
-                            and fingerprints.get("source_inventory") == source_inventory.digest
-                            and fingerprints.get("runtime") == runtime_snapshot_checksum
+                            and published_manifest.get("source_inventory_digest") == source_inventory.digest
+                            and published_manifest.get("runtime_snapshot_checksum") == runtime_snapshot_checksum
                             and _publication_manifest_matches(published_manifest.get("manifest"), manifest)
                             and not _article_work_pending(view,curation)
                             and not ((published_manifest.get("claim_audit") or {})
