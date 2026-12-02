@@ -199,6 +199,31 @@ Gateway → Sidecar → 能力服务存在两种代理模式，二者都经过 S
   - 回归闸：`tests/unit/test_container_rest_auth_guard.py` 的 `TestContainerRestLayerRemoved` 锁住「不可导入 / 开关不存在 / 即便写回历史 env 也挂载 0 条路由」。
 - 受控例外见 §6.4（知识库入站推送 `api_push`：免 JWT 公开端点 + 自包含 ingest key 解析真实租户）。
 
+#### 4.1.2 开放 API 运行时（`/open/v1`）
+
+对外集成方使用的稳定入口，与浏览器侧 `/api/v1/**` 分离：
+
+| 端点 | 说明 |
+|---|---|
+| `POST /open/v1/services/{service_id}/search` | 检索（`top_k` 默认 10、上限 50；`with_answer` 默认 false） |
+| `POST /open/v1/services/{service_id}/documents` | multipart 提交文档；202 + `Operation-Location` + `Retry-After: 5` |
+| `GET /open/v1/operations/{operation_id}` | 查询异步任务（`pending/running/succeeded/failed/cancelled`） |
+| `GET /open/v1/services/{service_id}/knowledge-bases` | 分页列已授权知识库（`page_size` 默认 20、上限 100 + `cursor`） |
+
+- 网关只做路径 → `{capability_id, action, data}` 静态映射并透传 `Authorization`
+  与 `X-Request-ID`；**不读**客户端 `X-Tenant-ID`，租户只由 Sidecar 从 `yxa_` Key 解析。
+- 能力侧四个 action（`open_api_*`）在 `business.knowledge_base.v1` 内实现，授权摘要
+  来自 Sidecar 构造的 `context["open_api_grants"]`；服务/知识库/operation 的租户、
+  软删、停用、空间状态实时查库。未授权 → 404（不泄露存在性），档位不足 → 403，
+  服务停用 → 503。
+- 错误码在网关出口由 `jonex_core/common/open_api_errors.py` 把内部整数码换成对外
+  字符串码（如 3006 → `SCOPE_DENIED`/403、3028 → `SERVICE_UNAVAILABLE`/503），
+  响应体固定为 `{"error": {"code", "message", "request_id"}}`；`message` 按 `X-Lang`。
+- `Idempotency-Key` 24 小时内同键同载荷回原 operation，不同载荷 `DUPLICATE_REQUEST`；
+  operation 保留 30 天，过期查询 404。
+- 网关入口有按 IP 的双桶粗限流（默认 120/分/声明客户端、10 倍/对端），压住未认证
+  Key 探测；每 Key 的精确限流仍在 Sidecar。
+
 ### 4.2 Sidecar
 
 代码位置：`jonex_core/sidecar/`
@@ -206,6 +231,10 @@ Gateway → Sidecar → 能力服务存在两种代理模式，二者都经过 S
 Sidecar 是能力调用的治理入口，职责包括：
 
 - 校验用户 JWT、测试 token 和 API Key。
+- 识别 `Authorization: Bearer yxa_...` 外部开放 API Key：调 platform 内部自省端点换身份
+  （正向缓存 30s、负结果短 TTL），租户**只来自 Key**（客户端 `X-Tenant-ID` 与 body
+  `tenant_id` 丢弃），按 Key 独立限流（默认 60 次/分）；自省超时/异常 fail-closed（503）。
+  开放 Key 只能调 `open_api_*` 动作，流式端点对它关闭。
 - 解析并规范化租户上下文。
 - 校验 JWT 与 `X-Tenant-ID` 的一致性。
 - 生成内部服务 JWT。
@@ -282,6 +311,7 @@ capabilities/{capability_name}/
 - **采集侧租户口径**：`tenant_id` 必填且必须是合法业务租户；空串、`default`、`default_tenant`、`system` 与兜底字面量 `unknown` 一律整条丢弃，不做假租户兜底。
 - **采集与读侧口径**：`monitor.call_log.source` 由两个采集点统一写**稳定标识** `user:<本地用户主键>`（`jonex_core/common/monitor_identity.py` 的 `format_user_identity`），非用户调用方保留 `apikey` / `platform` / `anonymous` / `unknown` 等系统标识；**不写用户名** —— 用户名可变，写进记录后改名会让同一个人分裂成两条来源。展示名只在读侧解析：按**每行自身 `tenant_id`** 查 `platform.users`（`capabilities/platform/repository/monitor_caller.py`），`user:<id>` 与裸数字等价，匹配顺序 `id` → `external_id` → `upstream_subject` → `username`（历史用户名形态兜底归并到同一用户）；`is_deleted = 0` 为有效，**已软删用户不参与解析命中**。解析不改变调用归属：租户始终取请求头，不从 `users` 反推。
 - **存量形态归一**：历史数据里的用户名与裸数字形态由 `deploy/postgres/update/083_monitor_call_log_source_to_user_identity.sql` 回刷为 `user:<id>`；回刷按行自身 `tenant_id` 匹配活跃用户，系统标识、空串与解析不到的行保持原值，已是 `user:<id>` 的行原样跳过（可重跑）。迁移须在采集端全部升级后执行，否则旧采集端会把旧形态写回来。
+- **开放 API 按 Key 追溯**：`monitor.call_log.key_id` 记录发起调用的开放 API Key 标识（仅开放 API 链路有值，用户 JWT / 内部调用 / MCP 恒 NULL）；列可空以支持滚动升级，采集侧对该列补齐 NULL 保证同批多行键集合一致。部署必须**先迁移、再启新版 Sidecar**，否则整批写入被拒。
 - **读侧租户隔离（2026-11-06 口径变更）**：平台监控三族（任务 / 调用 / Token）的 18 条读接口**一律按生效租户过滤**，原「读接口不按租户过滤」的显式例外已撤销。生效租户只取认证上下文（用户 JWT / 模拟 token 的 `tenant_id`），不接收 body / query / 自定义 Header；平台管理员跨租户走既有 impersonation（换目标租户 token）。筛选元数据同样限定租户；`tenant_id='unknown'` 的行不作为任何租户展示（生效租户为 `unknown` 时直接 403）。跨租户详情统一按「不存在」处理并写拒绝审计。租户管理员自 2026-11-06 起持有 `platform:monitor:read`（U8 方案 A，复用现有菜单；这是租户管理员唯一被授予的平台面码，新租户由 `seed_tenant_roles` 白名单复制、存量由 `update/107` 回填）。设计见 `docs/monitor/monitor-tenant-isolation-sdd-cdd-bdd.md`。
 
 > 观察时刻 2026-10-28：`X-Jonex-Tenant-Id` / `User-Id` / `Scene` / `Kb-Id` / `Doc-Id` / `Trace-Id` / `Request-Id` 已在 `jonex_core/llm_gateway/context.py` 解析落地；`X-Jonex-User-Id` 经 `format_user_identity` 转为监控 `source` 的稳定标识；`X-Jonex-Username` 仅解析入 `MeteringContext`，不再驱动 `source` 生成或回写。
