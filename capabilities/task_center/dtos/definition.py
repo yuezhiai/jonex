@@ -465,6 +465,39 @@ class TaskDefinitionDetail(BaseModel):
         extra = "ignore"
 
 
+class DefinitionRunBindings(BaseModel):
+    """执行前**绑定解析**（2026-11-23）：文件 / 知识库分别对应哪个开始变量。
+
+    前端「执行」弹窗只上传文件；后端需要知道把 `{document_id, file_name}` 填到
+    哪个开始变量上、以及用户填的哪个参数是知识库。变量名由编排作者自定义，
+    所以按 parse 节点的 `bind_inputs` 反推，**不硬编码键名**。
+    """
+
+    definition_id: str = Field(description="定义 ID")
+    version_no: Optional[int] = Field(
+        default=None, description="解析依据的版本（最新已发布）；无已发布版本时为 None"
+    )
+    file_var: Optional[str] = Field(
+        default=None, description="文件参数对应的开始变量名；定义没有文件参数时为 None"
+    )
+    knowledge_var: Optional[str] = Field(
+        default=None, description="知识库参数对应的开始变量名；没有绑定知识库时为 None"
+    )
+    knowledge_value: Optional[str] = Field(
+        default=None,
+        description="本次上传要落进的知识库：用户填的 inputs[knowledge_var]，或编排里写死的常量",
+    )
+    definition_status: Optional[str] = Field(
+        default=None, description="定义状态（draft / published / disabled）：网关据此在落文件前拒不可执行的定义"
+    )
+    definition_scope: Optional[str] = Field(
+        default=None, description="定义作用域（space / system）：system 级不能手动执行"
+    )
+
+    class Config:
+        extra = "ignore"
+
+
 class DefinitionInputSchema(BaseModel):
     """**执行前置**：当前已发布版本的开始节点参数定义（2026-11-20 新接口）。
 

@@ -25,6 +25,8 @@ interface Props {
   reloadToken: number;
   onStopSubtask: SubtaskActionHandler;
   onRetrySubtask: SubtaskActionHandler;
+  /** 不传 = 当前那次运行；运行历史弹窗展开某一次时要传它 */
+  attempt?: number;
   indent?: number;
 }
 
@@ -40,10 +42,11 @@ export default function TaskSubtasks({
   reloadToken,
   onStopSubtask,
   onRetrySubtask,
+  attempt,
   indent = 48,
 }: Props) {
   const { t } = useTranslation();
-  const { items, loading, error, reload } = useSubtasks(taskId, reloadToken);
+  const { items, loading, error, reload } = useSubtasks(taskId, reloadToken, attempt);
 
   // 只在「还没有数据」时整块换 Spin。轮询会持续重取，若 loading 就把列表卸载，
   // 用户正看着的时间线会每几秒闪一次
@@ -79,15 +82,12 @@ export default function TaskSubtasks({
             loading: item.status === 'running',
             color: SUBTASK_STATUS_DOT_COLORS[item.status],
             content: (
-              // 竖排两层：上面一行是本来的「名称 / 状态 / 时刻 / 耗时 / 动作」，
-              // 失败原因另起一行（它有长有短，挤进那一行会把时间线撑烂）
+              // 两行：第一行「名称 / 状态 / 耗时 / 结果 / 动作」，第二行三个时刻并排；
+              // 全塞进一行会把时间线撑烂。失败原因再另起一行
               <Space direction="vertical" size={4}>
-                <Space size={12}>
+                <Space size={12} wrap>
                   <span>{item.subtask_name ?? '-'}</span>
                   <Tag color={SUBTASK_STATUS_COLORS[item.status]}>{t(SUBTASK_STATUS_LABEL_KEY[item.status])}</Tag>
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    {fmtDateTime(item.started_at)}
-                  </Typography.Text>
                   <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                     {fmtDuration(item.duration_seconds)}
                   </Typography.Text>
@@ -105,6 +105,15 @@ export default function TaskSubtasks({
                   {/* 执行结果跟着引用走（列表已带上 input_refs / output_refs），点开不再发请求；
                       组件内部只在 success 时渲染入口，非成功状态这一项自己消失 */}
                   <SubtaskResult item={item} />
+                </Space>
+                {/* 第二行：开始 / 结束时间（创建时间不再展示） */}
+                <Space size={12} wrap>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    {t('taskCenter.column.startedAt')} {fmtDateTime(item.started_at)}
+                  </Typography.Text>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    {t('taskCenter.column.finishedAt')} {fmtDateTime(item.finished_at)}
+                  </Typography.Text>
                 </Space>
                 {/* 原因用红字、不套 Alert：时间线里每条都顶一个卡片框会糊成一片，
                     这里只需要「这一条为什么失败」在视觉上跳出来 */}

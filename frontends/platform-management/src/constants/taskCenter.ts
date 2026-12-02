@@ -173,6 +173,8 @@ export const TASK_SOURCE_VALUES: readonly string[] = [
   'knowledge_base.file.api_pull',
   'knowledge_base.file.api_push',
   'knowledge_base.file.storage_upload',
+  // 平台侧入口（任务中心控制台点「执行」）——2026-11-24 加，不是运行方发起的
+  'task_center.task.manual_run',
 ];
 
 /**
@@ -188,6 +190,7 @@ export const TASK_SOURCE_LABEL_KEY: Record<string, string> = {
   'knowledge_base.file.api_pull': 'dataSource.apiAccess',
   'knowledge_base.file.api_push': 'dataSource.apiPushAccess',
   'knowledge_base.file.storage_upload': 'dataSource.storageAccess',
+  'task_center.task.manual_run': 'taskCenter.source.manualRun',
 };
 
 /**

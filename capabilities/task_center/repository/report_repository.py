@@ -20,7 +20,7 @@
 from datetime import datetime
 from typing import Any, Dict
 
-from sqlalchemy import exists, literal, select, update
+from sqlalchemy import exists, select, update
 
 from jonex_core.common.repository import BaseRepository
 
@@ -122,52 +122,6 @@ class SubtaskReportRepository(BaseRepository[SubtaskReport]):
             )
         )
         return bool((await self.session.execute(stmt)).scalar())
-
-    async def has_pending_before(
-        self,
-        tenant_id: str,
-        space_id: str,
-        execution_id: str,
-        *,
-        received_before: datetime,
-    ) -> bool:
-        """这次执行还挂着「在 `received_before` 之前送达、**尚未消化**」的上报吗？（§7.5 ③ 让路）
-
-        **这是超时巡检那条「让路」判据的单行复核版**，条件与
-        `SubtaskRepository.list_timed_out_for_patrol` 里那个 EXISTS **逐条同口径**：
-
-        ```
-        tenant_id + space_id + execution_id + is_deleted = 0 + reported_at <= 超时点
-        ```
-
-        ⚠️ **两处必须一起改**，`is_deleted = 0` 这一条尤其别动 —— 「未消化 ⟺
-        `is_deleted = 0`」是让路能**自解**的全部依据（`mark_consumed` 与
-        `mark_dead_lettered` 都会置 1，见本模块 docstring）。
-
-        ── 为什么扫描侧筛过一遍、这里还要再筛 ──
-
-        扫描（`list_timed_out_for_patrol`）到真正动手之间隔着取锁、重读上下文，队列
-        随时可能又收到一条上报 —— 也可能是原来那条刚被消化、只剩新来的这条。不补这一次
-        复核，就会把一条**还在排队等消化的 `success`** 判成 `timeout`（终态），那条上报
-        到了也只能丢（闸③ 终态最先拦）：一步真跑成了、却被记成超时。
-
-        **命中就这一轮不判**，返回 `False` 走人 —— 让路是自解的：队列把那条处理掉
-        （正常消化或判死信）就置 `is_deleted = 1`，下一轮巡检正常判，不会永久卡住。
-        """
-        stmt = (
-            select(literal(1))
-            .select_from(SubtaskReport)
-            .where(
-                SubtaskReport.tenant_id == tenant_id,
-                SubtaskReport.space_id == space_id,
-                SubtaskReport.execution_id == execution_id,
-                SubtaskReport.is_deleted == 0,
-                SubtaskReport.reported_at <= received_before,
-            )
-            .limit(1)
-        )
-        result = await self.session.execute(stmt)
-        return result.scalar_one_or_none() is not None
 
     async def get_any_by_id(self, report_id: str) -> SubtaskReport | None:
         """按主键取一行，**不带租户条件**（后台循环用）。

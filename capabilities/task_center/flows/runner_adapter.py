@@ -152,6 +152,19 @@ def has_dispatch_target(capability_id: str) -> bool:
     return True
 
 
+def _retry_after_seconds(value: Any) -> Optional[int]:
+    """解析 Sidecar 429 的 `Retry-After`：只认秒数，限制在 1–3600 秒。
+
+    HTTP-date 形式不认（返回 `None`）—— 失败原因里少一句「建议 N 秒后重试」，
+    不影响按 `REJECTED` 收口。
+    """
+    try:
+        seconds = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return max(1, min(seconds, 3600))
+
+
 async def call_with_retry(
     call: Callable[[], Awaitable[DispatchResult]],
     *,
@@ -192,7 +205,8 @@ async def call_with_retry(
     `finalize_dispatch` / `task.delete` 里。
 
     ⚠️ **判死的判据取「最后一次」的结果，不是「有没有出现过」**：三次里只要最后一次仍带那个
-    标记就判死；最后一次若落回别的未知档（429 / 读超时 / 响应不是 JSON），照旧不判死。
+    标记就判死；最后一次若落回别的未知档（读超时 / 响应不是 JSON），照旧不判死。
+    （429 不在这三档里：它按 `REJECTED` 返回，见 `_dispatch_remote` 的 429 分支。）
     这条由调用方按 `last.dead_after_retry` 读，**循环本身不参与**。
 
     ⚠️ **`REJECTED` 一次都不重发**：运行方已经明确表了态（「不认识的 `step_code`」/「清不掉」
@@ -722,15 +736,15 @@ class RunnerAdapter:
             # **带状态码回来 = 请求到达了、被明确回了**。4xx 与 5xx 在这里必须分开，
             # 判据还是那一句「重发有没有可能改变结局」：
             #
-            # - **4xx → `REJECTED`**（**429 除外，它不是这一类**）：内部 API Key 配错
-            #   （401/403）、Sidecar 路径错（404）—— 请求压根没进运行方的业务层，**原样
-            #   重发结果一样**，子任务当场判死。
-            # - **429 → `DELIVERY_UNKNOWN`**：它是**治理层限流**回的，不是运行方的表态 ——
-            #   过一会儿再来就能进，原样重发**有可能改变结局**，与 401/404 不是一类事实。
-            #   而 `RATE_LIMIT_TENANT_PER_MINUTE` 默认 300/分钟、`RATE_LIMIT_ENABLED` 默认开，
-            #   一批任务同时派活/上报是真会撞上的；把它归进「明确拒绝」就是**因为「这一秒
-            #   太挤」把一条本来能跑的子任务永久杀掉**（终态 `failed`、下游全部 hold），
-            #   而它下一秒就能跑。
+            # - **4xx → `REJECTED`**：内部 API Key 配错（401/403）、Sidecar 路径错（404）
+            #   —— 请求压根没进运行方的业务层，**原样重发结果一样**，子任务当场判死。
+            # - **429 → `REJECTED` + `retry_after_seconds`**（2026-12-01 改）：Sidecar
+            #   在**转发之前**按租户桶限流，请求肯定没到运行方 —— 这是「明确没派出去」，
+            #   不是「可能已送达」的未知档。子任务当场判失败，失败原因写「被限流、建议
+            #   N 秒后重试」，再由任务中心按编排的 `max_retries` 自动重试。
+            #   已知取舍：**内置编排有意配 `max_retries=0`（不启用编排级自动重试）**，
+            #   所以内置知识库链上一次短暂限流就是终局，由用户手动重试；换来的是不再
+            #   占着并发名额空等、原因也准确。
             # - **5xx → `DELIVERY_UNKNOWN` + `dead_after_retry=True`**：网关 / 上游在报错，
             #   重发是有意义的（502/503/504 那类抖动），当场不能当明确拒绝。
             #   ⚠️ 但 **500 不全是临时故障**：Sidecar 自己的代理层出问题（最典型的是
@@ -754,25 +768,34 @@ class RunnerAdapter:
             # 子任务挂在 `running` 上白等超时巡检（内置步骤 25200 秒），日志还只是 warning，
             # 排查时看不出这是装配错。
             #
-            # ⚠️ **429 那一支必须写在 `< 500` 之前** —— 写成后面就是「限流 → 判死」，
-            # 正是上面说的「因为这一秒太挤而永久杀掉一条能跑的子任务」。
+            # ⚠️ **429 那一支必须写在 `< 500` 之前** —— 它有自己的处置（REJECTED +
+            #   Retry-After），落到 4xx 通用分支会把 `Retry-After` 丢掉，失败原因就只剩
+            #   一个状态码。
             if exc.response.status_code == 429:
-                # Sidecar 的 429 带 `Retry-After`（`jonex_core/sidecar/main.py`），
-                # 记进日志：重发是当轮固定退避（2s / 5s），**不等这个值** —— 运维要
-                # 判断「为什么 3 次都没进去」时，得看得见上游让我们等多久。
+                # Sidecar 的 429 带 `Retry-After`（`jonex_core/sidecar/main.py`）：
+                # 保留它，让失败原因能写「建议 N 秒后重试」，也让后续排查有据可查。
+                retry_after = _retry_after_seconds(
+                    exc.response.headers.get("Retry-After")
+                )
                 logger.warning(
                     "[TaskCenter] %s 被限流 HTTP 429 capability=%s %s（Retry-After=%s）：%s",
                     action,
                     capability_id,
                     identity,
-                    exc.response.headers.get("Retry-After", "?"),
+                    retry_after if retry_after is not None else "?",
                     exc,
                 )
                 return DispatchResult(
-                    disposition=DispatchDisposition.DELIVERY_UNKNOWN,
+                    disposition=DispatchDisposition.REJECTED,
                     message=(
                         f"调用 {capability_id} 的 {action} 被限流：HTTP 429"
+                        + (
+                            f"（建议 {retry_after} 秒后重试）"
+                            if retry_after is not None
+                            else ""
+                        )
                     ),
+                    retry_after_seconds=retry_after,
                 )
             if exc.response.status_code == 408:
                 # **408 是「结果未知」，不是明确拒绝**：代理层回超时时，请求很可能

@@ -40,7 +40,13 @@ export interface TaskConsoleItem {
    * 或这一列诞生之前的存量行 —— 不是漏记。
    */
   task_source?: string | null;
+  /** 这条任务钉住的编排版本号（建任务时固化，重跑沿用同一版）。 */
+  definition_version_no?: number | null;
+  /** Token 消耗合计（接口直给）；无精确计量为 null，不是 0。 */
+  total_tokens?: number | null;
   status: TaskStatus;
+  /** 任务创建时间（ISO 8601）。 */
+  created_at?: string | null;
   /** ISO 8601。 */
   started_at: string | null;
   finished_at: string | null;
@@ -206,6 +212,16 @@ export interface TaskTokenUsagePage {
  * `task_ids` 是可重复参数，与 `listTasks` 的 `status` 同理必须 `indexes: null`，
  * 否则会序列化成 `task_ids[]=`，后端 `List[str]` 不认。空数组直接返回，不发请求。
  */
+/**
+ * 任务详情：**返回体与列表行完全一致**（网关 `/tasks/{id}`，`task.console_detail`）。
+ *
+ * 页面用它给详情抽屉做「打开期间的静默轮询」——列表行那套刷新只动表格，抽屉里的
+ * 状态 Tag 不会跟着变（快照停在点开那一刻）。
+ */
+export async function getTask(taskId: string): Promise<TaskConsoleItem> {
+  return apiClient.get<TaskConsoleItem>(`/task-center/tasks/${encodeURIComponent(taskId)}`);
+}
+
 export async function getTaskTokenUsage(taskIds: string[]): Promise<TaskTokenUsageItem[]> {
   const ids = Array.from(new Set(taskIds.filter(Boolean)));
   if (!ids.length) return [];
@@ -216,9 +232,54 @@ export async function getTaskTokenUsage(taskIds: string[]): Promise<TaskTokenUsa
   return data.items ?? [];
 }
 
-/** 子任务列表。**不分页、回裸数组**（设计文档 §4.0 点名的「不设分页」接口）。 */
-export async function listSubtasks(taskId: string): Promise<SubtaskConsoleItem[]> {
-  return apiClient.get<SubtaskConsoleItem[]>(`/task-center/tasks/${taskId}/subtasks`);
+/** 任务的一次运行记录（`task_attempts`，只追加：重跑就多一条）。 */
+export interface TaskAttemptItem {
+  id: string;
+  task_id: string;
+  /** 第几次运行（首次 = 1，每重跑 +1） */
+  attempt: number;
+  /**
+   * 这条运行怎么出现的（后端 `task_attempts.start_reason`）：
+   * initial=首次 / task_retry=整条任务重试 / subtask_retry=子任务重试 / auto_retry=自动重试
+   */
+  start_reason?: string | null;
+  status: TaskStatus;
+  error_message?: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
+  created_at?: string | null;
+}
+
+export interface TaskAttemptPage {
+  items: TaskAttemptItem[];
+  page: number;
+  page_size: number;
+  total: number;
+}
+
+/** 任务运行历史：**每次运行一条**，分页（任务列表那一行只有最新一次的快照）。 */
+export async function listTaskAttempts(
+  taskId: string,
+  params: { page?: number; page_size?: number } = {},
+): Promise<TaskAttemptPage> {
+  return apiClient.get<TaskAttemptPage>(
+    `/task-center/tasks/${encodeURIComponent(taskId)}/attempts`,
+    { params },
+  );
+}
+
+/**
+ * 子任务列表。**不分页、回裸数组**（设计文档 §4.0 点名的「不设分页」接口）。
+ *
+ * `attempt` 不传 = 当前那次运行；运行历史弹窗展开某一次时要显式传它。
+ */
+export async function listSubtasks(
+  taskId: string,
+  attempt?: number,
+): Promise<SubtaskConsoleItem[]> {
+  return apiClient.get<SubtaskConsoleItem[]>(`/task-center/tasks/${taskId}/subtasks`, {
+    params: attempt === undefined ? undefined : { attempt },
+  });
 }
 
 /**

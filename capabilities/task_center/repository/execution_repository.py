@@ -369,7 +369,11 @@ class TaskRepository(BaseRepository[Task]):
         return {row[0]: row[1] for row in result}
 
     async def stats_by_definition_ids(
-        self, tenant_id: str, definition_ids: list[str]
+        self,
+        tenant_id: str,
+        definition_ids: list[str],
+        *,
+        space_id: str | None = None,
     ) -> dict[str, dict]:
         """按定义批量聚合任务统计（定义列表用，2026-11-18 加）。
 
@@ -377,6 +381,10 @@ class TaskRepository(BaseRepository[Task]):
         - `count`：该定义下的任务总数（不含假删）；
         - `last_at`：最近一条任务的创建时间；
         - `last_status`：最近一条任务的状态（`DISTINCT ON` 取最新）。
+
+        `space_id`（2026-11-27 加）：**只统计这个空间里的任务**。定义列表按空间
+        查询时，系统级定义（公共模板，`space_id IS NULL`）也在返回之列，而它的任务
+        分散在各空间 —— 不按空间收口，A 空间会看到 B 空间的执行次数/最近执行结果。
         """
         if not definition_ids:
             return {}
@@ -385,6 +393,8 @@ class TaskRepository(BaseRepository[Task]):
             Task.is_deleted == 0,
             Task.definition_id.in_(definition_ids),
         ]
+        if space_id:
+            base.append(Task.space_id == space_id)
         aggregated = await self.session.execute(
             select(
                 Task.definition_id,
@@ -486,7 +496,8 @@ class TaskRepository(BaseRepository[Task]):
 
         `_aggregate` / `_settle_stopped` 都是「先按手上那份（可能是几秒前读的）上下文判
         『该收口了』→ 再 `get_task_fresh` 取**最新**版本号 → 拿它当 CAS 基准」。只要任务锁
-        在这个窗口里**提前失效**（`task_lock` 不续期，租期 30 秒），别的副本就能把这条任务
+        在这个窗口里**提前失效**（`task_lock` 默认由 watchdog 续期，正常不会过期；只有
+        续期失败 / 事件循环卡死超过租期 / 进程重启时才会），别的副本就能把这条任务
         推到别处去 —— 最典型的是用户点了「重跑」：任务被 `reset_for_task_retry` 改成
         `pending` + 新 `current_attempt`，而这次汇总会**命中最新版本号**、把新那一轮
         **当场写回 `failed`**（`error_message` 还是上一轮的原因）。此后新一轮那套 `pending`
@@ -857,6 +868,38 @@ class TaskAttemptRepository(BaseRepository[TaskAttempt]):
         )
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
+
+    async def map_current_by_task_ids(
+        self, tenant_id: str, task_ids: list[str]
+    ) -> dict[str, TaskAttempt]:
+        """按任务批量取「当次运行」那一行（任务列表补「最近耗时」用）。
+
+        判据是 `task_attempts.attempt == tasks.current_attempt`，不是 `max(attempt)`：
+        任务快照上的 `current_attempt` 才是权威的「最新一次运行」——重跑开新运行、
+        收口与上报都认它。整页一次 `IN` 查完，避免每条任务各查一次（N+1）。
+
+        ⚠️ **为什么列表不能直接用 `tasks.started_at` 算耗时**：那一列是**首次**开始
+        时间（`mark_running` 用 `coalesce` 永不覆盖、`reset_for_task_retry` 也不清），
+        重跑之后拿它减 `finished_at` 会把第一次运行 + 两次之间的空档一起算进去。
+        耗时要取**当次运行**的起止。
+        """
+        if not task_ids:
+            return {}
+        stmt = (
+            select(TaskAttempt)
+            .join(
+                Task,
+                (Task.id == TaskAttempt.task_id)
+                & (Task.tenant_id == TaskAttempt.tenant_id),
+            )
+            .where(
+                TaskAttempt.tenant_id == tenant_id,
+                TaskAttempt.task_id.in_(task_ids),
+                TaskAttempt.attempt == Task.current_attempt,
+            )
+        )
+        result = await self.session.execute(stmt)
+        return {row.task_id: row for row in result.scalars()}
 
     async def get_for_update(
         self, tenant_id: str, task_attempt_id: str
@@ -1651,8 +1694,12 @@ class SubtaskRepository(BaseRepository[Subtask]):
 
         让路是**自解的**：队列把那批处理完之后（`is_deleted` 置 1 —— **正常消化和判死信
         都会置**，后者见 `SubtaskReportRepository.mark_dead_lettered`），下一轮巡检就正常
-        判了，不会永久卡住。**晚于超时点才到的上报不让路** —— 那会儿子任务确实已经超时，
-        该判就判。
+        判了，不会永久卡住。
+
+        ⚠️ 这里 `reported_at <= 超时点` 只是**候选筛选**：晚于超时点到达的上报仍会让路
+        —— 调度侧的前置检查与 `handle_timeout` 的最终复核都用**时间无关**的
+        `has_unconsumed`。拉式对账合成上报的 `reported_at` 是入队那一刻，恒晚于超时点；
+        按时间筛会在多副本竞态里把一条真实的 success 判成 timeout。
 
         `reported_at` 是**管理方收到上报**的时刻，跟 `started_at` 用的是同一个钟
         （都是管理方本机的 `datetime.now()`），所以能直接比。

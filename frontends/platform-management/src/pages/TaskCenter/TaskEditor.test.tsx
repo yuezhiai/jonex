@@ -16,8 +16,18 @@ const getDefinitionVersion = vi.fn();
 const listCatalogSteps = vi.fn();
 const saveOrchestration = vi.fn();
 
+// 只给编译节点的文案真实值：回落逻辑靠「t 原样返回 key」判断缺词，
+// 全部返回 key 的话会回落到清单里的中文名，测不出「文档编译」这层展示
+const TRANSLATIONS: Record<string, string> = {
+  'taskCenter.editor.node.compile': '文档编译',
+  'taskCenter.editor.nodeDesc.compile': '将文本块编译为本体图谱与 Wiki 页面',
+};
+
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ t: (key: string) => key, i18n: { language: 'zh-CN' } }),
+  useTranslation: () => ({
+    t: (key: string) => TRANSLATIONS[key] ?? key,
+    i18n: { language: 'zh-CN' },
+  }),
 }));
 
 vi.mock('@jonex/shared-lib', async (importOriginal) => {
@@ -200,9 +210,9 @@ describe('TaskEditor 加载与画布', () => {
   it('按已发布版本的编排渲染开始 / 两个业务节点 / 结束', async () => {
     await renderEditor();
     const canvas = screen.getByTestId('workflow-canvas');
-    // 步骤名走本地化：测试替身让 t 原样回 key，未命中的 step_code 回落到清单里的中文名
+    // 步骤名走本地化：解析未命中替身文案，回落到清单里的中文名；编译命中「文档编译」
     expect(within(canvas).getByText('文件解析')).toBeTruthy();
-    expect(within(canvas).getByText('知识编译')).toBeTruthy();
+    expect(within(canvas).getByText('文档编译')).toBeTruthy();
     expect(within(canvas).getAllByText('taskCenter.editor.node.start').length).toBeGreaterThan(0);
     expect(within(canvas).getAllByText('taskCenter.editor.node.end').length).toBeGreaterThan(0);
     // 两个业务节点各有一个删除入口，端点没有
@@ -245,6 +255,22 @@ describe('TaskEditor 加载与画布', () => {
     expect(screen.getAllByText('Object').length).toBeGreaterThan(0);
   });
 
+  it('上游变量候选按变量类型过滤，表头带说明图标', async () => {
+    await renderEditor();
+    fireEvent.click(screen.getByText('文件解析'));
+
+    // 「上游变量引用」表头后面有说明图标（提示文案挂在 Tooltip 上）
+    expect(document.querySelector('.anticon-info-circle')).not.toBeNull();
+
+    // 打开 knowledge_id（string）的绑定下拉：只列同类型的 knowledge_id，不列 file 的 document
+    const combos = screen.getAllByRole('combobox');
+    fireEvent.mouseDown(combos[1]);
+    await waitFor(() => expect(document.querySelector('.ant-select-dropdown:not(.ant-select-dropdown-hidden)')).not.toBeNull());
+    const dropdown = document.querySelector('.ant-select-dropdown:not(.ant-select-dropdown-hidden)') as HTMLElement;
+    expect(within(dropdown).getByText('taskCenter.editor.section.input · knowledge_id')).toBeTruthy();
+    expect(within(dropdown).queryByText('taskCenter.editor.section.input · document')).toBeNull();
+  });
+
   it('开始节点的入参可增删，空变量名给红字提示', async () => {
     await renderEditor();
     expect(screen.getAllByPlaceholderText('taskCenter.editor.field.varNamePlaceholder')).toHaveLength(2);
@@ -264,20 +290,21 @@ describe('TaskEditor 加载与画布', () => {
     fireEvent.click(within(parseCard).getByLabelText('taskCenter.editor.action.deleteNode'));
 
     await waitFor(() => expect(within(canvas).queryByText('文件解析')).toBeNull());
-    expect(within(canvas).queryByText('知识编译')).toBeNull();
+    expect(within(canvas).queryByText('文档编译')).toBeNull();
     expect(within(canvas).queryAllByLabelText('taskCenter.editor.action.deleteNode')).toHaveLength(0);
   });
 
-  it('添加菜单按清单出卡：已加的置灰，缺解析时编译不可加', async () => {
+  it('添加菜单按清单出卡：已加的置灰，缺解析时文档编译不可加', async () => {
     await renderEditor();
-    // 两个步骤都在编排里：菜单里两张卡都是「已添加」
+    // 解析 + 文档编译都在编排里：两张卡都显示「已添加」
     fireEvent.click(screen.getByTestId('add-step-button'));
     await waitFor(() => visiblePopover());
     expect(within(visiblePopover()).getAllByText('taskCenter.editor.step.added')).toHaveLength(2);
+    expect(within(visiblePopover()).getByText('文档编译')).toBeTruthy();
     fireEvent.click(screen.getByTestId('add-step-button'));
     await waitFor(() => expect(document.querySelector('.ant-popover:not(.ant-popover-hidden)')).toBeNull());
 
-    // 删掉解析（连带编译）后，编译卡改为提示「先加解析」
+    // 删掉解析（连带编译）后，文档编译卡改为提示「先加解析」
     const canvas = screen.getByTestId('workflow-canvas');
     const parseCard = within(canvas).getByText('文件解析').closest('[data-node-id]') as HTMLElement;
     fireEvent.click(within(parseCard).getByLabelText('taskCenter.editor.action.deleteNode'));
@@ -285,6 +312,38 @@ describe('TaskEditor 加载与画布', () => {
     await waitFor(() => visiblePopover());
     expect(within(visiblePopover()).getByText('taskCenter.editor.step.needParse')).toBeTruthy();
     expect(within(visiblePopover()).queryByText('taskCenter.editor.step.added')).toBeNull();
+  });
+
+  it('新增文档编译节点：产出同时展示 ontology 与 wiki', async () => {
+    await renderEditor();
+    const canvas = screen.getByTestId('workflow-canvas');
+    const nodeEl = (id: string): HTMLElement | null =>
+      canvas.querySelector(`[data-node-id="${id}"]`) as HTMLElement | null;
+
+    // 先删掉载入的旧编译节点，再从菜单重新加一个
+    fireEvent.click(within(nodeEl('compile_1') as HTMLElement).getByLabelText('taskCenter.editor.action.deleteNode'));
+    await waitFor(() => expect(nodeEl('compile_1')).toBeNull());
+
+    fireEvent.click(screen.getByTestId('add-step-button'));
+    await waitFor(() => visiblePopover());
+    fireEvent.click(
+      within(visiblePopover()).getByText('文档编译').closest('.yx-add-step-option') as HTMLElement,
+    );
+
+    // 节点 id 保持 compile_N（知识库「重新编译」按钮按 compile_1 寻址）
+    await waitFor(() => expect(nodeEl('compile_1')).not.toBeNull());
+    fireEvent.click(nodeEl('compile_1') as HTMLElement);
+    expect(screen.getByText('ontology')).toBeTruthy();
+    expect(screen.getByText('wiki')).toBeTruthy();
+
+    // 重建出的编排与载入时一致，不脏；改一下超时制造未保存修改再存
+    fireEvent.change(screen.getAllByRole('spinbutton')[0], { target: { value: '600' } });
+    fireEvent.click(screen.getByText('common.save'));
+    await waitFor(() => expect(saveOrchestration).toHaveBeenCalledTimes(1));
+    const steps = saveOrchestration.mock.calls[0][1].steps;
+    expect(steps).toHaveLength(2);
+    expect(steps[1]).toMatchObject({ node_id: 'compile_1', step_code: 'compile' });
+    expect(steps[1]).not.toHaveProperty('compile_kind');
   });
 });
 
@@ -296,7 +355,7 @@ describe('TaskEditor 保存', () => {
 
   /** 制造一处未保存的修改：把超时时间改大（不影响其余断言） */
   const makeDirty = async (): Promise<void> => {
-    fireEvent.click(screen.getByText('知识编译'));
+    fireEvent.click(screen.getByText('文档编译'));
     fireEvent.change(screen.getAllByRole('spinbutton')[0], { target: { value: '600' } });
   };
 
@@ -378,9 +437,9 @@ describe('TaskEditor 保存', () => {
     expect(saveOrchestration).not.toHaveBeenCalled();
   });
 
-  it('知识编译的输入跟随文档解析：只展示来源，不给编辑', async () => {
+  it('文档编译的输入跟随文档解析：只展示来源，不给编辑', async () => {
     await renderEditor();
-    fireEvent.click(screen.getByText('知识编译'));
+    fireEvent.click(screen.getByText('文档编译'));
 
     // 三个入参全部展示为推导出来的来源
     expect(screen.getByText('文件解析 · parse_1.chunks')).toBeTruthy();
@@ -391,27 +450,83 @@ describe('TaskEditor 保存', () => {
     expect(screen.getByText('taskCenter.editor.field.derived')).toBeTruthy();
   });
 
-  it('把入参类型切成 object 时按 abstract 声明下发', async () => {
+  it('结束节点只展示上一个节点的产出，不可增删', async () => {
     await renderEditor();
-    // 第二个入参是 knowledge_id（string）；目标字段也是标量桶，切 object 不会破坏绑定
-    fireEvent.mouseDown(screen.getAllByRole('combobox')[1]);
-    fireEvent.click(await screen.findByTitle('object'));
+    const canvas = screen.getByTestId('workflow-canvas');
+    fireEvent.click(canvas.querySelector('[data-node-id="end"]') as HTMLElement);
 
-    fireEvent.click(screen.getByText('common.save'));
-    await waitFor(() => expect(saveOrchestration).toHaveBeenCalledTimes(1));
-    const config = saveOrchestration.mock.calls[0][1];
-    // N17 只对非抽象的 object 要求 properties；抽象形态必须显式带 abstract
-    expect(config.start.inputs.knowledge_id).toEqual({ type: 'object', required: true, abstract: true });
+    // 没有任何「添加/删除输出变量」入口，也没有可编辑的变量名输入框
+    expect(screen.queryByLabelText('taskCenter.editor.action.addOutput')).toBeNull();
+    expect(screen.queryByLabelText('taskCenter.editor.action.removeOutput')).toBeNull();
+    expect(screen.queryAllByPlaceholderText('taskCenter.editor.field.varNamePlaceholder')).toHaveLength(0);
+    // 展示的是最后一个业务节点（编译）的产出
+    expect(screen.getByText('ontology')).toBeTruthy();
+    expect(screen.getByText('wiki')).toBeTruthy();
+  });
+
+  it('开始节点只开放 string/number/file，且 file 选项只能被一个变量占用', async () => {
+    await renderEditor();
+    const activeDropdown = (): HTMLElement => {
+      const dropdowns = [...document.querySelectorAll('.ant-select-dropdown:not(.ant-select-dropdown-hidden)')];
+      return dropdowns[dropdowns.length - 1] as HTMLElement;
+    };
+    const option = (title: string): HTMLElement | null =>
+      activeDropdown().querySelector(`.ant-select-item-option[title="${title}"]`) as HTMLElement | null;
+
+    // 第一个入参（document，已是 file）的类型下拉：不再提供 boolean / object / array
+    fireEvent.mouseDown(screen.getAllByRole('combobox')[0]);
+    await waitFor(() => expect(option('file')).not.toBeNull());
+    const titles = [...activeDropdown().querySelectorAll('.ant-select-item-option')].map((el) =>
+      el.getAttribute('title'),
+    );
+    expect(titles).toEqual(['string', 'number', 'file']);
+
+    // 第二个入参的类型下拉：file 已被 document 占用 → file 选项置灰
+    fireEvent.mouseDown(screen.getAllByRole('combobox')[1]);
+    await waitFor(() => expect(option('file')?.className).toContain('ant-select-item-option-disabled'));
+  });
+
+  it('输入变量名时自动去掉空格', async () => {
+    await renderEditor();
+    const nameInput = screen.getAllByPlaceholderText('taskCenter.editor.field.varNamePlaceholder')[0] as HTMLInputElement;
+    fireEvent.change(nameInput, { target: { value: 'bad name' } });
+
+    expect(nameInput.value).toBe('badname');
   });
 
   it('变量名格式不合法时拦在保存前（与后端引用解析同口径）', async () => {
     await renderEditor();
-    // 名字里带空格：后端 `_SEGMENT_RE` 解析 `@task.inputs.<name>` 时会拒，提前拦
+    // 以数字开头：后端 `_SEGMENT_RE` 解析 `@task.inputs.<name>` 时会拒，提前拦
     const nameInput = screen.getAllByPlaceholderText('taskCenter.editor.field.varNamePlaceholder')[0];
-    fireEvent.change(nameInput, { target: { value: 'bad name' } });
+    fireEvent.change(nameInput, { target: { value: '1bad' } });
 
     fireEvent.click(screen.getByText('common.save'));
     await waitFor(() => expect(screen.getAllByText('taskCenter.editor.field.nameInvalid').length).toBeGreaterThan(0));
+    expect(saveOrchestration).not.toHaveBeenCalled();
+  });
+
+  it('旧配置里存在多个 file 变量时拦在保存前', async () => {
+    // 复制/历史版本可能带多个 file 入参：执行接口只收一个文件，保存前统一拦下
+    getDefinitionVersion.mockResolvedValue({
+      ...VERSION,
+      config: {
+        ...VERSION.config,
+        start: {
+          node_id: 'start',
+          inputs: {
+            document: { type: 'file', required: true },
+            attachment: { type: 'file' },
+          },
+        },
+      },
+    });
+    await renderEditor();
+    fireEvent.change(screen.getAllByPlaceholderText('taskCenter.editor.field.varNamePlaceholder')[0], {
+      target: { value: 'doc' },
+    });
+    fireEvent.click(screen.getByText('common.save'));
+
+    await waitFor(() => expect(screen.getAllByText('taskCenter.editor.field.singleFile').length).toBeGreaterThan(0));
     expect(saveOrchestration).not.toHaveBeenCalled();
   });
 
@@ -424,5 +539,109 @@ describe('TaskEditor 保存', () => {
     fireEvent.click(screen.getByText('common.save'));
     await waitFor(() => expect(screen.getByText('taskCenter.editor.step.required')).toBeTruthy());
     expect(saveOrchestration).not.toHaveBeenCalled();
+  });
+});
+
+describe('TaskEditor 版本查看', () => {
+  const openVersionSelect = () => {
+    fireEvent.click(screen.getByRole('button', { name: 'taskCenter.editor.version.label' }));
+  };
+
+  it('下拉列出所有版本，每项带与列表同款的状态标签', async () => {
+    getDefinition.mockResolvedValue({
+      ...DETAIL,
+      versions: [
+        { version_no: 4, status: 'draft' },
+        { version_no: 3, status: 'published' },
+        { version_no: 2, status: 'published' },
+      ],
+      draft_version_no: 4,
+    });
+    getDefinitionVersion.mockResolvedValue({ ...VERSION, version_no: 4, status: 'draft' });
+    await renderEditor();
+
+    // 固定宽度：不同状态的标签字数不同，按钮不能跟着变窄
+    expect(
+      (screen.getByRole('button', { name: 'taskCenter.editor.version.label' }) as HTMLButtonElement)
+        .style.width,
+    ).toBe('176px');
+
+    // 下拉左侧不再有任何状态文案（状态都在下拉项里）
+    expect(screen.queryByText('taskCenter.editor.version.currentTag')).toBeNull();
+    expect(screen.queryByText('taskCenter.editor.version.draftTag')).toBeNull();
+
+    openVersionSelect();
+    await waitFor(() => expect(screen.getByText('v2')).toBeTruthy());
+    // 状态用定义列表同款「带背景色的 Tag」：草稿 gold、已发布 success，两种颜色都在
+    expect(screen.getAllByText('taskCenter.definition.status.published').length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText('taskCenter.definition.status.draft').length).toBeGreaterThanOrEqual(1);
+    expect(document.querySelectorAll('.ant-tag-gold').length).toBeGreaterThan(0);
+    expect(document.querySelectorAll('.ant-tag-success').length).toBeGreaterThan(0);
+    // 版本下拉的状态只留背景色，不带圆点「·」（定义列表仍带）
+    expect(screen.queryAllByTestId('definition-status-dot')).toHaveLength(0);
+  });
+
+  it('历史版本可以编辑，保存生成新版本（草稿）而不是改原版本', async () => {
+    getDefinition.mockResolvedValue({
+      ...DETAIL,
+      versions: [
+        { version_no: 3, status: 'published' },
+        { version_no: 2, status: 'published' },
+      ],
+    });
+    getDefinitionVersion.mockImplementation(((_id: string, versionNo: number) =>
+      Promise.resolve({ ...VERSION, version_no: versionNo })) as never);
+    saveOrchestration.mockResolvedValue({ ...VERSION, version_no: 4, status: 'draft' });
+    await renderEditor();
+
+    openVersionSelect();
+    fireEvent.click(await waitFor(() => screen.getByText('v2')));
+    await waitFor(() => expect(getDefinitionVersion).toHaveBeenCalledWith('def-1', 2));
+
+    // 历史版本可编辑：画布的节点操作入口都在
+    expect(screen.getAllByLabelText('taskCenter.editor.action.deleteNode').length).toBeGreaterThan(0);
+
+    // 改一处后保存：走「存草稿」——后端据此新建/更新草稿版本，原 v2 不会被改写
+    fireEvent.click(screen.getByText('文档编译'));
+    fireEvent.change(screen.getAllByRole('spinbutton')[0], { target: { value: '600' } });
+    fireEvent.click(screen.getByText('common.save'));
+    await waitFor(() => expect(saveOrchestration).toHaveBeenCalledTimes(1));
+    const [definitionId, config, status] = saveOrchestration.mock.calls[0];
+    expect(definitionId).toBe('def-1');
+    expect(status).toBe('draft');
+    const compile = config.steps.find((step: { node_id: string }) => step.node_id === 'compile_1');
+    expect(compile.timeout_seconds).toBe(600);
+  });
+
+  it('有未保存修改时切换版本先确认，确认后才切换', async () => {
+    getDefinition.mockResolvedValue({
+      ...DETAIL,
+      versions: [
+        { version_no: 3, status: 'published' },
+        { version_no: 2, status: 'published' },
+      ],
+    });
+    getDefinitionVersion.mockImplementation(((_id: string, versionNo: number) =>
+      Promise.resolve({ ...VERSION, version_no: versionNo })) as never);
+    await renderEditor();
+
+    // 制造一处未保存修改
+    fireEvent.click(screen.getByText('文档编译'));
+    fireEvent.change(screen.getAllByRole('spinbutton')[0], { target: { value: '600' } });
+
+    openVersionSelect();
+    fireEvent.click(
+      await waitFor(() =>
+        screen.getByText('v2'),
+      ),
+    );
+
+    // antd 的 confirm 在 jsdom 里可能同时留下可见节点与动效占位节点，取第一个即可
+    await waitFor(() =>
+      expect(screen.getAllByText('taskCenter.editor.version.switchDirtyTitle').length).toBeGreaterThan(0),
+    );
+    // 确认后才真正切换
+    fireEvent.click(screen.getAllByText('taskCenter.editor.version.switchConfirm')[0]);
+    await waitFor(() => expect(getDefinitionVersion).toHaveBeenCalledWith('def-1', 2));
   });
 });

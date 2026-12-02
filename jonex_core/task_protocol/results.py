@@ -326,6 +326,14 @@ class DispatchResult:
     disposition: DispatchDisposition
     message: str = ""
     dead_after_retry: bool = False
+    retry_after_seconds: Optional[int] = None
+    """429 限流时 Sidecar 给出的 `Retry-After`（秒）；其余档恒为 `None`。
+
+    ⚠️ **429 不再归 `DELIVERY_UNKNOWN`**（2026-12-01 改）：Sidecar 在**转发之前**
+    按租户桶限流，请求肯定没到运行方 —— 它是「明确没派出去」，不是「可能已送达」。
+    适配器按 `REJECTED` 返回，`finalize_dispatch` 用这个值把失败原因写成
+    「被限流、建议 N 秒后重试」，再由 `_fail_subtask` 按编排的 `max_retries` 自动重试。
+    """
     """这一次的 `DELIVERY_UNKNOWN` 属不属于**「重发用尽后判死」**那一类。
 
     **只对 `DELIVERY_UNKNOWN` 有意义**，其余两档恒为 `False`（那是「运行方给了话」，
@@ -335,7 +343,7 @@ class DispatchResult:
 
     | 成因 | 例子 | 处置 |
     | --- | --- | --- |
-    | 请求**可能已经落到运行方**、只是回执没回来 | 连不上 / 读超时 / 响应不是 JSON / 429（被治理层挡了，但对方随时可能收下） | **不能判死** —— 运行方说不定已经在跑了，判死会把那一步做成孤儿 |
+    | 请求**可能已经落到运行方**、只是回执没回来 | 连不上 / 读超时 / 响应不是 JSON | **不能判死** —— 运行方说不定已经在跑了，判死会把那一步做成孤儿 |
     | **对方那一侧持续不通** | ① 网关 / 传送层在报 HTTP 5xx；② 运行方**自己回了失败**（HTTP 200 + **合法信封** `{success: false, code: …}` —— 码是可重试的那档也好、`classify_code` 不认识的未分类码也好） | 重发把预算走完还是这样 → **判死** |
 
     两类成因**方向正好相反**，但共享同一个结论：**都不是「对方可能已经在跑、只是回包

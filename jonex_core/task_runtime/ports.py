@@ -229,9 +229,22 @@ class RunnerPort(Protocol):
         ...
 
     async def task_stopped(
-        self, tenant_id: str, space_id: str, task_id: str
+        self,
+        tenant_id: str,
+        space_id: str,
+        task_id: str,
+        *,
+        reason: Optional[str] = None,
+        step: Optional[str] = None,
+        execution_id: Optional[str] = None,
     ) -> ApiResponse[None]:
-        """**通知**：这条任务被用户停了（§4.1 ③）。**停不停自己决定、必须幂等**。"""
+        """**通知**：这条任务被用户停了 / 被判超时了（§4.1 ③）。**停不停自己决定、必须幂等**。
+
+        `reason="timeout"`（2026-11-27 加）时是「平台已判这一步超时」，运行方应**立即按超时
+        收口**（清引擎任务号、按步骤落文档失败状态、交还接管行），不等那个杀不掉的下游任务跑完。
+        `execution_id` 是**被判定超时的那一次执行**：运行方拿它比对在途执行，对不上就 no-op
+        —— 迟到的通知不能误杀「任务重试」后的新执行。
+        """
         ...
 
     async def query_step_status(

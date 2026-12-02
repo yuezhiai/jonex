@@ -118,16 +118,18 @@ _ACTION_PERMISSIONS: Dict[str, str] = {
     "def.get": "task_center:read",
     # 执行前置：开始节点参数定义（只读；与 def.get 同口径）
     "def.input_schema": "task_center:read",
+    # 执行前置：文件/知识库绑定解析（只读；执行接口内部使用）
+    "def.run_bindings": "task_center:read",
     "def.version_get": "task_center:read",
     "def.version_list": "task_center:read",
     "def.catalog_steps": "task_center:read",
     "def.steps": "task_center:read",
     "def.create": "task_center:write",
     # `def.update` 改定义本身 → 写码；
-    # `def.run` **故意不登记**（2026-11-18 审计）：执行权限按设计是「空间可见即可」
-    # （member 也能跑），而 `task_center:write` 在种子里只授管理员 —— 登记它等于
-    # 把 member 挡在门外。未登记的 action 在 `_check_action_permission` 里直接放行，
-    # 服务层 `run_definition` 仍会做 `require_space_visible`（空间角色是真正的闸）。
+    # `def.run` **故意不登记**：执行 = 代用户触发知识库写（解析/编译），权限闸在
+    # 服务层 `run_definition` 的 `require_space_manager`（空间管理者或租户/平台管理员，
+    # 与 KB 写动作同口径）。`task_center:write` 在种子里只授管理员，登记它会把闸门
+    # 从「空间角色」挪到「能力码」，口径不一致 —— 未登记的 action 入口直接放行。
     "def.update": "task_center:write",
     "def.copy": "task_center:write",
     "def.delete": "task_center:write",
@@ -275,8 +277,12 @@ class TaskCenterCapability(BaseCapability):
         # scope=system 则本来就不该有它。挡在入口会把平台内部建系统定义的路径打死
         # （`_PLATFORM_ACTIONS` 名单与 Sidecar 白名单都还保留着那条路径）。
         "def.create": ("name",),
+        # `def.list`（2026-11-27）：空间必填 —— 列表按空间收口，统计（执行次数 /
+        # 最近执行）也按空间聚合；不给空间等于跨空间混算，直接挡在入口（1001）。
+        "def.list": ("space_id",),
         "def.get": ("definition_id",),
         "def.input_schema": ("definition_id",),
+        "def.run_bindings": ("definition_id",),
         "def.update": ("definition_id", "name"),
         "def.run": ("definition_id",),
         "def.copy": ("definition_id",),
@@ -557,6 +563,15 @@ class TaskCenterCapability(BaseCapability):
                     d["definition_id"], r.tenant_id, user_id=r.user_id
                 )
             ),
+            # 执行前置：文件/知识库绑定解析（2026-11-23，执行接口内部使用）
+            "def.run_bindings": lambda r, d: self._execute(
+                lambda s: TaskDefinitionService(s).get_run_bindings(
+                    d["definition_id"],
+                    d.get("inputs") or {},
+                    r.tenant_id,
+                    user_id=r.user_id,
+                )
+            ),
             "def.update": lambda r, d: self._update_definition_action(r, d),
             "def.run": lambda r, d: self._execute(
                 lambda s: TaskDefinitionService(s).run_definition(
@@ -564,6 +579,7 @@ class TaskCenterCapability(BaseCapability):
                     d.get("inputs") or {},
                     tenant_id=r.tenant_id,
                     user_id=r.user_id,
+                    name=d.get("name"),
                 )
             ),
             "def.copy": lambda r, d: self._execute(

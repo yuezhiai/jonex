@@ -2,19 +2,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Button,
-  Collapse,
   DatePicker,
   Descriptions,
   Divider,
   Drawer,
-  Empty,
   Form,
   Modal,
   Result,
   Row,
   Segmented,
   Space,
-  Spin,
   Tag,
   Typography,
   message,
@@ -42,13 +39,10 @@ import type { TaskConsoleItem, TaskStatus, TaskWriteResult } from '../../api/tas
 import TaskSubtasks from './TaskSubtasks';
 import type { SubtaskActionHandler } from './TaskSubtasks';
 import SubtaskResult from './SubtaskResult';
-import useSubtasks from './useSubtasks';
 import useSilentPolling from './useSilentPolling';
-import useTaskTokenBackfill from './useTaskTokenBackfill';
+import useTaskDetailPolling from './useTaskDetailPolling';
 import { fmtDateTime, fmtDuration, fmtTokenCount } from './format';
 import {
-  SUBTASK_STATUS_COLORS,
-  SUBTASK_STATUS_LABEL_KEY,
   TASK_POLL_INTERVAL_MS,
   TASK_SOURCE_LABEL_KEY,
   TASK_SOURCE_VALUES,
@@ -64,6 +58,7 @@ import type { TaskFilters } from './types';
 import { getDefinition } from '../../api/taskCenterDefinitions';
 import type { TaskDefinitionItem } from '../../api/taskCenterDefinitions';
 import RunTaskModal from './RunTaskModal';
+import TaskRunRecords from './TaskRunRecords';
 import TaskSettingsModal from './TaskSettingsModal';
 import { TASK_CENTER_LIST_PATH, taskEditorPath } from './paths';
 
@@ -194,8 +189,11 @@ export default function TaskExecutionList() {
    *
    * 写接口回的是内部契约 `TaskItemResponse`（**没有 `duration_seconds`**），与列表接口的
    * `TaskConsoleItem` 不是同一个形状，所以**不能整份塞进 `detail`**。这里只取 `status`：
-   * 门禁要的就是它。代价是本次操作后抽屉的 `finished_at` / `duration_seconds` 短暂偏旧，
-   * 关掉重开即新。
+   * 门禁要的就是它。
+   *
+   * ⚠️ 它也是**抽屉轮询**的落点（2026-11-27 补）：抽屉打开期间按 `detail.id` 每 5 秒
+   * 拉一次任务详情（与列表行同一接口形状），任务终态即停 —— 在此之前抽屉里的状态
+   * 停在点开那一刻，只有写操作的回执会改它。
    */
   const [detailStatus, setDetailStatus] = useState<TaskStatus | null>(null);
   /**
@@ -228,18 +226,15 @@ export default function TaskExecutionList() {
    * 轻量补值：`schedule` 每轮只查还没结论的那些，运行中的每轮刷新、终态拿到值即固定。
    * 抽屉读的是同一份 `usage`（打开详情的那行就在当前页里），不另发一次请求。
    */
-  const { usage: tokenUsage, schedule: scheduleTokenBackfill } = useTaskTokenBackfill();
   const [spaceId, setSpaceId] = useState<string | null>(() => readPersistedSpaceId());
 
   useEffect(() => onSpaceChanged(setSpaceId), []);
 
   /**
-   * 空间变了要重取一次。**跳过首次**：挂载时 CommonTable 自己已经在取第一份数，
-   * 不跳过就会连发两次请求。
+   * 空间切换后回到任务中心列表。**跳过首次**：挂载时不应因为已有空间就跳走。
    *
-   * 取数 effect 观测的是查询条件（页/筛选值），闭包里的 `fetch` 走 ref 不进依赖，
-   * 所以空间变化不会自动触发取数 —— 必须显式 refresh 一次；refresh 时读到的是最新
-   * 渲染的 `fetchRows`，`spaceId` 也就是新值。
+   * 当前页绑定的是某个任务定义，定义属于原空间；继续留在执行记录页会用新空间
+   * 去查旧定义，列表数据与页头都不再对应。回列表后由列表按新空间重新取数。
    */
   const spaceReadyRef = useRef(false);
   useEffect(() => {
@@ -247,8 +242,8 @@ export default function TaskExecutionList() {
       spaceReadyRef.current = true;
       return;
     }
-    tableRef.current?.refresh();
-  }, [spaceId]);
+    navigate(TASK_CENTER_LIST_PATH, { replace: true });
+  }, [spaceId, navigate]);
 
   const fetchRows = useCallback(
     async ({ page, pageSize, keyword, range, status, task_source }: TableQueryParams<TaskFilters>) => {
@@ -274,15 +269,9 @@ export default function TaskExecutionList() {
       setHasActiveTasks(runningIds.size > 0);
       // 请求通了，轮询节奏退回基准值（失败退避是它推远的）
       setTaskPollInterval(TASK_POLL_INTERVAL_MS);
-      // 每次取到新的一页就重新盯一遍 Token（含 5 秒静默轮询）：翻页 / 改筛选取到的
-      // 是另一批任务，运行中的那几行还要靠后续轮次把数字刷新上去
-      scheduleTokenBackfill(
-        items.map((row) => row.id),
-        runningIds,
-      );
       return { list: items, total: res.total ?? 0 };
     },
-    [spaceId, definitionId, scheduleTokenBackfill],
+    [spaceId, definitionId],
   );
 
   /**
@@ -374,6 +363,20 @@ export default function TaskExecutionList() {
   useSilentPolling(hasActiveTasks, pollRows, taskPollInterval);
 
   /**
+   * 抽屉自己的轮询（2026-11-27 补）：任务在后台跑完时，列表行会刷新，但抽屉里的
+   * 状态 Tag 以前停在「点开那一刻」——只有写操作的回执会改它，连带影响子任务上
+   * 「停止 / 重试」的可用性判断。这里按详情接口追帧，任务终态即停。
+   */
+  const { reset: resetDetailPolling } = useTaskDetailPolling(
+    detail?.id ?? null,
+    detail !== null && !isTaskTerminal(detailStatus ?? detail.status),
+    useCallback((row: TaskConsoleItem) => {
+      setDetail(row);
+      setDetailStatus(row.status);
+    }, []),
+  );
+
+  /**
    * 状态标签栏。计数直接用接口给的 `status_counts` —— 它的口径就是「只受除 status 外的
    * 筛选条件影响」，与标签栏的语义逐字一致，页面不需要自己算。
    *
@@ -415,12 +418,14 @@ export default function TaskExecutionList() {
   const openDetail = useCallback((row: TaskConsoleItem) => {
     setDetail(row);
     setDetailStatus(null);
-  }, []);
+    resetDetailPolling();
+  }, [resetDetailPolling]);
 
   const closeDetail = useCallback(() => {
     setDetail(null);
     setDetailStatus(null);
-  }, []);
+    resetDetailPolling();
+  }, [resetDetailPolling]);
 
   /**
    * 抽屉里那条任务的 Token。
@@ -429,7 +434,6 @@ export default function TaskExecutionList() {
    * 数字与列表那一列必然一致（两处各查一次迟早不一致）。
    * `undefined` = 还没补到（2 秒后到位），不是「没有 Token」。
    */
-  const detailTokenUsage = detail ? tokenUsage[detail.id] : undefined;
 
   /**
    * 把写操作的返回值同步给抽屉 —— **只取 `status`**（理由见 `detailStatus` 的注释）。
@@ -521,19 +525,27 @@ export default function TaskExecutionList() {
   );
 
   const columns = useMemo<TableColumnsType<TaskConsoleItem>>(
-    () => [
+    () => {
+      const cols: TableColumnsType<TaskConsoleItem> = [
       {
         title: t('taskCenter.column.name'),
         key: 'name',
+        // 任务名优先（控制台执行 = 上传的文件名）；id 放第二行，仍可一键复制
         render: (_, row) => (
           <>
-            {/* 任务名允许为空（发起时没给），空就显示 '-'，不拿 id 顶替——两行各有各的信息 */}
             <div>{row.task_name || '-'}</div>
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }} copyable={{ text: row.id }}>
               {row.id}
             </Typography.Text>
           </>
         ),
+      },
+      {
+        title: t('taskCenter.column.version'),
+        key: 'version',
+        width: 100,
+        // 这次跑的是哪一版编排（建任务时从已发布版本固化，重跑沿用）
+        render: (_, row) => (row.definition_version_no ? `v${row.definition_version_no}` : '-'),
       },
       {
         title: t('taskCenter.column.source'),
@@ -547,26 +559,24 @@ export default function TaskExecutionList() {
         render: (_, row) => <Tag color={TASK_STATUS_COLORS[row.status]}>{t(TASK_STATUS_LABEL_KEY[row.status])}</Tag>,
       },
       {
-        title: t('taskCenter.column.startedAt'),
-        key: 'startedAt',
-        render: (_, row) => fmtDateTime(row.started_at),
+        title: t('taskCenter.column.createdAt'),
+        key: 'createdAt',
+        // 「YYYY-MM-DD HH:mm:ss」一行放得下即可，剩余宽度留给任务名称
+        width: 175,
+        render: (_, row) => fmtDateTime(row.created_at),
       },
       {
-        title: t('taskCenter.column.finishedAt'),
-        key: 'finishedAt',
-        render: (_, row) => fmtDateTime(row.finished_at),
-      },
-      {
-        title: t('taskCenter.column.duration'),
+        // 「最近耗时」= 这条任务最新一次运行的耗时（重跑后是新那次）
+        title: t('taskCenter.column.latestDuration'),
         key: 'duration',
         render: (_, row) => fmtDuration(row.duration_seconds),
       },
       {
-        // 列表接口不带 Token，值来自 `useTaskTokenBackfill` 的补值；还没补到 / 算不出来
-        // 都是 `-`（**不兜 0**），真有 0 就显示 0
-        title: t('taskCenter.column.tokens'),
+        // 任务级 Token 合计（列表接口直给）
+        title: t('taskCenter.column.latestTokens'),
         key: 'tokens',
-        render: (_, row) => fmtTokenCount(tokenUsage[row.id]?.totalTokens),
+        width: 130,
+        render: (_, row) => fmtTokenCount(row.total_tokens),
       },
       {
         title: t('common.actions'),
@@ -588,8 +598,11 @@ export default function TaskExecutionList() {
           </Space>
         ),
       },
-    ],
-    [t, token, tokenUsage, openDetail, handleStop, handleRetry, canWrite],
+      ];
+      // 系统级（平台预置）定义的任务不展示「版本」列：那个版本号对预置编排没有意义
+      return definition?.scope === 'system' ? cols.filter((c) => c.key !== 'version') : cols;
+    },
+    [t, token, openDetail, handleStop, handleRetry, canWrite, definition?.scope],
   );
 
   // 路由守卫在两个壳里不等价（standalone 的 basename 带尾斜杠，拦不住），页面自己兜一道
@@ -617,6 +630,7 @@ export default function TaskExecutionList() {
   return (
     <>
       <PageHeader
+        // 标题用**定义名**（接口回来前先用路由 state 带过来的名字）；都不是才用通用标题
         title={titleName ?? t('taskCenter.executions.title')}
         // 行高钉死：中文回退到 PingFang（ascent+descent ≈1.4em）、英文走 SF Pro（≈1.17em），
         // line-height:normal 会让同一行的标题盒高差 5px 上下，基线随之偏移、看着一边高一边低
@@ -681,6 +695,7 @@ export default function TaskExecutionList() {
       <RunTaskModal
         open={runOpen}
         definitionId={definitionId ?? null}
+        spaceId={definition?.space_id ?? null}
         onCancel={() => setRunOpen(false)}
         onDone={() => {
           setRunOpen(false);
@@ -689,7 +704,7 @@ export default function TaskExecutionList() {
           void reloadDefinition();
         }}
       />
-      <Drawer open={Boolean(detail)} onClose={closeDetail} title={t('taskCenter.detail.title')} size={680}>
+      <Drawer open={Boolean(detail)} onClose={closeDetail} title={t('taskCenter.detail.title')} size={900}>
         {detail && (
           <Space direction="vertical" size={20} style={{ display: 'flex' }}>
             {/* 标签在上、值在下：两列网格里标签与值等宽排布，横排会看不出字段边界 */}
@@ -701,11 +716,13 @@ export default function TaskExecutionList() {
                   <CopyButton text={detail.id} />
                 </Space>
               </Descriptions.Item>
-              <Descriptions.Item label={t('taskCenter.column.startedAt')}>
-                {fmtDateTime(detail.started_at)}
-              </Descriptions.Item>
-              <Descriptions.Item label={t('taskCenter.column.finishedAt')}>
-                {fmtDateTime(detail.finished_at)}
+              {definition?.scope !== 'system' && (
+                <Descriptions.Item label={t('taskCenter.column.version')}>
+                  {detail.definition_version_no ? `v${detail.definition_version_no}` : '-'}
+                </Descriptions.Item>
+              )}
+              <Descriptions.Item label={t('taskCenter.detail.createdAt')}>
+                {fmtDateTime(detail.created_at)}
               </Descriptions.Item>
               <Descriptions.Item label={t('common.status')}>
                 {/* 写操作刚回来的状态优先：停某一步会把整条任务收口成 failed */}
@@ -713,20 +730,8 @@ export default function TaskExecutionList() {
                   {t(TASK_STATUS_LABEL_KEY[detailStatus ?? detail.status])}
                 </Tag>
               </Descriptions.Item>
-              <Descriptions.Item label={t('taskCenter.detail.totalDuration')}>
-                {fmtDuration(detail.duration_seconds)}
-              </Descriptions.Item>
               <Descriptions.Item label={t('taskCenter.detail.source')}>
                 {taskSourceLabel(t, detail.task_source ?? null)}
-              </Descriptions.Item>
-              {/* 数字紧跟来源：来源与消耗同属「这个任务是谁发起、花了多少」的一眼信息；
-                  非知识库文档任务没有可归集的消耗，给一句说明而不是 '-'，免得被读成查不到 */}
-              <Descriptions.Item label={t('taskCenter.detail.tokens')}>
-                {detailTokenUsage && detailTokenUsage.documentId === null ? (
-                  <Typography.Text type="secondary">{t('taskCenter.detail.tokenNotApplicable')}</Typography.Text>
-                ) : (
-                  fmtTokenCount(detailTokenUsage?.totalTokens)
-                )}
               </Descriptions.Item>
             </Descriptions>
 
@@ -734,13 +739,14 @@ export default function TaskExecutionList() {
 
             <div>
               <Typography.Title level={5} style={{ marginTop: 0 }}>
-                {t('taskCenter.detail.subtasks')}
+                {t('taskCenter.detail.runRecords')}
               </Typography.Title>
-              <DrawerSubtasks
+              <TaskRunRecords
                 taskId={detail.id}
                 taskStatus={detailStatus ?? detail.status}
                 canWrite={canWrite}
                 reloadToken={subtaskReloadToken}
+                totalTokens={detail.total_tokens ?? null}
                 onStopSubtask={handleStopSubtask}
                 onRetrySubtask={handleRetrySubtask}
               />
@@ -749,129 +755,5 @@ export default function TaskExecutionList() {
         )}
       </Drawer>
     </>
-  );
-}
-
-/**
- * 抽屉里的子任务卡片。与展开行的 Timeline 展示同一份数据、不同的形态：
- * 抽屉要给出子任务编号与两个时刻，折叠起来才装得下。
- *
- * 展示不复用 TaskSubtasks（那个是 Timeline、且不需要编号）；取数与自动轮询走共用的
- * `useSubtasks`，两处的刷新节奏因此一致。
- */
-function DrawerSubtasks({
-  taskId,
-  taskStatus,
-  canWrite,
-  reloadToken,
-  onStopSubtask,
-  onRetrySubtask,
-}: {
-  taskId: string;
-  taskStatus: TaskStatus;
-  canWrite: boolean;
-  reloadToken: number;
-  onStopSubtask: SubtaskActionHandler;
-  onRetrySubtask: SubtaskActionHandler;
-}) {
-  const { t } = useTranslation();
-  const { items, loading, error, reload } = useSubtasks(taskId, reloadToken);
-
-  if (error) {
-    return (
-      <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('common.loadFailed')}>
-        <Button onClick={reload}>{t('common.retry')}</Button>
-      </Empty>
-    );
-  }
-  // 只在「还没有数据」时整块换 Spin：轮询与写操作都会持续重载，若 loading 就把列表整个卸载，
-  // 用户展开着的那张卡片会被折叠回去
-  if (loading && !items.length) return <Spin />;
-  if (!items.length) return <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('common.noData')} />;
-
-  return (
-    // 默认不展开：子任务条数由编排定义决定（两步或三步），不像原来固定三个，
-    // 全展开会让抽屉长到不可读
-    <Collapse
-      items={items.map((item) => {
-        const action = canWrite ? subtaskAction(taskStatus, item.status) : null;
-        const name = item.subtask_name ?? item.node_id;
-        return {
-          // key 用行 id（React 需要一个稳定键）；node_id 只进写接口的 URL
-          key: item.id,
-          // 名称、状态、耗时依次靠左（它们是这一条的「读数」，凑在一起才读得顺）；
-          // 弹性空档留在耗时之后，把动作顶到卡片头最右端
-          label: (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1 }}>
-              <span>{item.subtask_name || '-'}</span>
-              <Tag color={SUBTASK_STATUS_COLORS[item.status]}>{t(SUBTASK_STATUS_LABEL_KEY[item.status])}</Tag>
-              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                {fmtDuration(item.duration_seconds)}
-              </Typography.Text>
-              <div style={{ flex: 1 }} />
-              {/* 动作放卡片头而不是展开内容里：失败时用户要的就是「重试」，不该先展开一层
-                  才够得着。点击**必须吞掉冒泡** —— 整条卡片头都是展开/折叠的点击区，
-                  不吞就会点一下按钮、卡片跟着收起（antd 的折叠挂在卡片头的 onClick 上） */}
-              {action === 'stop' && (
-                <Button
-                  size="small"
-                  danger
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onStopSubtask(taskId, item.node_id, name);
-                  }}
-                >
-                  {t('taskCenter.action.stop')}
-                </Button>
-              )}
-              {action === 'retry' && (
-                <Button
-                  size="small"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onRetrySubtask(taskId, item.node_id, name);
-                  }}
-                >
-                  {t('taskCenter.action.retry')}
-                </Button>
-              )}
-            </div>
-          ),
-          children: (
-            <Space direction="vertical" size={12} style={{ display: 'flex' }}>
-              {/* 子任务编号横跨两列：它比两个时刻加起来还长，挤进一列必折行 */}
-              <Descriptions column={2} layout="vertical" size="small">
-                <Descriptions.Item label={t('taskCenter.detail.subtaskId')} span={2}>
-                  <Space size={0}>
-                    {item.id}
-                    <CopyButton text={item.id} />
-                  </Space>
-                </Descriptions.Item>
-                <Descriptions.Item label={t('taskCenter.column.startedAt')}>
-                  {fmtDateTime(item.started_at)}
-                </Descriptions.Item>
-                <Descriptions.Item label={t('taskCenter.column.finishedAt')}>
-                  {fmtDateTime(item.finished_at)}
-                </Descriptions.Item>
-              </Descriptions>
-
-              {/* 状态由卡片头的 Tag 表达，这里不再重复「处理结果」那句按状态拼的文案；
-                  只留「这一步吃了什么、出了什么」的入口（组件内部只在成功时出现） */}
-              <SubtaskResult item={item} />
-
-              {/* 这一步的失败原因。判死与运行方回失败都会写 */}
-              {item.error_message && (
-                <Alert
-                  type="error"
-                  showIcon
-                  title={t('taskCenter.detail.failureReason')}
-                  description={item.error_message}
-                />
-              )}
-            </Space>
-          ),
-        };
-      })}
-    />
   );
 }

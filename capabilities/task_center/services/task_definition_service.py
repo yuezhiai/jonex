@@ -34,10 +34,12 @@ from jonex_core.common.exceptions import (
 )
 from jonex_core.common.i18n import translate
 from jonex_core.common.tenant import TenantContext, require_tenant
+from jonex_core.task_protocol.models import TASK_SOURCE_MANUAL_RUN
 
 from ..dtos.catalog import TaskCatalogStepItem
 from ..dtos.definition import (
     DefinitionInputSchema,
+    DefinitionRunBindings,
     FlowConfig,
     TaskDefinitionDetail,
     TaskDefinitionItem,
@@ -62,7 +64,6 @@ from .space_guard import (
     require_owned_space,
     require_space_manager,
     require_space_visible,
-    visible_space_ids_for,
 )
 from .task_lock import definition_lock
 
@@ -267,15 +268,27 @@ class TaskDefinitionService:
         space_id: Optional[str] = None,
         user_id: Optional[str] = None,
     ) -> TaskDefinitionList:
-        """分页列某租户可见的定义（需求 3）。
+        """分页列**某个空间**可见的定义（需求 3）。
 
-        - **系统级必须返回**（只读），空间级按 `visible_space_ids_for` 收敛；
-        - 筛选：名称模糊 `keyword`、定义状态 `status`、空间 `space_id`；
+        - `space_id` **必填**（2026-11-27）：列表本身就按空间收口，返回该空间的
+          定义 + 系统级定义（公共模板）；不给空间直接 1001，**绝不退化成「全部
+          可见空间」** —— 那样统计（执行次数 / 最近执行）会跨空间混在一起；
+        - 系统级定义照常返回（只读），但其统计**也只算该空间内的任务**；
+        - 筛选：名称模糊 `keyword`、定义状态 `status`；
         - 返回带统计：执行次数、最近执行时间/结果、创建人名字（批量聚合，不做 N+1）。
 
         非法 `scope` / `status` 当场 1001 —— 静默忽略会让人以为筛上了、拿到的却是全量。
         """
         tenant_id = require_tenant(tenant_id)
+        space_id = (space_id or "").strip() if isinstance(space_id, str) else space_id
+        if not space_id:
+            raise InvalidParameterError(
+                message=translate(
+                    "err.task_center.def.list_space_required",
+                    fallback="查询任务定义必须指定空间（space_id）",
+                ),
+                details={"space_id": space_id},
+            )
         if scope is not None and scope not in tuple(item.value for item in DefinitionScope):
             raise InvalidParameterError(
                 message=translate(
@@ -300,15 +313,9 @@ class TaskDefinitionService:
                 details={"status": status},
             )
 
-        # 空间维度：显式指定则校验归属与可见性；不指定则收敛到可见空间集合。
-        allowed_space_ids: Optional[List[str]] = None
-        if space_id:
-            await require_owned_space(self.session, tenant_id, space_id)
-            await require_space_visible(self.session, tenant_id, space_id, user_id)
-        else:
-            allowed_space_ids = await visible_space_ids_for(
-                self.session, tenant_id, user_id
-            )
+        # 空间必填：校验归属与可见性（不再有「不传空间就收敛到全部可见空间」这条路）
+        await require_owned_space(self.session, tenant_id, space_id)
+        await require_space_visible(self.session, tenant_id, space_id, user_id)
 
         offset = max(page - 1, 0) * page_size
         rows = await self._definitions.list_visible(
@@ -319,7 +326,6 @@ class TaskDefinitionService:
             keyword=keyword,
             status=status,
             space_id=space_id,
-            allowed_space_ids=allowed_space_ids,
         )
         total = await self._definitions.count_visible(
             tenant_id,
@@ -327,13 +333,15 @@ class TaskDefinitionService:
             keyword=keyword,
             status=status,
             space_id=space_id,
-            allowed_space_ids=allowed_space_ids,
         )
 
         # 统计与创建人名：对**当页**的 id 批量查，各一次，不做 N+1。
+        # 统计**必须带 space_id**：系统级定义在列表里照常返回（公共模板），但它
+        # 的任务分散在各空间 —— 不按空间收口的话，A 空间看到的执行次数里混着
+        # B 空间的任务（2026-11-27 修）。
         definition_ids = [row.id for row in rows]
         stats = await TaskRepository(self.session).stats_by_definition_ids(
-            tenant_id, definition_ids
+            tenant_id, definition_ids, space_id=space_id
         )
         names = await user_names_by_ids(
             self.session, tenant_id, [row.created_by for row in rows]
@@ -820,8 +828,12 @@ class TaskDefinitionService:
         *,
         tenant_id: Optional[str] = None,
         user_id: Optional[str] = None,
+        name: Optional[str] = None,
     ):
         """执行定义（需求 6）：**必须先发布**，空间取定义自带的空间。
+
+        `name` 是这条任务的名字（控制台执行时传上传的文件名）：只影响展示，
+        不决定跑哪一版；不传才回落定义名（`fire` 的既定语义）。
 
         `inputs` 按当前已发布版本的 `start.inputs` 校验（在 `TaskService.fire` 里）；
         文件变量传 `{document_id, file_name}`，转换在派活时统一做。
@@ -874,7 +886,141 @@ class TaskDefinitionService:
             definition.space_id,
             inputs or {},
             origin="manual",
+            name=name,
             operator_id=user_id,
+            # 来源码（契约层在 `TASK_SOURCES`）：控制台「执行」= 平台发起的任务，
+            # 与定时触发/内部调用（留空）区分开，任务列表可按来源筛。
+            task_source=TASK_SOURCE_MANUAL_RUN,
+        )
+
+    async def get_run_bindings(
+        self,
+        definition_id: str,
+        inputs: Optional[Dict[str, Any]] = None,
+        tenant_id: Optional[str] = None,
+        *,
+        user_id: Optional[str] = None,
+    ) -> DefinitionRunBindings:
+        """执行前绑定解析（2026-11-23）：文件 / 知识库分别对应哪个开始变量。
+
+        执行接口只收文件，需要把上传拿到的 `document_id` 填到「文件变量」上；而用户
+        填的「知识库」也要找对变量名。两者都由编排作者自定义，所以按 parse 节点的
+        `bind_inputs`（值形如 `@task.inputs.<变量名>`）反推，**不硬编码键名**；
+        没有表达式时回落到同名开始参数（`document` / `knowledge_id` 等）。
+
+        还顺带回答「这份定义现在能不能执行」（`definition_status` / `definition_scope`），
+        让执行接口在**写对象存储之前**就拒掉 disabled / 系统级定义。
+        """
+        if inputs is not None and not isinstance(inputs, dict):
+            raise InvalidParameterError(
+                message=translate(
+                    "err.task_center.run.inputs_invalid",
+                    fallback="inputs 必须是 JSON 对象字符串",
+                ),
+                details={"type": type(inputs).__name__},
+            )
+        definition = await self._visible_definition(definition_id, tenant_id)
+        # 执行 = 代用户触发知识库写，与 `run_definition` 同口径（空间管理者）。
+        # 放在这里是为了在落文件之前挡住只读用户；系统级定义不走这条（会被 1004 拒）。
+        if definition.scope == DefinitionScope.SPACE.value and definition.space_id:
+            await require_space_manager(
+                self.session, definition.tenant_id, definition.space_id, user_id
+            )
+        else:
+            await self._require_read_space(definition, user_id)
+        inputs = inputs or {}
+
+        version_no: Optional[int] = None
+        file_var: Optional[str] = None
+        knowledge_var: Optional[str] = None
+        knowledge_value: Optional[str] = None
+
+        rows = await self._versions.list_by_definition(definition_id)
+        published = next(
+            (row for row in rows if row.status == VersionStatus.PUBLISHED.value),
+            None,
+        )
+        if published is not None:
+            version_no = published.version_no
+            config = upgrade_flow_config(published.config or {})
+            steps = config.get("steps") if isinstance(config, dict) else None
+            parse = next(
+                (
+                    step
+                    for step in (steps or [])
+                    if isinstance(step, dict) and step.get("step_code") == "parse"
+                ),
+                None,
+            )
+            bind = (parse or {}).get("bind_inputs") or {}
+            start = config.get("start") if isinstance(config, dict) else None
+            start_inputs = (start or {}).get("inputs") if isinstance(start, dict) else None
+            start_inputs = start_inputs if isinstance(start_inputs, dict) else {}
+
+            def _declared_type(key: str) -> Optional[str]:
+                spec = start_inputs.get(key)
+                return spec.get("type") if isinstance(spec, dict) else None
+
+            def _expr_var(key: str) -> Optional[str]:
+                """`@task.inputs.<var>` / `@task.inputs.<var>.<path>` → `<var>`。
+
+                嵌套路径（`@task.inputs.file.document_id`）的第一段才是开始变量：
+                上传写的是 `inputs[file] = {document_id, file_name}`，运行期按路径取。
+                """
+                expr = bind.get(key)
+                if not (isinstance(expr, str) and expr.startswith("@task.inputs.")):
+                    return None
+                head = expr[len("@task.inputs."):].strip().split(".", 1)[0].strip()
+                return head or None
+
+            def _var_for(keys: tuple[str, ...], want_type: str) -> Optional[str]:
+                # ① parse 绑定里的 `@task.inputs.<var>`（用户把变量叫 file / kb 也能认）
+                for key in keys:
+                    name = _expr_var(key)
+                    if name:
+                        return name
+                # ② 回落到同名开始参数。两道收窄：
+                #    a) **按声明类型**：同名变量可能是别的类型（老结构里 `document_id`
+                #       声明成 string），把文件对象填进去会覆盖用户原本的入参语义；
+                #    b) **绑到别处的键不回落**：`document` 绑了常量/上游产出时，开始参数
+                #       里的同名变量运行期根本不会被 parse 消费，填了只会变孤儿 PENDING。
+                for key in keys:
+                    if key in bind or key not in start_inputs:
+                        continue
+                    declared = _declared_type(key)
+                    if declared is None or declared == want_type:
+                        return key
+                return None
+
+            file_var = _var_for(("document", "document_id"), "file")
+            if file_var is None and not any(k in bind for k in ("document", "document_id")):
+                # ③ 编排作者把文件变量起了别的名字、又没写绑定表达式：开始参数里
+                # **恰好只有一个 `type=file`** 时它就是文件变量。
+                file_vars = [k for k in start_inputs if _declared_type(k) == "file"]
+                if len(file_vars) == 1:
+                    file_var = file_vars[0]
+            knowledge_var = _var_for(("knowledge_id", "knowledge_base_id"), "string")
+            if knowledge_var:
+                raw = inputs.get(knowledge_var)
+                if raw is not None and str(raw).strip():
+                    knowledge_value = str(raw).strip()
+            else:
+                # 知识库被作者绑成了**常量**（编排里写死一个库）：没有「用户填的知识库」
+                # 变量，但上传目标仍然明确 —— 直接取那个常量，别让执行接口误报 1001。
+                for key in ("knowledge_id", "knowledge_base_id"):
+                    expr = bind.get(key)
+                    if isinstance(expr, str) and expr.strip() and not expr.strip().startswith("@"):
+                        knowledge_value = expr.strip()
+                        break
+
+        return DefinitionRunBindings(
+            definition_id=definition_id,
+            version_no=version_no,
+            file_var=file_var,
+            knowledge_var=knowledge_var,
+            knowledge_value=knowledge_value,
+            definition_status=definition.status,
+            definition_scope=definition.scope,
         )
 
     @staticmethod

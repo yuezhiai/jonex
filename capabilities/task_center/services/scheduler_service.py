@@ -39,10 +39,11 @@
 CAS（§7.5 ③）。**锁和 CAS 任一层拦住，都算本轮跳过**：锁没抢到就跳过这条看下一条
 （扫描类调用的固定处置），CAS 命中 0 行同理。任何一个副本挂了都不影响其余副本。
 
-> **锁的边界写死**（§7.2「锁不跨出站调用」）：**没出站的动作**（防僵尸、`_timeout_one`
-> 单条判死）拿锁盖住整段「读—改—写」就完事；**要出站的**（派活、以及 ③ 超时巡检判死前
-> 那一问）一律把出站排在**拿锁之前** —— 调运行方那一段**不持锁、不占事务**
-> （见 `_dispatch_one` / `_patrol_pass`）。
+> **锁的边界写死**（§7.2「锁不跨出站调用」）：**没出站的动作**（防僵尸等）拿锁盖住
+> 整段「读—改—写」就完事；**要出站的**（派活、以及 ③ 超时巡检判死前那一问）一律把
+> 出站排在**拿锁之前** —— 调运行方那一段**不持锁、不占事务**（见 `_dispatch_one` /
+> `_patrol_pass`）。**唯一例外**是超时后的「先收口再重派」：它必须持锁到通知 + 二次
+> 确认完成，用 `lease_time=-1` 自动续期（见 `_timeout_one`）。
 
 **二、扫描和动手分两个事务。** 扫描只取一批 id（跨租户，扫完就结束），
 每个 id 再单开一个会话重新取行、单独提交。这样一个子任务出问题只回滚它自己，
@@ -73,6 +74,7 @@ CAS（§7.5 ③）。**锁和 CAS 任一层拦住，都算本轮跳过**：锁�
 import asyncio
 import logging
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Optional
 
 from redis.exceptions import RedisError
@@ -85,6 +87,7 @@ from jonex_core.common.exceptions import (
     JonexException,
     ResourceNotFoundError,
 )
+from jonex_core.common.i18n import translate
 from jonex_core.task_protocol.models import ExecutionDispatch
 from jonex_core.task_protocol.results import (
     TASK_CENTER_RETRYABLE_CODES,
@@ -108,7 +111,7 @@ from ..repository.report_repository import SubtaskReportRepository
 from ..repository.trigger_repository import TaskTriggerRepository
 from .cron import CronExprError, compute_next_fire_at
 from .task_lock import TaskLockBusy, task_lock
-from .task_service import TaskService
+from .task_service import TaskService, send_stopped_notifications
 from .task_trigger_service import TaskTriggerService
 
 logger = logging.getLogger(__name__)
@@ -216,6 +219,29 @@ def _hours_since(moment: Optional[datetime]) -> Optional[float]:
     if moment is None:
         return None
     return (datetime.now() - moment).total_seconds() / 3600.0
+
+
+def _within_running_grace(
+    started_at: Optional[datetime],
+    timeout_seconds: Optional[int],
+    now: datetime,
+) -> bool:
+    """运行方答「还在跑」时，是否还在「再等一会」的宽限期内（2026-12-01 用户口径）。
+
+    宽限从**超时时刻**（`started_at + timeout_seconds`）起算，时长取配置
+    `TASK_CENTER_TIMEOUT_RUNNING_GRACE_SEC`（默认 60 秒，约等于运行方看门狗两拍）。
+    期内每拍照常问运行方；它自己的看门狗判超时后会走「上报 → 任务中心收口」，
+    那条路不会有「平台判死 + 新派活」与旧执行并发的风险。
+
+    判不出来（字段缺失 / 非正数）→ **不在宽限期内**：宁可照常判超时，也不无限等。
+    """
+    if started_at is None or not timeout_seconds or int(timeout_seconds) <= 0:
+        return False
+    grace = int(
+        getattr(get_config(), "TASK_CENTER_TIMEOUT_RUNNING_GRACE_SEC", 60) or 60
+    )
+    deadline = started_at + timedelta(seconds=int(timeout_seconds))
+    return now < deadline + timedelta(seconds=max(grace, 0))
 
 
 class TaskScheduler:
@@ -656,8 +682,8 @@ class TaskScheduler:
         名额一直卡到超时判死，真实原因也丢了（那就是 §7.2 说的「不能静默丢弃」）。
 
         **为什么不把 ②③④ 合进一个事务**（这是本方法唯一反直觉的地方）：出站耗时不可控
-        （运行方卡 30 秒），合起来会同时坏两件事 —— 整个事务被吊着不提交、以及 Redis 锁
-        被拖到自动过期（等于没锁，别的副本会同时进来改同一条任务）。拆开之后两次拿锁
+        （运行方卡 30 秒），合起来会同时坏两件事 —— 整个事务被吊着不提交、以及任务锁
+        被长时间占住（就算 watchdog 续期不让它过期，也会堵住用户操作和整轮调度）。拆开之后两次拿锁
         之间别的副本可能插进来，兜底是 `state_version` 的 CAS：`finalize_dispatch` 会
         **重读**这一行、并认「`execution_id` 还是不是我这次抢下的那个」，对不上就整单作废。
 
@@ -862,12 +888,17 @@ class TaskScheduler:
         `False` = 没问到 / 还在跑 / 运行方说不归它 / 报文不合格 —— 一律「本轮不改结论」。
         ⚠️ 调用方（超时巡检）拿它决定「这一条还要不要照常判超时」：**只有 `True` 才跳过**。
 
-        三档处置：
+        四档处置：
 
-        - **没问到 / 还在跑 / 还没开始跑** → 什么都不做，下一拍再来（**这就是「拉」的意义**）；
-        - **`unknown`（运行方说「这活不归我」）** → **只记一条 warning、不塞收件箱** ——
-          它不是失败（理由见协议层 `STEP_STATUS_UNKNOWN`）。真把「找错运行方」写成失败，
-          一次**配置错误**就变成了一条**业务失败**；
+        - **没问到 / `running`** → 什么都不做，下一拍再来（**这就是「拉」的意义**）；
+        - **`pending_dispatch`（运行方说「这次派活我从没收到」）** → **按一条失败上报
+          入队**（2026-12-01）：`execution_id` 非空说明管理方认为派过，接管行却没有
+          执行编号说明 `begin_step` 没跑过、引擎不可能已经开始。入队后走与推式上报
+          相同的消化路径：子任务置 `failed`，再按编排的 `max_retries` 自动重试；
+        - **`unknown`（运行方说「这活不归我」）** → **当前运行**按「没有记录 / 没落地」
+          塞一条失败上报（与 `pending_dispatch` 同路），交给配置的重试；**旧运行**维持
+          skip —— 历史残留可能只是「接管行已被新一轮接手/重置」，不能记成新的业务失败，
+          交给超时兜底；
         - **`succeeded` / `failed`** → 把它带回的那份报文（**形状就是上报接口的入参**）
           塞进收件箱，走与上报**完全相同**的消化路径。
         """
@@ -881,6 +912,10 @@ class TaskScheduler:
             if subtask is None:
                 return "skip"
             capability_id = await svc._resolve_runner_capability(ctx, subtask)
+            # 事务一关 `ctx` 就 detached —— 后面判「是不是当前运行」要用的两个数
+            # 在这里取出来（`unknown` 只对当前运行按失败处理，见下面 ③）。
+            attempt_no = ctx.attempt.attempt
+            task_current_attempt = ctx.task.current_attempt
         if capability_id is None:
             # 这一步没绑到在册的运行方 —— 那是派活那侧的问题（它有自己的判死），
             # 对账这一趟不该替它处置。
@@ -900,30 +935,79 @@ class TaskScheduler:
         )
 
         # ③ 处置
-        # 三态返回（2026-11-20）：`running` 要单独告诉巡检 —— 运行方明确说还在跑，
-        # 此时再自动重试会让同一步骤并发执行两份（审计 #10）。调用方据此只判超时不重试。
+        # 三态返回（2026-11-20）：`running` 单独回给巡检，**只用于日志/观测**；
+        # 判超时后是否自动重试一律由任务中心按 `max_retries` 决定（2026-12-01 口径），
+        # 不再由「运行方还在跑」这一句拦下 —— 旧执行会被新派活按代次/执行号 fencing。
         if answer is None:
-            return "skip"
-        if answer.status == STEP_STATUS_PENDING_DISPATCH:
             return "skip"
         if answer.status == STEP_STATUS_RUNNING:
             return "running"
+
+        def _synthetic_failure(code: str, fallback: str) -> dict:
+            """对「当前运行没有任何执行证据」合成一条失败上报。
+
+            与推式上报同一形状，下一拍由 `_report_pass` 走完全相同的消化路径：
+            子任务置 `failed`，再按编排的 `max_retries` 自动重试（或直接收口）。
+            """
+            params = {"node_id": node_id, "capability_id": capability_id}
+            return {
+                "status": "failed",
+                "error_message": translate(code, params=params, fallback=fallback),
+                "error_code": code,
+                "error_params": params,
+            }
+
         if answer.status == STEP_STATUS_UNKNOWN:
+            if attempt_no != task_current_attempt:
+                # 旧运行的历史残留：`unknown` 可能只是「接管行已被新一轮接手/重置」，
+                # 不能把历史记成一次新的业务失败。维持 skip，交给超时兜底。
+                logger.info(
+                    "[TaskCenter] 对账：旧运行答 unknown，交超时兜底 "
+                    "task=%s node=%s 本行运行=#%s 当前运行=#%s detail=%s",
+                    task_id, node_id, attempt_no, task_current_attempt, answer.detail,
+                )
+                return "skip"
+            # 当前运行 + 运行方说「没记录 / 没结果」→ 基本就是丢单，或请求被拒但回执
+            # 丢了。按失败处理，走配置的重试（比挂到 7 小时超时好）。
             logger.warning(
-                "[TaskCenter] 对账：运行方说这活不归它（按配置错处理，不当失败）"
-                "task=%s node=%s detail=%s",
-                task_id, node_id, answer.detail,
+                "[TaskCenter] 对账：当前运行运行方没有任何记录，按失败上报入队 "
+                "task=%s node=%s execution=%s detail=%s",
+                task_id, node_id, execution_id, answer.detail,
             )
-            return "skip"
-        report = dict(answer.report or {})
-        # ⚠️ **状态以 `answer.status`（五档那个）为准，不信 `report["status"]`**：
-        # 后者是运行方按**上报接口**的词汇填的，但运行方完全可能回它**自己的词汇**
-        # （比如 `"succeeded"`）—— 那种值入队后在**消化那一步被静默丢弃**
-        # （`_absorb` 闸④ 判「状态取值非法」只记一条 warning），子任务一路挂到硬超时，
-        # 而表面上「对账已经问到了」。这里归一化，非法值**不可能入队**。
-        report["status"] = (
-            "success" if answer.status == STEP_STATUS_SUCCEEDED else "failed"
-        )
+            report = _synthetic_failure(
+                "err.task_center.subtask.runner_no_record",
+                f"节点 {node_id} 的运行方没有任何记录（{capability_id}），按失败处理",
+            )
+        elif answer.status == STEP_STATUS_PENDING_DISPATCH:
+            # 运行方明确说「这次派活我从没收到」—— **不能 skip**，否则子任务只能挂到
+            # `timeout_seconds`（内置 7 小时）。按一条失败上报入队，下一拍走与推式上报
+            # 完全相同的消化路径：子任务置 `failed`，再按编排的 `max_retries` 自动重试
+            # （或直接收口）。
+            #
+            # 安全性：能问到这里的前提是 `execution_id` 非空（`list_silent_in_flight`
+            # 只捞派出去过的行），而运行方答 `pending_dispatch` 说明接管行没有执行编号
+            # —— `begin_step` 是在调引擎之前写编号的，所以引擎不可能已经开始，
+            # 按失败处置不会把一条正在跑的活判死。
+            logger.warning(
+                "[TaskCenter] 对账：运行方从未收到这次派活，按失败上报入队 "
+                "task=%s node=%s execution=%s",
+                task_id, node_id, execution_id,
+            )
+            report = _synthetic_failure(
+                "err.task_center.subtask.dispatch_not_received",
+                f"节点 {node_id} 的派活运行方从未收到"
+                f"（{capability_id} 可能重启或请求丢失），按失败处理",
+            )
+        else:
+            report = dict(answer.report or {})
+            # ⚠️ **状态以 `answer.status`（五档那个）为准，不信 `report["status"]`**：
+            # 后者是运行方按**上报接口**的词汇填的，但运行方完全可能回它**自己的词汇**
+            # （比如 `"succeeded"`）—— 那种值入队后在**消化那一步被静默丢弃**
+            # （`_absorb` 闸④ 判「状态取值非法」只记一条 warning），子任务一路挂到硬超时，
+            # 而表面上「对账已经问到了」。这里归一化，非法值**不可能入队**。
+            report["status"] = (
+                "success" if answer.status == STEP_STATUS_SUCCEEDED else "failed"
+            )
         if report["status"] == "success" and not isinstance(report.get("outputs"), dict):
             # **成功必须带产出**：管理方写完「成功」就要拿 `outputs` 按 `bind_inputs`
             # 填下一步的输入，没有产出 = 派不出下游 = 卡在下一步。
@@ -1092,7 +1176,7 @@ class TaskScheduler:
                 # 代价是它拿不到基础设施档那条 24 小时绝对上限 —— 从前的后果是一条死锁链：
                 # 某个任务的锁被**一直**占着 ⇒ 这条上报永远留在收件箱 ⇒ 超时巡检的「让路」
                 # 判据永远命中 ⇒ 那条 `running` 永远判不了超时 ⇒ 本目录共用的并发名额收不回来。
-                # **今天（拿不到锁本身）到不了**：锁有 `PX 30000` 自然过期、持有段又都是
+                # **今天（拿不到锁本身）到不了**：任务锁默认由 watchdog 续期、持有段又都是
                 # 不跨出站的短事务，竞争是瞬时的。但这一档**不能因此不设兜底** ——
                 # 兜底是给「我们没想到的那种一直占着」准备的。
                 #
@@ -1283,7 +1367,8 @@ class TaskScheduler:
 
         超时时刻读 `subtasks.timeout_seconds`（子任务诞生时从编排固化），不写死在代码里。
         多个副本同时扫到同一批也无所谓：判超时走 `running → timeout` 的 CAS，
-        后到的命中 0 行被拒（§7.5 ③）。超时是终态、一期不自动重试（§6.4）。
+        后到的命中 0 行被拒（§7.5 ③）。终态落定后**按编排的 `max_retries` 自动重试**
+        （与运行方上报超时同一条路，2026-12-01 用户口径：由任务中心统一决定）。
 
         **这一趟不受 `BATCH` 约束**（`limit` 不传，仓储层默认不设上限）—— 跟同一趟
         循环里的防僵尸（`list_stuck_pending`）一个口径。两条都是「兜底判死」，凭什么
@@ -1300,6 +1385,9 @@ class TaskScheduler:
         ⚠️ **2026-10-16 起这一趟会先出站问一次**（下面那段）：判死之前先问运行方
         「这一步现在什么情况」—— 为的是接住「**运行方早就干完了、只是上报没送到**」那种情形。
         出站排在拿锁之前（§7.2「锁不跨出站调用」），所以锁那一段还是原来那么短。
+        它答「还在跑」时**再等一个宽限期**（`TASK_CENTER_TIMEOUT_RUNNING_GRACE_SEC`，
+        2026-12-01）：让运行方自己的看门狗把超时上报进来，避免平台抢判后立刻重派、
+        与旧执行并发；宽限期过了才由平台判超时。
 
         判死不是判错：真卡住的任务早收口一分钟，用户早一分钟能重试 / 重传。
         """
@@ -1319,6 +1407,8 @@ class TaskScheduler:
                     row.step_code,
                     row.execution_id,
                     row.space_id,
+                    row.started_at,
+                    row.timeout_seconds,
                 )
                 for row in running
             ]
@@ -1331,6 +1421,8 @@ class TaskScheduler:
             step_code,
             execution_id,
             space_id,
+            started_at,
+            timeout_seconds,
         ) in pending:
             # ⚠️ 逐条隔离（2026-11-19 审计）：这一趟是僵尸 running 的唯一出口，
             # 一条候选抛异常不能把本轮其余候选一起吞掉（原来只有整趟的 except）。
@@ -1338,7 +1430,8 @@ class TaskScheduler:
                 # ✅ **判死之前先问一次**（2026-10-16 用户口径）：
                 #   · 运行方说「早就完事了」→ 问到终态、当一条上报入队（`_query_one` 回 True）
                 #     ⇒ **这一条本轮不判超时**（下一拍消化那条上报，状态按实数落）；
-                #   · 说「还在跑」/ 没问到 / 说不归它 → 照常判超时（**这才是超时该有的结论**）。
+                #   · 说「还在跑」→ **宽限期内再等一会**（见下面 `_within_running_grace`）；
+                #   · 没问到 / 说不归它 → 照常判超时（**这才是超时该有的结论**）。
                 # 为什么必须问：运行方的上报可能压根没送到（网络、代理、它自己被重启……），
                 # 而它那侧已经收口、接管行也交还了 —— 只盯着本地超时那一列，就会把一条
                 # **其实早已成功**的活判成超时。
@@ -1373,11 +1466,22 @@ class TaskScheduler:
                 )
                 if answer == "terminal":
                     continue
-                # 运行方明确答「还在跑」→ 照常判超时，但**不自动重试**：
-                # 平台停不掉对方，再派一份就是同一步骤并发执行两份（审计 #10）。
-                await self._timeout_one(
-                    subtask_id, now, allow_auto_retry=(answer != "running")
-                )
+                # 运行方明确答「还在跑」→ **再等一会**（2026-12-01 用户口径）：给它自己的
+                # 看门狗上报超时的机会 —— 那一路走「上报 → 任务中心收口」，不会出现
+                # 「平台判死 + 新派活」与旧执行并发。宽限期从超时时刻起算（配置
+                # `TASK_CENTER_TIMEOUT_RUNNING_GRACE_SEC`），期内每拍照常问；过期仍答
+                # 「还在跑」才由平台判超时。
+                if answer == "running" and _within_running_grace(
+                    started_at, timeout_seconds, now
+                ):
+                    logger.debug(
+                        "[TaskCenter] 超时巡检让路：运行方说还在跑，宽限期内再等一会 "
+                        "subtask=%s", subtask_id,
+                    )
+                    continue
+                # 判超时。**是否自动重试由任务中心统一按编排配置决定**：不看超时是谁
+                # 发现的、也不看运行方刚才怎么答 —— 只看 `max_retries` / 已用次数。
+                await self._timeout_one(subtask_id, now)
             except Exception:  # noqa: BLE001
                 logger.exception(
                     "[TaskCenter] 超时巡检单条失败，跳过（下轮重试）subtask=%s task=%s",
@@ -1423,19 +1527,32 @@ class TaskScheduler:
         except Exception as exc:
             logger.warning("[TaskCenter] 防僵尸出错 subtask=%s：%s", subtask_id, exc)
 
-    async def _timeout_one(
-        self, subtask_id: str, now: datetime, *, allow_auto_retry: bool = True
-    ) -> None:
+    async def _timeout_one(self, subtask_id: str, now: datetime) -> None:
         """超时巡检**判死一条**子任务（⚠️ 调用方 `_patrol_pass` 会先出站问一次运行方，
-        那一问在**锁外**；这里只管判死这一段）。跟防僵尸同构：**这一步不出站** → 锁盖住整个「读—改—写」，
-        抢不到锁就跳过这条、看下一条（§7.2）。
+        那一问在**锁外**；这里只管判死这一段）。抢不到锁就跳过这条、看下一条（§7.2）。
+
+        **普通终态超时**：判死与汇总都在锁内事务里完成，通知锁外发。
+        **有重试预算时（延迟重试）**：判死只做到「旧运行收成 failed + 排通知」，随后
+        **仍持锁**发通知、确认运行方收口后再新开运行。这里故意把出站留在锁内：派活
+        也要这把锁，先放锁再发通知会让另一个副本抢先把新运行派出去，旧 compile 还在
+        `compiling` 时新派活必撞“正在编译”互斥 —— 「先收口再重派」就落空了。
+
+        **锁用 `lease_time=-1`（watchdog 自动续期）**：通知（5 秒 × 能力数）+ 二次确认
+        （`TASK_CENTER_RUNNER_TIMEOUT`，30 秒）都在锁内，固定 30 秒租约会被跑满；自动
+        续期保证慢查询不会让锁在临界区中途过期。代价是持锁可能长达 35 秒以上，期间
+        用户的 stop / retry / delete 会在 patient 窗口（≈3.15 秒）后拿到 3007 —— 这是
+        已知取舍，后续应把出站移出锁并落持久化重试意图。
         """
         try:
             task_id = await self._locate_task_id(subtask_id)
             if task_id is None:
                 return
+            notify_out: list = []
+            deferred_out: list = []
             try:
-                async with task_lock(task_id):
+                # 延迟重试必须持锁到「通知 + 二次确认」完成；显式 lease_time=-1：
+                # 慢查询不会让锁在临界区中途过期（watchdog 续期）。
+                async with task_lock(task_id, lease_time=-1):
                     async with get_db_session() as session:
                         subtask = await SubtaskRepository(session).get_any_by_id(
                             subtask_id
@@ -1444,15 +1561,86 @@ class TaskScheduler:
                             return
                         await TaskService(
                             session, runner_adapter=self._adapter
-                        ).handle_timeout(subtask, now, allow_auto_retry=allow_auto_retry)
+                        ).handle_timeout(
+                            subtask,
+                            now,
+                            notify_out=notify_out,
+                            defer_retry=True,
+                            deferred_out=deferred_out,
+                        )
+                    if deferred_out:
+                        # 先收口再重派（2026-12-02）：仍持锁发通知并等运行方接受；
+                        # 接受后才开新运行。没收口就按超时收尾，不重派。
+                        settled = False
+                        for intent in notify_out:
+                            if await self._notify_timeout(intent):
+                                settled = True
+                        notify_out = []  # 已发，别在锁外重复发
+                        async with get_db_session() as session:
+                            fresh = await SubtaskRepository(session).get_any_by_id(
+                                subtask_id
+                            )
+                            if fresh is not None:
+                                await TaskService(
+                                    session, runner_adapter=self._adapter
+                                ).resume_timeout_retry(
+                                    fresh, settled=settled, now=now
+                                )
             except TaskLockBusy:
                 logger.info(
                     "[TaskCenter] 任务 %s 的锁被占，本轮跳过超时巡检 %s（§7.2）",
                     task_id,
                     subtask_id,
                 )
+            for intent in notify_out:
+                await self._notify_timeout(intent)
         except Exception as exc:
             logger.warning("[TaskCenter] 超时巡检出错 subtask=%s：%s", subtask_id, exc)
+
+    async def _notify_timeout(self, intent: dict) -> bool:
+        """判死**提交之后**解析能力名单并发送超时通知（2026-11-27 复核）。
+
+        返回值（2026-12-02）：是否有运行方明确收下。延迟重试要靠它判断「旧执行收口了
+        没有」—— 没人收下就不重派。
+
+        为什么放到这里：能力名单要查 `runner_definitions`（`runner_capability_ids`
+        快照为空的老任务才走这条路）。放在判死事务里时，一次读失败会让会话进入
+        failed 状态，紧接着的 `_aggregate` 抛 `PendingRollbackError`，把刚 CAS 的
+        `running → timeout` 一起回滚 —— 子任务继续 `running`，下一轮再判再回滚。
+        现在用**独立会话**读名单，失败只丢这一次通知（运行方看门狗自判兜底）。
+
+        尽力而为：任何异常只记 warning，绝不影响调度循环。
+        """
+        try:
+            async with get_db_session() as session:
+                task = await TaskRepository(session).get_task(
+                    intent["tenant_id"], intent["task_id"]
+                )
+                if task is None:
+                    return False
+                capabilities = await TaskService(
+                    session, runner_adapter=self._adapter
+                )._runner_capabilities_for_task(intent["tenant_id"], task)
+            if not capabilities:
+                return False
+            return await send_stopped_notifications(
+                self._adapter,
+                intent["tenant_id"],
+                SimpleNamespace(
+                    id=intent["task_id"], space_id=intent.get("space_id")
+                ),
+                capabilities,
+                reason=intent.get("reason"),
+                step=intent.get("step"),
+                execution_id=intent.get("execution_id"),
+            )
+        except Exception:  # noqa: BLE001 —— 通知绝不打断调度循环
+            logger.warning(
+                "[TaskCenter] 超时通知解析/发送失败 task=%s（运行方自判兜底）",
+                intent.get("task_id"),
+                exc_info=True,
+            )
+            return False
 
     # ── 补收口（§7.5，2026-09-29 加）──────────────────────
 

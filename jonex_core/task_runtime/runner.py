@@ -203,8 +203,22 @@ class RunnerBase(ABC):
             dispatch = TaskStoppedDispatch(**data)
         except (ValidationError, TypeError) as exc:
             return ApiResponse.fail(f"停止通知报文不合法：{exc}").to_dict()
+        # ⚠️ **只在有值时才带关键字**（2026-11-27 评审）：`reason` / `step` /
+        # `execution_id` 都为空就是「用户停止」的老语义，按老的三参形状调用 ——
+        # 升级了 `jonex_core` 但还没改 `task_stopped` 签名的运行方不会因为
+        # 一次普通停止收到 `TypeError`（那条异常就是一次 500，通知整体失效）。
+        extra: dict = {}
+        if dispatch.reason is not None:
+            extra["reason"] = dispatch.reason
+        if dispatch.step is not None:
+            extra["step"] = dispatch.step
+        if dispatch.execution_id is not None:
+            extra["execution_id"] = dispatch.execution_id
         result = await self.task_stopped(
-            dispatch.tenant_id, dispatch.space_id, dispatch.task_id
+            dispatch.tenant_id,
+            dispatch.space_id,
+            dispatch.task_id,
+            **extra,
         )
         if not isinstance(result, ApiResponse):
             return ApiResponse.fail(
@@ -461,7 +475,14 @@ class RunnerBase(ABC):
 
     @abstractmethod
     async def task_stopped(
-        self, tenant_id: str, space_id: str, task_id: str
+        self,
+        tenant_id: str,
+        space_id: str,
+        task_id: str,
+        *,
+        reason: Optional[str] = None,
+        step: Optional[str] = None,
+        execution_id: Optional[str] = None,
     ) -> ApiResponse[None]:
         """管理方**通知**：这条任务被用户停了（§4.1 ③，2026-09-30 加）。**必须幂等。**
 
@@ -482,6 +503,16 @@ class RunnerBase(ABC):
         - **别把它当「一定会到」**：管理方发失败只记 warning（不让用户的「停止」失败），
           **收不到是可能的** —— 该交还的东西也要有别的兜底路径（例如定期问一次管理方，
           见 §4.3 那个读接口）。
+
+        ── `reason="timeout"`（2026-11-27 加）──
+
+        管理方**已经判定**这一步超时（`step` 是步骤代号、`execution_id` 是那一次执行）。
+        你的处置是**立即按超时收口**，不要等那个杀不掉的下游任务跑完：清引擎任务号
+        （结果一律不采信）、按步骤落文档失败状态、交还接管行。
+
+        ⚠️ **`execution_id` 必须对单**：通知是异步尽力而为的，从发出到你处理之间，
+        用户可能已经点了「任务重试」，同一份文档换了一次执行。拿它比对在途执行，
+        **对不上就 no-op、回成功** —— 否则一条迟到的通知会把新一轮正在跑的活判死。
 
         返回 `ApiResponse[None]`（`data` 永远是 `None`）：管理方不看你的产出，只看成没成。
         """

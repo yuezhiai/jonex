@@ -744,6 +744,22 @@ def validate_flow_config(
     # 节点级枚举（`on_retry_exhausted`）已在上面逐个节点校验；`step_code` 的取值
     # 约束由 N21 查（在不在内置步骤清单里）。
 
+    # ---- N26：线性编排（每个节点最多一个下游）----
+    # 与 N25 / N7 同源：知识库运行方的接管行是单份的（`document_id` 一行、`execution_id`
+    # 一个），两个可运行步骤并发会互相覆盖（后派顶掉先派的引擎任务号，旧任务的结果
+    # 没人收口）。**只限制单入口还不够** —— 一个入口可以扇出到多个下游
+    # （`parse_1 → compile_1 + compile_2`），这正是单槽模型下跑不通的形状。
+    fanouts = sorted(
+        f"{node_id} -> {sorted(set(targets))}"
+        for node_id, targets in next_by_node.items()
+        if len(set(targets)) > 1
+    )
+    if fanouts:
+        issues.append(
+            "当前版本只支持线性编排（每个节点最多一个下游），收到分叉 "
+            f"{fanouts}（N26）"
+        )
+
     # ---- N7：入口与可达性（N5 / N6 已随 `entry` 退场作废，2026-11-18）----
     # 入口 = `depends_on` 为空的节点，**允许多个**（例如两个 parse 并行）。
     entry_nodes = [

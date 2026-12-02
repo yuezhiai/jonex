@@ -134,13 +134,18 @@ export interface DefinitionListParams {
   keyword?: string;
   status?: DefinitionStatus;
   scope?: DefinitionScope;
-  /** 主应用当前选中的空间；不传 = 该用户可见的全部空间。 */
-  space_id?: string;
+  /**
+   * 主应用当前选中的空间（**必填**，2026-11-27 起后端强制）。
+   *
+   * 列表按空间收口：系统级定义照常返回，但执行次数 / 最近执行结果只算该空间内的
+   * 任务。没选空间时页面不该发起请求（后端会回 1001）。
+   */
+  space_id: string;
   page?: number;
   page_size?: number;
 }
 
-export async function listDefinitions(params: DefinitionListParams = {}): Promise<TaskDefinitionPage> {
+export async function listDefinitions(params: DefinitionListParams): Promise<TaskDefinitionPage> {
   return apiClient.get<TaskDefinitionPage>('/task-center/definitions', { params });
 }
 
@@ -186,12 +191,51 @@ export async function deleteDefinition(definitionId: string): Promise<void> {
   await apiClient.delete(`/task-center/definitions/${encodeURIComponent(definitionId)}`);
 }
 
-/** 执行定义：只有已发布、且是空间级的定义能跑；`inputs` 按开始节点变量校验。 */
+/**
+ * 执行前置：最新**已发布**编排的开始参数定义。
+ *
+ * `version_no` 为 `null` 表示还没有已发布版本（此时 `input_schema` 为空）；
+ * 变量名由编排作者定义，执行表单按它逐项渲染。
+ */
+export interface DefinitionInputSchema {
+  definition_id: string;
+  definition_status: DefinitionStatus;
+  version_no: number | null;
+  input_schema: Record<string, FieldSpec>;
+}
+
+export async function getDefinitionInputSchema(definitionId: string): Promise<DefinitionInputSchema> {
+  return apiClient.get<DefinitionInputSchema>(
+    `/task-center/definitions/${encodeURIComponent(definitionId)}/input-schema`,
+  );
+}
+
+export interface RunDefinitionResult {
+  id: string;
+  status: string;
+  [key: string]: unknown;
+}
+
+/**
+ * 执行定义：文件 + 其它开始参数**一次请求**提交（multipart）。
+ *
+ * 网关按 parse 节点的绑定反推「文件 / 知识库对应哪个开始变量」，先把文件落进知识库
+ * （文档 `PENDING`）再建任务；前端不传 `document_id`、也不要自己调用上传接口。
+ * 文件上传可能很慢，这里单独放宽超时。
+ */
 export async function runDefinition(
   definitionId: string,
+  file: File,
   inputs: Record<string, unknown> = {},
-): Promise<unknown> {
-  return apiClient.post(`/task-center/definitions/${encodeURIComponent(definitionId)}/run`, { inputs });
+): Promise<RunDefinitionResult> {
+  const form = new FormData();
+  form.append('file', file);
+  form.append('inputs', JSON.stringify(inputs));
+  return apiClient.post<RunDefinitionResult>(
+    `/task-center/definitions/${encodeURIComponent(definitionId)}/run`,
+    form,
+    { timeout: 10 * 60 * 1000 },
+  );
 }
 
 export async function copyDefinition(definitionId: string): Promise<TaskDefinitionDetail> {

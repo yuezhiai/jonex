@@ -79,7 +79,8 @@ class Task(Base, TimestampMixin, AuditMixin):
         # `ck_tc_task_source`）会把 DDL 侧的取值逐个对照那个集合。
         CheckConstraint(
             "task_source IN ('knowledge_base.file.manual_upload','knowledge_base.file.api_pull',"
-            "'knowledge_base.file.api_push','knowledge_base.file.storage_upload')",
+            "'knowledge_base.file.api_push','knowledge_base.file.storage_upload',"
+            "'task_center.task.manual_run')",
             name="ck_tc_task_source",
         ),
         {"schema": "task_center"},
@@ -206,6 +207,10 @@ class TaskAttempt(Base):
     task_id = Column(String(64), nullable=False)
     attempt = Column(Integer, nullable=False)
     status = Column(String(16), nullable=False, default=AttemptStatus.PENDING.value)
+    #: 这条运行**怎么出现的**（2026-11-30 加）：
+    #: initial=任务首次运行 / task_retry=整条任务重试 / subtask_retry=子任务重试
+    #: （控制台或知识库按钮）/ auto_retry=失败或超时后的自动重试
+    start_reason = Column(String(32), nullable=False, default="initial")
     error_message = Column(Text, nullable=True)
     # 失败原因的**代号 + 参数**（2026-10-10 加）：可翻译的那半。管理方存代号，
     # **读的时候**按请求的 `X-Lang` 现场渲染 —— 写它的多半是后台循环（超时 / 防僵尸 /
@@ -229,6 +234,7 @@ class TaskAttempt(Base):
             "task_id": self.task_id,
             "attempt": self.attempt,
             "status": self.status,
+            "start_reason": self.start_reason,
             "error_message": self.error_message,
             "error_code": self.error_code,
             "error_params": self.error_params,

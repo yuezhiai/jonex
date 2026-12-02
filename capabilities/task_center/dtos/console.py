@@ -42,8 +42,10 @@ class TaskConsoleItem(BaseModel):
     total_tokens: Optional[int] = Field(
         default=None,
         description=(
-            "Token 消耗（当页批量聚合，口径同 `task.console_token_usage`）；"
-            "无精确计量为 null（前端显示「-」），不是 0"
+            "Token 消耗（当页批量聚合，口径同 `task.console_token_usage`）。"
+            "**只有 `completed` / `stopped` 的任务有值**；`pending` / `running`（还在涨）"
+            "与 `failed`（避免出现「跑的时候有、失败后又没了」）一律为 null"
+            "（前端显示「-」），不是 0"
         ),
     )
     space_id: str = Field(
@@ -53,6 +55,13 @@ class TaskConsoleItem(BaseModel):
             "⚠️ 它是**逐个列出来的**：本 DTO 的 `extra=\"ignore\"` 会把 `tasks.to_dict()` "
             "里没列在这里的键静默丢掉（`node_id` 当初就这么丢过一次）"
         )
+    )
+    definition_version_no: Optional[int] = Field(
+        default=None,
+        description=(
+            "这条任务钉住的编排版本号（建任务时从已发布版本固化；重跑沿用同一版）。"
+            "2026-11-30 加：运行记录要能看出这次跑的是哪一版编排"
+        ),
     )
     task_source: Optional[str] = Field(
         default=None,
@@ -81,7 +90,12 @@ class TaskConsoleItem(BaseModel):
     finished_at: Optional[str] = Field(default=None, description="最新一次运行结束时间（ISO 8601）")
     duration_seconds: Optional[int] = Field(
         default=None,
-        description="耗时整秒数（finished_at - started_at）；**还没跑完就是空**",
+        description=(
+            "**最新一次运行**的耗时整秒数（当次 `task_attempts` 行的 "
+            "finished_at - started_at）；还没跑完就是空。"
+            "⚠️ 不要拿上面的 `started_at` 相减：那是**首次**开始时间，"
+            "重跑后会跨轮（把第一次运行与中间空档一起算进去）。"
+        ),
     )
 
     class Config:

@@ -1,7 +1,8 @@
 /**
  * 任务来源码表 —— 筛选与详情共用的那一份。
  *
- * 断言钉住三件事：码表与协议层那四个码逐字一致、未知码回落原码而不是漏出 i18n key、
+ * 断言钉住三件事：码表与协议层那张表逐字一致（含 2026-11-24 加的
+ * `task_center.task.manual_run`）、未知码回落原码而不是漏出 i18n key、
  * 空值走「平台自建」。第三条尤其要钉：把未知码也当「平台自建」是最容易写错的一版实现，
  * 它会让「后端加了新运行方」这件事在界面上彻底看不出来。
  */
@@ -27,18 +28,19 @@ import {
 const t = (key: string) => key;
 
 describe('TASK_SOURCE_VALUES', () => {
-  it('正好是协议层那四个码，顺序也钉死', () => {
+  it('正好是协议层那五个码，顺序也钉死', () => {
     expect(TASK_SOURCE_VALUES).toEqual([
       'knowledge_base.file.manual_upload',
       'knowledge_base.file.api_pull',
       'knowledge_base.file.api_push',
       'knowledge_base.file.storage_upload',
+      'task_center.task.manual_run',
     ]);
   });
 });
 
 describe('TASK_SOURCE_LABEL_KEY', () => {
-  it('四个码都有对应文案 key，没有多余的项', () => {
+  it('每个码都有对应文案 key，没有多余的项', () => {
     expect(Object.keys(TASK_SOURCE_LABEL_KEY).sort()).toEqual([...TASK_SOURCE_VALUES].sort());
   });
 });
@@ -49,6 +51,10 @@ describe('taskSourceLabel', () => {
     expect(taskSourceLabel(t, 'knowledge_base.file.api_pull')).toBe('dataSource.apiAccess');
     expect(taskSourceLabel(t, 'knowledge_base.file.api_push')).toBe('dataSource.apiPushAccess');
     expect(taskSourceLabel(t, 'knowledge_base.file.storage_upload')).toBe('dataSource.storageAccess');
+  });
+
+  it('控制台手动执行映射到「手动执行」', () => {
+    expect(taskSourceLabel(t, 'task_center.task.manual_run')).toBe('taskCenter.source.manualRun');
   });
 
   it('未知码回落原码本身，不拼 key', () => {

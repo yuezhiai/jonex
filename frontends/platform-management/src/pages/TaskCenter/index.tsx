@@ -19,6 +19,7 @@ import type {
   TaskDefinitionItem,
 } from '../../api/taskCenterDefinitions';
 import useCurrentSpace from '../../hooks/useCurrentSpace';
+import { DEFINITION_STATUS_META, DefinitionStatusTag } from './DefinitionStatusTag';
 import { fmtDateTime } from './format';
 import TaskBasicInfoModal from './TaskBasicInfoModal';
 import TaskCreateModal from './TaskCreateModal';
@@ -36,13 +37,6 @@ import { taskEditorPath, taskExecutionsPath } from './paths';
  * 页面上不给执行 / 编辑 / 停用 / 删除入口。
  */
 
-/** 状态标签的配色与文案 key。标签的圆点用 currentColor，跟 Tag 的色走。 */
-const STATUS_META: Record<DefinitionStatus, { color: string; labelKey: string }> = {
-  draft: { color: 'gold', labelKey: 'taskCenter.definition.status.draft' },
-  published: { color: 'success', labelKey: 'taskCenter.definition.status.published' },
-  disabled: { color: 'default', labelKey: 'taskCenter.definition.status.disabled' },
-};
-
 /**
  * 执行结果的配色。`last_execution_result` 是**最近一条任务的状态，不过滤终态** ——
  * 正在跑的定义也会显示 `pending` / `running`，所以五档都要有；从未执行是 `null`。
@@ -55,21 +49,6 @@ const RESULT_META: Record<string, { color: string; labelKey: string }> = {
   stopped: { color: 'default', labelKey: 'taskCenter.definition.result.stopped' },
 };
 
-/** 状态点。截图里的标签是「圆点 + 文字」，Tag 自带图标位，塞一个色块即可。 */
-function StatusDot() {
-  return (
-    <span
-      style={{
-        display: 'inline-block',
-        width: 6,
-        height: 6,
-        borderRadius: '50%',
-        background: 'currentColor',
-        verticalAlign: 'middle',
-      }}
-    />
-  );
-}
 
 const errorText = (e: unknown, fallback: string): string =>
   e instanceof Error && e.message ? e.message : fallback;
@@ -118,8 +97,8 @@ export default function TaskCenter() {
         type: 'select',
         placeholder: t('taskCenter.definition.statusPlaceholder'),
         width: 160,
-        options: (Object.keys(STATUS_META) as DefinitionStatus[]).map((key) => ({
-          label: t(STATUS_META[key].labelKey),
+        options: (Object.keys(DEFINITION_STATUS_META) as DefinitionStatus[]).map((key) => ({
+          label: t(DEFINITION_STATUS_META[key].labelKey),
           value: key,
         })),
       },
@@ -129,13 +108,14 @@ export default function TaskCenter() {
 
   const fetchRows = useCallback(
     async (params: TableQueryParams<{ keyword?: string; status?: DefinitionStatus }>) => {
+      // 空间是必填项（后端 def.list 强制）：没选空间就不发请求，页面另有提示
+      if (!spaceId) return { list: [], total: 0 };
       const res = await listDefinitions({
         page: params.page,
         page_size: params.pageSize,
         keyword: params.keyword || undefined,
         status: params.status || undefined,
-        // 不带空间 = 该用户可见的全部空间（后端按可见集合收敛，不是全平台）
-        space_id: spaceId || undefined,
+        space_id: spaceId,
       });
       return { list: res.items ?? [], total: res.total ?? 0 };
     },
@@ -270,16 +250,7 @@ export default function TaskCenter() {
         title: t('common.status'),
         key: 'status',
         width: 120,
-        render: (_, row) => {
-          const meta = STATUS_META[row.status];
-          return meta ? (
-            <Tag color={meta.color} icon={<StatusDot />}>
-              {t(meta.labelKey)}
-            </Tag>
-          ) : (
-            row.status
-          );
-        },
+        render: (_, row) => <DefinitionStatusTag status={row.status} />,
       },
       {
         title: t('taskCenter.definition.column.executionCount'),
@@ -374,6 +345,19 @@ export default function TaskCenter() {
     </Button>
   );
 
+  // 空间是列表的必填维度（后端 def.list 强制按空间查）：没选空间时给明确指引，
+  // 不要发一个注定被拒的请求
+  if (!spaceId) {
+    return (
+      <>
+        <PageHeader title={t('taskCenter.title')} subtitle={t('taskCenter.definition.subtitle')} />
+        <PageContent>
+          <Result status="info" title={t('taskCenter.definition.spaceRequired')} />
+        </PageContent>
+      </>
+    );
+  }
+
   return (
     <>
       <PageHeader title={t('taskCenter.title')} subtitle={t('taskCenter.definition.subtitle')} />
@@ -432,6 +416,7 @@ export default function TaskCenter() {
       <RunTaskModal
         open={Boolean(running)}
         definitionId={running?.id ?? null}
+        spaceId={running?.space_id ?? null}
         onCancel={() => setRunning(null)}
         onDone={() => {
           setRunning(null);

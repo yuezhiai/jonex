@@ -231,6 +231,9 @@ UPDATE task_center.task_triggers
 
 -- ── 7. 合并后的定义发布 v3（新编排结构 + 新变量契约） ─────────
 -- 旧 v1/v2 保持原样（已发布不可改），新代码读时会把旧结构规范化为新结构。
+-- 重试口径：两步均**有意配 max_retries=0（不启用编排级自动重试）**。派活失败或下游
+-- 提交失败即终局（parse→文档 FAILED，compile→编译状态 failed），由用户重新解析/
+-- 重新编译；不要把它当漏配去调大。
 INSERT INTO task_center.task_definition_versions
     (id, scope, tenant_id, definition_id, space_id, version_no, status, config, published_at)
 VALUES (

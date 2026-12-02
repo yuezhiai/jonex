@@ -5,18 +5,27 @@ import {
   Button,
   Checkbox,
   Divider,
+  Dropdown,
   Input,
   InputNumber,
+  Modal,
   Result,
   Select,
   Space,
   Spin,
   Tag,
+  Tooltip,
   Typography,
   theme,
   message,
 } from 'antd';
-import { DeleteOutlined, MinusOutlined, PlusOutlined } from '@ant-design/icons';
+import {
+  DeleteOutlined,
+  DownOutlined,
+  InfoCircleOutlined,
+  MinusOutlined,
+  PlusOutlined,
+} from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { PageContent, PageHeader, usePermission } from '@jonex/shared-lib';
@@ -38,9 +47,11 @@ import type {
   OrchestrationSaveStatus,
   TaskCatalogStep,
   TaskDefinitionDetail,
+  VersionDetail,
 } from '../../api/taskCenterDefinitions';
 import { TASK_CENTER_LIST_PATH, taskExecutionsPath } from './paths';
 import AddStepPopover from './AddStepPopover';
+import { DefinitionStatusTag } from './DefinitionStatusTag';
 import WorkflowNodeIcon from './WorkflowNodeIcon';
 
 /**
@@ -81,13 +92,12 @@ interface StepState {
 const TASK_INPUT_PREFIX = '@task.inputs.';
 
 /**
- * 开始入参 / 结束产出的可选类型：契约允许的六种都给。
+ * 开始入参的可选类型：执行接口只收**一个文件**，界面再收窄到三种。
  *
- * `object` / `array` 走**抽象声明**（`abstract: true`）—— 编辑器没有子结构录入界面，
- * 而 N17 只对非抽象的 `object` / `array` 要求 `properties` / `items`，
- * 抽象形态在文档里就是 `Object` / `Array<Object>`。
+ * `boolean` / `object` / `array` 不再开放 —— 手动执行只需要「文件 + 字符串/数字参数」，
+ * 少给选项能避开「选了却存不进 / 跑不通」的形态。
  */
-const DECLARABLE_TYPES = ['string', 'number', 'boolean', 'file', 'object', 'array'];
+const START_INPUT_TYPES = ['string', 'number', 'file'];
 
 /**
  * 变量名的合法格式，与后端引用解析器同口径（`expressions.py` 的 `_SEGMENT_RE`）：
@@ -114,11 +124,13 @@ const fieldTypeLabel = (spec: Pick<FieldSpec, 'type' | 'abstract'>): string => {
 };
 
 /**
- * N12 的类型分桶：`file` / 数组 / 其余都算标量。
- * 与后端 `_type_bucket` 同一套口径 —— 绑定下拉按桶过滤，减少「选得上但存不进」。
+ * 绑定候选按**变量类型**精确过滤：只列 `type` 相同的来源。
+ *
+ * 后端 N12 按「标量 / file / 数组」三桶判（标量之间可互绑），前端收得更严：
+ * 绑错的后果是运行期拿到类型不符的值被丢掉，下拉里从来用不上的候选只会增加误选。
  */
-const bucketOf = (type: string | undefined): 'file' | 'array' | 'scalar' =>
-  type === 'file' ? 'file' : type === 'array' ? 'array' : 'scalar';
+const sameType = (left: string | undefined, right: string | undefined): boolean =>
+  Boolean(left) && left === right;
 
 const isNotFound = (e: unknown): boolean => (e as { status?: number } | undefined)?.status === 404;
 
@@ -212,6 +224,8 @@ export default function TaskEditor() {
   const [endOutputs, setEndOutputs] = useState<EndOutput[]>([]);
   /** 当前载入的是哪一版的草稿/发布状态，用来决定「存草稿」还是「发新版」的提示口径 */
   const [versionStatus, setVersionStatus] = useState<'draft' | 'published' | null>(null);
+  /** 当前画布载入的版本号（历史版本下拉用它做选中值） */
+  const [viewVersionNo, setViewVersionNo] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [notFound, setNotFound] = useState(false);
@@ -221,8 +235,58 @@ export default function TaskEditor() {
   const [selectedKey, setSelectedKey] = useState<string>('start');
 
   const definition = detail?.definition ?? null;
-  const readOnly = definition?.scope === 'system';
+  const versions = detail?.versions ?? [];
+  const draftVersionNo = detail?.draft_version_no ?? null;
+  const systemReadOnly = definition?.scope === 'system';
+  const readOnly = systemReadOnly;
   const locked = !canWrite || readOnly;
+  /** 动作按钮是否渲染：系统级定义 / 无写权限时整组隐藏。 */
+  const showActions = canWrite && !systemReadOnly;
+
+  /**
+   * 把某一版的配置灌进编辑器（首次载入 / 切换历史版本共用）。
+   *
+   * 基线快照用**同一份序列化**算：刚载入的状态不算「有未保存修改」。
+   */
+  const applyLoadedVersion = useCallback((version: VersionDetail | null): void => {
+    const config = version?.config;
+    const nextStart = Object.entries(config?.start?.inputs ?? {}).map(([name, spec]) => ({ name, spec }));
+    const nextSteps: StepState[] = [...(config?.steps ?? [])]
+      .sort((a, b) => (a.sort ?? 0) - (b.sort ?? 0))
+      .map((step) => ({
+        nodeId: step.node_id,
+        stepCode: step.step_code,
+        timeoutSeconds: step.timeout_seconds,
+        maxRetries: step.max_retries ?? 0,
+        // 老配置里可能是 skip（继续执行）：界面已不再提供，载入时按终止流程展示
+        onRetryExhausted: step.on_retry_exhausted === 'skip' ? 'terminate' : (step.on_retry_exhausted ?? 'terminate'),
+        bindings: Object.fromEntries(
+          Object.entries(step.bind_inputs ?? {}).filter(([, value]) => typeof value === 'string'),
+        ) as Record<string, string>,
+      }));
+    const nextEnd = Object.entries(config?.end?.outputs ?? {}).map(([name, spec]) => ({ name, spec }));
+    setVersionStatus(version?.status ?? null);
+    setViewVersionNo(version?.version_no ?? null);
+    setStartInputs(nextStart);
+    setSteps(nextSteps);
+    setEndOutputs(nextEnd);
+    setSavedSnapshot(JSON.stringify(serializeConfig(nextStart, nextSteps, nextEnd)));
+  }, []);
+
+  /** 切到某一版并把它灌进画布（下拉与「回到可编辑版本」共用）。 */
+  const doSwitchVersion = useCallback(
+    async (versionNo: number): Promise<void> => {
+      if (!definitionId) return;
+      try {
+        const version = await getDefinitionVersion(definitionId, versionNo);
+        applyLoadedVersion(version);
+        setSelectedKey('start');
+      } catch {
+        message.error(t('taskCenter.editor.version.loadFailed'));
+      }
+    },
+    [definitionId, applyLoadedVersion, t],
+  );
 
   /**
    * 拉取定义与编排。
@@ -245,37 +309,12 @@ export default function TaskEditor() {
     try {
       // 清单与定义各自独立，一次并发拿完：清单是静态的，晚到只会拖慢首屏
       const [loaded, loadedCatalog] = await Promise.all([getDefinition(definitionId), listCatalogSteps()]);
-      let config: FlowConfig | null = null;
-      let status: 'draft' | 'published' | null = null;
       // 优先草稿：有未发布的改动时，编辑器要接着那版改，而不是展示线上版本
       const versionNo = loaded.draft_version_no ?? loaded.definition.current_version_no;
-      if (versionNo) {
-        const version = await getDefinitionVersion(definitionId, versionNo);
-        config = version.config;
-        status = version.status;
-      }
-      const nextStart = Object.entries(config?.start?.inputs ?? {}).map(([name, spec]) => ({ name, spec }));
-      const nextSteps: StepState[] = [...(config?.steps ?? [])]
-        .sort((a, b) => (a.sort ?? 0) - (b.sort ?? 0))
-        .map((step) => ({
-          nodeId: step.node_id,
-          stepCode: step.step_code,
-          timeoutSeconds: step.timeout_seconds,
-          maxRetries: step.max_retries ?? 0,
-          onRetryExhausted: step.on_retry_exhausted ?? 'terminate',
-          bindings: Object.fromEntries(
-            Object.entries(step.bind_inputs ?? {}).filter(([, value]) => typeof value === 'string'),
-          ) as Record<string, string>,
-        }));
-      const nextEnd = Object.entries(config?.end?.outputs ?? {}).map(([name, spec]) => ({ name, spec }));
+      const version = versionNo ? await getDefinitionVersion(definitionId, versionNo) : null;
       setDetail(loaded);
       setCatalog(loadedCatalog);
-      setVersionStatus(status);
-      setStartInputs(nextStart);
-      setSteps(nextSteps);
-      setEndOutputs(nextEnd);
-      // 基线用同一份序列化算：载入态的「脏」从此为 false，改任何一个配置项才变 true
-      setSavedSnapshot(JSON.stringify(serializeConfig(nextStart, nextSteps, nextEnd)));
+      applyLoadedVersion(version);
       if (!silent) setSelectedKey('start');
     } catch (e: unknown) {
       // 静默回读失败不改界面：保存本身已经成功，页面上的数据仍是刚提交的那份
@@ -286,7 +325,7 @@ export default function TaskEditor() {
     } finally {
       if (!silent) setLoading(false);
     }
-  }, [definitionId]);
+  }, [definitionId, applyLoadedVersion]);
 
   useEffect(() => {
     void load();
@@ -310,7 +349,12 @@ export default function TaskEditor() {
   const selectedStep = steps.find((step) => step.nodeId === selectedKey);
   const selectedIndex = steps.findIndex((step) => step.nodeId === selectedKey);
 
-  /** 添加菜单的门禁，与真正插入时用的是同一个函数 */
+  /**
+   * 添加菜单的门禁，与真正插入时用的是同一个函数。
+   *
+   * 「知识处理」拆成 Ontology / Jonex Wiki 两类节点，但底层是同一步 `compile`：
+   * 编排里**只能有一个**知识处理节点，任一类存在时两张卡都不可选。
+   */
   const blockedReason = useCallback(
     (stepCode: string): 'added' | 'needParse' | null => {
       if (steps.some((step) => step.stepCode === stepCode)) return 'added';
@@ -321,20 +365,20 @@ export default function TaskEditor() {
     [steps],
   );
 
-  /** 按字段名做一次「同名同桶」的默认绑定：照种子里那条链的形态，省掉大多数手工下拉 */
+  /** 按字段名做一次「同名同类型」的默认绑定：照种子里那条链的形态，省掉大多数手工下拉 */
   const suggestBindings = useCallback(
     (stepCode: string, priorSteps: StepState[], inputs: StartInput[]): Record<string, string> => {
       const schema = catalogByCode[stepCode]?.input_schema ?? {};
       const bindings: Record<string, string> = {};
       for (const [field, spec] of Object.entries(schema)) {
         const matchedInput = inputs.find((item) => item.name === field);
-        if (matchedInput && bucketOf(matchedInput.spec.type) === bucketOf(spec.type)) {
+        if (matchedInput && sameType(matchedInput.spec.type, spec.type)) {
           bindings[field] = `${TASK_INPUT_PREFIX}${field}`;
           continue;
         }
         for (const prior of [...priorSteps].reverse()) {
           const output = catalogByCode[prior.stepCode]?.output_schema?.[field];
-          if (output && bucketOf(output.type) === bucketOf(spec.type)) {
+          if (output && sameType(output.type, spec.type)) {
             bindings[field] = `@${prior.nodeId}.outputs.${field}`;
             break;
           }
@@ -349,6 +393,8 @@ export default function TaskEditor() {
     if (blockedReason(stepCode)) return;
     const catalogStep = catalogByCode[stepCode];
     if (!catalogStep) return;
+    // 节点 id 保持 `parse_N` / `compile_N`：知识库的「重新解析 / 重新编译」按钮按
+    // parse_1 / compile_1 寻址
     let index = steps.filter((step) => step.stepCode === stepCode).length + 1;
     let nodeId = `${stepCode}_${index}`;
     const used = new Set(steps.map((step) => step.nodeId));
@@ -437,24 +483,6 @@ export default function TaskEditor() {
     );
   };
 
-  /**
-   * 改结束节点的一行。`spec` 给了就整份替换：类型切换必须丢掉上一个类型的
-   * `abstract` / `properties` / `items`，合并写法会把它们留下来。
-   */
-  const updateEndOutput = (index: number, patch: { name?: string; spec?: FieldSpec }): void => {
-    setEndOutputs((prev) =>
-      prev.map((item, i) =>
-        i === index
-          ? {
-              ...item,
-              ...(patch.name !== undefined ? { name: patch.name } : {}),
-              ...(patch.spec !== undefined ? { spec: patch.spec } : {}),
-            }
-          : item,
-      ),
-    );
-  };
-
   /** 保存前的本地校验 + 组装成后端契约。返回 null 表示已拦下并提示过用户。 */
   const buildConfig = (): FlowConfig | null => {
     // 变量名三查：非空 → 格式（与后端 `_SEGMENT_RE` 同口径）→ 不重复。
@@ -475,6 +503,12 @@ export default function TaskEditor() {
       return true;
     };
     if (!checkNames(startInputs.map((item) => item.name.trim()))) return null;
+    // 执行接口只收一个文件：旧配置 / 复制来的版本可能带多个 file 变量，保存前直接拦下
+    if (startInputs.filter((item) => item.spec.type === 'file').length > 1) {
+      message.error(t('taskCenter.editor.field.singleFile'));
+      setSelectedKey('start');
+      return null;
+    }
     if (!checkNames(endOutputs.map((item) => item.name.trim()))) return null;
     if (steps.length === 0) {
       message.error(t('taskCenter.editor.step.required'));
@@ -529,19 +563,18 @@ export default function TaskEditor() {
     }
   };
 
-  /** 某个步骤可选的来源：任务入参 + 它之前的步骤产出，按 N12 的类型桶过滤 */
+  /** 某个步骤可选的来源：任务入参 + 它之前的步骤产出，**按变量类型精确过滤** */
   const bindingOptions = useCallback(
     (stepIndex: number, target: FieldSpec) => {
-      const bucket = bucketOf(target.type);
       const fromInputs = startInputs
-        .filter((item) => item.name && bucketOf(item.spec.type) === bucket)
+        .filter((item) => item.name && sameType(item.spec.type, target.type))
         .map((item) => ({
           value: `${TASK_INPUT_PREFIX}${item.name}`,
           label: `${t('taskCenter.editor.section.input')} · ${item.name}`,
         }));
       const fromSteps = steps.slice(0, stepIndex).flatMap((prior) =>
         Object.entries(catalogByCode[prior.stepCode]?.output_schema ?? {})
-          .filter(([, spec]) => bucketOf(spec.type) === bucket)
+          .filter(([, spec]) => sameType(spec.type, target.type))
           .map(([field]) => ({
             value: `@${prior.nodeId}.outputs.${field}`,
             label: `${stepLabel(prior.stepCode)} · ${prior.nodeId}.${field}`,
@@ -560,7 +593,10 @@ export default function TaskEditor() {
       <>
         <PageHeader title={stateName ?? t('taskCenter.editor.title')} backTo={definitionId ? taskExecutionsPath(definitionId) : TASK_CENTER_LIST_PATH} />
         <PageContent>
-          <Spin />
+          {/* 居中一块有高度的区域：裸 Spin 贴在内容区左上角，看起来像没渲染完整 */}
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '40vh' }}>
+            <Spin />
+          </div>
         </PageContent>
       </>
     );
@@ -615,7 +651,7 @@ export default function TaskEditor() {
     </div>
   );
 
-  const renderTableHeader = (labels: string[], template: string): ReactNode => (
+  const renderTableHeader = (labels: ReactNode[], template: string): ReactNode => (
     <div
       style={{
         display: 'grid',
@@ -627,11 +663,21 @@ export default function TaskEditor() {
       }}
     >
       {labels.map((label, index) => (
-        <span key={`${label}-${index}`} style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+        <span key={index} style={{ display: 'flex', alignItems: 'center', overflow: 'hidden', whiteSpace: 'nowrap' }}>
           {label}
         </span>
       ))}
     </div>
+  );
+
+  /** 「上游变量引用」表头：图标挂提示，说明候选按变量类型过滤、空列表怎么补 */
+  const upstreamHeader = (
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+      {t('taskCenter.editor.field.upstream')}
+      <Tooltip title={t('taskCenter.editor.field.noUpstream')}>
+        <InfoCircleOutlined style={{ fontSize: 12, cursor: 'help' }} />
+      </Tooltip>
+    </span>
   );
 
   /**
@@ -708,13 +754,20 @@ export default function TaskEditor() {
                 status={missing || duplicated || invalid ? 'error' : undefined}
                 value={item.name}
                 placeholder={t('taskCenter.editor.field.varNamePlaceholder')}
-                onChange={(event) => renameStartInput(index, event.target.value)}
+                // 变量名不允许空格（后端 _SEGMENT_RE 也不接受），输入时直接剔除
+                onChange={(event) => renameStartInput(index, event.target.value.replace(/\s+/g, ''))}
               />
               <Select
                 size="small"
                 disabled={locked}
                 value={item.spec.type}
-                options={DECLARABLE_TYPES.map((type) => ({ value: type, label: type }))}
+                // 只允许一个 file 变量：别的行已经是 file 时，这一行的 file 选项置灰
+                options={START_INPUT_TYPES.map((type) => ({
+                  value: type,
+                  label: type,
+                  disabled:
+                    type === 'file' && startInputs.some((other, i) => i !== index && other.spec.type === 'file'),
+                }))}
                 onChange={(value) => replaceStartSpec(index, fieldSpecFor(value, item.spec.required === true))}
               />
               <Checkbox
@@ -752,108 +805,59 @@ export default function TaskEditor() {
     </div>
   );
 
-  /** 结束节点：只声明产出变量。用谁的值由各个步骤的输入绑定决定，这里不重复表达。 */
-  const renderEndPanel = (): ReactNode => (
-    <div>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
-        <WorkflowNodeIcon kind="end" size={20} />
-        <Typography.Text strong style={{ fontSize: 13 }}>
-          {t('taskCenter.editor.section.outputShort')}
+  /**
+   * 结束节点：只**展示**上一个业务节点的产出变量，不可增删改。
+   *
+   * 产出的名字与类型由最后一步的固有 schema 决定（`task_catalog_steps.output_schema`），
+   * 结束节点自己不再维护一份可以随便编的声明。
+   */
+  const renderEndPanel = (): ReactNode => {
+    const lastStep = steps[steps.length - 1];
+    const upstreamOutputs = Object.entries(catalogByCode[lastStep?.stepCode ?? '']?.output_schema ?? {});
+    return (
+      <div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
+          <WorkflowNodeIcon kind="end" size={20} />
+          <Typography.Text strong style={{ fontSize: 13 }}>
+            {t('taskCenter.editor.section.outputShort')}
+          </Typography.Text>
+        </div>
+
+        <Typography.Text type="secondary" style={{ fontSize: 11.5, display: 'block', marginBottom: 10 }}>
+          {t('taskCenter.editor.end.hint')}
         </Typography.Text>
-        <Button
-          type="text"
-          size="small"
-          icon={<PlusOutlined />}
-          disabled={locked}
-          aria-label={t('taskCenter.editor.action.addOutput')}
-          onClick={() => setEndOutputs((prev) => [...prev, { name: '', spec: { type: 'string' } }])}
-          style={{ marginLeft: 'auto', color: token.colorPrimary, background: token.colorPrimaryBg }}
-        />
-      </div>
 
-      {/* 与契约一致：结束节点只声明产出，不含取值路径 */}
-      <Typography.Text type="secondary" style={{ fontSize: 11.5, display: 'block', marginBottom: 10 }}>
-        {t('taskCenter.editor.end.hint')}
-      </Typography.Text>
+        {renderTableHeader(
+          [t('taskCenter.editor.field.varName'), t('taskCenter.editor.field.dataType')],
+          'minmax(0, 1fr) 96px',
+        )}
 
-      {renderTableHeader(
-        [
-          t('taskCenter.editor.field.varName'),
-          t('taskCenter.editor.field.varType'),
-          t('taskCenter.editor.field.required'),
-          '',
-        ],
-        '1fr 104px 40px 28px',
-      )}
-
-      {endOutputs.length === 0 && (
-        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-          {t('taskCenter.editor.empty')}
-        </Typography.Text>
-      )}
-
-      {endOutputs.map((item, index) => {
-        const missing = item.name.trim() === '';
-        const duplicated =
-          !missing && endOutputs.filter((other) => other.name.trim() === item.name.trim()).length > 1;
-        const invalid = !missing && !VARIABLE_NAME_RE.test(item.name.trim());
-        return (
-          <div key={`end-${index}`} style={{ marginBottom: 10 }}>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 104px 40px 28px', gap: 8, alignItems: 'center' }}>
-              <Input
-                size="small"
-                disabled={locked}
-                status={missing || duplicated || invalid ? 'error' : undefined}
-                value={item.name}
-                placeholder={t('taskCenter.editor.field.varNamePlaceholder')}
-                onChange={(event) => updateEndOutput(index, { name: event.target.value })}
-              />
-              <Select
-                size="small"
-                disabled={locked}
-                value={item.spec.type}
-                options={DECLARABLE_TYPES.map((type) => ({ value: type, label: type }))}
-                onChange={(value) =>
-                  updateEndOutput(index, { spec: fieldSpecFor(value, item.spec.required === true) })
-                }
-              />
-              <Checkbox
-                disabled={locked}
-                checked={item.spec.required === true}
-                // 只改必填：其余键（abstract / description / default 等）原样保留
-                onChange={(event) =>
-                  updateEndOutput(index, { spec: { ...item.spec, required: event.target.checked } })
-                }
-              />
-              <Button
-                size="small"
-                type="text"
-                disabled={locked}
-                icon={<MinusOutlined />}
-                aria-label={t('taskCenter.editor.action.removeOutput')}
-                onClick={() => setEndOutputs((prev) => prev.filter((_, i) => i !== index))}
-              />
+        {upstreamOutputs.length === 0 ? (
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            {t('taskCenter.editor.empty')}
+          </Typography.Text>
+        ) : (
+          upstreamOutputs.map(([field, spec]) => (
+            <div
+              key={field}
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'minmax(0, 1fr) 96px',
+                columnGap: 8,
+                alignItems: 'center',
+                marginBottom: 8,
+              }}
+            >
+              <Typography.Text style={{ fontSize: 13 }} ellipsis title={field}>
+                {field}
+              </Typography.Text>
+              {renderTypeTag(spec)}
             </div>
-            {missing && (
-              <div style={{ color: token.colorError, fontSize: 12, marginTop: 4 }}>
-                {t('taskCenter.editor.field.nameRequired')}
-              </div>
-            )}
-            {duplicated && (
-              <div style={{ color: token.colorError, fontSize: 12, marginTop: 4 }}>
-                {t('taskCenter.editor.field.nameDuplicate')}
-              </div>
-            )}
-            {invalid && (
-              <div style={{ color: token.colorError, fontSize: 12, marginTop: 4 }}>
-                {t('taskCenter.editor.field.nameInvalid')}
-              </div>
-            )}
-          </div>
-        );
-      })}
-    </div>
-  );
+          ))
+        )}
+      </div>
+    );
+  };
 
   /** 中间步骤的配置：输入（只绑来源）+ 输出（只读）+ 高级属性 */
   const renderStepPanel = (step: StepState, index: number): ReactNode => {
@@ -864,6 +868,7 @@ export default function TaskEditor() {
     // 知识编译的输入由「文档解析」推导而来，只展示、不给改
     const derived = step.stepCode === 'compile';
     const bindings = bindingsFor(steps, step);
+    const outputEntries = Object.entries(outputSchema);
     const describeBinding = (value: string): string => {
       if (!value) return '—';
       if (value.startsWith(TASK_INPUT_PREFIX)) {
@@ -886,7 +891,7 @@ export default function TaskEditor() {
           [
             t('taskCenter.editor.field.varName'),
             t('taskCenter.editor.field.varType'),
-            t('taskCenter.editor.field.upstream'),
+            upstreamHeader,
           ],
           inputTemplate,
         )}
@@ -922,8 +927,12 @@ export default function TaskEditor() {
                   disabled={locked}
                   status={spec.required && !bindings[field] ? 'error' : undefined}
                   placeholder={t('taskCenter.editor.field.upstreamPlaceholder')}
-                  // 空下拉直说原因：新草稿没有开始入参时这里本来就没有可选项，默认的 No data 看不出该干什么
-                  notFoundContent={t('taskCenter.editor.field.noUpstream')}
+                  // 空列表只放一句「无匹配项」保持下拉可见；完整说明在表头图标的 Tooltip 上
+                  notFoundContent={
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      {t('taskCenter.editor.field.noMatch')}
+                    </Typography.Text>
+                  }
                   value={bindings[field] || undefined}
                   onChange={(value) =>
                     updateStep(step.nodeId, {
@@ -947,12 +956,12 @@ export default function TaskEditor() {
           [t('taskCenter.editor.field.varName'), t('taskCenter.editor.field.dataType')],
           'minmax(0, 1fr) 96px',
         )}
-        {Object.keys(outputSchema).length === 0 ? (
+        {outputEntries.length === 0 ? (
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
             {t('taskCenter.editor.empty')}
           </Typography.Text>
         ) : (
-          Object.entries(outputSchema).map(([field, spec]) => (
+          outputEntries.map(([field, spec]) => (
             <div
               key={`${step.nodeId}:out:${field}`}
               style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 96px', columnGap: 8, alignItems: 'center', marginBottom: 8 }}
@@ -1014,9 +1023,9 @@ export default function TaskEditor() {
               style={{ flex: 1 }}
               value={step.onRetryExhausted}
               onChange={(value) => updateStep(step.nodeId, { onRetryExhausted: value })}
+              // 只剩「终止流程」：继续执行（skip）不再作为可选项提供
               options={[
                 { value: 'terminate', label: t('taskCenter.editor.options.stopFlow') },
-                { value: 'skip', label: t('taskCenter.editor.options.continueFlow') },
               ]}
             />
           </div>
@@ -1033,16 +1042,20 @@ export default function TaskEditor() {
         : startInputs.map((item) => `${item.name || '?'} ${fieldTypeLabel(item.spec)}`).join(' · ');
     }
     if (key === 'end') {
-      return endOutputs.length === 0
+      // 结束节点展示最后一个业务节点的产出（与右侧面板同源）
+      const lastStep = steps[steps.length - 1];
+      const lastOutputs = Object.entries(catalogByCode[lastStep?.stepCode ?? '']?.output_schema ?? {});
+      return lastOutputs.length === 0
         ? t('taskCenter.editor.nodeStatus.endHint')
-        : endOutputs.map((item) => `${item.name || '?'} ${fieldTypeLabel(item.spec)}`).join(' · ');
+        : lastOutputs.map(([name, spec]) => `${name} ${fieldTypeLabel(spec)}`).join(' · ');
     }
     const step = steps.find((item) => item.nodeId === key);
     if (!step) return '';
     const catalogStep = catalogByCode[step.stepCode];
+    const outputs = Object.keys(catalogStep?.output_schema ?? {}).length;
     return t('taskCenter.editor.nodeStatus.varCount', {
       inputs: Object.keys(catalogStep?.input_schema ?? {}).length,
-      outputs: Object.keys(catalogStep?.output_schema ?? {}).length,
+      outputs,
     });
   };
 
@@ -1054,7 +1067,9 @@ export default function TaskEditor() {
       ? t('taskCenter.editor.node.start')
       : selectedKey === 'end'
         ? t('taskCenter.editor.node.end')
-        : stepLabel(selectedStep?.stepCode ?? '');
+        : selectedStep
+          ? stepLabel(selectedStep.stepCode)
+          : '';
   const selectedKind = selectedKey === 'start' || selectedKey === 'end' ? selectedKey : (selectedStep?.stepCode ?? '');
 
   /**
@@ -1064,6 +1079,34 @@ export default function TaskEditor() {
   const dirty = savedSnapshot !== null && JSON.stringify(serializeConfig(startInputs, steps, endOutputs)) !== savedSnapshot;
   /** 发布可用：有改动，或手上本身就有一版未发布的草稿（把它发出去本身就是有意义的动作） */
   const canPublish = dirty || versionStatus === 'draft';
+
+  /** 下拉里的每一版：版本号 + 状态标签（与定义列表同一套配色/文案，带背景色便于区分）。 */
+  const versionOptions = versions.map((item) => ({
+    value: item.version_no,
+    label: (
+      <Space size={6}>
+        <span>{`v${item.version_no}`}</span>
+        <DefinitionStatusTag status={item.status} withDot={false} />
+      </Space>
+    ),
+  }));
+
+  /** 切换版本：有未保存修改时先确认 —— 切换会把画布换成那一版，未保存的改动会丢。 */
+  const switchVersion = (versionNo: number): void => {
+    if (versionNo === viewVersionNo) return;
+    const go = () => void doSwitchVersion(versionNo);
+    if (!dirty) {
+      go();
+      return;
+    }
+    Modal.confirm({
+      title: t('taskCenter.editor.version.switchDirtyTitle'),
+      content: t('taskCenter.editor.version.switchDirtyContent'),
+      okText: t('taskCenter.editor.version.switchConfirm'),
+      cancelText: t('common.cancel'),
+      onOk: go,
+    });
+  };
 
   return (
     <>
@@ -1075,8 +1118,49 @@ export default function TaskEditor() {
         backTo={backTo}
         extra={
           // marginLeft:auto 把动作组推到页头行尾；alignSelf 覆盖页头行的 flex-end 底对齐
-          <Space style={{ marginLeft: 'auto', alignSelf: 'center' }}>
-            {!locked && (
+          <Space style={{ marginLeft: 'auto', alignSelf: 'center' }} wrap>
+            {versions.length > 0 && (
+              <Dropdown
+                trigger={['click']}
+                menu={{
+                  items: versionOptions.map((item) => ({
+                    key: String(item.value),
+                    label: item.label,
+                  })),
+                  selectable: true,
+                  selectedKeys: viewVersionNo !== null ? [String(viewVersionNo)] : [],
+                  onClick: ({ key }) => switchVersion(Number(key)),
+                  // 版本多了以后别把弹层撑出屏幕
+                  style: { maxHeight: 320, overflowY: 'auto' },
+                }}
+              >
+                <Button
+                  aria-label={t('taskCenter.editor.version.label')}
+                  // 固定宽度：草稿 / 已发布的标签字数不同，不能让按钮跟着变窄
+                  style={{ width: 176 }}
+                >
+                  <span
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      width: '100%',
+                    }}
+                  >
+                    {viewVersionNo !== null ? (
+                      <Space size={6}>
+                        <span>{`v${viewVersionNo}`}</span>
+                        {versionStatus ? <DefinitionStatusTag status={versionStatus} withDot={false} /> : null}
+                      </Space>
+                    ) : (
+                      t('taskCenter.editor.version.label')
+                    )}
+                    <DownOutlined style={{ fontSize: 10 }} />
+                  </span>
+                </Button>
+              </Dropdown>
+            )}
+            {showActions && (
               <Button
                 onClick={() => void submit('draft')}
                 loading={saving === 'draft'}
@@ -1087,7 +1171,7 @@ export default function TaskEditor() {
                 {t('common.save')}
               </Button>
             )}
-            {!locked && (
+            {showActions && (
               <Button
                 type="primary"
                 onClick={() => void submit('published')}
@@ -1102,7 +1186,7 @@ export default function TaskEditor() {
         }
       />
       <PageContent>
-        {readOnly && (
+        {systemReadOnly && (
           <Alert
             type="info"
             showIcon
@@ -1110,7 +1194,7 @@ export default function TaskEditor() {
             title={t('taskCenter.editor.systemReadOnly')}
           />
         )}
-        {!readOnly && versionStatus === 'published' && (
+        {!readOnly && versionStatus === 'published' && draftVersionNo === null && (
           <Alert
             type="warning"
             showIcon

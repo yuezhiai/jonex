@@ -22,10 +22,14 @@ interface UseSubtasksResult {
  * 调用的两处都只在「展开着 / 抽屉开着」时挂载，所以这里天然是懒加载：折叠即卸载，
  * 定时器跟着消失，不需要额外看管可见性。
  *
- * 不传 `attempt`：接口支持 `?attempt=N`，但列表接口返回的任务对象里没有任何 attempt
- * 信息，页面无从知道该传第几次，走「最新一次运行」的默认。
+ * `attempt` 一般都省略（走「最新一次运行」）；运行历史弹窗展开某一次运行时要显式传，
+ * 否则会把当前那次的结果显示到历史行上。
  */
-export default function useSubtasks(taskId: string, reloadToken: number): UseSubtasksResult {
+export default function useSubtasks(
+  taskId: string,
+  reloadToken: number,
+  attempt?: number,
+): UseSubtasksResult {
   const [items, setItems] = useState<SubtaskConsoleItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
@@ -43,7 +47,7 @@ export default function useSubtasks(taskId: string, reloadToken: number): UseSub
         setLoading(true);
         setError(null);
       }
-      return listSubtasks(taskId)
+      return listSubtasks(taskId, attempt)
         .then((rows) => {
           if (seq !== seqRef.current) return;
           setItems(rows ?? []);
@@ -65,7 +69,7 @@ export default function useSubtasks(taskId: string, reloadToken: number): UseSub
           if (seq === seqRef.current && !silent) setLoading(false);
         });
     },
-    [taskId],
+    [taskId, attempt],
   );
 
   // 首次挂载，以及每次写操作后（父组件把 reloadToken +1）都走非静默：这些是用户主动触发的

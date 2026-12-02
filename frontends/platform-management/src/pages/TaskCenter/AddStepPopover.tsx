@@ -106,7 +106,9 @@ export default function AddStepPopover({
                 >
                   <WorkflowNodeIcon kind={step.step_code} size={28} />
                   <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 13, fontWeight: 500, lineHeight: '20px' }}>{stepLabel(t, step)}</div>
+                    <div style={{ fontSize: 13, fontWeight: 500, lineHeight: '20px' }}>
+                      {stepLabel(t, step)}
+                    </div>
                     <Typography.Text type="secondary" style={{ fontSize: 12, lineHeight: '18px' }}>
                       {reason === 'added'
                         ? t('taskCenter.editor.step.added')

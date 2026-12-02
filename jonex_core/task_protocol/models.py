@@ -94,6 +94,16 @@ class ExecutionDispatch(ExecutionEnvelope):
             "老运行方没有这个字段：按「有 compile 才是最后一步」回落，保持兼容。"
         ),
     )
+    #: `None` = 老任务中心没带这个字段（运行方回落本地硬超时阈值）。
+    timeout_seconds: Optional[int] = Field(
+        default=None,
+        description=(
+            "这一步的超时秒数（2026-11-27 加，取自编排 `steps[].timeout_seconds`，"
+            "建任务时已固化到子任务行）。运行方据此**自行判定超时**并在超时后照常上报；"
+            "传相对秒数而不是绝对时刻：两边是两套进程时钟，绝对时间要跨时区/时钟换算。"
+            "老任务中心没有这个字段：运行方回落本地硬超时（兼容）。"
+        ),
+    )
 
 
 class RemoveTaskDispatch(BaseModel):
@@ -433,20 +443,38 @@ ERROR_REASON_CODES: Tuple[str, ...] = (
     "err.task_center.subtask.runner_unbound",
     "err.task_center.subtask.dispatch_failed",
     "err.task_center.subtask.dispatch_exhausted",
+    # 对账时运行方明确答「从未收到这次派活」（2026-12-01）：按一次失败上报处理，
+    # 走与推式上报相同的消化/自动重试链路。
+    "err.task_center.subtask.dispatch_not_received",
+    # 派活被 Sidecar 在转发前限流（429，2026-12-01）：按明确失败收口，
+    # 原因里带 `Retry-After`，由编排的 `max_retries` 决定要不要重试。
+    "err.task_center.subtask.dispatch_rate_limited",
+    # 对账时运行方对**当前运行**的这一步答 unknown（没有接管行 / 没记录 / 没报文）：
+    # 与上一档同样按失败处理；旧运行答 unknown 仍维持 skip（见 `_query_one`）。
+    "err.task_center.subtask.runner_no_record",
     "err.task_center.subtask.timed_out",
     "err.task_center.subtask.pending_stuck",
     # ── 运行方（知识库）**上报**的 ──
     "err.kb.task_center.runner_abandoned",
     "err.kb.task_center.step_hard_timeout",
+    # 2026-11-27 加：按**编排里这一歩的超时**判死（与上面的「本地硬超时」分开：
+    # 这个的 seconds 来自 `ExecutionDispatch.timeout_seconds`，不是运行方 env 常量）。
+    "err.kb.task_center.step_timeout",
     "err.kb.task_center.no_downstream",
     "err.kb.task_center.no_dispatch",
     "err.kb.task_center.downstream_failed",
+    # 看门狗等派活时确认「任务已被删」（2026-12-02）：这一步不会再派活，按失败收口。
+    # 通常 `report=False` 不上报，但代号一旦落进接管行报文也要能过协议校验。
+    "err.kb.task_center.task_deleted",
     "err.kb.task_center.compile_failed",
     "err.kb.task_center.wiki_compile_failed",
     "err.kb.task_center.master_settled",
     # 下游提交失败（接入方自己产出的结论，2026-11-19 补登：此前不在枚举里，
     # 拉式对账会以 code_unknown 拒收，子任务只能等超时）
     "err.kb.task_center.downstream_submit_failed",
+    # 下游**连不上**（瞬时故障，2026-12-01 加）：与上面的「提交被拒」分开措辞，
+    # 重试与否由任务中心按 `max_retries` 决定；代号必须登记，否则拉式对账拒收。
+    "err.kb.task_center.downstream_unreachable",
 )
 
 
@@ -527,11 +555,34 @@ class TaskStoppedDispatch(BaseModel):
 
     **幂等是硬要求**：任务不存在 / 已经交还过 / 压根没接管过，运行方**都必须回成功** ——
     今天虽然不重发，但「重复调用不出错」是这条契约的前提（运维手工重放、或将来改成带重发）。
+
+    ⚠️ **`reason="timeout"` 的回执是结算结论，不只是“收到”**（2026-12-02）：任务中心
+    要靠它决定「开不开新运行」。运行方只有在**真的交还了接管行**（`settled`）或
+    **本来就已经交还**（`already_released`）时才回成功；执行号对不上（`execution_mismatch`）、
+    交还 CAS 落空（`not_settled`）或收口抛异常都**必须回失败**。管理方把成功回执当成
+    「旧执行已放开」的第一信号，开新运行前还会用 `query_step_status` 二次确认；
+    失败回执不会被当成已收口。用户停止（`reason=None`）保持原口径：尽力而为、恒回成功。
     """
 
     tenant_id: str = Field(description="租户 ID")
     space_id: str = Field(description="空间 ID")
     task_id: str = Field(description="任务实例 ID（tasks.id）—— 这条任务被用户停止了")
+    #: 2026-11-27 加：为什么收口。`None` = 用户停止（老语义）；`"timeout"` = 任务中心
+    #: 判了某一步超时 —— 运行方收到后应**立即按超时收口**（清引擎任务号、按步骤落文档
+    #: 状态、释放接管行），不等那个杀不掉的下游任务跑完；结果一律不采信。
+    reason: Optional[str] = Field(
+        default=None, description="收口原因：None=用户停止 / timeout=平台判超时"
+    )
+    #: 仅 `reason="timeout"` 时有意义：超时的是哪一步（`parse` / `compile` …）。
+    step: Optional[str] = Field(default=None, description="超时的步骤代号（timeout 时给）")
+    #: 仅 `reason="timeout"` 时有意义：**被判定超时的那一次执行**的编号。
+    #:
+    #: 通知是异步尽力而为的，从发出到处理之间用户可能已经「任务重试」让同一份文档换了一次
+    #: 执行（`begin_step` 写入新的 `execution_id`）。运行方拿它比对在途执行，对不上就
+    #: **no-op** —— 否则一条迟到的通知会把新一轮正在跑的活判死（2026-11-27 评审）。
+    execution_id: Optional[str] = Field(
+        default=None, description="被判定超时的那次执行编号（timeout 时给，用于对单）"
+    )
 
     class Config:
         extra = "ignore"
@@ -552,12 +603,21 @@ class TaskStoppedDispatch(BaseModel):
 #: **`task_source` 这一列本身可空**（不是「漏传」）：平台侧自己建的任务（定时触发、
 #: 人点「立即触发」）不是运行方发起的，留空。**只有 `init_task` 那条路必传** ——
 #: 这个区别由 `check_task_source` 与 `TaskService.fire` 分头负责（见各自说明）。
+#:
+#: 2026-11-24 起多了一个**平台侧入口**：任务中心控制台点「执行」建的实例记
+#: `task_center.task.manual_run`（前缀是发起方，不是运行方 —— 这种任务由平台发起、
+#: 后续步骤才交给运行方跑）。
 TASK_SOURCES: Tuple[str, ...] = (
     "knowledge_base.file.manual_upload",  # 手动上传（含 COS 预签名直传确认）
     "knowledge_base.file.api_pull",  # API 接入：**我方出站**拉第三方 REST
     "knowledge_base.file.api_push",  # API 开放：第三方**入站推送**
     "knowledge_base.file.storage_upload",  # 文件存储直连：从 MinIO / S3 出站拉
+    "task_center.task.manual_run",  # 任务中心控制台手动执行（平台发起，不是运行方）
 )
+
+#: 任务中心控制台手动执行的来源码。**唯一定义点**：
+#: `TaskDefinitionService.run_definition` 起任务时写它，测试与前端的映射表都对这条。
+TASK_SOURCE_MANUAL_RUN = "task_center.task.manual_run"
 
 #: 在册取值集合。**从 `TASK_SOURCES` 推导** —— 别再单独维护一份，两份必然漂移。
 TASK_SOURCE_VALUES = frozenset(TASK_SOURCES)

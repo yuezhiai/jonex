@@ -138,6 +138,13 @@ class TaskAttemptItem(BaseModel):
     status: str = Field(
         default="pending", description="pending / running / completed / failed"
     )
+    start_reason: Optional[str] = Field(
+        default=None,
+        description=(
+            "这条运行怎么出现的：initial=首次 / task_retry=整条任务重试 / "
+            "subtask_retry=子任务重试（控制台或知识库）/ auto_retry=自动重试"
+        ),
+    )
     error_message: Optional[str] = Field(default=None, description="这次运行的失败原因")
     started_at: Optional[str] = Field(default=None, description="这次运行开始")
     finished_at: Optional[str] = Field(default=None, description="这次运行结束")
