@@ -1,13 +1,18 @@
 import React from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
 import rehypeRaw from 'rehype-raw';
 import rehypeSanitize from 'rehype-sanitize';
+import rehypeKatex from 'rehype-katex';
+import 'katex/dist/katex.min.css';
 import { defaultSchema } from 'hast-util-sanitize';
 import { PictureOutlined } from '@ant-design/icons';
 import MarkdownTable, { markdownTableCell } from './MarkdownTable';
 import WikiSourcePicture from './WikiSourcePicture';
 import type { WikiSourceImage } from '@/types/domainKnowledge';
+import { normalizeMathDelimiters } from './wikiMarkdownMath';
+import { splitWikiSection, wikiSectionSlug } from './wikiSection';
 
 
 interface MarkdownContentProps {
@@ -22,7 +27,10 @@ interface MarkdownContentProps {
    */
   onInternalLink?: (target: string) => void;
   /** Open an explicitly linked, registered source document. */
-  onSourceLink?: (documentId: string) => void;
+  onSourceLink?: (documentId: string, href: string) => void;
+  wikiMath?: boolean;
+  wikiSections?: 'lead' | 'body';
+  onSectionLink?: (section: string) => void;
   /**
    * [jonex] 依次挂到 h2~h4 上的锚点 id（页内目录跳转用）。
    * 顺序须与正文 h2~h4 出现顺序一致（由 wikiMarkdown.extractToc 生成）。
@@ -41,6 +49,14 @@ const sanitizeSchema = {
     table: ['border', 'width', 'cellspacing', 'cellpadding'],
     td: ['colspan', 'rowspan'],
     th: ['colspan', 'rowspan'],
+  },
+};
+
+const wikiSanitizeSchema = {
+  ...sanitizeSchema,
+  attributes: {
+    ...sanitizeSchema.attributes,
+    code: [...(defaultSchema.attributes?.code ?? []), ['className', 'language-math', 'math-inline', 'math-display']],
   },
 };
 
@@ -115,10 +131,11 @@ const Code: Components['code'] = ({ children, node: _node, ...rest }) => (
   </code>
 );
 
-/** 取 code 元素里的纯文本（react-markdown 的 children 可能是字符串或字符串数组） */
-const toText = (node: React.ReactNode): string =>
+/** 取纯文本，目录标题还需要读取粗体和链接内的文字。 */
+const toText = (node: React.ReactNode, nested = false): string =>
   React.Children.toArray(node)
-    .map((child) => (typeof child === 'string' || typeof child === 'number' ? String(child) : ''))
+    .map((child) => typeof child === 'string' || typeof child === 'number' ? String(child)
+      : nested && React.isValidElement<{ children?: React.ReactNode }>(child) ? toText(child.props.children, true) : '')
     .join('');
 
 interface ComponentsOptions {
@@ -132,19 +149,24 @@ interface ComponentsOptions {
    */
   headingIds?: string[];
   onInternalLink?: (target: string) => void;
-  onSourceLink?: (documentId: string) => void;
+  onSourceLink?: MarkdownContentProps['onSourceLink'];
+  wikiMath?: boolean;
+  wikiSections?: MarkdownContentProps['wikiSections'];
+  onSectionLink?: (section: string) => void;
   imagePlaceholder: string;
 }
 
 /** 顶层与子文档共用的渲染管线外壳 */
-function MarkdownBody({ content, components }: { content: string; components: Components }) {
+function MarkdownBody({ content, components, wikiMath }: { content: string; components: Components; wikiMath?: boolean }) {
   return (
     <ReactMarkdown
-      remarkPlugins={[remarkGfm]}
-      rehypePlugins={[rehypeRaw, [rehypeSanitize, sanitizeSchema]]}
+      remarkPlugins={wikiMath ? [remarkGfm, remarkMath] : [remarkGfm]}
+      rehypePlugins={wikiMath
+        ? [rehypeRaw, [rehypeSanitize, wikiSanitizeSchema], [rehypeKatex, { trust: false, throwOnError: false }]]
+        : [rehypeRaw, [rehypeSanitize, sanitizeSchema]]}
       components={components}
     >
-      {content}
+      {wikiMath ? normalizeMathDelimiters(content) : content}
     </ReactMarkdown>
   );
 }
@@ -158,24 +180,39 @@ function buildComponents({
   headingIds,
   onInternalLink,
   onSourceLink,
+  wikiMath,
+  wikiSections,
+  onSectionLink,
   imagePlaceholder,
   images,
   onOpenImageSource,
 }: ComponentsOptions): Components {
   // 每次渲染重置游标：h2~h4 渲染顺序 = 正文出现顺序，与 headingIds 一一对应。
   let headingCursor = 0;
-  const nextHeadingId = () => (headingIds ? headingIds[headingCursor++] : undefined);
+  const usedHeadings = new Set<string>();
+  const headingAttributes = (children: React.ReactNode) => {
+    if (!wikiSections) return { id: headingIds?.[headingCursor++] };
+    const label = toText(children, true).trim();
+    const base = wikiSectionSlug(label) || 'section';
+    let id = base;
+    for (let suffix = 1; usedHeadings.has(id); suffix++) id = base + '-' + suffix;
+    usedHeadings.add(id);
+    return { id: `wiki-heading-${wikiSections}-${id}`, 'data-wiki-section': id, 'data-wiki-title': label };
+  };
 
   return {
     h1: ({ children }) => <h1 style={{ ...headingStyle, fontSize: headingSizes.h1 }}>{children}</h1>,
     h2: ({ children }) => (
-      <h2 id={nextHeadingId()} style={{ ...headingStyle, fontSize: headingSizes.h2 }}>{children}</h2>
+      <h2 {...headingAttributes(children)} style={{ ...headingStyle, ...(wikiSections ? { marginTop: '1.35em' } : {}),
+        fontSize: wikiSections ? 'var(--wiki-h2-size, 18px)' : headingSizes.h2 }}>{children}</h2>
     ),
     h3: ({ children }) => (
-      <h3 id={nextHeadingId()} style={{ ...headingStyle, fontSize: headingSizes.h3 }}>{children}</h3>
+      <h3 {...headingAttributes(children)} style={{ ...headingStyle, ...(wikiSections ? { marginTop: '1.35em' } : {}),
+        fontSize: wikiSections ? 'var(--wiki-h3-size, 16px)' : headingSizes.h3 }}>{children}</h3>
     ),
     h4: ({ children }) => (
-      <h4 id={nextHeadingId()} style={{ ...headingStyle, fontSize: headingSizes.h4 }}>{children}</h4>
+      <h4 {...headingAttributes(children)} style={{ ...headingStyle, ...(wikiSections ? { marginTop: '1.35em' } : {}),
+        fontSize: headingSizes.h4 }}>{children}</h4>
     ),
     h5: ({ children }) => <h5 style={{ ...headingStyle, fontSize: headingSizes.h5 }}>{children}</h5>,
     h6: ({ children }) => <h6 style={{ ...headingStyle, fontSize: headingSizes.h6 }}>{children}</h6>,
@@ -200,13 +237,19 @@ function buildComponents({
     a: ({ href, children }) => {
       const target = href || '';
       if (onSourceLink && target.startsWith('#wiki-source/')) {
-        const raw = target.slice('#wiki-source/'.length);
+        const raw = splitWikiSection(target.slice('#wiki-source/'.length)).path;
         let documentId = raw;
         try { documentId = decodeURIComponent(raw); } catch { /* Keep original text. */ }
         return <a href={target} onClick={(event) => {
           event.preventDefault();
-          if (documentId) onSourceLink(documentId);
+          if (documentId) onSourceLink(documentId, target);
         }} style={{ color: '#2563eb', cursor: 'pointer' }}>{children}</a>;
+      }
+      if (onSectionLink && target.startsWith('#') && target.length > 1 && !target.startsWith('#wiki')) {
+        return <a href={target} onClick={(event) => {
+          event.preventDefault();
+          onSectionLink(splitWikiSection(target).section);
+        }} style={{ color: 'var(--yx-accent)' }}>{children}</a>;
       }
       if (onInternalLink && target.startsWith(WIKI_LINK_PREFIX)) {
         const raw = target.slice(WIKI_LINK_PREFIX.length);
@@ -254,7 +297,8 @@ function buildComponents({
             <div className="yx-md-embed" style={embedStyle}>
               <MarkdownBody
                 content={source}
-                components={buildComponents({ markdownFence: false, onInternalLink, onSourceLink, imagePlaceholder, images, onOpenImageSource })}
+                wikiMath={wikiMath}
+                components={buildComponents({ markdownFence: false, onInternalLink, onSourceLink, onSectionLink, wikiMath, imagePlaceholder, images, onOpenImageSource })}
               />
             </div>
           );
@@ -295,12 +339,16 @@ export default function MarkdownContent({
   headingIds,
   images,
   onOpenImageSource,
+  wikiMath,
+  wikiSections,
+  onSectionLink,
 }: MarkdownContentProps) {
   return (
-    <div style={{ fontSize: 14, lineHeight: 1.8, color: 'var(--yx-text-body)', wordBreak: 'break-word' }}>
+    <div style={{ fontSize: wikiMath ? 'var(--wiki-prose-size, 14px)' : 14, lineHeight: 1.8, color: 'var(--yx-text-body)', wordBreak: 'break-word' }}>
       <MarkdownBody
         content={content}
-        components={buildComponents({ markdownFence: true, headingIds, onInternalLink, onSourceLink, imagePlaceholder, images, onOpenImageSource })}
+        wikiMath={wikiMath}
+        components={buildComponents({ markdownFence: true, headingIds, onInternalLink, onSourceLink, wikiMath, wikiSections, onSectionLink, imagePlaceholder, images, onOpenImageSource })}
       />
     </div>
   );

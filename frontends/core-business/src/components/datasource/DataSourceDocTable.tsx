@@ -164,6 +164,8 @@ export default function DataSourceDocTable({
           llmWikiCompileStatus={record.llmWikiCompileStatus}
           llmWikiCompileError={record.llmWikiCompileError}
           errorMessage={record.errorMessage}
+          errorCode={record.errorCode}
+          errorParams={record.errorParams}
           ontologyError={record.ontologyError}
         />
       ),

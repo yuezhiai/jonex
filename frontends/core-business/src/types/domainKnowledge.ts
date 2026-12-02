@@ -702,8 +702,12 @@ export interface ManualDocItem {
   docStatus?: string;
   /** 后端原始 ontology_status：pending/extracting/ready/failed。 */
   ontologyStatus?: string;
-  /** 解析失败原因。 */
+  /** 解析失败原因（兜底文案；有 `errorCode` 时前端按语言渲染代号）。 */
   errorMessage?: string;
+  /** 失败原因代号（后端 `error_code`，如超时）—— 前端按当前语言渲染。 */
+  errorCode?: string;
+  /** 失败原因参数（`error_code` 的占位符值）。 */
+  errorParams?: Record<string, unknown>;
   /** 编译失败原因。 */
   ontologyError?: string;
   /** [jonex] LLM-Wiki 编译状态：NULL/compiling/compiled/stale/failed（顶层字段 llm_wiki_compile_status）。 */
@@ -1343,7 +1347,18 @@ export interface WikiSourceImage {
   visual_read_id?: string;
 }
 
+export interface WikiArticleSourceLink {
+  document_id: string;
+  label: string;
+  page_number?: number;
+  time_start?: number;
+  time_end?: number;
+  spans?: { page_idx: number; bbox: number[]; origin?: string }[];
+  context_segments?: { text: string; highlight: boolean }[];
+}
+
 export interface WikiPageContent {
+  sourceLinks?: Record<string, WikiArticleSourceLink>;
   /** canonical 引擎路径（jonex_wiki 阅读界面用它做页面身份） */
   path: string;
   section: 'summaries' | 'concepts' | 'entities';
@@ -1477,7 +1492,18 @@ export interface WikiOutline {
 }
 
 /** 目录视图（GET /knowledge-base/wiki/outline） */
+export interface WikiCompileUsage {
+  understanding_input: number;
+  understanding_unknown_requests: number;
+  writing_input: number;
+  batch_input_limit: number;
+  batch_final_input_limit: number;
+  batches: { name: string; input: number; estimated_input: number; final_input: number; estimated_final_input: number }[];
+  recovered: { batch: string; mode: string; reason: string }[];
+}
+
 export interface WikiOutlineView {
+  compileUsage?: WikiCompileUsage;
   knowledgeBaseId: string;
   bundleSha?: string | null;
   pageCount: number;

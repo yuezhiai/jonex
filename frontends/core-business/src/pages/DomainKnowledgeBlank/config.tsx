@@ -18,7 +18,6 @@ import type { ColumnsType } from 'antd/es/table';
 import type { ManualDocItem } from '@/types/domainKnowledge';
 import type { AccessMethodItem } from '@/types/dataSource';
 import DocumentStatusBadge from '@/components/DocumentStatusBadge';
-import DocumentQualityBadge from '@/components/DocumentQualityBadge';
 import { accessMethodDisplayName } from '@/utils/dataSourceDisplay';
 
 const actionItems = (record: ManualDocItem, handlers: ActionHandlers, t: TFunction, canWrite: boolean, paused?: boolean, onToggleCompilation?: () => void, controlDisabled?: boolean, showModelUpdate = true): MenuProps['items'] => [
@@ -206,18 +205,6 @@ export const createColumns = (
       width: 160,
     },
     {
-      title: t('domainKnowledge.quality.column'),
-      key: 'quality',
-      width: 100,
-      render: (_: unknown, record: ManualDocItem) => (
-        <DocumentQualityBadge
-          supported={record.qualitySupported}
-          verdict={record.qualityVerdict}
-          reasons={record.qualityReasons}
-        />
-      ),
-    },
-    {
       title: t('common.status'),
       dataIndex: 'status',
       key: 'status',
@@ -231,6 +218,8 @@ export const createColumns = (
           llmWikiCompileStatus={record.llmWikiCompileStatus}
           llmWikiCompileError={record.llmWikiCompileError}
           errorMessage={record.errorMessage}
+          errorCode={record.errorCode}
+          errorParams={record.errorParams}
           ontologyError={record.ontologyError}
         />
       ),

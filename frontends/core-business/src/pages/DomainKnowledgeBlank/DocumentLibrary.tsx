@@ -35,7 +35,7 @@ import { batchDownloadDocuments } from '@/utils/batchDocumentDownload';
 import { listAccessMethods } from '@/api/dataSource';
 import type { ManualDocItem, FolderItem } from '@/types/domainKnowledge';
 import type { AccessMethodItem } from '@/types/dataSource';
-import { FILTER_PHASES, PHASE_DISPLAY, type DocPhase } from '@/utils/docPhase';
+import { deriveDocPhase, FILTER_PHASES, PHASE_DISPLAY, type DocPhase } from '@/utils/docPhase';
 import { useDocumentViewer } from '@/components/DocumentViewer';
 import UploadModal from './UploadModal';
 import FolderNameModal from './FolderNameModal';
@@ -48,6 +48,9 @@ import './index.scss';
 
 // 用 type 而非 interface：需要隐式索引签名才能满足 CommonTable 的 F extends Record<string, unknown>
 type DocQuery = { keyword?: string; phase?: DocPhase[] };
+
+/** 还在流转中的 phase：页面上有这类文档时才需要轮询列表。 */
+const ACTIVE_PHASES = new Set<DocPhase>(['parsing', 'ingesting', 'compiling', 'deleting']);
 
 interface DocumentLibraryProps {
   kbId: string;
@@ -110,6 +113,16 @@ export default function DocumentLibrary({
   const [dropTargetId, setDropTargetId] = useState<string | null>(null);
   const [accessMethods, setAccessMethods] = useState<AccessMethodItem[]>([]);
   const tableRef = useRef<CommonTableRef>(null);
+  /** 当前页是否还有流转中的文档：有就按固定间隔静默重取，状态自己会走完 */
+  const [hasActiveDocs, setHasActiveDocs] = useState(false);
+  /**
+   * 「重新编译」的乐观状态遮罩：文档 id → 过期时间。
+   *
+   * 后端把 compile_1 交给任务中心是异步的，接口返回时文档还是旧状态（已编译），
+   * 要等约 2 秒后端才转成「编译中」。点完按钮立刻重取也还是旧值 —— 这里先把这一行
+   * 按「编译中」渲染，等后端真的进入流转态（或 60 秒过期）再撤掉遮罩。
+   */
+  const optimisticCompiling = useRef<Record<string, number>>({});
   const compilation = useWikiCompilation(kbId, kbType === 'jonex_wiki');
   useEffect(() => {
     if (!compilation.state) return;
@@ -228,10 +241,50 @@ export default function DocumentLibrary({
         phase: params.phase,
         folder_id: currentKey !== 'all' ? String(currentKey) : undefined,
       });
-      return { list: res.list, total: res.pagination.total };
+      // 乐观遮罩：点过「重新编译」但后端还没进入流转态的文档，先按「编译中」渲染；
+      // 后端一旦自己报出流转态（或遮罩过期），遮罩即失效
+      const now = Date.now();
+      const list = res.list.map((doc) => {
+        const expireAt = optimisticCompiling.current[doc.id];
+        if (!expireAt || expireAt < now) return doc;
+        const phase = deriveDocPhase(
+          doc.docStatus,
+          doc.ontologyStatus,
+          doc.llmWikiCompileStatus,
+          doc.kbType ?? kbType,
+        );
+        if (phase !== null && ACTIVE_PHASES.has(phase)) return doc;
+        return { ...doc, ontologyStatus: 'extracting', llmWikiCompileStatus: 'compiling' };
+      });
+      // 已过期 / 后端已接管 / 已不在当前页的遮罩清掉
+      for (const [id, expireAt] of Object.entries(optimisticCompiling.current)) {
+        if (expireAt < now || !res.list.some((doc) => doc.id === id)) {
+          delete optimisticCompiling.current[id];
+        }
+      }
+      // 本轮数据里还有解析/编译中的文档 → 开启轮询；全部终态就停
+      setHasActiveDocs(
+        list.some((doc) => {
+          const phase = deriveDocPhase(
+            doc.docStatus,
+            doc.ontologyStatus,
+            doc.llmWikiCompileStatus,
+            doc.kbType ?? kbType,
+          );
+          return phase !== null && ACTIVE_PHASES.has(phase);
+        }),
+      );
+      return { list, total: res.pagination.total };
     },
-    [kbId, selectedKeys],
+    [kbId, kbType, selectedKeys],
   );
+
+  // 页面有流转中的文档时每 5 秒静默重取一次（状态机在后端推进，前端只负责把结果带出来）
+  useEffect(() => {
+    if (!hasActiveDocs) return undefined;
+    const timer = window.setInterval(() => tableRef.current?.refresh({ silent: true }), 5000);
+    return () => window.clearInterval(timer);
+  }, [hasActiveDocs]);
 
   // 翻页或改筛选后清空行选中（避免批量移动/下载作用于当前数据集之外的旧选中）。
   // 返回同一引用，让本来就空的时候 React 直接跳过重渲染。
@@ -295,6 +348,10 @@ export default function DocumentLibrary({
       try {
         await retryDocumentOntology(kbId, record.id);
         message.success(t('common.recompileTriggered'));
+        // 后端把 compile_1 交给任务中心是异步的，接口返回时文档还是「已编译」。
+        // 先给这一行打「编译中」的乐观遮罩（60 秒过期），立刻重取时就能直接显示新状态；
+        // 后端真正进入流转态后遮罩自动失效，轮询继续接管后续进度。
+        optimisticCompiling.current[record.id] = Date.now() + 60_000;
         reload();
       } catch (err: any) {
         message.error(err?.message || t('common.recompileFailed'));

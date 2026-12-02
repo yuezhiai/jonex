@@ -660,6 +660,9 @@ interface BackendDocItem {
   status: string;
   ontology_status?: string;
   error_message?: string;
+  /** 失败原因代号 + 参数（后端 to_dict 顶层字段，2026-11-27 加）。 */
+  error_code?: string;
+  error_params?: Record<string, unknown>;
   ontology_error?: string;
   created_at?: string;
   updated_at?: string;
@@ -723,6 +726,8 @@ export function mapBackendDoc(doc: BackendDocItem, knowledgeBaseId: string, _t: 
     docStatus: doc.status,
     ontologyStatus: doc.ontology_status,
     errorMessage: doc.error_message,
+    errorCode: doc.error_code,
+    errorParams: doc.error_params,
     ontologyError: doc.ontology_error,
     // [jonex] LLM-Wiki 编译状态（顶层字段；metadata 兼容旧 JSONB 读点）
     llmWikiCompileStatus: doc.llm_wiki_compile_status || (meta.openkb_compile_status as string) || undefined,
@@ -779,24 +784,6 @@ export async function getManualDocList(
   // 后端已支持 keyword 过滤（DocumentListRequest.keyword，对 file_name/file_path 做 ilike），
   // 且返回真实 total（repo.count），分页直接采用后端结果，不再做客户端二次过滤。
   const list = backendResult.items.map((d) => mapBackendDoc(d, params.knowledgeBaseId, _t));
-
-  // 解析质量摘要：一页一次批量请求（不做 N+1）。**失败不拖垮列表** ——
-  // 质量是附加信息，列退化为「—」；这是与「列表本身加载失败」不同的失败面。
-  try {
-    const summaries = await getDocumentQualityReports(
-      params.knowledgeBaseId,
-      list.map((d) => d.id),
-    );
-    const byId = new Map(summaries.map((s) => [s.document_id, s]));
-    for (const item of list) {
-      const summary = byId.get(item.id);
-      item.qualitySupported = summary?.supported ?? false;
-      item.qualityVerdict = summary?.verdict ?? null;
-      item.qualityReasons = summary?.reasons ?? [];
-    }
-  } catch {
-    // 静默：徽标列显示「—」即可，不弹错。
-  }
 
   return {
     list,

@@ -55,4 +55,35 @@ if (typeof window !== 'undefined') {
     (window as any).IntersectionObserver = IntersectionObserverStub;
     (globalThis as any).IntersectionObserver = IntersectionObserverStub;
   }
+
+  // 这份 jsdom 构建没有 localStorage（window 上也没有），而 shared-lib 的存储工具
+  // 直接用裸 `localStorage`，测试里 import 到 store 会在模块初始化时抛。这里补一份
+  // 内存实现（只供测试用，不做持久化）。
+  if (typeof (globalThis as any).localStorage === 'undefined') {
+    const store = new Map<string, string>();
+    const localStorageShim = {
+      getItem: (key: string) => (store.has(key) ? (store.get(key) as string) : null),
+      setItem: (key: string, value: string) => {
+        store.set(String(key), String(value));
+      },
+      removeItem: (key: string) => {
+        store.delete(key);
+      },
+      clear: () => store.clear(),
+      key: (index: number) => [...store.keys()][index] ?? null,
+      get length() {
+        return store.size;
+      },
+    };
+    Object.defineProperty(globalThis, 'localStorage', {
+      value: localStorageShim,
+      writable: true,
+      configurable: true,
+    });
+    Object.defineProperty(window, 'localStorage', {
+      value: localStorageShim,
+      writable: true,
+      configurable: true,
+    });
+  }
 }

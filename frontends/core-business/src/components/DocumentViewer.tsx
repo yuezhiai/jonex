@@ -52,6 +52,8 @@ interface OpenOptions {
   chunkIndex?: number | null;
   /** 引用位置中用于缩小 span 范围的字段（page/table/row/image） */
   spanExpect?: SpanExpect;
+  sourceSpans?: SourceSpan[];
+  sourceContext?: { text: string; highlight: boolean }[];
 }
 
 interface ViewerState {
@@ -69,6 +71,7 @@ interface ViewerState {
   spanExpect?: SpanExpect;
   /** 引用 bbox；加载成功才切换 PdfBboxViewer，空/失败保持 iframe */
   spans?: SourceSpan[] | null;
+  sourceContext?: OpenOptions['sourceContext'];
   /** 文本原文：Markdown 保留格式，其他文本直接显示，避免 iframe 空白。 */
   content?: string;
 }
@@ -153,6 +156,7 @@ export function useDocumentViewer() {
               setState({
                 open: true, kind, url: finalUrl, name: opts.fileName, docId: opts.docId,
                 timeStart, timeEnd, page, chunkIndex, spanExpect, spans: null, content: text,
+                sourceContext: opts.sourceContext,
               });
               return;
             }
@@ -163,7 +167,8 @@ export function useDocumentViewer() {
         // image：302 直连对象存储即可（来源须在 CSP img-src 白名单内）
         setState({
           open: true, kind, url: finalUrl, name: opts.fileName, docId: opts.docId,
-          timeStart, timeEnd, page, chunkIndex, spanExpect, spans: null,
+          timeStart, timeEnd, page, chunkIndex, spanExpect, spans: opts.sourceSpans ?? null,
+          sourceContext: opts.sourceContext,
         });
         // bbox 增强：仅当仍是本次打开且拿到有效 spans 时切换查看器。
         if (spansPromise) {
@@ -268,8 +273,16 @@ export function useDocumentViewer() {
       // 里被源抽屉盖住。分层见 `WikiEvidenceDrawer` 顶部注释；1200 仍低于 antd 的
       // message / notification（2110），轻提示不会被挡。
       zIndex={1200}
-      styles={{ body: { padding: isFrame || isVideo || isImage ? 0 : 24 } }}
+      styles={{ body: { padding: isFrame || isVideo || isImage ? 0 : 24,
+        ...(state.sourceContext?.length ? { maxHeight: '80vh', overflowY: 'auto' } : {}) } }}
     >
+      {!!state.sourceContext?.length && <details style={{ padding: '10px 16px', background: 'var(--yx-bg-subtle)' }}>
+        <summary style={{ cursor: 'pointer' }}>{t('domainKnowledge.wikiReader.sourceContext')}</summary>
+        <p style={{ whiteSpace: 'pre-wrap', margin: '8px 0 0' }}>
+          {state.sourceContext.map((segment, index) => segment.highlight
+            ? <mark key={index}>{segment.text}</mark> : <React.Fragment key={index}>{segment.text}</React.Fragment>)}
+        </p>
+      </details>}
       {state.kind === 'video' ? (
         <video
           src={state.url}

@@ -10,6 +10,7 @@ import {
   HourglassOutlined,
 } from '@ant-design/icons';
 import { deriveDocPhase, PHASE_DISPLAY, type DocPhase, type PhaseIcon } from '@/utils/docPhase';
+import { failureReasonText } from '@/utils/docFailureReason';
 import { isLlmWikiType } from '@/utils/kbType';
 
 const ICON_MAP: Record<PhaseIcon, React.ComponentType<{ style?: React.CSSProperties }>> = {
@@ -33,8 +34,12 @@ export interface DocumentStatusBadgeProps {
   llmWikiCompileStatus?: string | null;
   /** [jonex] llm-wiki 文档的 llm_wiki_compile_error（compile_failed 时 hover 展示）。 */
   llmWikiCompileError?: string | null;
-  /** 解析失败原因（parse_failed 时 hover 展示）。 */
+  /** 解析失败原因（parse_failed 时 hover 展示；兜底文案）。 */
   errorMessage?: string | null;
+  /** 失败原因代号（后端 `error_code`，如超时）—— 前端按当前语言渲染，缺省回落 errorMessage。 */
+  errorCode?: string | null;
+  /** 失败原因参数（`error_code` 的占位符值）。 */
+  errorParams?: Record<string, unknown> | null;
   /** 编译失败原因（compile_failed 时 hover 展示；llm-wiki 文档用 llmWikiCompileError）。 */
   ontologyError?: string | null;
 }
@@ -53,9 +58,11 @@ export default function DocumentStatusBadge({
   llmWikiCompileStatus,
   llmWikiCompileError,
   errorMessage,
+  errorCode,
+  errorParams,
   ontologyError,
 }: DocumentStatusBadgeProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const phase: DocPhase | null = deriveDocPhase(docStatus, ontologyStatus, llmWikiCompileStatus, kbType, compilationPaused);
   if (!phase) return <span style={{ color: '#cbd5e1' }}>—</span>;
 
@@ -96,13 +103,19 @@ export default function DocumentStatusBadge({
     </span>
   );
 
-  // 失败态挂错误 tooltip（有原因才挂）；llm-wiki 文档的编译失败原因在 llmWikiCompileError
-  const errText =
-    phase === 'parse_failed'
-      ? errorMessage
-      : phase === 'compile_failed'
-        ? (isLlmWikiType(kbType) ? llmWikiCompileError : ontologyError)
-        : undefined;
+  // 失败态挂错误 tooltip（有原因才挂）：**原因代号优先**（后端存 code+params，
+  // 前端按当前语言渲染），词条不认识才回落 error_message / 编译错误原文。
+  const errText = failureReasonText({
+    phase,
+    errorCode,
+    errorParams,
+    errorMessage,
+    ontologyError,
+    llmWikiCompileError,
+    kbType,
+    hasMessage: (key) => i18n.exists(key),
+    translate: (key, params) => t(key, params),
+  });
   if (errText) {
     return <Tooltip title={errText}>{badge}</Tooltip>;
   }

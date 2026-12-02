@@ -1,15 +1,14 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Input, Button, Table, Tag, Modal, Space, message, Result, Spin, Select } from 'antd';
+import { Input, Button, Table, Tag, Space, message, Result, Spin, Select } from 'antd';
 import {
   PlusOutlined,
   SearchOutlined,
   ReloadOutlined,
   KeyOutlined,
 } from '@ant-design/icons';
-import { useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { useStore } from '@/store';
-import { SPACE_URL_PARAM } from '@jonex/shell-sdk';
+import useSpaceUrlSync from '@/hooks/useSpaceUrlSync';
 import { DangerConfirmModal, PageContent, PageHeader } from '@jonex/shared-lib';
 import type { ColumnsType } from 'antd/es/table';
 import {
@@ -17,16 +16,12 @@ import {
   createService,
   updateService,
   deleteService,
-  listServiceApiKeys,
-  createServiceApiKey,
-  deleteServiceApiKey,
 } from '../../api/domainService';
 import {
   getServiceStatusMap,
   type DomainServiceFormData,
   type DomainServiceItem,
   type KnowledgeBaseOption,
-  type ServiceApiKeyItem,
 } from '../../types/domainService';
 import { getDomainKnowledgeList } from '../../api/domainKnowledge';
 import ServiceConfigModal from '@/pages/DomainManagement/ServiceConfigModal';
@@ -39,7 +34,7 @@ const DomainManagementServices = function DomainManagementServices() {
 
   // 空间管理权限（owner/租户管理员）：服务增删改、启停、配置、API key 均为管理动作
   const canManageServices = global.currentSpace?.can_write_space ?? false;
-  const [searchParams, setSearchParams] = useSearchParams();
+  useSpaceUrlSync();
 
   // ── Data state ──
   const [services, setServices] = useState<DomainServiceItem[]>([]);
@@ -56,12 +51,9 @@ const DomainManagementServices = function DomainManagementServices() {
   // ── Modal state ──
   const [deleteTarget, setDeleteTarget] = useState<DomainServiceItem | null>(null);
 
-  // Service Config modal (API Keys)
+  // Service Config modal（只读接入信息；Key 管理收敛到生态管理）
   const [srvConfigOpen, setSrvConfigOpen] = useState(false);
   const [srvConfigTarget, setSrvConfigTarget] = useState<DomainServiceItem | null>(null);
-  const [apiKeys, setApiKeys] = useState<ServiceApiKeyItem[]>([]);
-  const [apiKeysLoading, setApiKeysLoading] = useState(false);
-  const [creatingKey, setCreatingKey] = useState(false);
 
   // Knowledge base list for form
   const [availableKbs, setAvailableKbs] = useState<KnowledgeBaseOption[]>([]);
@@ -94,29 +86,8 @@ const DomainManagementServices = function DomainManagementServices() {
     global.loadSpaces();
   }, []);
 
-  // URL sync
   useEffect(() => {
-    const urlSpaceId = searchParams.get(SPACE_URL_PARAM);
-    if (urlSpaceId && global.spaces.some((s) => s.id === urlSpaceId)) {
-      global.setCurrentSpaceId(urlSpaceId, { persist: true, broadcast: false });
-    }
-  }, []);
-
-  useEffect(() => {
-    if (global.spacesLoaded) {
-      loadServices();
-      const urlSpaceId = searchParams.get(SPACE_URL_PARAM);
-      if (global.currentSpaceId && global.currentSpaceId !== urlSpaceId) {
-        setSearchParams(
-          (prev) => {
-            const next = new URLSearchParams(prev);
-            next.set(SPACE_URL_PARAM, global.currentSpaceId!);
-            return next;
-          },
-          { replace: true },
-        );
-      }
-    }
+    if (global.spacesLoaded) loadServices();
   }, [global.currentSpaceId, global.spacesLoaded]);
 
   // Load KB list for form
@@ -218,49 +189,10 @@ const DomainManagementServices = function DomainManagementServices() {
     }
   };
 
-  // ── Service Config modal ──
-  const openSrvConfig = async (item: DomainServiceItem) => {
+  // ── Service Config modal（只读接入信息）──
+  const openSrvConfig = (item: DomainServiceItem) => {
     setSrvConfigTarget(item);
     setSrvConfigOpen(true);
-    setApiKeysLoading(true);
-    try {
-      const result = await listServiceApiKeys(item.id);
-      setApiKeys(result.items || []);
-    } catch {
-      setApiKeys([]);
-    } finally {
-      setApiKeysLoading(false);
-    }
-  };
-
-  const handleCreateKey = async () => {
-    if (!srvConfigTarget) return;
-    setCreatingKey(true);
-    try {
-      const newKey = await createServiceApiKey(srvConfigTarget.id, { expires_in_days: 365 });
-      setApiKeys((prev) => [newKey, ...prev]);
-      message.success(t('common.apiKeyCreated'));
-    } catch (err: unknown) {
-      message.error(err instanceof Error ? err.message : t('common.saveFailed'));
-    } finally {
-      setCreatingKey(false);
-    }
-  };
-
-  const handleDeleteKey = async (keyId: string) => {
-    if (!srvConfigTarget) return;
-    Modal.confirm({
-      title: t('common.confirmDeleteApiKey'),
-      content: t('common.apiKeyDeleteWarning'),
-      okText: t('common.okText'),
-      okType: 'danger',
-      cancelText: t('common.cancel'),
-      onOk: async () => {
-        await deleteServiceApiKey(srvConfigTarget.id, keyId);
-        setApiKeys((prev) => prev.filter((k) => k.id !== keyId));
-        message.success(t('common.apiKeyDeleted'));
-      },
-    });
   };
 
   const typeLabel = (v: string | null): string => {
@@ -472,11 +404,6 @@ const DomainManagementServices = function DomainManagementServices() {
             open={srvConfigOpen}
             canManage={canManageServices}
             srvConfigTarget={srvConfigTarget}
-            apiKeys={apiKeys}
-            apiKeysLoading={apiKeysLoading}
-            creatingKey={creatingKey}
-            onCreateKey={handleCreateKey}
-            onDeleteKey={handleDeleteKey}
             onCancel={() => setSrvConfigOpen(false)}
           />
         </div>

@@ -130,18 +130,6 @@ export function candidateToPermMember(
   };
 }
 
-/** API Key 条目 */
-export interface ServiceApiKeyItem {
-  id: string;
-  service_id: string;
-  key_prefix: string;
-  key_encrypted: string;
-  expires_at: string | null;
-  /** 是否启用：后端 SmallInteger 透出 0/1（1=启用） */
-  is_active: number;
-  created_at: string | null;
-}
-
 /** 原型中的知识库列表（后端暂无独立列表接口） */
 export const MOCK_KNOWLEDGE_BASES: KnowledgeBaseOption[] = [
   { id: 'kb-finance', name: 'Financial Products KB' },

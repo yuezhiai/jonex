@@ -14,6 +14,7 @@ import type {
   WikiBacklinkResult,
   WikiClaim,
   WikiClaimResult,
+  WikiCompileUsage,
   WikiLinkMeta,
   WikiOutline,
   WikiOutlineNode,
@@ -90,6 +91,7 @@ interface BackendTopicEdge {
 }
 
 interface BackendOutlineView {
+  compile_usage?: WikiCompileUsage;
   knowledge_base_id: string;
   bundle_sha?: string | null;
   page_count: number;
@@ -116,6 +118,7 @@ interface BackendReference {
 }
 
 interface BackendPageContent extends Partial<Omit<WikiPageContent, 'references' | 'linkMeta'>> {
+  source_links?: WikiPageContent['sourceLinks'];
   /** 适配器输出的 canonical 路径（与 path 一致；显式映射，避免 camelCase 漏转） */
   engine_path?: string;
   table_data?: WikiPageContent['tableData'];
@@ -209,6 +212,7 @@ function mapView(res: BackendOutlineView): WikiOutlineView {
     instruction: res.instruction || null,
     generatedAt: res.generated_at || null,
     catalogFingerprint: res.catalog_fingerprint || '',
+    compileUsage: res.compile_usage,
     stale: res.stale === true,
     topicEdges: mapTopicEdges(res.topic_edges),
   };
@@ -289,6 +293,7 @@ export function getWikiReaderPage(kbId: string, path: string): Promise<WikiPageC
       whyVisit: l.why_visit || '',
     })),
     references: mapReferences(res.references),
+    sourceLinks: res.source_links ?? {},
     tableData: res.table_data,
     images: res.images || [],
     imagesTotal: res.images_total || 0,

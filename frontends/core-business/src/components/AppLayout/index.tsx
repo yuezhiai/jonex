@@ -1,8 +1,8 @@
 import { useEffect, useRef } from 'react';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import useDocumentTitle from '@/hooks/useDocumentTitle';
-import { useStore } from '@/store';
-import { onSpaceChanged, onSpacesInvalidated } from '@jonex/shell-sdk';
+import { useGlobalStore, useStore } from '@/store';
+import { onSpaceChanged, onSpacesInvalidated, readPersistedSpaceId } from '@jonex/shell-sdk';
 import RouteSync from '@/components/RouteSync';
 
 const AppLayout = () => {
@@ -16,6 +16,13 @@ const AppLayout = () => {
   useDocumentTitle();
 
   useEffect(() => {
+    // 挂载时以持久化为准校一次：本应用不在前台期间别处切过空间，事件已经被错过
+    // （子应用是独立文档，卸载期间的 storage 通知没人接）
+    const persisted = readPersistedSpaceId();
+    if (persisted && persisted !== useGlobalStore.getState().currentSpaceId) {
+      useGlobalStore.getState().setCurrentSpaceId(persisted, { persist: false, broadcast: false });
+    }
+
     global.loadSpaces();
 
     const unsubChanged = onSpaceChanged((spaceId) => {

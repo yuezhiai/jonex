@@ -13,11 +13,11 @@ import {
   DatabaseOutlined,
   LineChartOutlined,
 } from '@ant-design/icons';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { useStore } from '@/store';
 import { useQuota } from '@/hooks/useQuota';
-import { SPACE_URL_PARAM } from '@jonex/shell-sdk';
+import useSpaceUrlSync from '@/hooks/useSpaceUrlSync';
 import { PageHeader, PageContent } from '@jonex/shared-lib';
 import type { DomainKnowledgeItem, KnowledgeBaseType } from '@/types/domainKnowledge';
 import {
@@ -67,7 +67,7 @@ const DomainKnowledge = function DomainKnowledge() {
   const { global } = useStore();
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const [searchParams, setSearchParams] = useSearchParams();
+  useSpaceUrlSync();
 
   // 租户级配额：知识库数量上限（达限禁用新建按钮；新建/删除后重新拉取刷新 used）
   const { getQuota, isReached, reload: reloadQuota } = useQuota();
@@ -134,28 +134,7 @@ const DomainKnowledge = function DomainKnowledge() {
   const debounceRef = useRef<ReturnType<typeof setTimeout>>();
 
   // ── URL sync ────────────────────────────────────────
-  // 页面挂载时 URL 优先覆盖 store
-  useEffect(() => {
-    const urlSpaceId = searchParams.get(SPACE_URL_PARAM);
-    if (urlSpaceId && global.spaces.some((s) => s.id === urlSpaceId)) {
-      global.setCurrentSpaceId(urlSpaceId, { persist: true, broadcast: false });
-    }
-  }, []);
-
-  // store 变化时写回 URL
-  useEffect(() => {
-    const urlSpaceId = searchParams.get(SPACE_URL_PARAM);
-    if (global.currentSpaceId && global.currentSpaceId !== urlSpaceId) {
-      setSearchParams(
-        (prev) => {
-          const next = new URLSearchParams(prev);
-          next.set(SPACE_URL_PARAM, global.currentSpaceId!);
-          return next;
-        },
-        { replace: true },
-      );
-    }
-  }, [global.currentSpaceId]);
+  useSpaceUrlSync();
 
   // ── fetch helpers ────────────────────────────────────
   const fetchList = useCallback(

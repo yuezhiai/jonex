@@ -109,39 +109,6 @@
   }
 }
 
-/* ── 接入元信息 ── */
-.scm-meta {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 116px 116px;
-  gap: 14px;
-  margin: 0 0 6px;
-  padding: 12px 16px;
-  border-radius: 10px;
-  background: var(--yx-bg-subtle);
-  border: 1px solid var(--yx-border-light);
-
-  dt {
-    margin-bottom: 5px;
-    font-size: 11.5px;
-    font-weight: 500;
-    letter-spacing: 0.2px;
-    color: var(--yx-text-muted);
-  }
-
-  dd {
-    margin: 0;
-    font-size: 13px;
-    color: #1e293b;
-    min-width: 0;
-  }
-}
-
-.scm-meta-item.is-wide dd {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .scm-endpoint.ant-typography {
   font-size: 12.5px;
   padding: 1px 6px;
@@ -173,12 +140,75 @@
 }
 
 /* ── API Key 区 ── */
-.scm-section-head {
+.scm-sub-title {
+  margin: 14px 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #1e293b;
+}
+
+/* 子区块标题与操作按钮同一行（如「调用示例」+ 复制） */
+.scm-sub-head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 10px;
+  gap: 12px;
+}
+
+.scm-sub-head .scm-sub-title {
+  margin: 14px 0 8px;
+}
+
+/* 表格内的接口地址：单行省略，完整内容由 Tooltip 展示 */
+.scm-endpoint-url.ant-typography {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+
+.scm-code {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--yx-bg-subtle);
+  border: 1px solid var(--yx-border-light);
+  font-family: var(--yx-font-mono, 'SF Mono', 'Fira Code', monospace);
+  font-size: 12px;
+  line-height: 1.6;
+  color: #475569;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.scm-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--yx-text-secondary);
+}
+
+.scm-alert {
+  margin-bottom: 12px;
+}
+
+/* ── 授权计数 + 前往 Key 管理 ── */
+.scm-key-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 14px;
+  font-size: 12.5px;
+}
+
+.scm-key-summary-error {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .scm-section-copy {

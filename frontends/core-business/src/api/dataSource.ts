@@ -197,6 +197,10 @@ export async function listDataSourceDocuments(
         docStatus: d.status,
         ontologyStatus: d.ontology_status,
         errorMessage: d.error_message,
+        // 失败原因代号 + 参数：三个数据源页共用这张映射，缺了它们「存代号、按语言渲染」
+        // 在这些页面就失效（只能显示后端冻住的那句话，不随 UI 语言走）。
+        errorCode: d.error_code,
+        errorParams: d.error_params,
         ontologyError: d.ontology_error,
         knowledgeBaseId: kbId,
         dataSourceType: d.data_source_type,
