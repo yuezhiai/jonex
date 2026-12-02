@@ -490,6 +490,56 @@ async def delete_mcp_key(key_id: str, request: Request):
     return await _proxy_platform(request, f"mcp-keys/{key_id}")
 
 
+# ==================== 开放 API Key 管理 ====================
+
+@router.post("/open-api-keys", summary="创建开放 API Key")
+async def create_open_api_key(request: Request):
+    """创建开放 API Key，明文仅返回一次"""
+    return await _proxy_platform(request, "open-api-keys")
+
+
+@router.get("/open-api-keys", summary="获取开放 API Key 列表")
+async def list_open_api_keys(request: Request):
+    """获取租户下所有开放 API Key（含已撤销）"""
+    return await _proxy_platform(request, "open-api-keys")
+
+
+@router.get("/open-api-keys/{key_id}", summary="获取开放 API Key 详情")
+async def get_open_api_key(key_id: str, request: Request):
+    """获取指定开放 API Key 的元数据与授权"""
+    return await _proxy_platform(request, f"open-api-keys/{key_id}")
+
+
+@router.put("/open-api-keys/{key_id}", summary="编辑开放 API Key")
+async def update_open_api_key(key_id: str, request: Request):
+    """编辑开放 API Key 元数据与授权（不重置 Key）"""
+    return await _proxy_platform(request, f"open-api-keys/{key_id}")
+
+
+@router.post("/open-api-keys/{key_id}/toggle", summary="停用/启用开放 API Key")
+async def toggle_open_api_key(key_id: str, request: Request):
+    """停用/启用开放 API Key（可逆）"""
+    return await _proxy_platform(request, f"open-api-keys/{key_id}/toggle")
+
+
+@router.post("/open-api-keys/{key_id}/revoke", summary="撤销开放 API Key")
+async def revoke_open_api_key(key_id: str, request: Request):
+    """撤销开放 API Key（终态）"""
+    return await _proxy_platform(request, f"open-api-keys/{key_id}/revoke")
+
+
+@router.post("/open-api-keys/{key_id}/recreate", summary="重新创建开放 API Key")
+async def recreate_open_api_key(key_id: str, request: Request):
+    """重新创建开放 API Key（仅过期态可用，旧 Key 立即失效）"""
+    return await _proxy_platform(request, f"open-api-keys/{key_id}/recreate")
+
+
+@router.post("/open-api-keys/{key_id}/review", summary="复核开放 API Key")
+async def review_open_api_key(key_id: str, request: Request):
+    """复核待复核 Key：保留或收窄授权"""
+    return await _proxy_platform(request, f"open-api-keys/{key_id}/review")
+
+
 # ==================== MCP 服务目录 ====================
 
 
@@ -511,6 +561,17 @@ async def get_mcp_service_detail(service_id: str, request: Request):
 async def get_mcp_service_authorized_keys(service_id: str, request: Request):
     """查询领域服务已授权的 MCP Key 列表（含派生状态与有效期）"""
     return await _proxy_platform(request, f"mcp-services/{service_id}/authorized-keys")
+
+
+@router.get(
+    "/mcp-services/{service_id}/authorized-key-summary",
+    summary="获取领域服务已授权 Key 数量",
+)
+async def get_mcp_service_authorized_key_summary(service_id: str, request: Request):
+    """统计领域服务当前可用的已授权 Key 数量（MCP + 开放 API 分开计）"""
+    return await _proxy_platform(
+        request, f"mcp-services/{service_id}/authorized-key-summary"
+    )
 
 
 @router.post("/mcp-services/{service_id}/publish", summary="发布 MCP 服务")

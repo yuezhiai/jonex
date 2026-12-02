@@ -303,7 +303,9 @@ async def search_ontology(
     搜索模式：naive / local / global / hybrid（默认 hybrid）。
     支持严格模式（strict_mode=True）多次验证循环确保可靠性。
     支持 with_reasoning 推理链追踪（默认 False），返回逐步推导过程与 chunk 召回信息。
-    响应顶层含 request_id（本次检索的反馈锚点）；MCP 检索不写入搜索历史。"""
+    响应顶层含 request_id（本次检索的反馈锚点）；MCP 检索不写入搜索历史。
+    引用默认不返回对象存储原文链接（raw_url 剥离），需要原文时用 read_source 换取
+    300 秒平台短链；图片给平台短链。"""
     return await tools.search_ontology(service_id, query, mode, top_k, strict_mode, with_reasoning)
 
 
@@ -318,7 +320,9 @@ async def search_deep(
     搜索模式：naive / local / global / hybrid（默认 hybrid）。
     支持严格模式（strict_mode=True）多次验证循环确保可靠性。
     支持 with_reasoning 推理链追踪（默认 False），返回逐步推导过程与 chunk 召回信息。
-    响应顶层含 request_id（本次检索的反馈锚点）；MCP 检索不写入搜索历史。"""
+    响应顶层含 request_id（本次检索的反馈锚点）；MCP 检索不写入搜索历史。
+    引用默认不返回对象存储原文链接（raw_url 剥离），需要原文时用 read_source 换取
+    300 秒平台短链；图片给平台短链。"""
     return await tools.search_deep(service_id, query, mode, top_k, strict_mode, with_reasoning)
 
 
@@ -360,13 +364,19 @@ async def search_mix(
     不确定该用哪个检索工具时优先用它；适用于包含多种管线知识库的领域服务。
     搜索模式：naive / local / global / hybrid（默认 hybrid）。
     支持 with_reasoning 推理链追踪（默认 False），返回逐步推导过程与 chunk 召回信息。
-    响应顶层含 request_id（本次检索的反馈锚点）；MCP 检索不写入搜索历史。"""
+    响应顶层含 request_id（本次检索的反馈锚点）；MCP 检索不写入搜索历史。
+    引用默认不返回对象存储原文链接（raw_url 剥离），需要原文时用 read_source 换取
+    300 秒平台短链；图片给平台短链。"""
     return await tools.search_mix(service_id, query, mode, top_k, with_reasoning)
 
 
 @mcp.tool()
 async def read_source(service_id: str, document_id: str) -> dict:
-    """获取文档源文件的预签名 URL。以领域服务为入口，自动解析文档所属知识库。"""
+    """获取文档源文件的短时下载 URL（300 秒）。以领域服务为入口，自动解析文档所属知识库。
+
+    返回平台地址；打开时平台校验票据与发起端 IP，再 302 到对象存储取字节，
+    字节不经过网关。票据默认绑定发起端 IP：换网络后链接失效，需要时重新调用本工具。
+    音视频不支持经 MCP 下载，请在平台网页端查看。"""
     return await tools.read_source(service_id, document_id)
 
 

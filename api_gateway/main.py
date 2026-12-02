@@ -12,6 +12,7 @@ Jonex 平台 - API 网关
 - 健康检查
 """
 
+import os
 import time
 import uuid
 
@@ -25,10 +26,12 @@ from jonex_core.common import (
     set_request_id,
     register_exception_handlers,
     install_locale_middleware,
+    install_budget_middleware,
     MissingApiKeyError,
     InvalidApiKeyError,
     require_tenant,
 )
+from jonex_core.common.open_api_contract import PREFIX as OPEN_API_PREFIX
 from jonex_core.common.tenant import require_test_token_allowed
 from jonex_core.common.security_guards import (
     assert_secure_gateway_api_key,
@@ -146,6 +149,14 @@ def create_app() -> FastAPI:
 
     # 国际化 locale 中间件（X-Lang 解析 + contextvars 上下文）
     install_locale_middleware(app)
+
+    # 请求级超时预算：网关是整条链路入口，这里只播种一个外层上限；
+    # 每条路由再用自己的超时 min() 一次。客户端同名头不可信，一律忽略。
+    install_budget_middleware(
+        app,
+        seed_ms=int(os.getenv("GATEWAY_REQUEST_BUDGET_MS", "600000")),
+        trust_header=False,
+    )
 
     @app.on_event("startup")
     async def configure_local_file_logging():
@@ -282,7 +293,12 @@ def register_routes(app: FastAPI):
         from api_gateway.routes import knowledge_base_ingest_router, internal_router
         from api_gateway.routes import knowledge_base_lineage_ingest_router
         from api_gateway.routes import task_center_router
+        from api_gateway.routes import open_api_router
         from api_gateway.routes.data_governance import router as data_governance_router
+        # 开放 API 运行时：对外入口 /open/v1，认证与租户全部由 Sidecar 的 yxa_ 链负责。
+        # 前缀与各端点路径都取自 ``jonex_core.common.open_api_contract``，与平台侧
+        # 「API 接入」描述同源（守卫见 tests/unit/test_open_api_contract.py）。
+        app.include_router(open_api_router, prefix=OPEN_API_PREFIX, tags=["开放 API"])
         app.include_router(auth_router, prefix="/api/v1/auth", tags=["认证"])
         app.include_router(platform_router, prefix="/api/v1/platform", tags=["平台管理"])
         app.include_router(knowledge_base_router, prefix="/api/v1/knowledge-base", tags=["知识库"])

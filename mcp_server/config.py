@@ -97,6 +97,14 @@ class Settings:
         "WIKI_BROWSE_DEADLINE_SECONDS", 60, minimum=1, maximum=180
     )
 
+    # 检索原文收口（2026-12-02）：
+    # - SEARCH_EXPOSE_RAW_URL=true 才会把对象存储预签名地址直给第三方；默认 false 收口；
+    # - VIEW_TICKET_BIND_IP=true 时 read_source 票据绑发起端 IP，换网络即失效；
+    # - DOWNLOAD_BASE_URL 为空时按本次请求的 Host/Proto 推导下载地址。
+    SEARCH_EXPOSE_RAW_URL: bool = _env_bool("MCP_SEARCH_EXPOSE_RAW_URL", False)
+    VIEW_TICKET_BIND_IP: bool = _env_bool("MCP_VIEW_TICKET_BIND_IP", True)
+    DOWNLOAD_BASE_URL: str = os.getenv("MCP_DOWNLOAD_BASE_URL", "")
+
     # 限流配置
     REDIS_URL: str = os.getenv("REDIS_URL", "redis://redis:6379/0")
 

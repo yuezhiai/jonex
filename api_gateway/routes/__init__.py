@@ -11,8 +11,10 @@ from .task_center import router as task_center_router
 from .auth import router as auth_router
 from .platform import router as platform_router
 from .business_domain import ecosystem_router
+from .open_api import router as open_api_router
 
 __all__ = [
+    "open_api_router",
     "internal_router",
     "knowledge_base_router",
     "knowledge_base_ingest_router",

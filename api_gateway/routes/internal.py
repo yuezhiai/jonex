@@ -21,12 +21,15 @@ from fastapi import APIRouter, Body, Header, Request
 from fastapi.responses import RedirectResponse
 
 from jonex_core.common import (
+    MIN_ATTEMPT_MS,
     CapabilityInvokeError,
     InvalidApiKeyError,
     InvalidParameterError,
     MissingApiKeyError,
     get_config,
     get_logger,
+    http_timeout,
+    prepare_attempt,
     success_response,
     transmit_locale_header,
 )
@@ -43,9 +46,9 @@ router = APIRouter()
 # ── Action 白名单 ─────────────────────────────────────────────────
 _ALLOWED_ACTIONS = frozenset({
     "deep_query", "expand_ontology_neighbors", "generate_upload_url",
-    "get_document_status", "get_raw_url", "get_service",
-    # MCP 列式浏览：页面图源 / 目录 / 断言
-    "get_wiki_page_graph", "get_wiki_outline", "get_wiki_claims",
+    "get_document_status", "get_raw_url", "get_raw_view_url", "get_service",
+    # MCP 列式浏览：正文 / 页面图源 / 目录 / 断言
+    "get_wiki_page", "get_wiki_page_graph", "get_wiki_outline", "get_wiki_claims",
     # 版本化图与图浏览
     "get_wiki_graph_types", "search_wiki_nodes", "get_wiki_node",
     "get_wiki_neighbors", "get_wiki_graph_evidence", "get_wiki_media",
@@ -278,11 +281,20 @@ async def _call_kb_capability_mcp(
                 is_final=True,
                 wait_before_ms=wait_before_ms,
             ) as att:
+                # 请求级超时预算：每次尝试前重算。MCP 调用同样走网关中间件播种的
+                # 预算，慢检索（wiki/mix/deep）不能各自按固定上限重新计时。
+                attempt_timeout, remaining_ms = prepare_attempt(timeout, headers)
+                if remaining_ms is not None and remaining_ms <= MIN_ATTEMPT_MS:
+                    raise CapabilityInvokeError(
+                        message="知识库能力调用超时",
+                        details={"action": action},
+                    )
                 try:
                     response = await client.post(
                         f"{config.SIDECAR_URL}/invoke",
                         json=sidecar_payload,
                         headers=headers,
+                        timeout=http_timeout(attempt_timeout),
                     )
                     result = response.json()
                     if response.status_code != 200 or not result.get("success", False):

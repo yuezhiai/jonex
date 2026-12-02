@@ -16,6 +16,7 @@ platform.mcp_key_service_mappings 预载进 ctx.service_permissions。
 """
 import asyncio
 import logging
+import re
 import uuid
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
@@ -47,10 +48,21 @@ class McpAuthContext:
     # service_id → permission_level（call|view），由中间件预载自 mcp_key_service_mappings
     service_permissions: dict[str, str] = field(default_factory=dict)
     space_id: str | None = None
+    # 本次请求的真实客户端 IP（X-Real-IP → XFF 首段 → TCP 对端）：
+    # read_source 票据按它绑 IP；旧测试构造的 ctx 可为 None。
+    client_ip: str | None = None
+    # 本次请求的对外地址（Proto + Host）：下载链接按它拼绝对前缀。
+    public_base_url: str | None = None
 
 
 _auth_ctx: ContextVar[Optional["McpAuthContext"]] = ContextVar(
     "jonex_mcp_auth", default=None
+)
+
+# Host 头白名单：域名 / IPv4 / 带方括号的 IPv6，可选端口。
+# 下载链接把这个值拼进 URL，异常字符一律拒绝（返回 None 由调用方处理）。
+_HOST_RE = re.compile(
+    r"^(?:[A-Za-z0-9][A-Za-z0-9.\-]{0,252}|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?$"
 )
 
 # Re-open McpAuthContext to add class methods (decoupled from dataclass definition)
@@ -246,6 +258,7 @@ class McpAuthMiddleware:
 
             # Step 9: 预载服务级权限 + 组装 ctx
             service_permissions = await find_service_permissions(record["id"])
+            client_ip = self._extract_client_ip(scope)
             ctx = McpAuthContext(
                 key_id=record["id"],
                 tenant_id=record["tenant_id"],
@@ -253,10 +266,12 @@ class McpAuthMiddleware:
                 write_grants=record.get("write_grants") or [],
                 service_permissions=service_permissions,
                 space_id=record.get("space_id"),
+                client_ip=client_ip,
+                public_base_url=self._extract_public_base_url(scope),
             )
 
             # Step 10: fire-and-forget last_used 更新（统一 Key 均落在 mcp_keys）
-            ip = self._extract_client_ip(scope)
+            ip = client_ip
             asyncio.create_task(_update_last_used_fire(ctx.key_id, ip))
 
             # Step 11: contextvar 注入 → try/finally 清理（set/reset 严格配对）
@@ -342,12 +357,53 @@ class McpAuthMiddleware:
         if tenant_id.strip() in _DEFAULT_TENANT_IDS:
             raise McpAuthError(401, "认证失败")
 
+    @staticmethod
+    def _header_value(scope: Scope, name: str) -> str:
+        """按小写名取第一个匹配的请求头值（缺失返回空串）。"""
+        target = name.lower().encode()
+        for raw_name, raw_value in scope.get("headers") or []:
+            if raw_name.lower() == target:
+                return raw_value.decode("latin-1", errors="replace").strip()
+        return ""
+
     def _extract_client_ip(self, scope: Scope) -> str:
-        """从 scope['client'] 提取客户端 IP 地址。"""
+        """真实客户端 IP：X-Real-IP → XFF 首段 → TCP 对端。
+
+        nginx 已透传 X-Real-IP / X-Forwarded-For；直连（本机调试）时回退
+        scope['client']。TCP 对端在反向代理后面是代理 IP，不能当客户端 IP 用。
+        """
+        real = self._header_value(scope, "x-real-ip")
+        if real:
+            return real
+        forwarded = self._header_value(scope, "x-forwarded-for")
+        if forwarded:
+            first = forwarded.split(",")[0].strip()
+            if first:
+                return first
         client = scope.get("client")
         if client and isinstance(client, tuple) and len(client) >= 1:
             return str(client[0])
         return "unknown"
+
+    def _extract_public_base_url(self, scope: Scope) -> str | None:
+        """本次请求的对外地址（``proto://host``），用于拼下载链接绝对前缀。
+
+        优先 X-Forwarded-Proto/Host（反代场景），回退 ASGI scheme + Host。
+        Host 做最小白名单校验，异常值返回 None（由调用方报错或退回配置项）。
+        """
+        host = (
+            self._header_value(scope, "x-forwarded-host")
+            or self._header_value(scope, "host")
+        )
+        if not host or not _HOST_RE.fullmatch(host):
+            return None
+        proto = (
+            self._header_value(scope, "x-forwarded-proto")
+            or str(scope.get("scheme") or "http")
+        ).split(",")[0].strip().lower()
+        if proto not in ("http", "https"):
+            proto = "http"
+        return f"{proto}://{host}"
 
     @staticmethod
     async def _send_error_response(send: Send, error: McpAuthError) -> None:

@@ -2121,6 +2121,7 @@ _MCP_PUBLIC_TOOLS = [
     "list_wiki_pages",
     "expand_wiki_links",
     "list_wiki_claims",
+    "read_wiki_page",
     "search_ontology",
     "search_deep",
     "search_llmwiki",
@@ -2374,7 +2375,14 @@ class TestMcpToolNameReport:
         for payload in (
             {"code": 0, "data": {"kb_ids": ["kb1", "kb2"]}},
             {"code": 1001, "message": "not found"},
-            {"code": 0, "request_id": "rid-3", "data": {"url": "u"}},
+            {
+                "code": 0,
+                "request_id": "rid-3",
+                "data": {
+                    "url": "/api/v1/knowledge-base/documents/doc-1/raw?token=t&proxy=1",
+                    "expires_in": 300,
+                },
+            },
         ):
             resp = MagicMock()
             resp.raise_for_status = MagicMock()
@@ -2382,17 +2390,64 @@ class TestMcpToolNameReport:
             responses.append(resp)
         client.post = AsyncMock(side_effect=responses)
 
-        auth = _feedback_auth()
+        auth = _feedback_auth(
+            public_base_url="https://mcp.example.com", client_ip="203.0.113.9",
+        )
         with patch("mcp_server.tools.get_http_client", AsyncMock(return_value=client)):
             with patch("mcp_server.tools.require_mcp_auth", return_value=auth):
                 with patch("mcp_server.tools.touch_service_call_async"):
                     result = await tools.read_source("svc-1", "doc-1")
 
-        assert result["url"] == "u"
+        assert result["url"] == (
+            "https://mcp.example.com/api/v1/knowledge-base/documents/doc-1/raw?token=t&proxy=1"
+        )
+        assert result["expires_in"] == 300
         bodies = _tool_request_bodies(client)
-        assert [b["action"] for b in bodies] == ["get_service", "get_raw_url", "get_raw_url"]
+        assert [b["action"] for b in bodies] == [
+            "get_service", "get_raw_view_url", "get_raw_view_url",
+        ]
         assert "mcp_tool" not in bodies[0], "前置 get_service 不能上报 mcp_tool"
         assert all(b["mcp_tool"] == "read_source" for b in bodies[1:])
+        # 票据按发起端 IP 绑定：每次换库重试都带上同一个 client_ip。
+        assert all(b["data"]["client_ip"] == "203.0.113.9" for b in bodies[1:])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mime_type", ["video/mp4", "audio/mpeg"])
+    async def test_read_source_rejects_audio_video_early(self, mime_type):
+        """音视频在 MCP 侧提前拒绝，不把「点开就 400」的死链交给客户端。"""
+        import mcp_server.tools as tools
+
+        client = MagicMock()
+        responses = []
+        for payload in (
+            {"code": 0, "data": {"kb_ids": ["kb1"]}},
+            {
+                "code": 0,
+                "request_id": "rid-v",
+                "data": {
+                    "url": "/api/v1/knowledge-base/documents/doc-1/raw?token=t&proxy=1",
+                    "expires_in": 300,
+                    "mime_type": mime_type,
+                },
+            },
+        ):
+            resp = MagicMock()
+            resp.raise_for_status = MagicMock()
+            resp.json.return_value = payload
+            responses.append(resp)
+        client.post = AsyncMock(side_effect=responses)
+
+        auth = _feedback_auth(public_base_url="https://mcp.example.com")
+        with patch("mcp_server.tools.get_http_client", AsyncMock(return_value=client)):
+            with patch("mcp_server.tools.require_mcp_auth", return_value=auth):
+                with patch("mcp_server.tools.touch_service_call_async"):
+                    result = await tools.read_source("svc-1", "doc-1")
+
+        # 工具装饰器把 McpToolError 转成 isError 的工具结果。
+        assert result.isError is True
+        text = result.content[0].text
+        assert "音视频" in text
+        assert "网页端" in text
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -2700,3 +2755,148 @@ class TestListDocumentsPartialFailure:
         exc_info = _tool_error(await _invoke_list_documents(gateway))
         assert exc_info.value.code == -32000
         assert exc_info.value.message == "服务下无可用知识库"
+
+
+# ════════════════════════════════════════════════════════════════════
+# 检索原文收口（2026-12-02）：raw_url 剥离 / 图片平台短链 / claim 口径
+# ════════════════════════════════════════════════════════════════════
+
+
+class TestReferenceUrlProjection:
+    """MCP 检索响应默认不向第三方透出对象存储地址。"""
+
+    def test_strip_reference_urls_default(self):
+        import mcp_server.tools as tools
+
+        auth = _feedback_auth(public_base_url="https://mcp.example.com")
+        result = {
+            "references": [
+                {
+                    "doc_id": "doc-1",
+                    "raw_url": "https://cos.example.com/obj?sign=1",
+                    "locations": [
+                        {
+                            "type": "image",
+                            "image_idx": 3,
+                            "text": "图 3",
+                            "asset_url": "https://cos.example.com/img?sign=1",
+                            "asset_view_url": "/api/v1/knowledge-base/documents/doc-1/assets/3?ext=png&token=t&proxy=1",
+                        }
+                    ],
+                }
+            ]
+        }
+        tools._strip_reference_urls(result, auth)
+
+        ref = result["references"][0]
+        assert "raw_url" not in ref
+        loc = ref["locations"][0]
+        assert loc["asset_url"] == (
+            "https://mcp.example.com/api/v1/knowledge-base/documents/doc-1/assets/3"
+            "?ext=png&token=t&proxy=1"
+        )
+        assert "asset_view_url" not in loc
+        assert loc["text"] == "图 3"
+
+    def test_strip_reference_urls_keeps_platform_wiki_url(self):
+        """Wiki 的 asset_url 本身就是平台相对路径 → 绝对化保留。"""
+        import mcp_server.tools as tools
+
+        auth = _feedback_auth(public_base_url="https://mcp.example.com")
+        result = {
+            "references": [
+                {
+                    "locations": [
+                        {"type": "image", "asset_url": "/api/v1/knowledge-base/wiki/media/a?token=t"},
+                    ]
+                }
+            ]
+        }
+        tools._strip_reference_urls(result, auth)
+        assert result["references"][0]["locations"][0]["asset_url"] == (
+            "https://mcp.example.com/api/v1/knowledge-base/wiki/media/a?token=t"
+        )
+
+    def test_strip_reference_urls_without_base_drops_external_urls(self):
+        """拿不到下载前缀时不抛错，只是不给对象存储地址。"""
+        import mcp_server.tools as tools
+
+        auth = _feedback_auth()
+        result = {
+            "references": [
+                {"raw_url": "https://cos/x", "locations": [
+                    {"asset_url": "https://cos/img", "asset_view_url": "/api/v1/kb/assets/1"}
+                ]}
+            ]
+        }
+        tools._strip_reference_urls(result, auth)
+        ref = result["references"][0]
+        assert "raw_url" not in ref
+        assert "asset_url" not in ref["locations"][0]
+
+    @pytest.mark.asyncio
+    async def test_call_search_gateway_strips_by_default(self, monkeypatch):
+        import mcp_server.tools as tools
+
+        monkeypatch.setattr(tools.settings, "SEARCH_EXPOSE_RAW_URL", False)
+        auth = _feedback_auth(public_base_url="https://mcp.example.com")
+        payload = {
+            "references": [
+                {"raw_url": "https://cos/x", "locations": [
+                    {"asset_url": "https://cos/img", "asset_view_url": "/api/v1/kb/assets/1"}
+                ]}
+            ]
+        }
+        with patch.object(tools, "touch_service_call_async"), \
+             patch.object(tools, "call_gateway_ext", AsyncMock(return_value=(payload, "rid-1"))):
+            result = await tools._call_search_gateway("search_mix", auth, {})
+        assert result["request_id"] == "rid-1"
+        assert "raw_url" not in result["references"][0]
+        assert result["references"][0]["locations"][0]["asset_url"] == (
+            "https://mcp.example.com/api/v1/kb/assets/1"
+        )
+
+    @pytest.mark.asyncio
+    async def test_call_search_gateway_expose_switch_restores_legacy(self, monkeypatch):
+        """回滚开关打开时，响应原样透传（含对象存储地址）。"""
+        import mcp_server.tools as tools
+
+        monkeypatch.setattr(tools.settings, "SEARCH_EXPOSE_RAW_URL", True)
+        auth = _feedback_auth()
+        payload = {"references": [{"raw_url": "https://cos/x"}]}
+        with patch.object(tools, "touch_service_call_async"), \
+             patch.object(tools, "call_gateway_ext", AsyncMock(return_value=(payload, "rid-2"))):
+            result = await tools._call_search_gateway("search_mix", auth, {})
+        assert result["references"][0]["raw_url"] == "https://cos/x"
+
+
+class TestWikiClaimProjection:
+    """list_wiki_claims 与 read_wiki_page 同口径：剥 URL、文本截断。"""
+
+    def test_claims_drop_urls_and_truncate(self):
+        import mcp_server.tools as tools
+
+        result = tools._project_wiki_claims(
+            "kb-1",
+            {
+                "items": [
+                    {
+                        "text": "甲" * 500,
+                        "excerpt": "乙" * 500,
+                        "page_title": "标题",
+                        "raw_url": "https://cos/x",
+                        "download_url": "https://cos/y",
+                    }
+                ],
+                "total": 1,
+            },
+            path="a.md",
+            document_id="",
+            limit=10,
+        )
+        item = result["items"][0]
+        assert len(item["text"]) == tools._WIKI_CLAIM_TEXT_LIMIT
+        assert len(item["excerpt"]) == tools._WIKI_CLAIM_TEXT_LIMIT
+        assert "raw_url" not in item
+        assert "download_url" not in item
+        assert item["page_title"] == "标题"

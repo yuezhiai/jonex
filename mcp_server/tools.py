@@ -448,6 +448,10 @@ async def _call_search_gateway(action: str, auth, payload: dict) -> dict:
     )
     if isinstance(result, dict):
         result["request_id"] = request_id
+        if not settings.SEARCH_EXPOSE_RAW_URL:
+            # 默认收口：raw_url 剥离、图片换平台短链。开关只影响展示层，
+            # 检索算法与引用条数不变。
+            _strip_reference_urls(result, auth)
     return result
 
 
@@ -940,6 +944,92 @@ _ERROR_RATE_LIMITED = -32001  # 限流（自定义 MCP extension）
 _ERROR_AUTH = -32002  # 认证/授权失败（401/403 → 禁止管线 fallback）
 _ERROR_CONFLICT = -32003  # 资源冲突/内容重复（409 + 业务码 1003；同样禁止管线 fallback）
 _ERROR_SERVICE_UNAVAILABLE = -32004  # 服务不可用：已停用/未发布（自定义 MCP extension；不在 -32602/-32000 的检索 fallback 判据内）
+
+
+# ── 检索原文收口（2026-12-02） ─────────────────────────────────────
+# 第三方 MCP 客户端默认不应拿到对象存储预签名地址：
+#   - raw_url 一律剥离（按需用 read_source 换平台票据）；
+#   - 图片只保留平台短链（KB 检索富化签发的 asset_view_url），并补绝对前缀；
+#   - 平台相对路径（Wiki 的 /api/v1/...）同样绝对化。
+# 开关 MCP_SEARCH_EXPOSE_RAW_URL=true 可整体回滚旧行为。
+_URL_FIELD_KEYS = ("raw_url", "asset_url", "url", "download_url", "presigned_url")
+
+
+def _mcp_download_base(auth) -> str | None:
+    """下载地址前缀：配置覆盖 > 本次请求 Host 推导；都拿不到返回 None。"""
+    configured = (getattr(settings, "DOWNLOAD_BASE_URL", "") or "").strip()
+    if configured:
+        return configured.rstrip("/")
+    base = getattr(auth, "public_base_url", None)
+    return base.rstrip("/") if base else None
+
+
+def _absolute_url(auth, path: str) -> str:
+    """把平台相对路径拼成绝对地址；拿不到下载前缀时报错（不猜）。"""
+    if path.startswith(("http://", "https://")):
+        return path
+    base = _mcp_download_base(auth)
+    if not base:
+        raise McpToolError(
+            code=_ERROR_INTERNAL,
+            message=(
+                "无法确定平台下载地址：请配置 MCP_DOWNLOAD_BASE_URL，"
+                "或确保反向代理透传 Host / X-Forwarded-Proto"
+            ),
+        )
+    return base + (path if path.startswith("/") else "/" + path)
+
+
+def _drop_url_fields(node) -> None:
+    """递归剥掉引用对象里的 URL 字段（Wiki claim 等只保留文本与定位）。"""
+    if isinstance(node, dict):
+        for key in _URL_FIELD_KEYS:
+            node.pop(key, None)
+        for value in node.values():
+            if isinstance(value, (dict, list)):
+                _drop_url_fields(value)
+    elif isinstance(node, list):
+        for item in node:
+            _drop_url_fields(item)
+
+
+def _project_location_urls(loc: dict, auth) -> None:
+    """图片 location 的链接改成平台绝对地址；无平台路径则移除。"""
+    view = loc.pop("asset_view_url", None)
+    legacy = loc.pop("asset_url", None)
+    candidate = view or legacy
+    if not candidate:
+        return
+    # 只认平台相对路径（/api/v1/...）；对象存储直链（COS/S3）一律丢弃。
+    if not str(candidate).startswith("/"):
+        return
+    try:
+        loc["asset_url"] = _absolute_url(auth, candidate)
+    except McpToolError:
+        # 搜索不因拿不到下载前缀而失败：宁可不给图片地址。
+        loc.pop("asset_url", None)
+
+
+def _strip_reference_urls(node, auth) -> None:
+    """检索响应引用收口：剥 raw_url，图片链接换平台短链并绝对化。"""
+    if isinstance(node, dict):
+        refs = node.get("references")
+        if isinstance(refs, list):
+            for ref in refs:
+                if not isinstance(ref, dict):
+                    continue
+                ref.pop("raw_url", None)
+                locations = ref.get("locations")
+                if isinstance(locations, list):
+                    for loc in locations:
+                        if isinstance(loc, dict):
+                            _project_location_urls(loc, auth)
+        for value in node.values():
+            if isinstance(value, (dict, list)):
+                _strip_reference_urls(value, auth)
+    elif isinstance(node, list):
+        for item in node:
+            _strip_reference_urls(item, auth)
 
 # LLM-Wiki 检索开关（Feature Flag，默认开启）。
 # ⚠ 只由环境变量控制，**不再由启动健康检查翻转**（同 SEARCH_JONEX_WIKI_ENABLED：
@@ -2519,6 +2609,14 @@ def _project_wiki_claims(
     items = [] if degraded else (data.get("items") or [])
     if not isinstance(items, list):
         items = []
+    # 与 read_wiki_page 同口径：剥掉 URL 字段，文本统一按 _WIKI_CLAIM_TEXT_LIMIT 截断。
+    for item in items:
+        if isinstance(item, dict):
+            _drop_url_fields(item)
+            for field in ("text", "excerpt"):
+                value = item.get(field)
+                if isinstance(value, str) and len(value) > _WIKI_CLAIM_TEXT_LIMIT:
+                    item[field] = value[:_WIKI_CLAIM_TEXT_LIMIT]
     total = int(data.get("total") or 0) if data.get("total") is not None else len(items)
     return _wiki_claims_payload(
         kb_id,
@@ -3464,14 +3562,16 @@ async def read_source(
     service_id: str,
     document_id: str,
 ) -> dict:
-    """获取文档源文件的预签名 URL。以领域服务为入口，自动解析文档所属知识库。
+    """获取文档源文件的平台短时下载 URL。以领域服务为入口，自动解析文档所属知识库。
 
-    Action: get_raw_url
+    Action: get_raw_view_url
     Guard: require_mcp_auth("view") + _check_service_scope(auth, service_id)
 
-    不经过 MCP 传输大文件内容——仅返回预签名 URL。
+    不经过 MCP 传输大文件内容——返回带 300s 票据的平台下载地址。打开后平台校验
+    票据与发起端 IP，再 302 到对象存储，字节不经过网关。票据默认绑发起端 IP，
+    换网络后链接失效（MCP_VIEW_TICKET_BIND_IP=false 可关闭）。
 
-    遍历 service 下的所有 KB，依次尝试查找文档，找到后返回预签名 URL。
+    遍历 service 下的所有 KB，依次尝试查找文档，找到后返回下载 URL。
     若文档不在任何 KB 中，raise McpToolError。
 
     Args:
@@ -3479,11 +3579,12 @@ async def read_source(
         document_id: 文档 ID
 
     Returns:
-        dict: 含 url 字段（文档预签名下载 URL）
+        dict: 含 url（平台绝对下载地址）、expires_in（秒）、file_name、mime_type
 
     Raises:
         McpAuthError(401): 未认证 / service 不在授权范围
-        McpToolError(code=-32000): 文档不属于该服务下的任何知识库
+        McpToolError(code=-32000): 文档不属于该服务下的任何知识库 / 无法确定下载地址
+        McpToolError(code=-32000): 音视频文件不支持通过 MCP 下载，请在平台网页端查看
     """
     if not service_id or not service_id.strip():
         raise McpToolError(code=-32602, message="service_id 为必填参数，不能为空")
@@ -3496,21 +3597,53 @@ async def read_source(
     # 唯一解析点：已应用 Key 级 KB 白名单，文档只在白名单内的库里查找。
     kb_ids_to_try = await _service_kb_ids(auth, service_id)
 
+    # 下载前缀先确定：拿不到时明确报错，不要被下面的「换库重试」吞成 -32000。
+    if not _mcp_download_base(auth):
+        raise McpToolError(
+            code=_ERROR_INTERNAL,
+            message=(
+                "无法确定平台下载地址：请配置 MCP_DOWNLOAD_BASE_URL，"
+                "或确保反向代理透传 Host / X-Forwarded-Proto"
+            ),
+        )
+
+    found = None
     for kb_id in kb_ids_to_try:
         try:
-            return await call_gateway(
-                "get_raw_url",
-                auth.tenant_id,
-                auth.key_id,
-                {
-                    "knowledge_base_id": kb_id,
-                    "document_id": document_id,
-                },
+            data = {
+                "knowledge_base_id": kb_id,
+                "document_id": document_id,
+            }
+            # 票据按发起端 IP 绑定：只有开关打开且确实拿到 IP 时才带上。
+            if settings.VIEW_TICKET_BIND_IP and getattr(auth, "client_ip", None):
+                data["client_ip"] = auth.client_ip
+            result = await call_gateway(
+                "get_raw_view_url", auth.tenant_id, auth.key_id, data,
             )
+            if not isinstance(result, dict) or not result.get("url"):
+                raise McpToolError(
+                    code=_ERROR_INTERNAL, message="上游未返回原文下载地址",
+                )
+            found = result
+            break
         except McpToolError:
             continue
 
-    raise McpToolError(code=-32000, message="文档不属于该服务下的任何知识库")
+    if found is None:
+        raise McpToolError(code=-32000, message="文档不属于该服务下的任何知识库")
+
+    mime_type = str(found.get("mime_type") or "").lower()
+    if mime_type.startswith(("video/", "audio/")):
+        # 网关的 MCP 代理拒绝音视频（不支持 Range 体验且带宽不可控），
+        # 这里提前拦下，避免把「一点开就 400」的死链交给客户端。
+        raise McpToolError(
+            code=_ERROR_INTERNAL,
+            message="音视频文件不支持通过 MCP 下载，请在平台网页端查看原文",
+        )
+
+    found["url"] = _absolute_url(auth, found["url"])
+    found.setdefault("expires_in", 300)
+    return found
 
 
 # ============================================================================

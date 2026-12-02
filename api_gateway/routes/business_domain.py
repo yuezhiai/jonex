@@ -13,12 +13,15 @@ from typing import Optional
 from fastapi import APIRouter, Body, Depends, File, Query, Request, UploadFile
 
 from jonex_core.common import (
+    MIN_ATTEMPT_MS,
     CapabilityInvokeError,
     CapabilityTimeoutError,
     JonexException,
     ServiceUnavailableError,
     get_config,
     get_logger,
+    http_timeout,
+    prepare_attempt,
     success_response,
     transmit_locale_header,
 )
@@ -95,8 +98,13 @@ async def _call_bd_capability(request: Request, action: str, payload: dict):
             is_final=True,
             wait_before_ms=wait_before_ms,
         ) as att:
+            # 请求级超时预算：每次尝试前重算（退避 sleep 与在途耗时都要扣掉），
+            # 并把本跳准备等待的时间下发给 Sidecar，避免外层先断、内层还在跑。
+            attempt_timeout, remaining_ms = prepare_attempt(timeout, headers)
+            if remaining_ms is not None and remaining_ms <= MIN_ATTEMPT_MS:
+                raise CapabilityTimeoutError()
             try:
-                async with httpx.AsyncClient(timeout=timeout) as client:
+                async with httpx.AsyncClient(timeout=http_timeout(attempt_timeout)) as client:
                     response = await client.post(
                         f"{sidecar_url}/invoke", json=sidecar_payload, headers=headers,
                     )
