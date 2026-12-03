@@ -336,6 +336,7 @@
     "title": "Task Center",
     "definition": {
       "subtitle": "Task definitions. Click a task name to view its executions",
+      "spaceRequired": "Select a space before viewing task definitions",
       "searchPlaceholder": "Search task name",
       "statusPlaceholder": "All statuses",
       "status": {
@@ -417,26 +418,32 @@
     },
     "run": {
       "title": "Run task",
-      "noInputs": "This task takes no inputs",
-      "documentId": "Document ID",
-      "documentIdPlaceholder": "Enter the document ID to process",
-      "fileName": "File name",
-      "fileNamePlaceholder": "Optional, helps identify the run",
       "json": "Value (JSON)",
       "invalidJson": "Enter a valid JSON value",
       "required": "{{name}} is required",
       "success": "Execution triggered",
-      "loadFailed": "Failed to load task inputs"
+      "loadFailed": "Failed to load task inputs",
+      "file": "File",
+      "selectFile": "Select file",
+      "fileRequired": "Select a file to upload",
+      "removeFile": "Remove",
+      "notPublished": "This task has no runnable published version: publish the orchestration first",
+      "noFileParam": "This orchestration declares no file input, so it cannot be run manually",
+      "multiFileParam": "This orchestration declares more than one file input; the run request accepts a single file. Edit the orchestration first",
+      "kbPlaceholder": "Select a knowledge base",
+      "kbEmpty": "No knowledge base in this space",
+      "kbLoadFailed": "Failed to load knowledge bases"
     },
     "filter": {
-      "keyword": "Task name",
-      "keywordPlaceholder": "Search task name or ID",
+      "keyword": "Name / ID",
+      "keywordPlaceholder": "Enter a task name or ID",
       "range": "Time range",
       "source": "Task source",
       "sourcePlaceholder": "All sources"
     },
     "source": {
-      "platform": "Platform"
+      "platform": "Platform",
+      "manualRun": "Manual run"
     },
     "status": {
       "all": "All",
@@ -457,14 +464,20 @@
     },
     "column": {
       "name": "Task name",
+      "taskId": "Task ID",
+      "version": "Version",
+      "createdAt": "Created at",
       "source": "Task source",
       "startedAt": "Started at",
       "finishedAt": "Finished at",
       "duration": "Duration",
-      "tokens": "Tokens"
+      "latestDuration": "Latest duration",
+      "tokens": "Tokens",
+      "latestTokens": "Latest token usage"
     },
     "action": {
-      "detail": "View details",
+      "detail": "Details",
+      "history": "History",
       "stop": "Stop",
       "stopConfirm": "Stop this task?",
       "stopped": "Task stopped",
@@ -480,9 +493,21 @@
       "subtaskRetried": "Subtask restarted",
       "subtaskRetryFailed": "Failed to retry the subtask"
     },
+    "history": {
+      "attempt": "Run",
+      "attemptNo": "Run {{n}}",
+      "reasonValue": {
+        "initial": "Initial run",
+        "task_retry": "Task retry",
+        "subtask_retry": "Subtask retry",
+        "auto_retry": "Auto retry"
+      },
+      "empty": "No runs yet"
+    },
     "detail": {
       "title": "Task details",
       "taskId": "Task ID",
+      "createdAt": "Created at",
       "basic": "Basic info",
       "source": "Task source",
       "subtasks": "Subtasks",
@@ -492,15 +517,16 @@
       "failureReason": "Failure reason",
       "tokenUsage": "Token usage",
       "documentName": "Source document",
-      "tokens": "Tokens",
-      "tokenNotApplicable": "This task is not a knowledge-base document task",
+      "tokens": "Token consumption",
       "tokenBreakdown": "Breakdown",
       "stageParse": "Parsing",
       "stageOntology": "Ontology",
       "stageWiki": "Wiki compile",
       "stageKbCompile": "KB compile",
       "kbCompileShared": "shared by {{count}} docs in this batch",
-      "stageBreakdownHint": "Ontology extraction and Wiki compile finish after the task closes; a KB compile serves the whole library and is split across this batch. Listed separately so they are not dropped from the total"
+      "stageBreakdownHint": "Ontology extraction and Wiki compile finish after the task closes; a KB compile serves the whole library and is split across this batch. Listed separately so they are not dropped from the total",
+      "runRecords": "Run records",
+      "tokenPerRunHint": "Tokens are aggregated per task/document, not per run. The total is shown only after the task completes or is stopped; running and failed tasks show no value"
     },
     "result": {
       "pending": "{{name}} waiting to run",
@@ -544,16 +570,23 @@
       "title": "Task editor",
       "empty": "No variables",
       "end": {
-        "hint": "The end node only declares outputs; actual values come from each step's input bindings"
+        "hint": "The end node only displays the previous business node's outputs; they cannot be added or removed"
       },
       "loadFailed": "Failed to load the task",
       "notFound": "Task not found",
       "systemReadOnly": "System tasks are read-only",
       "draftHint": "This task has no draft yet. Saving creates a new draft version; the published version is untouched until you publish again.",
+      "version": {
+        "label": "Version",
+        "switchDirtyTitle": "Unsaved changes",
+        "switchDirtyContent": "Switching versions discards your unsaved changes. Switch anyway?",
+        "switchConfirm": "Switch",
+        "loadFailed": "Failed to load the version"
+      },
       "node": {
         "start": "Start",
         "parse": "Document parsing",
-        "compile": "Knowledge compile",
+        "compile": "Document compile",
         "end": "End"
       },
       "section": {
@@ -565,7 +598,9 @@
       },
       "field": {
         "upstreamPlaceholder": "Select upstream variable",
-        "noUpstream": "No upstream variable available: add a matching input on the start node, or add a previous business node first",
+        "noUpstream": "Only upstream variables with the same type as this field are listed. If none shows up, add a matching input on the start node or add a previous business node first",
+        "noMatch": "No matching options",
+        "singleFile": "The start node can declare only one file variable",
         "derived": "Filled from Document parsing",
         "maxRuns": "Max retries",
         "timeout": "Timeout (s)",
@@ -586,8 +621,7 @@
         "retry1": "1 time",
         "retry2": "2 times",
         "retry3": "3 times",
-        "stopFlow": "Stop workflow",
-        "continueFlow": "Continue"
+        "stopFlow": "Stop workflow"
       },
       "action": {
         "publish": "Publish",
@@ -596,8 +630,6 @@
         "addInput": "Add input",
         "removeInput": "Remove input",
         "deleteNode": "Delete node",
-        "addOutput": "Add output variable",
-        "removeOutput": "Remove output variable",
         "saveSuccess": "Saved as draft",
         "saveFailed": "Save failed",
         "publishSuccess": "Published",

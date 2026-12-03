@@ -309,17 +309,18 @@
   min-height: 264px;
 }
 
-/* 撑满内容区并把条目均匀铺开：这张卡常比同排的趋势卡矮，不铺开底部会空一截。
-   gap 仍是最小间距，space-between 只在 gap 之外分配剩余空间。 */
+/* 条目按固定间距自上而下排列，不按卡片高度均匀铺开；
+   模型多时固定高度内滚动，避免把卡片和页面越撑越高。 */
 .yx-pm-bar-list {
   list-style: none;
   margin: 0;
-  padding: 0;
+  padding: 0 4px 0 0;
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
   flex: 1;
   min-height: 0;
+  max-height: 264px;
+  overflow-y: auto;
   gap: 14px;
 }
 

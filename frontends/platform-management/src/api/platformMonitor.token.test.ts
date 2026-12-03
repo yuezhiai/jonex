@@ -236,12 +236,12 @@ describe('Token 监控取数层契约与映射', () => {
   });
 
   describe('模型使用分布', () => {
-    it('limit 取后端上限 100（模型要全展示），count 取 total_tokens；零用量模型也保留', async () => {
+    it('limit 取后端上限 100，count 取 total_tokens；零用量模型过滤掉', async () => {
       routes[ENDPOINT_TOP] = () => ({
         items: [
           { model_id: 'deepseek/deepseek-flash', total_tokens: 80, ratio: 0.8 },
           { model_id: 'Qwen3-Embedding-8B', total_tokens: 20, ratio: 0.2 },
-          // 时间窗内没有用量也照样出现在 TOP N 里（后端按 model 分组、不筛 0），页面上保留成 0.00%
+          // 时间窗内没有用量的模型仍会出现在后端 TOP N 里，但使用分布不展示
           { model_id: 'deepseek-v4-flash-202605', total_tokens: 0, ratio: 0 },
         ],
       });
@@ -253,7 +253,6 @@ describe('Token 监控取数层契约与映射', () => {
       expect(share).toEqual([
         { key: 'deepseek/deepseek-flash', label: 'deepseek/deepseek-flash', count: 80 },
         { key: 'Qwen3-Embedding-8B', label: 'Qwen3-Embedding-8B', count: 20 },
-        { key: 'deepseek-v4-flash-202605', label: 'deepseek-v4-flash-202605', count: 0 },
       ]);
     });
   });

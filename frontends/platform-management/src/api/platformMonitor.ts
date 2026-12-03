@@ -1065,19 +1065,21 @@ export const getTokenTrend = async (window: PmWindow, kind: PmTokenTrendKind): P
  *
  * 接口按 token 总量倒序取前 N 个，`limit` 上限是 100。这张卡要把接口返回的模型**全部**列出来，
  * 所以直接要后端上限，不再固定 TOP 5（旧值会让第 6 名之后的模型在页面上完全看不到）。
- * 时间窗内用量为 0 的模型同样保留：它们在接口里占一个名次，说明这段时间调过这个模型，
- * 只是没回传 token（与「用量回传完整率」讲的是同一件事），剔掉反而看不出缺口。
+ * 时间窗内用量为 0 的模型不展示：分布卡只回答「谁占了多少」，
+ * 0 用量没有占比，留在列表里只会占位。
  */
 export const getModelShare = async (window: PmWindow): Promise<PmModelShareItem[]> => {
   const data = await apiClient.get<{ items: TokenModelTopDto[] }>('/platform/monitor/tokens/models/top', {
     // 100 = 接口 `limit` 的 le 上限（capabilities/platform/api/monitor.py:555）
     params: { ...pmRange(window), limit: 100 },
   });
-  return (data.items ?? []).map((item) => ({
-    key: item.model_id,
-    label: item.model_id,
-    count: item.total_tokens ?? 0,
-  }));
+  return (data.items ?? [])
+    .map((item) => ({
+      key: item.model_id,
+      label: item.model_id,
+      count: item.total_tokens ?? 0,
+    }))
+    .filter((item) => item.count > 0);
 };
 
 interface UnattributedSummaryDto {

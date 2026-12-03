@@ -336,6 +336,7 @@
     "title": "任务中心",
     "definition": {
       "subtitle": "任务定义列表。点任务名查看它的执行记录",
+      "spaceRequired": "请在空间切换器中选择空间，再查看任务定义",
       "searchPlaceholder": "搜索任务名称",
       "statusPlaceholder": "全部状态",
       "status": {
@@ -417,26 +418,32 @@
     },
     "run": {
       "title": "执行任务",
-      "noInputs": "该任务无需入参",
-      "documentId": "文档 ID",
-      "documentIdPlaceholder": "请输入要处理的文档 ID",
-      "fileName": "文件名",
-      "fileNamePlaceholder": "可选，便于识别本次执行",
       "json": "取值（JSON）",
       "invalidJson": "请输入合法的 JSON 值",
       "required": "{{name}} 为必填",
       "success": "已触发执行",
-      "loadFailed": "加载任务入参失败"
+      "loadFailed": "加载任务入参失败",
+      "file": "文件",
+      "selectFile": "选择文件",
+      "fileRequired": "请选择要上传的文件",
+      "removeFile": "移除",
+      "notPublished": "该任务没有可执行的已发布版本，请先发布编排",
+      "noFileParam": "该编排没有文件参数，无法手动执行",
+      "multiFileParam": "该编排声明了多个文件参数，执行接口一次只收一个文件，请先改编排",
+      "kbPlaceholder": "选择知识库",
+      "kbEmpty": "该空间下没有知识库",
+      "kbLoadFailed": "知识库列表加载失败"
     },
     "filter": {
-      "keyword": "任务名称",
-      "keywordPlaceholder": "搜索任务名称或编号",
+      "keyword": "名称/ID",
+      "keywordPlaceholder": "输入任务名称或任务 ID",
       "range": "时间范围",
       "source": "任务来源",
       "sourcePlaceholder": "全部来源"
     },
     "source": {
-      "platform": "平台自建"
+      "platform": "平台自建",
+      "manualRun": "手动执行"
     },
     "status": {
       "all": "全部",
@@ -457,14 +464,20 @@
     },
     "column": {
       "name": "任务名称",
+      "taskId": "任务 ID",
+      "version": "版本",
+      "createdAt": "创建时间",
       "source": "任务来源",
       "startedAt": "开始时间",
       "finishedAt": "结束时间",
       "duration": "耗时",
-      "tokens": "Token 消耗"
+      "latestDuration": "最近耗时",
+      "tokens": "Token 消耗",
+      "latestTokens": "最近 Token 消耗"
     },
     "action": {
-      "detail": "查看详情",
+      "detail": "详情",
+      "history": "查看历史",
       "stop": "停止",
       "stopConfirm": "确认停止该任务？",
       "stopped": "任务已停止",
@@ -480,9 +493,21 @@
       "subtaskRetried": "子任务已重新开始",
       "subtaskRetryFailed": "重试子任务失败"
     },
+    "history": {
+      "attempt": "运行次数",
+      "attemptNo": "第 {{n}} 次",
+      "reasonValue": {
+        "initial": "首次运行",
+        "task_retry": "任务重试",
+        "subtask_retry": "子任务重试",
+        "auto_retry": "自动重试"
+      },
+      "empty": "还没有运行记录"
+    },
     "detail": {
       "title": "任务详情",
       "taskId": "任务 ID",
+      "createdAt": "创建时间",
       "basic": "基本信息",
       "source": "任务来源",
       "subtasks": "子任务",
@@ -492,15 +517,16 @@
       "failureReason": "失败原因",
       "tokenUsage": "Token 消耗",
       "documentName": "来源文档",
-      "tokens": "Token",
-      "tokenNotApplicable": "该任务不是知识库文档任务",
+      "tokens": "Token 消耗",
       "tokenBreakdown": "阶段拆分",
       "stageParse": "解析",
       "stageOntology": "本体",
       "stageWiki": "Wiki 编译",
       "stageKbCompile": "整库编译",
       "kbCompileShared": "本批 {{count}} 份共享",
-      "stageBreakdownHint": "本体抽取与 Wiki 编译在任务收口后才跑完；整库编译一次服务整个库，按本批文档数平摊。单独列出以免被合计漏掉"
+      "stageBreakdownHint": "本体抽取与 Wiki 编译在任务收口后才跑完；整库编译一次服务整个库，按本批文档数平摊。单独列出以免被合计漏掉",
+      "runRecords": "运行记录",
+      "tokenPerRunHint": "Token 按任务/文档归集，不区分运行。任务完成或停止后才展示合计；运行中与失败的任务不展示"
     },
     "result": {
       "pending": "{{name}}等待执行",
@@ -544,16 +570,23 @@
       "title": "任务编辑",
       "empty": "暂无变量",
       "end": {
-        "hint": "结束节点只声明产出变量，实际取值由各步骤的输入绑定决定"
+        "hint": "结束节点只展示上一个业务节点的产出变量，不可增删"
       },
       "loadFailed": "加载任务失败",
       "notFound": "任务不存在",
       "systemReadOnly": "系统级任务为只读",
       "draftHint": "该任务还没有草稿版本。保存会新建一个草稿版本，发布前线上版本不受影响。",
+      "version": {
+        "label": "版本",
+        "switchDirtyTitle": "有未保存的修改",
+        "switchDirtyContent": "切换版本会丢弃当前未保存的修改。确定切换吗？",
+        "switchConfirm": "切换",
+        "loadFailed": "版本加载失败"
+      },
       "node": {
         "start": "开始",
         "parse": "文档解析",
-        "compile": "知识编译",
+        "compile": "文档编译",
         "end": "结束"
       },
       "section": {
@@ -565,7 +598,9 @@
       },
       "field": {
         "upstreamPlaceholder": "选择上游变量",
-        "noUpstream": "没有可用的上游变量：先在开始节点添加同类型入参，或先添加前面的业务节点",
+        "noUpstream": "只列出与字段类型一致的上游变量；没有可选时，先在开始节点添加同类型入参，或先添加前面的业务节点",
+        "noMatch": "无匹配项",
+        "singleFile": "开始节点只能有一个文件类型的变量",
         "derived": "随文档解析自动带入",
         "maxRuns": "最大重试次数",
         "timeout": "执行超时（秒）",
@@ -586,8 +621,7 @@
         "retry1": "1 次",
         "retry2": "2 次",
         "retry3": "3 次",
-        "stopFlow": "终止流程",
-        "continueFlow": "继续执行"
+        "stopFlow": "终止流程"
       },
       "action": {
         "publish": "发布",
@@ -596,8 +630,6 @@
         "addInput": "新增输入",
         "removeInput": "删除该输入",
         "deleteNode": "删除节点",
-        "addOutput": "添加输出变量",
-        "removeOutput": "删除输出变量",
         "saveSuccess": "已保存为草稿",
         "saveFailed": "保存失败",
         "publishSuccess": "已发布",

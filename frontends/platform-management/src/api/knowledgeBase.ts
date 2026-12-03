@@ -24,3 +24,23 @@ export async function listKnowledgeBaseSpaces(): Promise<KnowledgeBaseSpace[]> {
   });
   return res.items ?? [];
 }
+
+/** 「执行任务」弹窗里知识库变量的候选项。 */
+export interface KnowledgeBaseOption {
+  id: string;
+  name: string;
+  status?: string;
+}
+
+/**
+ * 拉某个空间下的知识库列表（执行弹窗的知识库下拉）。
+ *
+ * 执行会把上传的文件落进这个库，所以只列**该定义所在空间**的库；后端不真分页，
+ * 一次拉满即可。不吞异常：拉不到要让调用方把下拉显示成错误而不是空。
+ */
+export async function listKnowledgeBases(spaceId: string): Promise<KnowledgeBaseOption[]> {
+  const res = await apiClient.get<{ items: KnowledgeBaseOption[] }>('/knowledge-base/knowledge-info', {
+    params: { space_id: spaceId, offset: 0, limit: 100 },
+  });
+  return res.items ?? [];
+}
