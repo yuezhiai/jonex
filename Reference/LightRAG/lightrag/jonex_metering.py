@@ -11,11 +11,22 @@
 #
 # 注意：所有改动以 # [jonex] 标记，便于升级 LightRAG 时定位。
 
+import logging
+import os
+import time
 from contextvars import ContextVar, Token
 from typing import Optional
 
+logger = logging.getLogger(__name__)
+
 # 当前请求的计量上下文（仅在线查询路径有效）
 _jonex_ctx: ContextVar[Optional[dict]] = ContextVar("jonex_metering_ctx", default=None)
+
+# [jonex] 非法租户字面量不得作为计量维度。空串也在内——它意味着
+# 该维度缺失，不能拿来拼一个"半截"三元组去归因。
+_ILLEGAL_METERING_LITERALS = frozenset(
+    {"", "default", "default_tenant", "system", "unknown"}
+)
 
 
 def set_jonex_context_from_headers(headers) -> Token:
@@ -116,6 +127,194 @@ def pick_file_source(paths) -> Optional[str]:
     return candidates[0] if candidates else None
 
 
+def resolve_unique_file_source(paths) -> tuple[Optional[str], Optional[str]]:
+    """[jonex] 从候选 file_path 中挑出唯一可归因的 file_source。
+
+    custom-kg / custom-chunks 回写路径的 embedding 调用不经过
+    ``set_jonex_context_from_file_source``，但其数据载体 ``file_path`` 带有
+    ``kb=|doc=|tenant=`` 锚点。若同一请求的锚点指向多个 ``(tenant, kb, doc)``
+    三元组，任何"挑一个"的做法都会把 A 租户的 Token 记到 B 租户账上——比
+    unknown 严重得多。故此处只接受**唯一**三元组。
+
+    返回 ``(file_source, reason)``：
+      - ``(path, None)``：恰好一个可归因三元组，可以设置上下文；
+      - ``(None, None)``：没有任何锚点（裸路径 / 无路径），保持 unknown；
+      - ``(None, "mixed")``：多个不同三元组，拒绝归因；
+      - ``(None, "illegal")``：三元组任一值为非法字面量，拒绝归因。
+
+    调用方负责记录 WARNING（见 ``apply_jonex_context_from_paths``）。
+    """
+    triples: dict[tuple[str, str, str], str] = {}
+    for path in paths or []:
+        if not isinstance(path, str):
+            continue
+        path = path.strip()
+        if not path or path == "unknown_source" or path.startswith("..."):
+            continue
+        fs = parse_file_source(path)
+        triple = (
+            fs.get("tenant_id", "").strip(),
+            fs.get("kb_id", "").strip(),
+            fs.get("doc_id", "").strip(),
+        )
+        if not any(triple):
+            # 裸路径（如 "custom_kg"）没有锚点，不参与归因，也不构成冲突。
+            continue
+        triples.setdefault(triple, path)
+
+    if not triples:
+        return None, None
+
+    if any(
+        value in _ILLEGAL_METERING_LITERALS for triple in triples for value in triple
+    ):
+        return None, "illegal"
+
+    if len(triples) > 1:
+        return None, "mixed"
+
+    return next(iter(triples.values())), None
+
+
+def _fill_missing_data_dims(ctx: dict, payload: dict) -> None:
+    """[jonex] 用锚点补齐请求级上下文缺失的 kb/doc（绝不覆盖已有值）。
+
+    成本归属下租户以请求级为准，但 kb/doc 是数据维度：请求头没带、锚点与
+    请求级租户一致时，采用锚点能让计量落到具体知识库，且不会串租户。
+    """
+    for key in ("kb_id", "doc_id"):
+        if not (ctx.get(key) or "").strip() and payload.get(key):
+            ctx[key] = payload[key]
+
+
+def _mark_attribution_conflict() -> Optional[Token]:
+    """[jonex] 在当前计量上下文里打上归因冲突标记。
+
+    有请求级上下文时直接改它的 dict（同一 task 内后续调用都能看到）；
+    没有时建一个只含标记的最小上下文并返回 token，交给调用方 ``clear``。
+    标记最终由 ``build_metering_headers`` 转成 ``X-Jonex-Attribution-Conflict``，
+    网关据此落 ``metering.llm_usage_log.attribution_conflict``（不改变归因结果）。
+    """
+    ctx = _jonex_ctx.get()
+    if ctx is not None:
+        ctx["attribution_conflict"] = True
+        return None
+    return _jonex_ctx.set({"attribution_conflict": True})
+
+
+def apply_jonex_context_from_paths(paths, client: str = "") -> Optional[Token]:
+    """[jonex] 解析候选 file_path 并设置计量上下文；拒绝归因时记录 WARNING。
+
+    三个回写入口（``ainsert_custom_kg`` / ``ainsert_custom_chunks`` /
+    ``/documents/chunks/update``）共用本函数，保证守卫口径一致。
+
+    必须**早于**任何 ``embedding_func(...)`` 入队调用；返回的 token 需在
+    入队完成后的 ``finally`` 中交给 ``clear_jonex_context``（入队时
+    ``copy_context()`` 已复制上下文，reset 不影响已入队任务）。
+
+    归因语义（成本归属口径）——「谁调用谁付费」，
+    请求级鉴权租户优先。它由 Server 中间件从 ``X-Jonex-Tenant-Id`` 写入，
+    回答的是"谁调用了这次请求"；payload 锚点只作一致性校验与兜底：
+
+    - 请求级有合法租户 → **永不覆盖**；payload 冲突（mixed / 非法 / 不一致）
+      只记录告警，计量仍归请求级租户（调用方身份是真实的，比 unknown 有信息量）。
+    - 请求级没有 → 采用唯一的 payload 锚点（数据归属兜底）；mixed / 非法仍放弃。
+    - 两级都没有 → 保持 unknown。
+
+    三方不一致（唯一锚点 ≠ 请求级租户）**必须告警**：这是"看起来归因成功"
+    的静默误归因，比 mixed 更危险。
+
+    无需覆盖或拒绝归因时均返回 ``None``。
+    """
+    request_ctx = _jonex_ctx.get() or {}
+    request_tenant = (request_ctx.get("tenant_id") or "").strip()
+    has_request_tenant = (
+        bool(request_tenant) and request_tenant not in _ILLEGAL_METERING_LITERALS
+    )
+
+    fs, reason = resolve_unique_file_source(paths)
+
+    # 冲突审计：无论最终是否覆盖都记录，避免静默误归因。
+    conflict_token: Optional[Token] = None
+    if reason is not None:
+        logger.warning(
+            "[jonex-metering] file_source 守卫拒绝归因: reason=%s client=%s "
+            "request_tenant=%s（按成本归属保留请求级租户或落 unknown）",
+            reason,
+            client or "-",
+            request_tenant or "-",
+        )
+        conflict_token = _mark_attribution_conflict()
+    elif fs:
+        payload_dims = parse_file_source(fs)
+        payload_tenant = (payload_dims.get("tenant_id") or "").strip()
+        if has_request_tenant and payload_tenant and payload_tenant != request_tenant:
+            logger.warning(
+                "[jonex-metering] 锚点租户与请求级租户不一致: "
+                "request=%s payload=%s client=%s（按成本归属保留请求级）",
+                request_tenant,
+                payload_tenant,
+                client or "-",
+            )
+            conflict_token = _mark_attribution_conflict()
+        elif has_request_tenant:
+            # 锚点与请求级一致（或锚点没有租户）：只补数据维度，不动租户。
+            _fill_missing_data_dims(request_ctx, payload_dims)
+
+    # 成本归属：请求级租户是权威来源，绝不覆盖。
+    if has_request_tenant:
+        # 冲突标记已写进现有上下文；无新 token 需要清理。
+        return conflict_token
+    if reason is not None:
+        # 无请求级租户且拒绝归因：返回冲突标记 token（若有），交给调用方 clear。
+        return conflict_token
+    if not fs:
+        return None
+    return set_jonex_context_from_file_source(fs)
+
+
+# ── [jonex] embedding 兜底观测 ───────────────────────────────────────────
+# 判据与限流状态放在模块级，openai.py 的 embedding 分支只调用本函数。
+_unattributed_warn_at: dict[tuple[str, int], float] = {}
+_UNATTRIBUTED_WARN_INTERVAL_SECONDS = 300.0
+
+
+def warn_if_unattributed_embedding(
+    headers: Optional[dict],
+    *,
+    scene: str,
+    client: str = "",
+    interval: float = _UNATTRIBUTED_WARN_INTERVAL_SECONDS,
+) -> bool:
+    """[jonex] embedding 请求缺 ``X-Jonex-Tenant-Id`` 时限流告警。
+
+    判据是"头里没有租户"而非 ``headers is None``——中间件总会写入 dict，
+    ``build_metering_headers`` 也不会返回 None。按 ``(scene, 进程)`` 限流，
+    避免每批 embedding 刷屏。只记录 scene/kb/doc 与客户端标识，不打印凭据。
+
+    返回本次是否真的发出了告警（便于测试）。
+    """
+    if headers and headers.get("X-Jonex-Tenant-Id"):
+        return False
+
+    key = (scene, os.getpid())
+    now = time.monotonic()
+    last = _unattributed_warn_at.get(key)
+    if last is not None and now - last < interval:
+        return False
+    _unattributed_warn_at[key] = now
+
+    logger.warning(
+        "[jonex-metering] embedding 缺租户计量头（将落 unknown）: "
+        "scene=%s client=%s kb=%s doc=%s",
+        scene or "-",
+        client or "-",
+        (headers or {}).get("X-Jonex-Kb-Id") or "-",
+        (headers or {}).get("X-Jonex-Doc-Id") or "-",
+    )
+    return True
+
+
 def build_metering_headers(
     file_source: Optional[str] = None,
     default_scene: str = "lightrag",
@@ -162,5 +361,8 @@ def build_metering_headers(
         headers["X-Jonex-Trace-Id"] = dims["trace_id"]
     if scene:
         headers["X-Jonex-Scene"] = scene
+    # 归因冲突标记：只影响计量审计列，不改变 tenant 归因。
+    if dims.get("attribution_conflict"):
+        headers["X-Jonex-Attribution-Conflict"] = "1"
 
     return headers or None

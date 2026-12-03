@@ -3082,6 +3082,11 @@ class PGVectorStorage(BaseVectorStorage):
     def __post_init__(self):
         self._validate_embedding_func()
         self._max_batch_size = self.global_config["embedding_batch_num"]
+        # [jonex] embedding_batch_num 只约束 embedding 调用，不能拿来当写入批次：
+        # 部署值是 4，一份上万 chunk 的文档会退化成上万次 executemany。
+        # 写入批次独立取 200，与 PGKVStorage 的 DB 批次一致；单批过大时
+        # 整笔 executemany 会撞客户端 POSTGRES_COMMAND_TIMEOUT 而整批失败。
+        self._db_write_batch_size = 200
         config = self.global_config.get("vector_db_storage_cls_kwargs", {})
         cosine_threshold = config.get("cosine_better_than_threshold")
         if cosine_threshold is None:
@@ -3771,20 +3776,36 @@ class PGVectorStorage(BaseVectorStorage):
         # Use executemany for batch execution - significantly reduces DB round-trips
         # Note: register_vector is already called on pool init, no need to call it again
         if batch_values and upsert_sql:
+            db_batch_size = max(1, self._db_write_batch_size)
+            num_batches = (len(batch_values) + db_batch_size - 1) // db_batch_size
 
-            async def _batch_upsert(connection: asyncpg.Connection) -> None:
-                execute_start = time.perf_counter()
-                await connection.executemany(upsert_sql, batch_values)
-                performance_timing_log(
-                    "[%s] executemany completed in %.4fs batch_size=%s",
-                    timing_label,
-                    time.perf_counter() - execute_start,
-                    len(batch_values),
-                )
+            async def _batch_upsert(
+                connection: asyncpg.Connection,
+                _sql: str = upsert_sql,
+            ) -> None:
+                # 子批只为压住单条 command_timeout；事务保持「整批要么全写、
+                # 要么全不写」，与拆分前的单次 executemany 语义一致。
+                async with connection.transaction():
+                    for batch_index, start in enumerate(
+                        range(0, len(batch_values), db_batch_size), start=1
+                    ):
+                        sub_batch = batch_values[start : start + db_batch_size]
+                        execute_start = time.perf_counter()
+                        await connection.executemany(_sql, sub_batch)
+                        performance_timing_log(
+                            "[%s] sub-batch %s/%s executemany completed in %.4fs batch_size=%s",
+                            timing_label,
+                            batch_index,
+                            num_batches,
+                            time.perf_counter() - execute_start,
+                            len(sub_batch),
+                        )
 
             await self.db._run_with_retry(_batch_upsert, timing_label=timing_label)
+
             logger.debug(
-                f"[{self.workspace}] Batch upserted {len(batch_values)} records to {self.namespace}"
+                f"[{self.workspace}] Batch upserted {len(batch_values)} records to {self.namespace} "
+                f"in {num_batches} sub-batches"
             )
         performance_timing_log(
             "[%s] total complete in %.4fs records=%s",
@@ -4061,6 +4082,15 @@ def _parse_doc_status_datetime(
 @dataclass
 class PGDocStatusStorage(DocStatusStorage):
     db: PostgreSQLDB = field(default=None)
+
+    # [jonex] asyncpg 的绑定参数上限在客户端侧（prepared_stmt），是硬限制：
+    # 超过直接 InterfaceError，不是变慢。文档状态一行 13 列 ⇒ 2520 行 = 32760 参数。
+    # 批量再大就必须拆成多条语句，不能靠调大超时绕过。
+    _PG_MAX_BIND_PARAMS = 32767
+    _DOC_STATUS_COLUMNS = 13
+    _INSERT_BATCH_ROWS = _PG_MAX_BIND_PARAMS // _DOC_STATUS_COLUMNS
+    # executemany 路径只受单次 command_timeout 约束，按行数切批即可。
+    _UPSERT_BATCH_ROWS = 200
 
     def _format_datetime_with_timezone(self, dt):
         """Convert datetime to ISO format string with timezone info"""
@@ -4773,6 +4803,12 @@ class PGDocStatusStorage(DocStatusStorage):
         to atomically check-and-insert.  Returns the set of actually-inserted ids.
         Eliminates the TOCTOU race between filter_keys and upsert that produces
         orphan track_ids in apipeline_enqueue_documents.
+
+        Rows are inserted in sub-batches bounded by asyncpg's bind-parameter
+        ceiling (32767). One multi-row INSERT with more rows than that fails
+        hard at the client, so large enqueue batches are split rather than
+        retried with a bigger timeout. All sub-batches share one transaction,
+        so the call is still all-or-nothing like the single-statement version.
         """
         if not data:
             return set()
@@ -4785,61 +4821,102 @@ class PGDocStatusStorage(DocStatusStorage):
             len(data),
         )
 
-        # Build VALUES clause with $N placeholders (13 columns × N rows)
-        row_placeholders: list[str] = []
-        flat_params: list[Any] = []
-        _COL_COUNT = 13  # workspace, id, content_summary, ... updated_at
+        # 先按行组装参数（13 列/行），再按绑定参数上限切子批。
+        rows: list[tuple[Any, ...]] = []
         for k, v in data.items():
-            offset = len(flat_params) + 1  # $1-based
-            row_placeholders.append(
-                f"(${offset}, ${offset+1}, ${offset+2}, ${offset+3}, ${offset+4},"
-                f" ${offset+5}, ${offset+6}, ${offset+7}, ${offset+8}, ${offset+9},"
-                f" ${offset+10}, ${offset+11}, ${offset+12})"
+            rows.append(
+                (
+                    self.workspace,  # workspace
+                    k,  # id
+                    v["content_summary"],
+                    v["content_length"],
+                    v.get("chunks_count", -1),
+                    v["status"],
+                    v["file_path"],
+                    json.dumps(v.get("chunks_list", [])),
+                    v.get("track_id"),
+                    json.dumps(v.get("metadata", {})),
+                    v.get("error_msg"),
+                    _parse_doc_status_datetime(
+                        v.get("created_at"),
+                        f"[{self.workspace}] doc {k} created_at",
+                    ),
+                    _parse_doc_status_datetime(
+                        v.get("updated_at"),
+                        f"[{self.workspace}] doc {k} updated_at",
+                    ),
+                )
             )
-            flat_params.extend([
-                self.workspace,                             # $N+0
-                k,                                          # $N+1
-                v["content_summary"],                       # $N+2
-                v["content_length"],                        # $N+3
-                v.get("chunks_count", -1),                  # $N+4
-                v["status"],                                # $N+5
-                v["file_path"],                             # $N+6
-                json.dumps(v.get("chunks_list", [])),        # $N+7
-                v.get("track_id"),                          # $N+8
-                json.dumps(v.get("metadata", {})),           # $N+9
-                v.get("error_msg"),                         # $N+10
-                _parse_doc_status_datetime(
-                    v.get("created_at"),
-                    f"[{self.workspace}] doc {k} created_at",
-                ),                                          # $N+11
-                _parse_doc_status_datetime(
-                    v.get("updated_at"),
-                    f"[{self.workspace}] doc {k} updated_at",
-                ),                                          # $N+12
-            ])
 
-        sql = f"""INSERT INTO LIGHTRAG_DOC_STATUS(
-                     workspace, id, content_summary, content_length, chunks_count,
-                     status, file_path, chunks_list, track_id, metadata,
-                     error_msg, created_at, updated_at
-                 ) VALUES {','.join(row_placeholders)}
-                 ON CONFLICT(id, workspace) DO NOTHING
-                 RETURNING id"""
+        columns = (
+            "workspace, id, content_summary, content_length, chunks_count, "
+            "status, file_path, chunks_list, track_id, metadata, "
+            "error_msg, created_at, updated_at"
+        )
+        batch_rows = max(1, self._INSERT_BATCH_ROWS)
+        num_batches = (len(rows) + batch_rows - 1) // batch_rows
 
-        async def _batch_insert(connection: asyncpg.Connection) -> list[str]:
-            rows = await connection.fetch(sql, *flat_params)
-            return [r["id"] for r in rows]
+        # 先把每条子批的 SQL 与参数准备好，再在一个事务里顺序执行。
+        # 子批只解决「绑定参数上限」与「单条 command_timeout」两个问题；
+        # 原子性由事务保证 —— 否则中途失败会留下部分 doc_status 行，
+        # 调用方重试时这些文档会被判成「已存在」，永远进不了处理流水线
+        # （顺序契约见 apipeline_enqueue_documents 的注释）。
+        statements: list[tuple[str, tuple[Any, ...]]] = []
+        for start in range(0, len(rows), batch_rows):
+            sub_rows = rows[start : start + batch_rows]
 
-        inserted_ids = await self.db._run_with_retry(
-            _batch_insert, timing_label=timing_label,
+            # 每条子批独立拼 $N 占位符，参数编号从 $1 重新开始。
+            row_placeholders: list[str] = []
+            flat_params: list[Any] = []
+            for row in sub_rows:
+                offset = len(flat_params) + 1  # $1-based
+                row_placeholders.append(
+                    "("
+                    + ", ".join(
+                        f"${offset + i}" for i in range(self._DOC_STATUS_COLUMNS)
+                    )
+                    + ")"
+                )
+                flat_params.extend(row)
+
+            statements.append(
+                (
+                    f"""INSERT INTO LIGHTRAG_DOC_STATUS({columns})
+                         VALUES {','.join(row_placeholders)}
+                         ON CONFLICT(id, workspace) DO NOTHING
+                         RETURNING id""",
+                    tuple(flat_params),
+                )
+            )
+
+        async def _insert_batches(connection: asyncpg.Connection) -> list[str]:
+            inserted_ids: list[str] = []
+            async with connection.transaction():
+                for batch_index, (sql, params) in enumerate(statements, start=1):
+                    result = await connection.fetch(sql, *params)
+                    batch_ids = [r["id"] for r in result]
+                    inserted_ids.extend(batch_ids)
+                    if num_batches > 1:
+                        performance_timing_log(
+                            "[%s] sub-batch %s/%s rows=%s inserted=%s",
+                            timing_label,
+                            batch_index,
+                            num_batches,
+                            len(params) // self._DOC_STATUS_COLUMNS,
+                            len(batch_ids),
+                        )
+            return inserted_ids
+
+        inserted = set(
+            await self.db._run_with_retry(_insert_batches, timing_label=timing_label)
         )
 
-        inserted = set(inserted_ids)
         performance_timing_log(
-            "[%s] total records=%s inserted=%s total=%.4fs",
+            "[%s] total records=%s inserted=%s batches=%s total=%.4fs",
             timing_label,
             len(data),
             len(inserted),
+            num_batches,
             time.perf_counter() - total_start,
         )
         return inserted
@@ -4934,8 +5011,12 @@ class PGDocStatusStorage(DocStatusStorage):
             _data: list[tuple] = batch,
         ) -> None:
             execute_start = time.perf_counter()
+            # executemany 不受绑定参数上限约束，但一次提交全部行会撞客户端
+            # POSTGRES_COMMAND_TIMEOUT；按固定行数切子批，事务仍覆盖整批。
+            size = max(1, self._UPSERT_BATCH_ROWS)
             async with connection.transaction():
-                await connection.executemany(_sql, _data)
+                for start in range(0, len(_data), size):
+                    await connection.executemany(_sql, _data[start : start + size])
             performance_timing_log(
                 "[%s] transaction + executemany completed in %.4fs batch_size=%s",
                 timing_label,

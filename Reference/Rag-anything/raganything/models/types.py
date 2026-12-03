@@ -216,3 +216,23 @@ class ModelServerError(ModelDriverError):
 
 class ModelContentFilterError(ModelDriverError):
     """Content safety filter triggered — finish_reason=content_filter, text empty."""
+
+
+class ModelRequestError(ModelDriverError):
+    """上游以 4xx 拒绝了**请求本身**（图片不合法、参数越界、模型名不匹配…）。
+
+    为什么单独一类而不是复用 ``ModelAuthError``/``ModelServerError``：4xx 里混着
+    两类完全不同的故障 ——
+      * ``401006``（tokenhub）＝「service ID 不存在 / 模型和服务不匹配」→ 模型确实不可用；
+      * ``400001``＝「请求被内部 MaaS 组件拒绝」→ 模型在线，是这次 payload 有问题。
+    两者 HTTP 码都是 400，只能靠 ``error_code`` 区分；而原先 ``raise_for_status()``
+    把响应体整个丢掉，调用方只能看到「400 Bad Request」——2026-12-03 的 KB 级 VLM
+    预检误报（把不合法预检图判成模型不可用）就是这么来的。
+    """
+
+    def __init__(self, status_code: int, message: str, *, error_code: str = "") -> None:
+        super().__init__(message)
+        #: HTTP 状态码（通常是 400/422）
+        self.status_code = int(status_code)
+        #: 上游 body 里的业务码（如 ``400001`` / ``401006``）；拿不到时为空串
+        self.error_code = str(error_code or "")

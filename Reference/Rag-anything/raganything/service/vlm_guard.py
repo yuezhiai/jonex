@@ -39,9 +39,20 @@ STRICT_RATIO_ENV = "VLM_STRICT_FAIL_RATIO"
 DEFAULT_PRECHECK_TIMEOUT = 20.0
 PRECHECK_TIMEOUT_ENV = "VLM_PRECHECK_TIMEOUT"
 
-#: 1x1 透明 PNG（67 字节）——最小合法图片，用来触发一次真实视觉调用。
+#: 预检图：64x64 **RGB**（color type 2）纯色 PNG，约 180 字节。
+#:
+#: 为什么不是原来那张 1x1 透明 PNG：它是 **RGBA**（color type 6，带 alpha），
+#: tokenhub 的 MaaS 对它返回 `400 400001`「the request was rejected by an internal
+#: MaaS component」，而同一 token 下 1x1 RGB / 64x64 / 256x256 都返回 200
+#: （2026-12-03 用真实网关逐张对照过）。后果是**任何** KB 级 VLM 覆盖都会被预检
+#: 判成"模型不可用"，而真实图片请求一直是成功的（metering 里 `raganything_vlm`
+#: 有 2707 次成功记录）。上游的图片校验规则可能再变，所以预检另有一条兜底：
+#: 图片请求被上游以"请求不合法"拒绝时，用一次纯文本调用复核，文本能过就放行。
 _TINY_PNG_B64 = (
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg=="
+    "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAeUlEQVR4nO3PQQkAMAzAwCqpfymT"
+    "NRF7HINABFzm7H7dcEEDWtCAFjSgBQ1oQQNa0IAWNKAFDWhBA1rQgBY0oAUNaEEDWtCAFjSgBQ1o"
+    "QQNa0IAWNKAFDWhBA1rQgBY0oAUNaEEDWtCAFjSgBQ1oQQNa0IAWNKAFj13Kp0DxHeM4GQAAAABJ"
+    "RU5ErkJggg=="
 )
 
 
@@ -84,6 +95,68 @@ def _precheck_timeout() -> float:
     return value if value > 0 else DEFAULT_PRECHECK_TIMEOUT
 
 
+#: 上游"模型不存在 / 未开通"的业务码（tokenhub MaaS：401006 = 服务 ID 不存在，
+#: 或模型与服务不匹配）。
+_MODEL_UNAVAILABLE_CODES = {"401006"}
+
+#: 同上，但上游没给业务码时按文案兜底（不同渠道措辞不完全一致）。
+_MODEL_UNAVAILABLE_HINTS = (
+    "service id does not exist",
+    "model does not match",
+    "model not found",
+    "no available channel",
+    "does not exist or you do not have access",
+)
+
+#: 上游"请求本身不合法"的业务码（400001）：模型在线，是这次 payload 有问题。
+_REQUEST_INVALID_CODES = {"400001"}
+
+
+def _classify_precheck_failure(exc: BaseException) -> str:
+    """把预检异常归成三类，决定后面"能不能放行"。
+
+    - ``model_unavailable``：模型/服务确实不可用（401006、鉴权失败、文案命中）→ 硬失败；
+    - ``request_invalid``：模型在线但这次请求被拒（400001 / 其他 400）→ 允许文本复核；
+    - ``unknown``：超时、连接失败、5xx 等 → 硬失败（不猜）。
+
+    只看 HTTP 码是不够的：``400001`` 与 ``401006`` 都是 400，含义却相反。
+    """
+    code = str(getattr(exc, "error_code", "") or "")
+    status = getattr(exc, "status_code", None)
+    text = f"{code} {exc}".lower()
+    if code in _MODEL_UNAVAILABLE_CODES:
+        return "model_unavailable"
+    if any(hint in text for hint in _MODEL_UNAVAILABLE_HINTS):
+        return "model_unavailable"
+    if status in (401, 403):
+        return "model_unavailable"
+    if code in _REQUEST_INVALID_CODES or status == 400:
+        return "request_invalid"
+    return "unknown"
+
+
+async def _text_ping(bound, timeout: float) -> bool:
+    """用纯文本再打一发，判断"模型到底在不在线"（复核用，不参与内容判定）。"""
+    try:
+        await asyncio.wait_for(
+            bound.complete(
+                [{"role": "user", "content": "ping"}],
+                max_tokens=8,
+                timeout=timeout,
+            ),
+            timeout=timeout + 5,
+        )
+        return True
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 复核失败只影响"是否放行"，不外抛
+        logger.info(
+            "[jonex] VLM 覆盖预检的纯文本复核也失败：%s: %s",
+            type(exc).__name__, str(exc)[:200],
+        )
+        return False
+
+
 async def precheck_vlm_override(bound, *, stage: str = "") -> None:
     """在删除旧数据/开始解析之前，用覆盖模型打一发极小视觉请求。
 
@@ -120,7 +193,18 @@ async def precheck_vlm_override(bound, *, stage: str = "") -> None:
         )
     except asyncio.CancelledError:
         raise
-    except Exception as exc:  # noqa: BLE001 - 任何失败都意味着覆盖不可用
+    except Exception as exc:  # noqa: BLE001 - 覆盖不可用时必须在这里失败
+        kind = _classify_precheck_failure(exc)
+        # 模型在线、只是这次请求（通常就是预检这张图）被上游拒 → 用纯文本复核。
+        # 文本能过就说明"模型可用"，记 warning 放行：否则上游一条图片校验规则，
+        # 就能让所有 KB 级 VLM 覆盖永久不可用（2026-12-03 的真实故障）。
+        if kind == "request_invalid" and await _text_ping(bound, timeout):
+            logger.warning(
+                "[jonex] VLM 覆盖 '%s' 的图片预检被上游拒绝（%s），但纯文本调用成功 "
+                "→ 判定模型可用、放行（stage=%s，详情：%s）",
+                override, type(exc).__name__, stage or "-", str(exc)[:200],
+            )
+            return
         raise VlmOverridePrecheckError(
             f"VLM 覆盖 '{override}' 预检失败（stage={stage or '-'}）："
             f"{type(exc).__name__}: {str(exc)[:200]}"

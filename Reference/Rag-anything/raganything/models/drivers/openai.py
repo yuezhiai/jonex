@@ -7,12 +7,56 @@ from typing import Any
 
 from raganything.models.driver import BaseModelDriver
 from raganything.models.types import (
+    ModelAuthError,
     ModelCapability,
     ModelContentFilterError,
+    ModelRateLimitError,
+    ModelRequestError,
     ModelResponse,
+    ModelServerError,
     ModelSpec,
     Usage,
 )
+
+
+
+def _raise_for_upstream_error(resp) -> None:
+    """把上游 4xx/5xx 转成**带响应体**的类型化异常（替代裸 ``raise_for_status``）。
+
+    ``httpx.HTTPStatusError`` 的字符串只有「状态码 + URL」，上游 body 全丢；而
+    tokenhub 这类 MaaS 的 400 里带着关键判据（``400001`` 请求不合法 / ``401006``
+    服务未开通），丢了就只能得到一句无法排障的「400 Bad Request」。2026-12-03 的
+    KB 级 VLM 预检误报正是这样把「预检图不合法」读成了「模型不可用」。
+    """
+    status = int(getattr(resp, "status_code", 0) or 0)
+    if status < 400:
+        return
+
+    try:
+        detail = (resp.text or "")[:500]
+    except Exception:  # pragma: no cover - 极端情况下连 body 都读不出来
+        detail = ""
+    code = ""
+    try:
+        payload = resp.json()
+        err = payload.get("error") if isinstance(payload, dict) else None
+        if isinstance(err, dict):
+            code = str(err.get("code") or "")
+            message = err.get("message") or err.get("message_zh")
+            if message:
+                detail = f"{message} (code={code})" if code else str(message)
+    except Exception:  # pragma: no cover - 上游回的不是 JSON
+        pass
+
+    if status in (401, 403):
+        raise ModelAuthError(f"上游鉴权失败（HTTP {status}）：{detail}")
+    if status == 429:
+        raise ModelRateLimitError(f"上游限流（HTTP {status}）：{detail}")
+    if status >= 500:
+        raise ModelServerError(f"上游错误（HTTP {status}）：{detail}")
+    raise ModelRequestError(
+        status, f"上游拒绝请求（HTTP {status}）：{detail}", error_code=code
+    )
 
 
 class OpenAIDriver(BaseModelDriver):
@@ -111,7 +155,7 @@ class OpenAIDriver(BaseModelDriver):
                 headers=headers,
                 json=payload,
             )
-            resp.raise_for_status()
+            _raise_for_upstream_error(resp)
             raw = resp.json()
 
         return self._parse(raw, spec)

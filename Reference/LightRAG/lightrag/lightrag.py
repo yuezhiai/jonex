@@ -1292,6 +1292,20 @@ class LightRAG:
         file_path: str = "",
     ) -> None:
         update_storage = False
+        # ── [jonex] 计量上下文（唯一三元组与非法字面量守卫）───────────────────────────
+        # chunks_vdb.upsert / _process_extract_entities 的 embedding 不经过
+        # process_document 入口。数据源是请求自带的 file_path（可能携带
+        # kb=|doc=|tenant= 锚点）；守卫口径与 custom-kg 一致。
+        meter_token = None
+        try:
+            from lightrag.jonex_metering import apply_jonex_context_from_paths
+
+            meter_token = apply_jonex_context_from_paths(
+                [file_path], client=getattr(self, "workspace", "") or ""
+            )
+        except Exception:
+            meter_token = None
+        # ── [jonex] end ─────────────────────────────────────────────────
         try:
             # Clean full_text
             full_text = sanitize_text_for_encoding(full_text)
@@ -1361,6 +1375,14 @@ class LightRAG:
             await asyncio.gather(*tasks)
 
         finally:
+            # [jonex] 入队任务已 copy_context()，reset 不影响它们
+            if meter_token is not None:
+                try:
+                    from lightrag.jonex_metering import clear_jonex_context
+
+                    clear_jonex_context(meter_token)
+                except Exception:
+                    pass
             if update_storage:
                 await self._insert_done()
 
@@ -2493,6 +2515,29 @@ class LightRAG:
         full_doc_id: str = None,
     ) -> None:
         update_storage = False
+        # ── [jonex] 计量上下文（唯一三元组与非法字面量守卫）───────────────────────────
+        # 本路径的 embedding 走 entities_vdb/relationships_vdb.upsert，不经过
+        # process_document 的 set_jonex_context_from_file_source，主因即此。
+        # 从 payload 的 file_path 锚点建立上下文：唯一 (tenant, kb, doc) 才设置，
+        # 混合/非法一律放弃（宁可 unknown，绝不串租户）。
+        # 不变式：set 在所有 vdb.upsert 入队之前；clear 在 finally（入队完成之后）。
+        meter_token = None
+        try:
+            from lightrag.jonex_metering import apply_jonex_context_from_paths
+
+            _meter_paths = [
+                item.get("file_path")
+                for key in ("chunks", "entities", "relationships")
+                for item in custom_kg.get(key) or []
+                if isinstance(item, dict)
+            ]
+            meter_token = apply_jonex_context_from_paths(
+                _meter_paths, client=getattr(self, "workspace", "") or ""
+            )
+        except Exception:
+            # 计量透传失败绝不影响回写主流程
+            meter_token = None
+        # ── [jonex] end ─────────────────────────────────────────────────
         try:
             # Insert chunks into vector storage
             all_chunks_data: dict[str, dict[str, str]] = {}
@@ -2735,6 +2780,14 @@ class LightRAG:
             logger.error(f"Error in ainsert_custom_kg: {e}")
             raise
         finally:
+            # [jonex] 入队任务已 copy_context()，reset 不影响它们
+            if meter_token is not None:
+                try:
+                    from lightrag.jonex_metering import clear_jonex_context
+
+                    clear_jonex_context(meter_token)
+                except Exception:
+                    pass
             if update_storage:
                 await self._insert_done()
 

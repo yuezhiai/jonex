@@ -32,6 +32,8 @@ from raganything.service.jonex_metering_ctx import (
     set_ingest_ctx,
 )
 from raganything.service.vlm_guard import (
+    _TINY_PNG_B64,
+    _classify_precheck_failure,
     VlmOverridePrecheckError,
     VlmStrictModeError,
     guard_vlm_degraded,
@@ -225,6 +227,118 @@ def test_precheck_fails_loudly_when_model_unusable():
     assert "预检失败" in str(excinfo.value)
 
 
+class _ScriptedBound:
+    """按请求里有没有图片块决定成功/失败，用来复现"图被拒、文本能过"。"""
+
+    def __init__(self, *, vision_error=None, text_error=None):
+        self.vision_error = vision_error
+        self.text_error = text_error
+        self.calls = []
+
+    async def complete(self, messages, **kwargs):
+        self.calls.append((messages, kwargs))
+        err = self.vision_error if has_image_part(messages) else self.text_error
+        if err is not None:
+            raise err
+        return "pong"
+
+
+def _request_invalid_400():
+    from raganything.models.types import ModelRequestError
+    return ModelRequestError(
+        400,
+        "上游拒绝请求（HTTP 400）：The request is invalid: the request was rejected "
+        "by an internal MaaS component. (code=400001)",
+        error_code="400001",
+    )
+
+
+def _service_not_enabled_400():
+    from raganything.models.types import ModelRequestError
+    return ModelRequestError(
+        400,
+        "上游拒绝请求（HTTP 400）：The service ID does not exist, or the model does "
+        "not match the service. (code=401006)",
+        error_code="401006",
+    )
+
+
+def test_precheck_image_is_plain_rgb_png():
+    """预检图必须是 RGB（color type 2）。
+
+    历史故障：原来是 1x1 **RGBA**（type 6），tokenhub 的 MaaS 对它返回 400
+    ``400001``，于是任何 KB 级 VLM 覆盖都被判成"模型不可用"。这条测试把图钉住，
+    免得下次有人换回带 alpha 的最小图。
+    """
+    import base64
+    import struct
+
+    raw = base64.b64decode(_TINY_PNG_B64)
+    assert raw[:8] == b"\x89PNG\r\n\x1a\n"
+    width, height = struct.unpack(">II", raw[16:24])
+    color_type = raw[25]
+    assert (width, height) == (64, 64), "预检图尺寸退化成 1x1 了？"
+    assert color_type == 2, (
+        f"预检图必须是 RGB（color type 2），当前是 {color_type}"
+        "（6=RGBA，已被上游拒绝过，见 2026-12-03 故障）"
+    )
+
+
+def test_classify_request_invalid_vs_model_unavailable():
+    """400001（请求不合法）与 401006（服务未开通）都是 HTTP 400，必须分开归类。"""
+    assert _classify_precheck_failure(_request_invalid_400()) == "request_invalid"
+    assert _classify_precheck_failure(_service_not_enabled_400()) == "model_unavailable"
+
+
+def test_precheck_passes_when_image_rejected_but_text_works():
+    """图被上游拒、纯文本能过 ⇒ 模型可用，放行（这正是本次故障的修复点）。"""
+    token = set_ingest_ctx(
+        tenant_id="t1", kb_id="kb1", doc_id="d1", trace_id="tr1",
+        vlm_override="kb-vlm", vlm_strict_mode="record",
+    )
+    bound = _ScriptedBound(vision_error=_request_invalid_400())
+    try:
+        asyncio.run(precheck_vlm_override(bound, stage="reparse_strict"))
+    finally:
+        reset_ingest_ctx(token)
+    assert len(bound.calls) == 2, "应当是「图片请求 → 文本复核」两次调用"
+    assert has_image_part(bound.calls[0][0]) is True
+    assert has_image_part(bound.calls[1][0]) is False
+
+
+def test_precheck_still_fails_when_service_not_enabled():
+    """401006（服务不存在/模型不匹配）是真不可用 → 硬失败，不做文本复核。"""
+    token = set_ingest_ctx(
+        tenant_id="t1", kb_id="kb1", doc_id="d1", trace_id="tr1",
+        vlm_override="kb-vlm", vlm_strict_mode="record",
+    )
+    bound = _ScriptedBound(vision_error=_service_not_enabled_400())
+    try:
+        with pytest.raises(VlmOverridePrecheckError) as excinfo:
+            asyncio.run(precheck_vlm_override(bound, stage="full"))
+    finally:
+        reset_ingest_ctx(token)
+    assert "kb-vlm" in str(excinfo.value)
+    assert len(bound.calls) == 1, "模型明确不可用时不该再打文本复核"
+
+
+def test_precheck_fails_when_text_fallback_also_fails():
+    """图被拒且文本也失败 ⇒ 仍然硬失败（不能把超时/断网放行）。"""
+    token = set_ingest_ctx(
+        tenant_id="t1", kb_id="kb1", doc_id="d1", trace_id="tr1",
+        vlm_override="kb-vlm", vlm_strict_mode="record",
+    )
+    bound = _ScriptedBound(
+        vision_error=_request_invalid_400(), text_error=RuntimeError("upstream timeout")
+    )
+    try:
+        with pytest.raises(VlmOverridePrecheckError):
+            asyncio.run(precheck_vlm_override(bound, stage="full"))
+    finally:
+        reset_ingest_ctx(token)
+    assert len(bound.calls) == 2
+
+
 def test_precheck_fails_when_process_has_no_vlm_binding():
     """有覆盖却完全没有 VLM 绑定 ⇒ 必须报错，不能静默"看起来成功"。"""
     token = set_ingest_ctx(
@@ -321,8 +435,10 @@ def test_guard_noop_when_no_images():
 
 
 class _FakeResponse:
-    def __init__(self, payload):
+    def __init__(self, payload, *, status_code=200, text=""):
         self._payload = payload
+        self.status_code = status_code
+        self.text = text
 
     def raise_for_status(self):
         return None
@@ -345,9 +461,14 @@ class _FakeAsyncClient:
     async def __aexit__(self, *exc):
         return False
 
+    #: 返回什么由用例设置（默认成功）
+    response = None
+
     async def post(self, url, headers=None, json=None):
         _FakeAsyncClient.captured.append({"url": url, "headers": headers, "json": json})
-        return _FakeResponse({"choices": [{"message": {"content": "ok"}}]})
+        return _FakeAsyncClient.response or _FakeResponse(
+            {"choices": [{"message": {"content": "ok"}}]}
+        )
 
 
 def _run_driver(messages, spec_model="bound-model"):
@@ -395,6 +516,46 @@ def test_driver_keeps_bound_model_for_text_request():
 def test_driver_untouched_without_override():
     body = _run_driver(_vision_messages())
     assert body["model"] == "bound-model"
+
+
+def test_driver_preserves_upstream_error_body_and_code():
+    """上游 400 的响应体与业务码必须带进异常。
+
+    原先 `raise_for_status()` 只剩「400 Bad Request」，调用方分不清
+    ``400001``（请求不合法）和 ``401006``（服务未开通）——VLM 预检误报的根源。
+    """
+    import httpx
+
+    from raganything.models.drivers.openai import OpenAIDriver
+    from raganything.models.types import ModelRequestError, ModelSpec
+
+    body = {
+        "error": {
+            "code": "400001",
+            "message": "The request is invalid: the request was rejected by an "
+                       "internal MaaS component.",
+        }
+    }
+    _FakeAsyncClient.captured = []
+    _FakeAsyncClient.response = _FakeResponse(
+        body, status_code=400, text='{"error":{"code":"400001"}}'
+    )
+    original = httpx.AsyncClient
+    httpx.AsyncClient = _FakeAsyncClient
+    try:
+        with pytest.raises(ModelRequestError) as excinfo:
+            asyncio.run(
+                OpenAIDriver().complete(
+                    _text_messages(), ModelSpec(model_id="m", binding="vllm", host="http://unit-test")
+                )
+            )
+    finally:
+        httpx.AsyncClient = original
+        _FakeAsyncClient.response = None
+    err = excinfo.value
+    assert err.status_code == 400
+    assert err.error_code == "400001"
+    assert "internal MaaS component" in str(err)
 
 
 # ── 6. 护栏分母口径 ────────────────────────────────────────────────────────

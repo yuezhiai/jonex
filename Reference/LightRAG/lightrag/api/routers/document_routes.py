@@ -4047,6 +4047,21 @@ def create_document_routes(
 
         MAX_CHUNK_TOKENS = 8000
 
+        # ── [jonex] 计量上下文（唯一三元组与非法字面量守卫）───────────────────────────
+        # 本端点的 embedding（步骤 6）不经过 process_document 入口；数据源是
+        # 请求自带的 file_source。守卫口径与 custom-kg 一致：唯一三元组才设置。
+        meter_token = None
+        try:
+            from lightrag.jonex_metering import apply_jonex_context_from_paths
+
+            meter_token = apply_jonex_context_from_paths(
+                [request.file_source],
+                client=get_workspace_from_request(http_request) or "",
+            )
+        except Exception:
+            meter_token = None
+        # ── [jonex] end ─────────────────────────────────────────────────
+
         try:
             rag = await _resolve_rag(http_request)
             old_chunk_id = request.old_chunk_id
@@ -4199,6 +4214,15 @@ def create_document_routes(
             logger.error(f"Error /documents/chunks/update: {str(e)}")
             logger.error(traceback.format_exc())
             raise HTTPException(status_code=500, detail=str(e))
+        finally:
+            # [jonex] embedding 已在此前完成，reset 不影响已入队任务
+            if meter_token is not None:
+                try:
+                    from lightrag.jonex_metering import clear_jonex_context
+
+                    clear_jonex_context(meter_token)
+                except Exception:
+                    pass
 
     # ── [jonex] §table-grid-v2 O7: 孤儿 chunk 强制清理 ──────────────────
     # reparse 删除未收敛的残留 chunk 在 doc_status 中无记录（doc 级删除

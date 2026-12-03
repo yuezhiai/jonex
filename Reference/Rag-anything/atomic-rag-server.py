@@ -49,6 +49,9 @@ logger = logging.getLogger("atomic-rag-server")
 SERVICE_PORT: int = int(os.getenv("SERVICE_PORT", "8000"))
 LIGHTRAG_API_URL: str = os.getenv("LIGHTRAG_API_URL", "http://lightrag:9621")
 LIGHTRAG_API_KEY: str = os.getenv("LIGHTRAG_API_KEY", "")
+# ⚠️ 仅 v1 独立调试入口读取。生产容器的入口是 deploy/start_capability.py →
+#    LightRAGAdapterV2 → v2 HttpLightRagClient，那一份只读 RAG_HTTP_TIMEOUT。
+#    调整本变量不影响平台部署。
 LIGHTRAG_API_TIMEOUT: float = float(os.getenv("LIGHTRAG_API_TIMEOUT", "300"))
 RAG_WEBHOOK_URL: str = os.getenv("RAG_WEBHOOK_URL", "")
 RAG_PARSER: str = os.getenv("RAG_PARSER", "mineru")

@@ -898,13 +898,21 @@ async def openai_embed(
         # 由 process_document 入口 set_jonex_context_from_file_source 写入 contextvar，
         # 子 task 在 create_task 时复制父 context，故不再"只兜底 scene"（见 JONEX_CHANGES §A2）。
         # scene 用 embedding 专属值覆盖，便于与 chat 调用区分。
-        from lightrag.jonex_metering import build_metering_headers
+        from lightrag.jonex_metering import (
+            build_metering_headers,
+            warn_if_unattributed_embedding,
+        )
 
         _jonex_scene = (
             "lightrag_embed_query" if context == "query" else "lightrag_embed"
         )
         _jonex_headers = build_metering_headers(default_scene=_jonex_scene) or {}
         _jonex_headers["X-Jonex-Scene"] = _jonex_scene
+        # 兜底观测：缺租户时按 (scene, 进程) 限流告警。不伪造租户、不回填旧值，
+        # 网关照常落 unknown——避免"静默漏标"再次持续数周无人发现。
+        warn_if_unattributed_embedding(
+            _jonex_headers, scene=_jonex_scene, client=api_model
+        )
         # ── [jonex] end ───────────────────────────────────────────────
 
         # Make API call
