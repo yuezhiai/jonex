@@ -4,6 +4,26 @@ All notable changes to Jonex Platform will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project intends to follow [Semantic Versioning](https://semver.org/). Release sections are dated by public release; version tags have not yet been adopted.
 
+## [2026-12-04]
+
+### Added
+
+- Open API: API keys with hashed storage, key introspection, permission menu entries and shared contract/error definitions.
+- Task center: task attempt start reason, step-level timeout, manual run task source and execution list updates.
+- Jonex Wiki: article figures, article source location and reading updates.
+- Monitoring: per-key call log attribution and metering attribution conflict handling.
+- Ecosystem management console updates; object storage staging lifecycle tooling.
+
+### Changed
+
+- Knowledge-base document, storage and service updates; platform administration and audit updates.
+- Shared frontend shell, SDK, template and dev gateway updates.
+- PostgreSQL migrations and DDL tooling refreshed.
+
+### Fixed
+
+- Core configuration, object storage and task runtime hardening.
+
 ## [2026-11-28]
 
 ### Added
