@@ -253,3 +253,21 @@ JonexAnything 是**Jonex自研**的解析产物消费层，用于替换 `Referen
 - **调试指纹**：任务 `SUCCEEDED` 后去日志看 `audio_summary_stats` ——
   `summary_failed` 非 0 说明组的 LLM 调用失败或空回（空回 = 端点没认
   `thinking.disabled`）；`global_state` 非 `ok` 说明降级路径生效。
+
+## 解析文本控制字符清洗（2026-12-10）
+
+- **症状**：两份 3M 10-K 上传后「解析失败」，错误是
+  `invalid byte sequence for encoding "UTF8": 0x00`，SQL 为 `INSERT INTO parsed_spans`。
+  PG 的 text/varchar **不允许 NUL**（编码层拒收 0x00），整批 span 插入回滚 ——
+  这份文档一条 span 都没写进去。
+- **根因**：PDF 的 ToUnicode 映射表把某个字形映射到 U+0000（或用 NUL 做填充），
+  MinerU 照实带进抽取结果；抽取器 `_clean_str` 只判空、不清控制字符。
+- **修法**：
+  - 新增 `domain/text_sanitize.py`（`strip_control_chars` / `clean_text`）：去掉 NUL
+    与其余 C0 控制符，保留 `\n` / `\t` / `\r`；
+  - `domain/span/extractor.py::_clean_str` 改走 `clean_text` —— **清洗放在抽取阶段**：
+    切片器按 span 文本算 `char_start`/`char_end`，先删再算偏移才自洽；
+  - `storage/repository.py` 兜底：`_sanitized_span_text` 覆盖 text/caption/footnote/
+    list_items，`parsed_chunks.content` 与富化写回同样清洗（rebuild / 内容富化旁路）。
+- **验证**：`tests/test_text_nul_sanitize.py`（本地保留，不入库）；既有 extractor /
+  repository / ingest 用例 42 通过。

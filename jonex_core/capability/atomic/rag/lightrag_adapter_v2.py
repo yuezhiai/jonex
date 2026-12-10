@@ -354,10 +354,11 @@ class LightRAGAdapterV2(BaseRAGCapability):
         if preset:
             payload["preset"] = preset
         # 兼容 LOCAL 直连传入的 document_id / storage_backend / storage_key /
-        # execution_mode / prompt_ids。
+        # execution_mode / prompt_ids / table_ingestion_mode。
         # [jonex] 键集与 LocalRAGClient.insert 的 _extra（client.py）逐一对应，
         # 新加透传参数时两处需同步。
-        for k in ("document_id", "storage_backend", "storage_key", "execution_mode", "prompt_ids", "kb_type"):
+        for k in ("document_id", "storage_backend", "storage_key", "execution_mode",
+                  "prompt_ids", "kb_type", "table_ingestion_mode"):
             if kwargs.get(k) is not None:
                 payload[k] = kwargs[k]
         return self._unwrap(await self._dispatch("insert", payload, tenant_id), "insert")
@@ -538,7 +539,8 @@ class LightRAGAdapterV2(BaseRAGCapability):
         }
         if preset:
             payload["preset"] = preset
-        for k in ("document_id", "storage_backend", "storage_key"):
+        for k in ("document_id", "storage_backend", "storage_key",
+                  "table_ingestion_mode"):
             if kwargs.get(k) is not None:
                 payload[k] = kwargs[k]
         return self._unwrap(await self._dispatch("retry", payload, tenant_id), "retry")

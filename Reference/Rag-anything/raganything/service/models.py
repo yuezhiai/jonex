@@ -216,6 +216,10 @@ class TaskInfo(BaseModel):
     vlm_override: str = ""
     # [jonex] KB 级模型覆盖：本体抽取的模型名（空=不覆盖，用 ONTOLOGY_LLM_MODEL）
     ontology_model: str = ""
+    # [阶段 0A] 表格入库模式：structured / document_safe。
+    # 空 = 老行为（引擎按现状处理，未升级的调用方零变化）。document_safe
+    # 下关闭 Row-as-Object 与表格 chunk 的兜底实体抽取，只保留 RAG 摘要/证据块。
+    table_ingestion_mode: str = ""
     old_rag_doc_ids: list[str] = Field(default_factory=list)       # reparse 旧 doc 快照
     new_rag_doc_ids: list[str] = Field(default_factory=list)       # 本次成功推送的新 doc
     delete_pending_ids: list[str] = Field(default_factory=list)    # cleanup 待删旧 doc（old−new）
@@ -293,6 +297,8 @@ class CreateTaskRequest(BaseModel):
     vlm_override: str = ""
     # [jonex] KB 级模型覆盖：本体抽取用的模型名（平台按 KB 配置下发；空=不覆盖）
     ontology_model: str = ""
+    # [阶段 0A] 表格入库模式：structured / document_safe（空=老行为）
+    table_ingestion_mode: str = ""
     force_retry: bool = False          # 允许对 completed 幂等任务新建 attempt
 
     # [jonex] A18：平台随提交携带的引擎全量 chunk（仅 jxa 链 compile 步填充；

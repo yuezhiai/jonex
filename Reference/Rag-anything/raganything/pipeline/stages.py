@@ -3,6 +3,7 @@
 import asyncio
 import bisect
 import hashlib
+import html
 import inspect
 import json
 import logging
@@ -50,6 +51,8 @@ from raganything.utils import (
     get_table_body,
     insert_text_content,
     insert_text_content_with_multimodal_content,
+    is_heading_like,
+    kv_cell_separator,
     make_header_block,
     normalize_table_grid,
     normalize_table_rows,
@@ -194,6 +197,17 @@ class ParseStage(Stage):
                         content_list, path,
                     )
                     doc_id = _generate_doc_id(content_list)
+                # [阶段 0A] csv 原生表格（缓存命中同样转换，转换是幂等的）。
+                # wiki 库的 parse_only 产物是编译输入，不做表格化，保持原始文本。
+                _kb_type = str(
+                    (getattr(ctx, "config_snapshot", None) or {}).get("kb_type") or ""
+                )
+                if _kb_type not in ("openkb", "jonex_wiki"):
+                    content_list, _csv_changed = _merge_csv_native_table(
+                        content_list, path,
+                    )
+                    if _csv_changed:
+                        doc_id = _generate_doc_id(content_list)
                 if services.logger:
                     services.logger.info(f"Using cached parsing result for: {ctx.file_path}")
                 if services.event_bus:
@@ -238,6 +252,13 @@ class ParseStage(Stage):
             content_list, dropped_tables = _merge_xlsx_native_tables(
                 content_list, path,
             )
+        # [阶段 0A] csv 原生表格（单表；转换失败保留 parse_text 的文本块）。
+        # wiki 库的 parse_only 产物是编译输入，不做表格化。
+        _kb_type = str(
+            (getattr(ctx, "config_snapshot", None) or {}).get("kb_type") or ""
+        )
+        if _kb_type not in ("openkb", "jonex_wiki"):
+            content_list, _ = _merge_csv_native_table(content_list, path)
         if dropped_tables:
             # O4 口径：MinerU 表格项丢弃数量透出到 table_stats
             ctx.table_stats["mineru_table_dropped"] = (
@@ -1518,6 +1539,52 @@ def _merge_xlsx_native_tables(
     return merge_native_tables(content_list, path)
 
 
+def _merge_csv_native_table(content_list: list[dict], file_path) -> tuple[list[dict], bool]:
+    """[阶段 0A] `.csv` → 原生 table item（单表）。
+
+    现状 csv 走 ``parse_text``（按空行分段），表格结构在 chunk 里不可恢复。
+    这里用 TableReader 原生读一遍：列数 ≥2 且能恢复表头才转 table item；否则
+    原样返回（普通文本 csv 继续走 RAG 文本链路）。转换后上层会重算 doc_id 并
+    走既有表格摘要/行级 chunk 链路。
+    """
+    path = Path(file_path)
+    if path.suffix.lower() != ".csv":
+        return content_list, False
+    try:
+        from jonex_core.capability.atomic.rag.table_reader import (
+            FIDELITY_UNSAFE,
+            read_csv_documents,
+        )
+
+        documents = read_csv_documents(str(path))
+        if not documents:
+            return content_list, False
+        document = documents[0]
+        # 单列 / 表头不可恢复 → 不是可问数的表，保留原文
+        if document.fidelity == FIDELITY_UNSAFE or len(document.headers) < 2:
+            return content_list, False
+        rows = [document.headers, *document.rows]
+        body = "<table>" + "".join(
+            "<tr>" + "".join(
+                f"<td>{html.escape(str(cell or ''))}</td>" for cell in row
+            ) + "</tr>"
+            for row in rows
+        ) + "</table>"
+        item = {
+            "type": "table",
+            "table_body": body,
+            "table_caption": [path.stem],
+            "table_footnote": [],
+            "page_idx": 0,
+            "table_idx": 0,
+            "img_path": "",
+        }
+        return [item], True
+    except Exception as exc:  # noqa: BLE001 — 转换失败保留原文，不阻断解析
+        logger.warning("[阶段0A] csv 转表格失败（保留文本）: %s: %s", path, exc)
+        return content_list, False
+
+
 def _first_present(primary: dict, fallback: dict, *keys: str):
     for key in keys:
         if key in primary and primary[key] is not None:
@@ -1568,6 +1635,7 @@ def _build_file_source(
     table_sig: str | None = None,
     table_cols: str | None = None,
     notes: str | None = None,
+    table_fidelity: str | None = None,
     entity_hint: str | None = None,
     anchor_src: str | None = None,
     page_end: int | None = None,
@@ -1656,6 +1724,11 @@ def _build_file_source(
     if notes is not None:
         notes = _truncate_source_field(notes, 40)
         parts.append(f"notes={str(notes).replace('|', ' ')}")
+    if table_fidelity is not None:
+        # [阶段 0A] 表格可信度旁路：verified / degraded / unsafe。
+        # 检索侧据此决定 document_safe KB 是否召回该行级 chunk；旧 chunk
+        # 无此键 → None（按 degraded 保守处理）。
+        parts.append(f"tfid={table_fidelity}")
     if entity_hint is not None:
         # [jonex] 改动 20：ehint= 主体实体提示（表格标题 heading）
         entity_hint = _truncate_source_field(str(entity_hint), 40)
@@ -1706,6 +1779,205 @@ def _build_file_source(
                         stats.get("pspans_truncated", 0) + 1
                     )
     return source
+
+
+#: 阶段 0A：只有这个模式才做表格可信度门禁；空串 / structured 保持现状。
+TABLE_INGESTION_MODE_DOCUMENT_SAFE = "document_safe"
+TABLE_FIDELITY_VERIFIED = "verified"
+
+
+def _resolve_table_fidelity(
+    item: dict, table_idx: int, table_mode: str,
+    table_documents: dict | None,
+) -> tuple[str, list[str]]:
+    """当前 table item 的可信度（document_safe 之外返回空串 = 不判）。
+
+    对齐键 ``(sheet_name, table_index)``：xlsx 的 sheet 名在 table_caption[0]
+    （spreadsheet_normalizer 写入），table_index 与同一 sheet 内「空行分表」的
+    顺序一致。找不到元数据一律 degraded —— 无法判定就不能当可信表用。
+    """
+    if table_mode != TABLE_INGESTION_MODE_DOCUMENT_SAFE:
+        return "", []
+    caption = item.get("table_caption") or []
+    sheet = str(caption[0]) if caption else ""
+    document = (table_documents or {}).get((sheet, int(table_idx or 0)))
+    if document is not None:
+        return document.fidelity, list(document.reasons or [])
+    return "degraded", ["table_meta_missing"]
+
+
+def _prepare_document_safe_table(
+    item: dict,
+    table_idx: int,
+    table_documents: dict | None = None,
+    *,
+    header: list[str] | None = None,
+    data_rows: list[list[str]] | None = None,
+    meta: dict | None = None,
+) -> tuple[str, list[str], object | None, dict]:
+    """先转换、后判定：返回 `(fidelity, reasons, 转换后文档, meta)`。
+
+    - 原生 xlsx/csv 用 `table_documents`（openpyxl/csv 网格）；
+    - 其它格式用 MinerU/table-grid 归一化后的表头/数据行构造
+      `TableDocument`（无原生合并信息，按 degraded 起步再自动转换）。
+    """
+    from jonex_core.capability.atomic.rag.table_publish_transform import (
+        assess_document_safe_table,
+    )
+    from jonex_core.capability.atomic.rag.table_reader import TableDocument
+
+    caption = item.get("table_caption") or []
+    sheet = str(caption[0]) if caption else ""
+    idx = int(table_idx or 0)
+    native = (table_documents or {}).get((sheet, idx))
+    if native is not None:
+        raw = native
+    else:
+        if header is None or data_rows is None:
+            raw_body = get_table_body(item)
+            if _table_grid_v2_enabled():
+                header, data_rows, meta = normalize_table_grid(raw_body)
+            else:
+                header, data_rows = normalize_table_rows(raw_body)
+                meta = {}
+        raw = TableDocument(
+            source="table",
+            sheet_name=sheet,
+            table_index=idx,
+            headers=list(header or []),
+            rows=[list(row) for row in data_rows or []],
+            header_levels=int((meta or {}).get("header_levels") or 1),
+            merged_cells=[],
+            fidelity="degraded",
+            reasons=["table_meta_missing"],
+        )
+    fidelity, prepared, assessment = assess_document_safe_table(raw)
+    reasons = list(assessment.get("reasons") or [])
+    reasons.extend(assessment.get("quality_reasons") or [])
+    if assessment.get("error"):
+        reasons.insert(0, str(assessment["error"]))
+    return fidelity, reasons, prepared, assessment
+
+
+def _sentence_slice(
+    text: str, *, take_last: bool, max_sentences: int = 2,
+    max_chars: int = 100,
+) -> str:
+    """取文本的前/后 1~2 句，压成一行，供小表上下文前缀。"""
+    value = str(text or "").strip()
+    if not value:
+        return ""
+    parts = [
+        part.strip() for part in re.split(
+            r"(?<=[。！？；.!?])\s*", value,
+        ) if part.strip()
+    ]
+    picked = parts[-max_sentences:] if take_last else parts[:max_sentences]
+    return "".join(picked)[:max_chars]
+
+
+def _neighbor_text(
+    content_list: list[dict] | None, item_idx: int, direction: int,
+    *, max_items: int = 3,
+) -> str:
+    if not content_list:
+        return ""
+    index = int(item_idx or 0) + direction
+    scanned = 0
+    while 0 <= index < len(content_list) and scanned < max_items:
+        item = content_list[index]
+        if isinstance(item, dict) and item.get("type") == "text":
+            text = str(item.get("text") or "").strip()
+            if text:
+                return text
+        index += direction
+        scanned += 1
+    return ""
+
+
+def _small_table_context(
+    content_list: list[dict] | None, item_idx: int,
+) -> str:
+    """小表 chunk 的上下文前缀：表格前后各 1~2 句。"""
+    before = _sentence_slice(
+        _neighbor_text(content_list, item_idx, -1),
+        take_last=True,
+    )
+    after = _sentence_slice(
+        _neighbor_text(content_list, item_idx, 1),
+        take_last=False,
+    )
+    pieces = []
+    if before:
+        pieces.append(f"上文：{before}")
+    if after:
+        pieces.append(f"下文：{after}")
+    return "；".join(pieces)[:180]
+
+
+def _table_section_context(
+    content_list: list[dict] | None, item_idx: int,
+    header: list[str],
+) -> str:
+    """长表/宽表 chunk 的章节路径 + 单位前缀。"""
+    headings: list[str] = []
+    if content_list:
+        for item in content_list[:max(0, int(item_idx or 0))][::-1]:
+            if not isinstance(item, dict) or item.get("type") != "text":
+                continue
+            text = str(item.get("text") or "").strip()
+            if text and is_heading_like(text):
+                headings.append(text[:60])
+            if len(headings) >= 2:
+                break
+    pieces = []
+    if headings:
+        pieces.append("章节：" + " / ".join(reversed(headings)))
+    try:
+        from jonex_core.capability.atomic.rag.table_reader import extract_units
+
+        units = extract_units([str(value or "") for value in header])
+    except Exception:  # noqa: BLE001 — 单位前缀是增益项
+        units = []
+    # 年/月/日 容易从「-年化 / 月末值」误抓，不作为表级单位前缀。
+    ambiguous = {"年", "月", "日"}
+    unique_units = list(dict.fromkeys(
+        unit for unit in units if unit and unit not in ambiguous
+    ))
+    if unique_units:
+        pieces.append("单位：" + "、".join(unique_units[:3]))
+    return "；".join(pieces)[:120]
+
+
+def _degraded_rows_usable(
+    header: list[str], data_rows: list[list[str]], reasons: list[str],
+) -> tuple[bool, list[str]]:
+    """degraded 表放行行内容的保守校验。
+
+    只拦「连表头都不可恢复 / 非原生格式 / 几乎全空」这类硬问题；
+    多级表头、合并单元格、汇总行等可归一问题交给规范化结果和
+    「结构存疑」前缀提示。unsafe 不走这里，始终只出摘要。
+    """
+    blocked = {"header_unrecoverable", "non_native_format"}
+    bad = [reason for reason in reasons or [] if reason in blocked]
+    if bad:
+        return False, bad
+    if not header or not data_rows:
+        return False, ["no_rows"]
+    named = sum(
+        1 for value in header
+        if str(value or "").strip()
+        and not str(value).strip().lower().startswith("col_")
+    )
+    if named < max(1, len(header) // 2):
+        return False, ["header_too_sparse"]
+    non_empty = sum(
+        1 for row in data_rows
+        if any(str(value or "").strip() for value in row)
+    )
+    if non_empty < max(1, len(data_rows) // 2):
+        return False, ["rows_too_sparse"]
+    return True, []
 
 
 # ── [jonex] P0-1 dup-failed helper functions ──────────────────────────
@@ -2030,6 +2302,11 @@ class PushChunksStage(Stage):
         # 由 LightRAG 按 token+overlap 切分，行为不变。
         self._table_chunk_max_chars = int(os.getenv("RAG_TABLE_CHUNK_MAX_CHARS", "900"))
         self._table_chunk_body_budget = max(200, self._table_chunk_max_chars - 64)
+        # 长表显式行分组上限（0 = 只按字符预算分组）。25 行与 900 字符
+        # 同时约束，避免窄表一个 chunk 塞入过多行、也避免宽表行组过大。
+        self._table_group_max_rows = max(
+            0, int(os.getenv("RAG_TABLE_GROUP_MAX_ROWS", "25"))
+        )
         # 表格 chunk 超限断言阈值（token）：与 LightRAG 端 CHUNK_SIZE 对齐
         # （.env.rag 的 CHUNK_SIZE，默认 1200）。推送前用 tokenizer 实测每个
         # 表格 chunk，超过 → WARNING + table_stats.oversize_table_chunks。
@@ -2174,12 +2451,44 @@ class PushChunksStage(Stage):
         # （task_manager 汇总进 result_summary.extensions["table_stats"]）。
         table_stats: dict = {}
         ctx.table_stats = table_stats
+        # [阶段 0A] 表格入库模式与可信度元数据：只在 document_safe 下读取
+        # （xlsx/csv 原生读一遍；structured/空串保持解析链路零变化）。
+        table_mode = str(
+            (getattr(ctx, "config_snapshot", None) or {}).get(
+                "table_ingestion_mode"
+            ) or ""
+        )
+        table_documents: dict = {}
+        if table_mode == TABLE_INGESTION_MODE_DOCUMENT_SAFE:
+            try:
+                from jonex_core.capability.atomic.rag.table_reader import (
+                    documents_by_table_key,
+                    read_table_documents,
+                )
+
+                table_documents = documents_by_table_key(
+                    read_table_documents(ctx.file_path or "")
+                )
+                if services.logger:
+                    services.logger.info(
+                        "[阶段0A] 表格可信度元数据: %d 张（file=%s）",
+                        len(table_documents), ctx.file_name,
+                    )
+            except Exception as exc:  # noqa: BLE001 — 判定失败按无元数据降级
+                if services.logger:
+                    services.logger.warning(
+                        "[阶段0A] 表格可信度读取失败（按无元数据降级）: %s", exc,
+                    )
         self._collect_text_chunks(chunks, ctx.content_list or [], tenant_id, kb_id,
-                                  document_id, file_name, stats=table_stats)
+                                  document_id, file_name, stats=table_stats,
+                                  table_mode=table_mode,
+                                  table_documents=table_documents)
         self._collect_multimodal_chunks(chunks, ctx.multimodal_results or [],
                                         tenant_id, kb_id, document_id, file_name,
                                         asset_exts=ctx.asset_exts,
-                                        content_list=ctx.content_list)
+                                        content_list=ctx.content_list,
+                                        table_mode=table_mode,
+                                        table_documents=table_documents)
 
         total_chunks = len(chunks)
         if total_chunks == 0:
@@ -2615,6 +2924,8 @@ class PushChunksStage(Stage):
         self, chunks: list[dict], content_list: list[dict],
         tenant_id: str, kb_id: str, document_id: str, file_name: str,
         stats: dict | None = None,
+        table_mode: str = "",
+        table_documents: dict | None = None,
     ) -> None:
         """Extract text + table chunks from MinerU content_list.
 
@@ -2674,6 +2985,8 @@ class PushChunksStage(Stage):
                                     table_idx_override=embedded_table_idx,
                                     content_list=content_list,
                                     item_idx=item_idx,
+                                    table_mode=table_mode,
+                                    table_documents=table_documents,
                                 )
                                 embedded_table_idx += 1
                             elif seg["text"] and seg["text"].strip():
@@ -2694,6 +3007,8 @@ class PushChunksStage(Stage):
                         chunks, stats, item, get_table_body(item),
                         tenant_id, kb_id, document_id, file_name,
                         content_list=content_list, item_idx=item_idx,
+                        table_mode=table_mode,
+                        table_documents=table_documents,
                     )
                 else:
                     continue
@@ -2749,6 +3064,8 @@ class PushChunksStage(Stage):
                                 table_idx_override=embedded_table_idx,
                                 content_list=content_list,
                                 item_idx=item_idx,
+                                table_mode=table_mode,
+                                table_documents=table_documents,
                             )
                             embedded_table_idx += 1
                         elif seg["text"] and seg["text"].strip():
@@ -2769,6 +3086,8 @@ class PushChunksStage(Stage):
                     chunks, stats, item, get_table_body(item),
                     tenant_id, kb_id, document_id, file_name,
                     content_list=content_list, item_idx=item_idx,
+                    table_mode=table_mode,
+                    table_documents=table_documents,
                 )
             else:
                 # image/equation 等：不产出 chunk，但作为硬边界打断
@@ -2883,6 +3202,8 @@ class PushChunksStage(Stage):
         file_name: str, table_idx_override: int | None = None,
         content_list: list[dict] | None = None,
         item_idx: int = 0,
+        table_mode: str = "",
+        table_documents: dict | None = None,
     ) -> None:
         """[jonex] §table-grid-v2: table → row-level chunks.
 
@@ -2901,6 +3222,14 @@ class PushChunksStage(Stage):
         # [jonex] §table-grid-v2 O4: 表格项计数（含 fallback 与 col_N
         # 占位可观测——此前 normalize 失败静默降级，无人知晓）。
         stats["tables_total"] = stats.get("tables_total", 0) + 1
+        # [阶段 0A] 表格可信度（只有 document_safe 模式判定；其余返回空串）
+        _fid_idx = (
+            table_idx_override if table_idx_override is not None
+            else int(item.get("table_idx", 0) or 0)
+        )
+        fidelity, fidelity_reasons = _resolve_table_fidelity(
+            item, _fid_idx, table_mode, table_documents,
+        )
         # [jonex] §table-grid-v2 L1/L2: 默认走网格化 + 表头推断新路径；
         # RAG_TABLE_GRID_V2=false 回退旧 normalize_table_rows。
         # meta（header_levels/notes/n_cols）在 L4.1（步 10）写入
@@ -2910,6 +3239,18 @@ class PushChunksStage(Stage):
         else:
             header, data_rows = normalize_table_rows(raw_body)
             meta = {}
+        if table_mode == TABLE_INGESTION_MODE_DOCUMENT_SAFE:
+            # 先转换、后判定：使用原生网格（xlsx/csv）或归一化后的
+            # MinerU 表格，跑完受控转换再决定 normalized/degraded。
+            fidelity, fidelity_reasons, prepared, _assess_meta = (
+                _prepare_document_safe_table(
+                    item, _fid_idx, table_documents,
+                    header=header, data_rows=data_rows, meta=meta,
+                )
+            )
+            if prepared is not None:
+                header = list(prepared.headers)
+                data_rows = [list(row) for row in prepared.rows]
         stats["cols_unnamed"] = stats.get("cols_unnamed", 0) + _count_col_unnamed(header)
         # L3 兜底轨命中数（Excel 序列号 → 日期），随 meta 透出
         stats["dates_heuristic"] = (
@@ -2931,6 +3272,26 @@ class PushChunksStage(Stage):
         if data_rows:
             stats["tables_normalized"] = stats.get("tables_normalized", 0) + 1
             stats["rows_total"] = stats.get("rows_total", 0) + len(data_rows)
+            # [阶段 0A] document_safe：只有 verified 表生成行级证据块。
+            # degraded 只出摘要与风险提示，unsafe 连摘要都不出（摘要门禁在
+            # MultimodalChunkStage 按同一个 tfid 执行）。这里提前 return，
+            # 不登记 _mapped_tables —— 下游没有行 chunk 需要「已接管」。
+            if table_mode == TABLE_INGESTION_MODE_DOCUMENT_SAFE:
+                counter = stats.setdefault("table_fidelity", {})
+                counter[fidelity] = counter.get(fidelity, 0) + 1
+                if fidelity == "unsafe":
+                    # unsafe 仍然只保留摘要（见 MultimodalChunkStage），
+                    # 行级内容一律不索引。
+                    stats["table_suppressed"] = (
+                        stats.get("table_suppressed", 0) + 1
+                    )
+                    logger.info(
+                        "[阶段0A] document_safe 不索引 unsafe 表格行: "
+                        "sheet=%s table_idx=%s reasons=%s",
+                        (item.get("table_caption") or [""])[0], _fid_idx,
+                        fidelity_reasons[:3],
+                    )
+                    return
             # [jonex] §table-grid-v2 L4.1: 表标题 4 级来源链（有效性校验 +
             # 防误抓约束）；命中层级计入 table_stats.caption_source。
             # 列名清单/签名/表前说明走 file_source 旁路，不占正文 embedding。
@@ -2979,10 +3340,60 @@ class PushChunksStage(Stage):
                     else item.get("table_idx")
                 ),
             })
+            chunk_caption = caption
+            if table_mode == TABLE_INGESTION_MODE_DOCUMENT_SAFE and (
+                fidelity == "degraded"
+            ):
+                # 行内容放行的前提：每段都带不可直接引用的显式标注。
+                chunk_caption = (
+                    "【结构存疑，数值不可直接引用】" + (caption or "")
+                ).strip()
+            n_cols = max([len(header)] + [len(row) for row in data_rows])
+            natural_language = (
+                table_mode == TABLE_INGESTION_MODE_DOCUMENT_SAFE
+                and n_cols > DEFAULT_COLUMN_THRESHOLD
+            )
             row_segments = pack_rows(
                 data_rows, self._table_chunk_body_budget, header,
-                caption=caption,
+                caption=chunk_caption,
+                natural_language=natural_language,
+                max_rows=self._table_group_max_rows or None,
             )
+            small = (
+                (len(data_rows) <= 25 and len(header) <= 8)
+                or len(row_segments) == 1
+            )
+            if table_mode == TABLE_INGESTION_MODE_DOCUMENT_SAFE and (
+                fidelity == "degraded"
+            ):
+                # 小表直接放行；否则先做保守结构校验，避免表头不可恢复/
+                # 全空行之类的表把行内容带进 RAG。
+                if not small:
+                    usable, validation_reasons = _degraded_rows_usable(
+                        header, data_rows, fidelity_reasons,
+                    )
+                    if not usable:
+                        stats["table_suppressed"] = (
+                            stats.get("table_suppressed", 0) + 1
+                        )
+                        logger.info(
+                            "[阶段0A] document_safe degraded 表结构校验未过，"
+                            "只保留摘要: sheet=%s table_idx=%s reasons=%s",
+                            (item.get("table_caption") or [""])[0],
+                            _fid_idx, validation_reasons[:3],
+                        )
+                        return
+            table_prefix = ""
+            if table_mode == TABLE_INGESTION_MODE_DOCUMENT_SAFE:
+                if small:
+                    table_prefix = _small_table_context(
+                        content_list, item_idx,
+                    )
+                else:
+                    table_prefix = _table_section_context(
+                        content_list, item_idx, header,
+                    )
+            prefix_line = f"{table_prefix}\n" if table_prefix else ""
             for seg_idx, (seg_text, row_start, row_end) in enumerate(
                 row_segments
             ):
@@ -2992,6 +3403,7 @@ class PushChunksStage(Stage):
                     if table_idx_override is not None
                     else item.get("table_idx")
                 )
+                cell_sep = " | "
                 # [jonex] §C1-bis: 单行超表格预算 → 按单元格边界切分，
                 # 替代 _split_long_text 盲切（阈值此前误用文本链路的
                 # 12000，且 _split_long_text 对无换行表格行退化为精确
@@ -3028,7 +3440,7 @@ class PushChunksStage(Stage):
                     # 行号 1-based（row_start 是 0-based）。
                     cap_line = (
                         _render_caption_line(
-                            caption, self._table_chunk_body_budget,
+                            chunk_caption, self._table_chunk_body_budget,
                             f"第 {row_start + 1} 行",
                         )
                         if caption
@@ -3036,11 +3448,16 @@ class PushChunksStage(Stage):
                     )
                     row_text = fmt_row(
                         data_rows[row_start], padded_header, n_cols,
-                        use_markdown,
+                        use_markdown, natural_language=natural_language,
+                    )
+                    cell_sep = (
+                        kv_cell_separator(padded_header)
+                        if natural_language and not use_markdown else " | "
                     )
                     sub_rows = split_row_by_cells(
                         row_text, self._table_chunk_body_budget,
                         header_block=header_block, caption_line=cap_line,
+                        cell_sep=cell_sep,
                     )
                 elif len(seg_text) > self._chunk_max_chars:
                     # 多行段超文本预算（O1 断言观测的异常形态）：
@@ -3062,7 +3479,7 @@ class PushChunksStage(Stage):
                     # 分隔符结尾；硬切点不可能恰好落在分隔符终点，无歧义）。
                     if (
                         sub_idx < len(sub_rows) - 1
-                        and not sub_seg.endswith(" | ")
+                        and not sub_seg.endswith(cell_sep)
                     ):
                         stats["cells_hard_cut"] = (
                             stats.get("cells_hard_cut", 0) + 1
@@ -3079,6 +3496,9 @@ class PushChunksStage(Stage):
                         table_sig=table_sig,
                         table_cols=table_cols,
                         notes=notes,
+                        # [阶段 0A] 只对 document_safe 写入可信度旁路；空串时
+                        # 不写键，存量解析产物与灰度外行为逐字节不变。
+                        table_fidelity=fidelity or None,
                         # [jonex] 改动 20：表标题 heading 作为主体实体提示
                         # 入库（方案 C 通道，file_source ehint= 键）
                         entity_hint=caption,
@@ -3086,7 +3506,7 @@ class PushChunksStage(Stage):
                         cell_end=cell_end,
                     )
                     text_for_upload = _inject_ns_token(
-                        sub_seg, tenant_id, kb_id,
+                        prefix_line + sub_seg, tenant_id, kb_id,
                         document_id,
                     )
                     # [jonex] §table-grid-v2 O1: 超限断言——用与
@@ -3278,6 +3698,8 @@ class PushChunksStage(Stage):
         tenant_id: str, kb_id: str, document_id: str, file_name: str,
         asset_exts: dict[int, str] | None = None,
         content_list: list[dict] | None = None,
+        table_mode: str = "",
+        table_documents: dict | None = None,
     ) -> None:
         """Extract image/audio/video description chunks from VLM results.
 
@@ -3303,6 +3725,21 @@ class PushChunksStage(Stage):
             if page is None:
                 page = original.get("page_idx")   # [jonex] §12 MinerU 顶层 page_idx 兜底
             image_idx = item.get("index")
+
+            # [阶段 0A] 表格摘要门禁：degraded / unsafe 都保留摘要，但加
+            # 不同强度的风险标注；unsafe 的行内容仍然完全不索引。
+            fidelity, fidelity_reasons = "", []
+            if (
+                table_mode == TABLE_INGESTION_MODE_DOCUMENT_SAFE
+                and content_type == "table"
+            ):
+                fidelity, fidelity_reasons, _prepared, _assess_meta = (
+                    _prepare_document_safe_table(
+                        original,
+                        int(original.get("table_idx", item.get("index", 0)) or 0),
+                        table_documents,
+                    )
+                )
 
             # ── 1. Main summary chunk (MapReduce output) ──────────
             description = item.get("description", "")
@@ -3344,9 +3781,18 @@ class PushChunksStage(Stage):
                     # 表格摘要的 ctype 用 table_summary（与明细行 table_row 区分，
                     # 供检索侧双路召回使用）；其余模态沿用 content_type
                     ctype=("table_summary" if content_type == "table" else content_type),
+                    # [阶段 0B] 摘要也带 table_idx：轻量问表靠 (doc, table_idx)
+                    # 从原文件定位表格；摘要被召回是数值问题的常见入口。
+                    table_idx=(
+                        original.get("table_idx")
+                        if content_type == "table" else None
+                    ),
                     # [jonex] §image-refs P0-6: 锚点来源旁路（cap|foot|col|heading，
                     # 无锚点 None 不写），检索侧可观测（如 anchor_src 命中率统计）
                     anchor_src=anchor_src or None,
+                    # [阶段 0A] 表格摘要也带可信度（document_safe 下写入）；
+                    # 检索侧与行级 chunk 用同一个 tfid 判定
+                    table_fidelity=fidelity or None,
                 )
                 # [jonex] §table-grid-v2 L4.2: 摘要正文前缀「表格概览：」，
                 # 与明细行的「表格明细：【表】」在 embedding 空间区分开
@@ -3354,6 +3800,18 @@ class PushChunksStage(Stage):
                 summary_text = description
                 if content_type == "table":
                     summary_text = f"表格概览：{description}"
+                    if fidelity == "unsafe":
+                        summary_text = (
+                            "表格结构不安全，以下仅为文件级概览、不可直接引用："
+                            + summary_text
+                        )
+                    elif fidelity == "degraded":
+                        # [阶段 0A/0C] degraded：摘要保留，但明确标注结构存疑；
+                        # normalized（自动转换通过）不再加风险前缀。
+                        summary_text = (
+                            "表格结构存疑，以下仅为概览、数值不可直接引用："
+                            + summary_text
+                        )
                 elif content_type == "image":
                     # [jonex] §image-refs P0-5: 图片描述正文前缀，与表格摘要的
                     # 「表格概览：」同构——让图片 chunk 在 embedding 空间与

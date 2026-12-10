@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from jonex_anything.domain.chunk.file_source import patch_file_source
 from jonex_anything.domain.span.models import MediaKind, SpanDraft, SpanRecord
+from jonex_anything.domain.text_sanitize import clean_text, strip_control_chars
 from jonex_anything.kernel.errors import FileSourceParseError, ValidationError
 from jonex_anything.storage.models import (
     IngestTask,
@@ -346,6 +347,20 @@ def validate_inputs(
                     )
 
 
+def _sanitized_span_text(d: SpanDraft) -> dict[str, str | None]:
+    """写库兜底：抽取器已清洗，这里防 rebuild / 内容富化等旁路把控制字符带回来。
+
+    PG 的 text 存不下 NUL（0x00），漏一个就整批 INSERT 回滚 —— 见
+    `domain/text_sanitize.py`。
+    """
+    return {
+        "text": clean_text(d.text),
+        "caption": clean_text(d.caption),
+        "footnote": clean_text(d.footnote),
+        "list_items": clean_text(d.list_items),
+    }
+
+
 async def replace_projection(
     session: AsyncSession,
     *,
@@ -396,10 +411,7 @@ async def replace_projection(
             origin="top-left",
             time_start=d.time_start,
             time_end=d.time_end,
-            text=d.text,
-            caption=d.caption,
-            footnote=d.footnote,
-            list_items=d.list_items,
+            **_sanitized_span_text(d),
             text_level=d.text_level,
             reading_order=d.reading_order,
         )
@@ -417,7 +429,7 @@ async def replace_projection(
             doc_id=doc_id,
             chunk_index=c.chunk_index,
             reference_id=c.reference_id,
-            content=c.content,
+            content=strip_control_chars(c.content),
             file_source=c.file_source,
         )
         for c in chunks
@@ -634,7 +646,7 @@ async def update_chunk_contents(
     for update_item in updates:
         values: dict[str, object] = {}
         if update_item.content is not None:
-            values["content"] = update_item.content
+            values["content"] = strip_control_chars(update_item.content)
         if update_item.reference_id is not None:
             values["reference_id"] = update_item.reference_id
         if update_item.anchor_patch:

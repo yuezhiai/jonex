@@ -1,7 +1,7 @@
 """Project persisted span/asset relationships without assuming index equivalence."""
 
 
-def project_content_items(native_spans, chunks, chunk_spans, assets, doc_id, parse_source):
+def project_content_items(native_spans, chunks, chunk_spans, assets, doc_id, parse_source, *, image_proofs=None):
     from collections import defaultdict
 
     links, descriptions = defaultdict(set), defaultdict(list)
@@ -23,7 +23,7 @@ def project_content_items(native_spans, chunks, chunk_spans, assets, doc_id, par
         for span in chunk_spans.get((doc_id, chunk.chunk_index), []):
             if span.span_type in {"image", "chart"}:
                 links[span.span_id].add(index)
-    items, gaps = [], []
+    items, gaps, image_assets = [], [], {}
     for span in native_spans:
         item = {"type": span.span_type, "page_idx": span.page_idx, "bbox": span.bbox,
                 "content_index": span.content_index, "text_level": span.text_level,
@@ -44,8 +44,15 @@ def project_content_items(native_spans, chunks, chunk_spans, assets, doc_id, par
                 if descriptions[index]:
                     item["description"] = "\n".join(descriptions[index])
                     item["evidence_kind"] = "caption_and_generated_description"
-            else:
+            proof = (image_proofs or {}).get(str(span.content_index))
+            if proof:
+                if "img_path" not in item:
+                    suffix = proof["path"].rsplit(".", 1)[1].lower()
+                    item.update(img_path=f"images/parsed_{span.content_index}.{suffix}",
+                                asset_binding="producer_parse_checksum")
+                image_assets[item["img_path"]] = proof
+            elif "img_path" not in item:
                 item["asset_binding"] = "unresolved"
                 gaps.append(f"image_asset_binding_unresolved:span={span.span_id}")
         items.append(item)
-    return items, gaps
+    return items, gaps, image_assets

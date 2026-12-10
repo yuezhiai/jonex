@@ -292,6 +292,7 @@ class RAGClient(ABC):
         content_generation: int = 0,
         engine_chunks: Optional[list] = None,
         ontology_model: str = "",  # [jonex] KB 级本体抽取模型覆盖（空 = 不下发）
+        table_ingestion_mode: str = "",  # [阶段 0A] structured / document_safe
     ) -> dict:
         """重新触发文档的本体抽取（ontology-only 模式）
 
@@ -374,6 +375,9 @@ class LocalRAGClient(RAGClient):
         # [jonex] KB 级 VLM 覆盖：LOCAL 模式下引擎与本进程共享同一套 env，
         # 这个形参只为接口一致（调用方不必区分 LOCAL/REMOTE），不参与执行。
         kb_vlm_override: str = "",
+        # [阶段 0A] 表格入库模式：structured / document_safe。
+        # 空 = 不传（引擎按现状处理，灰度外行为零变化）。
+        table_ingestion_mode: str = "",
     ) -> dict:
         tenant_id = require_tenant(tenant_id)
         knowledge_base_id = require_knowledge_base(knowledge_base_id)
@@ -385,6 +389,8 @@ class LocalRAGClient(RAGClient):
             _extra["execution_mode"] = execution_mode
         if kb_type:
             _extra["kb_type"] = kb_type
+        if (table_ingestion_mode or "").strip():
+            _extra["table_ingestion_mode"] = table_ingestion_mode.strip()
         return await self._adapter.insert(
             file_path=file_path,
             tenant_id=tenant_id,
@@ -656,6 +662,8 @@ class LocalRAGClient(RAGClient):
         # [jonex] KB 级本体抽取模型覆盖：LOCAL 面（v2 adapter）没有这个形参，
         # 收下只为接口一致 —— 调用方不必区分 LOCAL/REMOTE。
         ontology_model: str = "",
+        # [阶段 0A] 同上：LOCAL 面忽略（生产走 REMOTE）
+        table_ingestion_mode: str = "",
     ) -> dict:
         await self._ensure_initialized()
         # [jonex] v1 退役：v2 adapter 形参序为 (document_id, tenant_id, *, knowledge_base_id)，
@@ -752,6 +760,7 @@ class RemoteRAGClient(RAGClient):
         idempotency_key: Optional[str] = None,  # [jonex] R1
         kb_type: str = "",
         kb_vlm_override: str = "",  # [jonex] KB 级多模态模型覆盖
+        table_ingestion_mode: str = "",  # [阶段 0A] structured / document_safe
     ) -> dict:
         knowledge_base_id = require_knowledge_base(knowledge_base_id)
         payload: dict = {
@@ -785,6 +794,8 @@ class RemoteRAGClient(RAGClient):
         # （都走引擎自己的默认链）。
         if (kb_vlm_override or "").strip():
             payload["kb_vlm_override"] = kb_vlm_override.strip()
+        if (table_ingestion_mode or "").strip():
+            payload["table_ingestion_mode"] = table_ingestion_mode.strip()
         resp = await self._invoke(payload, tenant_id)
         return resp["data"]
 
@@ -810,6 +821,7 @@ class RemoteRAGClient(RAGClient):
         idempotency_key: Optional[str] = None,  # [jonex] R1
         kb_type: str = "",
         kb_vlm_override: str = "",  # [jonex] KB 级多模态模型覆盖
+        table_ingestion_mode: str = "",  # [阶段 0A] structured / document_safe
     ) -> dict:
         """以 force_reparse=true 重新解析同一文件（atomic-rag action `retry`）。
 
@@ -849,6 +861,8 @@ class RemoteRAGClient(RAGClient):
         # [jonex] 重解析同样吃当前配置（「保存只影响未派活的步骤」——重解析是新派活）
         if (kb_vlm_override or "").strip():
             payload["kb_vlm_override"] = kb_vlm_override.strip()
+        if (table_ingestion_mode or "").strip():
+            payload["table_ingestion_mode"] = table_ingestion_mode.strip()
         resp = await self._invoke(payload, tenant_id)
         return resp["data"]
 
@@ -1164,6 +1178,7 @@ class RemoteRAGClient(RAGClient):
         content_generation: int = 0,
         engine_chunks: Optional[list] = None,
         ontology_model: str = "",  # [jonex] KB 级本体抽取模型覆盖
+        table_ingestion_mode: str = "",  # [阶段 0A] structured / document_safe
     ) -> dict:
         payload: dict = {
             "action": "retry_ontology_extract",
@@ -1188,6 +1203,9 @@ class RemoteRAGClient(RAGClient):
         # 同一件事（都走 `ONTOLOGY_LLM_MODEL`）。
         if (ontology_model or "").strip():
             payload["ontology_model"] = ontology_model.strip()
+        # [阶段 0A] 表格入库模式：空 = 不带该键（引擎按现状处理）
+        if (table_ingestion_mode or "").strip():
+            payload["table_ingestion_mode"] = table_ingestion_mode.strip()
         resp = await self._invoke(payload, tenant_id)
         return resp["data"]
 
@@ -1369,6 +1387,8 @@ class MockRAGClient(RAGClient):
         execution_mode: str = "full",
         # [jonex] KB 级 VLM 覆盖：MOCK 不真的调模型，形参只为接口一致
         kb_vlm_override: str = "",
+        # [阶段 0A] 表格入库模式：MOCK 不真的解析，形参只为接口一致
+        table_ingestion_mode: str = "",
     ) -> dict:
         tenant_id = require_tenant(tenant_id)
         knowledge_base_id = require_knowledge_base(knowledge_base_id)
@@ -1620,6 +1640,8 @@ class MockRAGClient(RAGClient):
         engine_chunks: Optional[list] = None,
         # [jonex] KB 级本体抽取模型覆盖：MOCK 不真的调模型，形参只为接口一致
         ontology_model: str = "",
+        # [阶段 0A] 同上
+        table_ingestion_mode: str = "",
     ) -> dict:
         require_tenant(tenant_id)
         require_knowledge_base(knowledge_base_id)

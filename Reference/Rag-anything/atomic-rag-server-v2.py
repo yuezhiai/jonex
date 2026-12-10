@@ -207,6 +207,8 @@ async def handle_insert(params: dict, tenant_id: str, task_manager, **kwargs):
         schema_hash=params.get("schema_hash", "") or "",
         # [jonex] llm-wiki 产物分支（openkb→content.md / jonex_wiki→content_list.json）
         kb_type=params.get("kb_type", "") or "",
+        # [阶段 0A] 表格入库模式（空 = 老行为）
+        table_ingestion_mode=params.get("table_ingestion_mode", "") or "",
         # [jonex] KB 级 VLM 覆盖（P2a）：多模态理解用的模型名。空 = 不下发覆盖，
         # 引擎走自己的默认链（注册表 → VLM_MODEL_NAME），与"没配置"完全等价。
         vlm_override=params.get("kb_vlm_override", "") or "",
@@ -475,6 +477,8 @@ async def handle_retry(params: dict, tenant_id: str, task_manager, **kwargs):
         schema_hash=params.get("schema_hash", "") or "",
         # [jonex] llm-wiki 产物分支（openkb→content.md / jonex_wiki→content_list.json）
         kb_type=params.get("kb_type", "") or "",
+        # [阶段 0A] 表格入库模式（空 = 老行为）
+        table_ingestion_mode=params.get("table_ingestion_mode", "") or "",
         # [jonex] KB 级 VLM 覆盖（P2a）：多模态理解用的模型名。空 = 不下发覆盖，
         # 引擎走自己的默认链（注册表 → VLM_MODEL_NAME），与"没配置"完全等价。
         vlm_override=params.get("kb_vlm_override", "") or "",
@@ -918,6 +922,9 @@ async def handle_retry_ontology_extract(params: dict, tenant_id: str, task_manag
         # 幂等键**不含**它 —— 所以两个写入者都传 force_retry=True，避免复用在途
         # 任务时把新模型丢掉（见非终态复用分支的日志）。
         ontology_model=params.get("ontology_model", "") or "",
+        # [阶段 0A] 表格入库模式（空 = 老行为）。重抽同样吃它：关闭结构化后
+        # 不能让一次在途重抽把表格行级事实重新写回图。
+        table_ingestion_mode=params.get("table_ingestion_mode", "") or "",
     )
     result = await task_manager.create(req, tenant_id, idempotency_key=idempotency_key)
     task_id = result.task_id if hasattr(result, "task_id") else ""

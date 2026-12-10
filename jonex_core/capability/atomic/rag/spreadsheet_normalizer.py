@@ -83,6 +83,16 @@ def _render_cell(cell: Any) -> str:
     return str(v)
 
 
+def render_cell(cell: Any) -> str:
+    """公开别名：table_reader 复用同一套 number_format 渲染口径。
+
+    两处必须一致：table_reader 的「数值列/单位」判定若用 str(cell.value)，
+    百分比单元格会变成 ``0.065``、日期变成序列号，与 RAG chunk 看到的
+    文本就不是同一份事实了。
+    """
+    return _render_cell(cell)
+
+
 def _trim_row(row: List[str]) -> List[str]:
     """去掉行右端连续空列（避免 max_column 虚高把 HTML 撑爆）。"""
     end = len(row)

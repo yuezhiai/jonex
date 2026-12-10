@@ -201,11 +201,20 @@ def _render_caption_line(
 DEFAULT_COLUMN_THRESHOLD = 6
 
 
+def kv_cell_separator(headers: List[str]) -> str:
+    """宽表自然语言 KV 的单元格分隔符：中文用「，」，其余用「 / 」。"""
+    for header in headers or []:
+        if any("一" <= ch <= "鿿" for ch in str(header or "")):
+            return "，"
+    return " / "
+
+
 def fmt_row(
     row: List[str],
     padded_header: List[str],
     n_cols: int,
     use_markdown: bool,
+    natural_language: bool = False,
 ) -> str:
     """[jonex] §C1-bis: pack_rows 的行渲染逻辑提为模块级函数。
 
@@ -216,10 +225,22 @@ def fmt_row(
     padded = list(row) + [""] * (n_cols - len(row))
     if use_markdown:
         return "| " + " | ".join(str(c) for c in padded) + " |"
-    else:
-        return " | ".join(
-            f"{padded_header[i]}: {str(v)}" for i, v in enumerate(padded)
-        )
+    if natural_language:
+        sep = kv_cell_separator(padded_header)
+        cjk = sep == "，"
+        parts = []
+        for index, value in enumerate(padded):
+            text = str(value or "").strip()
+            if not text:
+                continue
+            header = str(padded_header[index])
+            parts.append(f"{header}为{text}" if cjk else f"{header}: {text}")
+        if not parts:
+            return ""
+        return sep.join(parts) + ("。" if cjk else "")
+    return " | ".join(
+        f"{padded_header[i]}: {str(v)}" for i, v in enumerate(padded)
+    )
 
 
 def make_header_block(
@@ -510,6 +531,8 @@ def pack_rows(
     header: Optional[List[str]] = None,
     column_threshold: int = DEFAULT_COLUMN_THRESHOLD,
     caption: Optional[str] = None,
+    natural_language: bool = False,
+    max_rows: Optional[int] = None,
 ) -> List[Tuple[str, int, int]]:
     """Split table rows into budget-sized chunks with self-describing format.
 
@@ -574,11 +597,16 @@ def pack_rows(
         seg_start = i
 
         while i < n:
-            row_str = fmt_row(rows[i], padded_header, n_cols, use_markdown)
+            row_str = fmt_row(
+                rows[i], padded_header, n_cols, use_markdown,
+                natural_language=natural_language,
+            )
             row_len = len(row_str) + 1  # +1 for newline
             g = _group_value(rows[i], group_col)
             if seg_lines and g and group_val and g != group_val:
                 break  # O3: 分组边界优先断开（空分组值不参与）
+            if max_rows and seg_lines and len(seg_lines) >= max_rows:
+                break
             if seg_len + row_len > budget and seg_lines:
                 break
             seg_lines.append(row_str)
@@ -600,6 +628,7 @@ def split_row_by_cells(
     *,
     header_block: str = "",
     caption_line: str = "",
+    cell_sep: str = " | ",
 ) -> List[Tuple[str, int, int]]:
     """[jonex] §C1-bis: 单行超预算时按单元格边界切分（table-parsing-retrieval-governance-plan.md §19.3）。
 
@@ -630,12 +659,13 @@ def split_row_by_cells(
     if n <= body_budget:
         return [(prefix + row_text, 0, 1)]
 
-    # 所有 " | " 分隔符的起始位置；cell 总数 = 分隔符数 + 1
+    # 所有单元格分隔符的起始位置；cell 总数 = 分隔符数 + 1
+    sep_len = len(cell_sep)
     seps: List[int] = []
-    hit = row_text.find(" | ")
+    hit = row_text.find(cell_sep)
     while hit != -1:
         seps.append(hit)
-        hit = row_text.find(" | ", hit + 1)
+        hit = row_text.find(cell_sep, hit + 1)
     n_cells = len(seps) + 1
 
     segments: List[Tuple[str, int, int]] = []
@@ -647,17 +677,17 @@ def split_row_by_cells(
             segments.append((prefix + row_text[pos:], cell_start, n_cells))
             break
         # 找最后一个完整落在 [pos, end] 内的分隔符；切点 = 其后下一格的起点。
-        # 切在 seps[k]+3 保证前段以 " | " 结尾、后段从新格开始。
+        # 切在 seps[k]+sep_len 保证前段以分隔符结尾、后段从新格开始。
         cut_k = -1
         for k, s in enumerate(seps):
             if s < pos:
                 continue
-            if s + 3 <= end:
+            if s + sep_len <= end:
                 cut_k = k
             else:
                 break
         if cut_k >= 0:
-            cut = seps[cut_k] + 3
+            cut = seps[cut_k] + sep_len
             segments.append((prefix + row_text[pos:cut], cell_start, cut_k + 1))
             pos = cut
             cell_start = cut_k + 1
@@ -669,7 +699,7 @@ def split_row_by_cells(
         # 重叠是硬切的本质，正常按边界切时不发生。
         m = len(seps)
         for k, s in enumerate(seps):
-            if s >= pos and s + 3 > end:
+            if s >= pos and s + sep_len > end:
                 m = k
                 break
         logger.warning(

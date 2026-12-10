@@ -956,9 +956,14 @@ class NativeOntologyExtractor:
 
     @staticmethod
     def _is_table_chunk(chunk: Dict[str, Any]) -> bool:
-        """O6：chunk_type 或 file_path ctype 锚点为表格则剔除。"""
+        """O6：chunk_type 或 file_path ctype 锚点为表格则剔除。
+
+        `table_summary` 也属于表格产物：它内含「关键数据点」行摘要，
+        放进本体抽取会产出表格行实体（结构化模式明确要求表格明细只进
+        RAG 与数据资产）。
+        """
         ctype = chunk.get("chunk_type", "")
-        if ctype in ("table_row", "table"):
+        if ctype in ("table_row", "table", "table_summary"):
             return True
         fp = chunk.get("file_path") or ""
         if not fp or "ctype=" not in fp:
@@ -966,7 +971,9 @@ class NativeOntologyExtractor:
         try:
             from jonex_core.common.file_source_util import parse_file_source
 
-            return parse_file_source(fp).get("chunk_type") in ("table_row", "table")
+            return parse_file_source(fp).get("chunk_type") in (
+                "table_row", "table", "table_summary",
+            )
         except (ImportError, AttributeError, NameError):
             raise  # 代码 bug，不掩盖
         except Exception as exc:  # noqa: BLE001 — 解析失败按非表格处理

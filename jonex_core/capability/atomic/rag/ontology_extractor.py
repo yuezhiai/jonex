@@ -97,6 +97,7 @@ async def _openai_chat(
     json_mode: bool = False,
     return_meta: bool = False,
     model: Optional[str] = None,
+    scene: Optional[str] = None,
 ):
     """调用 OpenAI 兼容接口（经 llm-gateway 计量，上游 deepseek-v4-flash 等）。
 
@@ -140,7 +141,9 @@ async def _openai_chat(
         headers["X-Jonex-Tenant-Id"] = tenant_id
         headers["X-Jonex-Kb-Id"] = kb_id
         headers["X-Jonex-Doc-Id"] = doc_id
-        headers["X-Jonex-Scene"] = "ontology_extract"
+        # [阶段 0B] scene 可覆写：表格问表的计划生成用 `table_plan`，
+        # 默认仍是 `ontology_extract`（既有调用方行为零变化）。
+        headers["X-Jonex-Scene"] = scene or "ontology_extract"
         # 链路追踪 ID：优先用调用方透传的 trace_id；缺失时按 (tenant/kb/doc) 派生稳定值，
         # 使同一文档的重抽取在 body 不变时去重，不同文档/内容如实记录。
         # 不再注入随机 X-Jonex-Request-Id（交给网关按 trace + body 哈希派生幂等键）。

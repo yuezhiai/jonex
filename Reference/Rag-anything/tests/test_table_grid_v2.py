@@ -528,6 +528,16 @@ class TestPackRowsCaptionAndGrouping:
         for prev, nxt in zip(segs, segs[1:]):
             assert prev[2] == nxt[1]
 
+    def test_max_rows_caps_segment_even_when_budget_allows(self):
+        rows = [["上海期货交易所", f"品种{i}", f"CU{i}"] for i in range(10)]
+        segs = pack_rows(
+            rows, 10000, ["交易所", "品种", "代码"],
+            caption="品种表", max_rows=3,
+        )
+        assert [seg[2] - seg[1] for seg in segs] == [3, 3, 3, 1]
+        for prev, nxt in zip(segs, segs[1:]):
+            assert prev[2] == nxt[1]
+
 
 class TestValidCaption:
     def test_all_invalid_forms(self):

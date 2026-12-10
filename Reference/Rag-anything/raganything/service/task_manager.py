@@ -1221,6 +1221,167 @@ def _load_table_context(task) -> Optional[list]:
         return None
 
 
+def _display_file_name(task) -> str:
+    """任务上的文件名去掉 `<doc_id>__` 前缀，得到用户上传时的名字。"""
+    name = str(getattr(task, "name", "") or "").strip()
+    if not name:
+        name = str(getattr(task, "file_path", "") or "").rsplit("/", 1)[-1]
+    doc_id = str(getattr(task, "document_id", "") or "")
+    if doc_id and name.startswith(f"{doc_id}__"):
+        name = name[len(doc_id) + 2:]
+    return name
+
+
+def _table_metadata_entities(
+    ctx, file_name: str = "",
+) -> tuple[list, list]:
+    """表格不进图时，生成确定性的 File / Sheet / Table 元数据（无行值）。
+
+    与 ontology_compile.extract 的同名逻辑同一口径：属性只含文件、
+    Sheet、表序号、行列数、列名清单与标题说明，供「结构化 + 非结构化」
+    混合问数定位「这张表有哪些字段」；不产生任何行对象。
+    """
+    import hashlib
+
+    from jonex_core.capability.atomic.rag.ontology_extractor import (
+        ExtractedEntity,
+        ExtractedRelation,
+    )
+    from jonex_core.capability.atomic.rag.table_object_extractor import (
+        table_metadata,
+    )
+    from raganything.utils import (
+        _table_grid_v2_enabled,
+        get_table_body,
+        normalize_table_grid,
+        normalize_table_rows,
+    )
+
+    file_name = str(file_name or getattr(ctx, "file_name", "") or "")
+    entities: list = []
+    relations: list = []
+    table_entries: list[tuple[str, str]] = []
+    seen: set = set()
+    for item in getattr(ctx, "content_list", None) or []:
+        if not isinstance(item, dict):
+            continue
+        table_items: list = []
+        if item.get("type") == "table":
+            table_items.append(item)
+        table_items.extend(item.get("_mapped_tables") or [])
+        for table_item in table_items:
+            if not isinstance(table_item, dict):
+                continue
+            raw_body = get_table_body(table_item)
+            if _table_grid_v2_enabled():
+                header, data_rows, _meta = normalize_table_grid(raw_body)
+            else:
+                header, data_rows = normalize_table_rows(raw_body)
+            if not header or not data_rows:
+                continue
+            header = list(header)
+            data_rows = [list(row) for row in data_rows]
+            notes = ""
+            width = len(header)
+            header_filled = sum(1 for v in header if str(v or "").strip())
+            first_filled = sum(
+                1 for v in (data_rows[0] if data_rows else [])
+                if str(v or "").strip()
+            )
+            if (
+                width
+                and header_filled <= max(2, width // 3)
+                and first_filled >= max(3, header_filled + 2)
+                and first_filled >= max(3, width // 4)
+            ):
+                notes = "；".join(
+                    str(v).strip() for v in header if str(v or "").strip()
+                )[:2000]
+                header = data_rows[0]
+                data_rows = data_rows[1:]
+                if not data_rows:
+                    continue
+            table_sig = hashlib.md5(
+                "|".join(str(x or "") for x in header).encode()
+            ).hexdigest()[:8]
+            caption = table_item.get("table_caption")
+            if isinstance(caption, list):
+                caption = "、".join(str(c) for c in caption if str(c).strip())
+            caption = str(caption or "").strip() or file_name
+            if not file_name:
+                cleaned = re.sub(
+                    r"^[0-9a-f]{16,}_[0-9a-f-]{20,}__", "", caption,
+                ).strip()
+                if cleaned and cleaned != caption:
+                    file_name = cleaned
+            if file_name and ("__" in caption or caption.lower().endswith(
+                (".xlsx", ".xls", ".csv", ".tsv", ".md", ".pdf"))):
+                caption = file_name
+            name, attributes, description = table_metadata(
+                caption, list(header), [list(row) for row in data_rows],
+                file_name=file_name,
+                table_idx=table_item.get("table_idx"),
+                table_sig=table_sig,
+                notes=notes,
+            )
+            if name in seen:
+                continue
+            seen.add(name)
+            entities.append(ExtractedEntity(
+                canonical_name=name,
+                entity_type="Table",
+                attributes=attributes,
+                description=description,
+                confidence=1.0,
+                extraction_method="table_metadata",
+            ))
+            table_entries.append((name, caption))
+
+    if table_entries:
+        label = file_name or str(getattr(ctx, "document_id", "") or "")[:8]
+        file_node = f"文件·{label}"
+        entities.append(ExtractedEntity(
+            canonical_name=file_node,
+            entity_type="File",
+            attributes={
+                "file_name": file_name,
+                "table_count": len(table_entries),
+            },
+            description=f"文件「{label}」，包含 {len(table_entries)} 张表",
+            confidence=1.0,
+            extraction_method="table_metadata",
+        ))
+        sheets: dict[str, list[str]] = {}
+        for table_node, sheet_name in table_entries:
+            sheet = str(sheet_name or "Sheet").strip() or "Sheet"
+            sheets.setdefault(sheet, []).append(table_node)
+        for sheet, table_nodes in sheets.items():
+            sheet_node = f"表页·{label}·{sheet}"
+            entities.append(ExtractedEntity(
+                canonical_name=sheet_node,
+                entity_type="Sheet",
+                attributes={
+                    "sheet_name": sheet,
+                    "table_count": len(table_nodes),
+                },
+                description=f"Sheet「{sheet}」，包含 {len(table_nodes)} 张表",
+                confidence=1.0,
+                extraction_method="table_metadata",
+            ))
+            relations.append(ExtractedRelation(
+                source_name=file_node, source_type="File",
+                target_name=sheet_node, target_type="Sheet",
+                relation_type="包含",
+            ))
+            for table_node in table_nodes:
+                relations.append(ExtractedRelation(
+                    source_name=sheet_node, source_type="Sheet",
+                    target_name=table_node, target_type="Table",
+                    relation_type="包含",
+                ))
+    return entities, relations
+
+
 # ══════════════════════════════════════════════════════════════════════
 # [jonex] 任务中心三步拆分：解析产物落盘（prepare_only → push_only）
 # ══════════════════════════════════════════════════════════════════════
@@ -1937,6 +2098,8 @@ class TaskManager:
             vlm_override=getattr(req, "vlm_override", "") or "",
             # [jonex] KB 级本体抽取模型覆盖（空 = 不覆盖，用 ONTOLOGY_LLM_MODEL）
             ontology_model=getattr(req, "ontology_model", "") or "",
+            # [阶段 0A] 表格入库模式（空 = 老行为）
+            table_ingestion_mode=getattr(req, "table_ingestion_mode", "") or "",
         )
         self._tasks[task.task_id] = task
         self._repo.save(task)
@@ -2110,6 +2273,12 @@ class TaskManager:
             task.config_snapshot["execution_mode"] = task.execution_mode
             # [jonex] llm-wiki 产物分支：openkb→content.md / jonex_wiki→content_list.json
             task.config_snapshot["kb_type"] = task.kb_type
+            # [阶段 0A] 表格入库模式：与 kb_type/execution_mode 同一手法 ——
+            # 在 resolve 之后无条件写，避免 resolver 不认识新键或降级快照时丢失。
+            # 空串也写（= 老行为），下游统一按 `== "document_safe"` 判定。
+            task.config_snapshot["table_ingestion_mode"] = (
+                task.table_ingestion_mode or ""
+            )
             # [jonex] KB 级 VLM 覆盖（P2a）：**在 resolve 之后无条件写**，与上面的
             # kb_type/strict_push/execution_mode 同一手法。原因两条：
             #   ① INLINE 的 config_resolver 只认 _FIELD_MAP 里的键
@@ -4130,7 +4299,61 @@ class TaskManager:
                 NativeOntologyExtractor,
             )
 
-            if ctx.ontology_only and ctx.content_list is None:
+            # [阶段 0A / 1.5] 表格明细不写图：
+            #   · document_safe（结构化关闭）：安全模式，连 RAG 行级内容都受限；
+            #   · structured（结构化开启）：表格明细由 RAG 与数据资产承载，
+            #     不再复制一份行级图谱事实（Row-as-Object / 兜底文本抽取都跳过）。
+            # 表格 chunk 必须在抽取前整体剔除，且放在 P0-b 闸门之前——否则
+            # 「无表格上下文存档 + 有表格 chunk」的旧文档会被 P0-b 拒绝，
+            # 而本模式的意图恰恰是「不抽这些表格」。
+            table_ingestion_mode = str(
+                getattr(task, "table_ingestion_mode", "") or ""
+            )
+            graph_excludes_tables = table_ingestion_mode in (
+                "document_safe", "structured",
+            )
+            if graph_excludes_tables:
+                metadata_entities, metadata_relations = _table_metadata_entities(
+                    ctx, file_name=_display_file_name(task))
+            else:
+                metadata_entities, metadata_relations = [], []
+            if graph_excludes_tables:
+                before_count = len(chunks)
+                chunks = [
+                    c for c in chunks
+                    if not NativeOntologyExtractor._is_table_chunk(c)
+                ]
+                removed = before_count - len(chunks)
+                if removed:
+                    logger.info(
+                        "[阶段0A] %s 抽取前剔除表格 chunk: "
+                        "doc=%s %d/%d",
+                        table_ingestion_mode, task.document_id,
+                        removed, before_count,
+                    )
+                if not chunks:
+                    # 整篇都是表格：不写任何行级事实，只保留表元数据。
+                    task.ontology_status = "completed"
+                    task.ontology_data = {
+                        "entities": [
+                            self._serialize_entity(e)
+                            for e in metadata_entities
+                        ],
+                        "relations": [
+                            self._serialize_relation(r)
+                            for r in metadata_relations
+                        ],
+                    }
+                    task.ontology_error = ""
+                    logger.info(
+                        "[阶段0A] %s 且无文本 chunk，跳过本体抽取"
+                        "（保留表元数据 %d）: doc=%s",
+                        table_ingestion_mode, len(metadata_entities),
+                        task.document_id,
+                    )
+                    return
+
+            if ctx.ontology_only and ctx.content_list is None and not graph_excludes_tables:
                 table_chunk_count = sum(
                     1 for c in chunks if NativeOntologyExtractor._is_table_chunk(c)
                 )
@@ -4201,7 +4424,7 @@ class TaskManager:
             # 的 P0-b 闸门已按 chunk 判据裁决（有表格 chunk 即拒绝 return）；
             # 能到这里的 None 只可能是「无表格 chunk 的纯文本文档」，走「无
             # 接管」这一支本就正确。
-            table_handled = any(
+            table_handled = graph_excludes_tables or any(
                 (item or {}).get("type") == "table"
                 or (item or {}).get("_mapped_tables")
                 for item in (ctx.content_list or [])
@@ -4226,6 +4449,26 @@ class TaskManager:
                     str(result.errors[:1])[:200],
                 )
 
+            # 表格不进图时保留确定性的 Table 元数据实体（无行值）。
+            if graph_excludes_tables and metadata_entities:
+                existing = {
+                    str(e.canonical_name) for e in result.ontology_entities
+                }
+                merged = [
+                    e for e in metadata_entities
+                    if str(e.canonical_name) not in existing
+                ]
+                if merged:
+                    result.ontology_entities.extend(merged)
+                    result.ontology_relations.extend(metadata_relations)
+                    result.ok = True
+                logger.info(
+                    "[阶段0A] %s 保留表元数据实体 %d / 关系 %d"
+                    "（表格行不入图）: doc=%s",
+                    table_ingestion_mode, len(merged),
+                    len(metadata_relations), task.document_id,
+                )
+
             # ── [jonex] §table-grid-v2 步14：Row-as-Object 表格对象抽取 ──
             # ctx.content_list 可用（常规 insert 链路，或 P0-b 重抽回放）时，
             # 对表格做确定性映射（一行 = 一个对象，列名 = 属性），产出并入
@@ -4234,7 +4477,7 @@ class TaskManager:
             # chunk，故此处的空值只代表「本文档确实没有表格」。
             # 失败降级：仅打日志，不影响 native 抽取结果。
             table_produced = False
-            if ctx.content_list:
+            if ctx.content_list and not graph_excludes_tables:
                 try:
                     table_produced = await self._merge_table_objects(
                         ctx, scope, result, compiled_schema=compiled_schema,
@@ -4275,7 +4518,7 @@ class TaskManager:
             #          需叠加规模下限才生效，避免误杀「整篇都是表」的小文档。
             # 判据与默认值集中在 _table_fallback_gate，单测见
             # tests/test_service/test_table_fallback_gate.py。
-            if table_handled and not table_produced and chunks:
+            if table_handled and not table_produced and chunks and not graph_excludes_tables:
                 table_chunks = [
                     c for c in chunks
                     if NativeOntologyExtractor._is_table_chunk(c)

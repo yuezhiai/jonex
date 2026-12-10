@@ -12,6 +12,7 @@ from typing import Any
 import structlog
 
 from jonex_anything.domain.span.models import MediaKind, SpanDraft
+from jonex_anything.domain.text_sanitize import clean_text
 from jonex_anything.kernel.errors import ValidationError
 from jonex_anything.kernel.numeric import finite
 
@@ -35,11 +36,18 @@ def _normalize_bbox(v: Any) -> list[float]:
 
 
 def _clean_str(v: Any) -> str | None:
-    """str → 非空则原值；list[str] → 非空项以 \\n 连接；其余 → None。"""
+    """str → 清洗后非空则原值；list[str] → 清洗后非空项以 \\n 连接；其余 → None。
+
+    清洗（剔 NUL 等控制字符）放在这里而不是入库前：切片器按 span 文本算
+    `char_start`/`char_end`，**先删再算**偏移才与入库文本自洽 —— 详见
+    `domain/text_sanitize.py` 的模块说明。
+    """
     if isinstance(v, str):
-        return v or None
+        return clean_text(v)
     if isinstance(v, (list, tuple)):
-        parts = [x for x in v if isinstance(x, str) and x]
+        parts = [
+            p for p in (clean_text(x) if isinstance(x, str) else None for x in v) if p
+        ]
         return "\n".join(parts) if parts else None
     return None
 

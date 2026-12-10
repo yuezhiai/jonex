@@ -676,6 +676,11 @@ class MineruParser(Parser):
         **kwargs,
     ) -> List[Dict[str, Any]]:
         try:
+            # [阶段 0A] CSV/TSV 不走「文本转 PDF」（conversion 不支持该后缀）：
+            # 直接产出 text content_list，交由 ParseStage 的
+            # `_merge_csv_native_table` 转成表格 item。
+            if Path(text_path).suffix.lower() in (".csv", ".tsv"):
+                return self.parse_text(text_path, output_dir=output_dir, **kwargs)
             pdf_path = convert_text_to_pdf(text_path, output_dir)
             return self.parse_pdf(
                 pdf_path=pdf_path, output_dir=output_dir, lang=lang, **kwargs

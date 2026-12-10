@@ -61,7 +61,10 @@ class Parser:
     # 新格式加它同样变空（`.xlsx` md 281 → 0）。
     OFFICE_FORMATS = {".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx"}
     IMAGE_FORMATS = {".png", ".jpeg", ".jpg", ".bmp", ".tiff", ".tif", ".gif", ".webp"}
-    TEXT_FORMATS = {".txt", ".md", ".markdown", ".json", ".jsonl"}
+    # [阶段 0A] CSV/TSV 走文本解析（parse_text）而非 MinerU 批处理接口：
+    # MinerU 对 .csv 返回 "unsupported file type"；ParseStage 随后用
+    # TableReader 把纯文本 content_list 转成表格 item（见 _merge_csv_native_table）。
+    TEXT_FORMATS = {".txt", ".md", ".markdown", ".json", ".jsonl", ".csv", ".tsv"}
     # 纯文本切块参数（parse_text 用；对齐 v1 _read_plain_text_blocks）
     TEXT_CHUNK_CHARS_DEFAULT = 12000
     TEXT_FILE_ENCODINGS = ("utf-8", "utf-8-sig", "gb18030", "gbk", "latin-1")

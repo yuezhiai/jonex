@@ -113,7 +113,10 @@ class JonexAnythingCapability(BaseCapability):
         # （包括不跑这个能力的那些）。B1 的范本就是这么处理的。
         from jonex_anything.application import JonexAnythingApplication
 
-        app = JonexAnythingApplication()
+        from jonex_anything.service.orchestrator import IngestDeps
+        from .wiki_assets import capture_wiki_parse
+
+        app = JonexAnythingApplication(deps=IngestDeps(parse=capture_wiki_parse))
         # **成功之后才赋值**：`start()` 抛异常时 `_app` 必须留在 `None` ——
         # 提前赋值会留下一个「门面对象在、runner 没起来」的半启动态，
         # 后续 `shutdown()` 会对着它调 `stop()`，而真正的失败原因被这个假象盖住。
@@ -266,49 +269,53 @@ class JonexAnythingCapability(BaseCapability):
         tenant_id = request.tenant_id
 
         if action == "insert":
-            task_id = await self._app.submit_ingest(
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                doc_id=data["document_id"],
-                # P4b：local 存储没有预签名 URL —— `file_url` 可以缺席，由
-                # `local_path` 顶上（`validate_input` 已保证两者至少一个）。
-                file_url=data.get("file_url") or "",
-                file_name=data.get("file_name"),
-                preset=data.get("preset"),
-                idempotency_key=data.get("idempotency_key"),
-                # per-task 富化开关（spec §5.12 / D4 第二层）：**缺省不发** ——
-                # payload 里没这个键就是 `None`，由引擎按全局总闸（`resolve_modality_enrich`）
-                # 判。**不许写成 `data.get(..., False)`**：那会把「没指定」翻成
-                # 「这份文档明确不要富化」，方向正好相反且没有任何报错。
-                modality_enrich=data.get("modality_enrich"),
-                # 原始解析产物交付开关（P3b）：与 `modality_enrich` 同纪律 ——
-                # 缺省不发（`None` = 没指定，不交付）。**不许写成
-                # `data.get(..., False)`**：那会把「没指定」翻成「明确不要」。
-                deliver_raw_artifact=data.get("deliver_raw_artifact"),
-                # P4b：产物格式 / local 路径。与上面同纪律 —— 缺省不发（`None` =
-                # 没指定）。`artifact_kind` 优先于旧布尔；`local_path` 非空时引擎
-                # 优先读共享卷，**不许**写成 `data.get(..., "")`（空串会变成显式值）。
-                # ⚠ `artifact_kind` **必须与 `validate_input` 的 strip 口径一致**：
-                # 校验按 strip 后判定，转发却给原值时，`" content_md "` 会通过校验、
-                # 又在引擎侧按 `== "content_md"` 比不过 ⇒ 静默退回 content_list ——
-                # 正是值域校验要堵的那类静默退化。
-                artifact_kind=(
-                    str(data.get("artifact_kind")).strip() or None
-                    if data.get("artifact_kind") is not None
-                    else None
-                ),
-                # ⚠ 与 `validate_input` 的 strip 口径一致：纯空白的 `local_path` 必须转发
-                # 成 `None` —— 否则引擎把它当真值去复制（`claim_local_path` 为真），
-                # 复制失败 → 任务 FAILED，而调用方以为自己只给了 `file_url`。
-                local_path=(
-                    str(data.get("local_path")).strip() or None
-                    if data.get("local_path") is not None
-                    else None
-                ),
-                # 平台代次（rev2 §4.4）：**仅溯源**、原样透传；缺省 `None` = 没给，
-                # 不许写成 `data.get(..., 0)` —— 那会把「没指定」翻成「明确第 0 代」。
-                content_generation=data.get("content_generation"),
-            )
+            from .wiki_assets import wiki_parse_submission
+
+            artifact_kind = str(data.get("artifact_kind") or "").strip() or None
+            with wiki_parse_submission(
+                tenant_id, kb_id, data["document_id"], data.get("content_generation"), artifact_kind
+            ) as capture:
+                task_id = await self._app.submit_ingest(
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    doc_id=data["document_id"],
+                    # P4b：local 存储没有预签名 URL —— `file_url` 可以缺席，由
+                    # `local_path` 顶上（`validate_input` 已保证两者至少一个）。
+                    file_url=data.get("file_url") or "",
+                    file_name=data.get("file_name"),
+                    preset=data.get("preset"),
+                    idempotency_key=data.get("idempotency_key"),
+                    # per-task 富化开关（spec §5.12 / D4 第二层）：**缺省不发** ——
+                    # payload 里没这个键就是 `None`，由引擎按全局总闸（`resolve_modality_enrich`）
+                    # 判。**不许写成 `data.get(..., False)`**：那会把「没指定」翻成
+                    # 「这份文档明确不要富化」，方向正好相反且没有任何报错。
+                    modality_enrich=data.get("modality_enrich"),
+                    # 原始解析产物交付开关（P3b）：与 `modality_enrich` 同纪律 ——
+                    # 缺省不发（`None` = 没指定，不交付）。**不许写成
+                    # `data.get(..., False)`**：那会把「没指定」翻成「明确不要」。
+                    deliver_raw_artifact=data.get("deliver_raw_artifact"),
+                    # P4b：产物格式 / local 路径。与上面同纪律 —— 缺省不发（`None` =
+                    # 没指定）。`artifact_kind` 优先于旧布尔；`local_path` 非空时引擎
+                    # 优先读共享卷，**不许**写成 `data.get(..., "")`（空串会变成显式值）。
+                    # ⚠ `artifact_kind` **必须与 `validate_input` 的 strip 口径一致**：
+                    # 校验按 strip 后判定，转发却给原值时，`" content_md "` 会通过校验、
+                    # 又在引擎侧按 `== "content_md"` 比不过 ⇒ 静默退回 content_list ——
+                    # 正是值域校验要堵的那类静默退化。
+                    artifact_kind=artifact_kind,
+                    # ⚠ 与 `validate_input` 的 strip 口径一致：纯空白的 `local_path` 必须转发
+                    # 成 `None` —— 否则引擎把它当真值去复制（`claim_local_path` 为真），
+                    # 复制失败 → 任务 FAILED，而调用方以为自己只给了 `file_url`。
+                    local_path=(
+                        str(data.get("local_path")).strip() or None
+                        if data.get("local_path") is not None
+                        else None
+                    ),
+                    # 平台代次（rev2 §4.4）：**仅溯源**、原样透传；缺省 `None` = 没给，
+                    # 不许写成 `data.get(..., 0)` —— 那会把「没指定」翻成「明确第 0 代」。
+                    content_generation=data.get("content_generation"),
+                )
+                if capture is not None:
+                    capture.task_id = task_id
             return CapabilityResponse.ok(request.request_id, data={"task_id": task_id})
 
         if action == "list_chunks":
@@ -564,8 +571,16 @@ async def _read_engine_delivery(*, tenant_id: str, kb_id: str, doc_id: str) -> d
         # trusting an unversioned content_list.json left on the shared volume.
         from jonex_anything.domain.chunk.file_source import parse_file_source
         from jonex_core.capability.atomic.jonex_anything.delivery_projection import project_content_items
-        payload["content_items"], payload["delivery_quality_gaps"] = project_content_items(
-            native_spans, chunks, spans, payload.get("assets", []), doc_id, parse_file_source)
+        from .wiki_assets import load_wiki_image_proofs
+
+        image_proofs = load_wiki_image_proofs(tenant_id, kb_id, doc_id, task, native_spans)
+        content_items, quality_gaps, image_assets = project_content_items(
+            native_spans, chunks, spans, payload.get("assets", []), doc_id, parse_file_source,
+            image_proofs=image_proofs,
+        )
+        payload["content_items"], payload["delivery_quality_gaps"] = content_items, quality_gaps
+        if image_assets:
+            payload["wiki_image_proofs"] = image_assets
         for chunk in payload.get("chunks", []):
             chunk["spans"] = [{key: getattr(span, key, None) for key in (
                 "span_id", "span_type", "ordinal", "page_idx", "bbox", "origin",
