@@ -672,17 +672,13 @@ class TestReadOnlyStatic:
 
 
 class TestToolDescriptionStatic:
-    """T7：注册层 docstring 与签名契约。"""
+    """T7：公开描述来自 tool_descriptions，签名契约直接读 handler。"""
 
     @staticmethod
-    def _app_functions():
-        app_path = Path(__file__).resolve().parents[1] / "app.py"
-        tree = ast.parse(app_path.read_text(encoding="utf-8"))
-        return {
-            node.name: node
-            for node in tree.body
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        }
+    def _description(tool_name: str) -> str:
+        from tool_descriptions import public_description
+
+        return public_description(tool_name)
 
     @pytest.mark.parametrize(
         "tool_name",
@@ -693,49 +689,40 @@ class TestToolDescriptionStatic:
         ],
     )
     def test_t7_docstring_has_three_sections(self, tool_name):
-        funcs = self._app_functions()
-        assert tool_name in funcs, f"app.py 未注册 {tool_name}"
-        doc = ast.get_docstring(funcs[tool_name]) or ""
-        assert doc.strip(), f"{tool_name} 缺 docstring"
-        assert "何时用" in doc, f"{tool_name} docstring 缺「何时用」"
-        assert "何时不用" in doc, f"{tool_name} docstring 缺「何时不用」"
+        doc = self._description(tool_name)
+        assert doc.strip(), f"{tool_name} 缺公开描述"
+        assert "何时用" in doc, f"{tool_name} 描述缺「何时用」"
+        assert "何时不用" in doc, f"{tool_name} 描述缺「何时不用」"
 
     def test_t7_neighbors_doc_mentions_truncation_and_visited_set(self):
-        funcs = self._app_functions()
-        doc = ast.get_docstring(funcs["expand_ontology_neighbors"]) or ""
-        assert "截断" in doc, "邻居工具 docstring 必须提示边数==limit 时可能截断"
-        assert "已访问集合" in doc, "邻居工具 docstring 必须提示自行维护已访问集合"
+        doc = self._description("expand_ontology_neighbors")
+        assert "truncated" in doc, "邻居工具描述必须提示 truncated 截断信号"
+        assert "truncated_reason" in doc, "邻居工具描述必须解释截断原因"
+        assert "已访问集合" in doc, "邻居工具描述必须提示自行维护已访问集合"
         assert "一跳" in doc
 
     def test_t7_neighbors_doc_mentions_multihop_contract(self):
         """T7：多跳改造后描述须含 depth / 多跳 / truncated / 去重，且不再声明不支持多跳。"""
-        funcs = self._app_functions()
-        doc = ast.get_docstring(funcs["expand_ontology_neighbors"]) or ""
+        doc = self._description("expand_ontology_neighbors")
         for token in ("depth", "多跳", "truncated", "去重"):
-            assert token in doc, f"邻居工具 docstring 必须提到 {token!r}"
+            assert token in doc, f"邻居工具描述必须提到 {token!r}"
         assert "不支持多跳" not in doc, "多跳已支持，描述不得再声明不支持多跳"
 
     def test_t7_depth_parameter_contract(self):
-        """T7：只有 expand_ontology_neighbors 接受 depth，且默认值为 1。
+        """T7：只有 expand_ontology_neighbors 接受 depth，且默认值为 1。"""
+        import inspect
 
-        旧断言 ``"depth" not in funcs[name].args.args`` 比较的是 ``ast.arg``
-        对象列表与字符串，恒为真、没有约束力；这里改为解析参数名与默认值。
-        """
-        funcs = self._app_functions()
+        from mcp_server.tools import (
+            expand_ontology_neighbors,
+            list_ontology_entity_types,
+            list_ontology_instances,
+        )
 
-        def _params(fn):
-            names = [a.arg for a in fn.args.args]
-            defaults = fn.args.defaults
-            bound = {}
-            if defaults:
-                for arg, default in zip(names[-len(defaults):], defaults):
-                    bound[arg] = ast.literal_eval(default)
-            return names, bound
+        params = inspect.signature(expand_ontology_neighbors).parameters
+        assert "depth" in params, "expand_ontology_neighbors 必须接受 depth"
+        assert params["depth"].default == 1, "depth 默认值必须为 1"
 
-        names, bound = _params(funcs["expand_ontology_neighbors"])
-        assert "depth" in names, "expand_ontology_neighbors 必须接受 depth"
-        assert bound.get("depth") == 1, "depth 默认值必须为 1"
-
-        for name in ("list_ontology_entity_types", "list_ontology_instances"):
-            names, _ = _params(funcs[name])
-            assert "depth" not in names, f"{name} 不应接受 depth"
+        for fn in (list_ontology_entity_types, list_ontology_instances):
+            assert "depth" not in inspect.signature(fn).parameters, (
+                f"{fn.__name__} 不应接受 depth"
+            )

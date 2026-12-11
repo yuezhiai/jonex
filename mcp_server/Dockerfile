@@ -45,6 +45,7 @@ RUN groupadd -r mcp && useradd -r -g mcp -m mcp
 
 # 复制源码（排除 Dockerfile，glob 匹配避免逐文件列出）
 COPY mcp_server/*.py ./
+COPY mcp_server/auth/ ./auth/
 
 # 应用目录所有权
 RUN chown -R mcp:mcp /app

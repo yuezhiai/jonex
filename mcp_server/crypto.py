@@ -39,8 +39,12 @@ _ESCAPE_HATCH_TRUE = frozenset({"1", "true", "yes", "on"})
 _PRODUCTION_ENVS = frozenset({"prod", "production"})
 
 
-def _is_production_env() -> bool:
-    """``ENV=prod`` / ``production`` 才算生产；未设置按非生产处理。"""
+def is_production_env() -> bool:
+    """``ENV=prod`` / ``production`` 才算生产；未设置按非生产处理。
+
+    启动期配置守卫（``config.assert_startup_config``）也复用它，保证
+    “生产档”只有一处判定。
+    """
     return os.getenv("ENV", "").strip().lower() in _PRODUCTION_ENVS
 
 
@@ -89,7 +93,7 @@ def assert_secure_jwt_secret() -> None:
             "公开值的一方都能推导出校验逻辑，且与写入侧 platform 服务必然分叉。"
             "请在 .env.mcp 中设置为与 deploy/.env 一致的真实随机值。"
         )
-        if _is_production_env():
+        if is_production_env():
             raise RuntimeError(f"{message}（生产档 ENV=prod，拒绝启动）")
         logger.warning(
             "JWT_SECRET 启动守卫已跳过（ENV=%s，非生产档，只告警不拦）：%s"

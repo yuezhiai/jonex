@@ -1,0 +1,181 @@
+{
+  "schema_version": 1,
+  "tool_count": 25,
+  "tools": [
+    {
+      "name": "confirm_upload",
+      "title": "确认文档上传",
+      "description_sha256": "0f561134fc42d92046369dc2bed7fd0189bd80d1d45227889ff070e22d7eb748",
+      "input_schema_sha256": "c0ef95cb11f333c28d03c92ec704655c1e2851577c79d8c19fb78302dfdc880c",
+      "read_only_hint": false
+    },
+    {
+      "name": "generate_upload_url",
+      "title": "生成上传地址",
+      "description_sha256": "15b9c0b9a626ca6ba0a2c1184d62e1a27aea4499f63f0cfad81783d6aa06e93d",
+      "input_schema_sha256": "a971a4043edcc1bdec0fca17a19b66d606c2a2f39a7e938cb77872bdb0f94619",
+      "read_only_hint": false
+    },
+    {
+      "name": "submit_search_feedback",
+      "title": "提交检索反馈",
+      "description_sha256": "1e092cb0c7c3e20322f383af0def0128060fa02c7e3d837b6c618e70090f5057",
+      "input_schema_sha256": "70a5902c0e3a482f90a952fa01cf6581e13e4e6826e0cc34a91c4c23626f2b1a",
+      "read_only_hint": false
+    },
+    {
+      "name": "get_upload_status",
+      "title": "查询上传状态",
+      "description_sha256": "1127e958c48394d103b14272a3c0cd74004f7c4dbe5db6ae6a5b3b7d29a9f7a5",
+      "input_schema_sha256": "41854ac0c14f9cdbfee117c496937dd8b4a23fe61de4046169a8cf00153e5d24",
+      "read_only_hint": true
+    },
+    {
+      "name": "list_domain_services",
+      "title": "列出领域服务",
+      "description_sha256": "0465cb042ec8b63221448998152219238628665ce9a36ea0c729de21bb829f57",
+      "input_schema_sha256": "3d06f2807b175c88715f457c6c3f90a203b8afb006a059cc29199ffe22e349c0",
+      "read_only_hint": true
+    },
+    {
+      "name": "list_documents",
+      "title": "列出服务文档",
+      "description_sha256": "eaa4ae58ad95233f86f8f4da62be249a3f34f9ff425e2c917e208e92e134ad97",
+      "input_schema_sha256": "348ca99414de4f8998cbfa37f71e819dfeee252c5388297b6ed189f44f545018",
+      "read_only_hint": true
+    },
+    {
+      "name": "list_ontology_entity_types",
+      "title": "本体实体类型",
+      "description_sha256": "7d19e8b28ebebfdf1af78d1260a03cd4582302b7a4b6bacd423e20ae6ed88b3c",
+      "input_schema_sha256": "fbd5738969c71f9efe578eb73d4ca38040995c3216ca3ca248703bf9a41ca8fb",
+      "read_only_hint": true
+    },
+    {
+      "name": "list_ontology_instances",
+      "title": "本体实体实例",
+      "description_sha256": "84b01ab7d90844ddb8e4de14f1407006e9499d635e255fc82a254ff6bfca4855",
+      "input_schema_sha256": "a7b082618e56fb600850ae7c778324f8c304af1beddb00631df5d0920aa61f26",
+      "read_only_hint": true
+    },
+    {
+      "name": "expand_ontology_neighbors",
+      "title": "本体邻居展开",
+      "description_sha256": "b232d22f88b833e4c54ab89cc01f1606b73894bd531354e1b030297677802fa6",
+      "input_schema_sha256": "3256dae7a73cb13b675c7b3848ecd586a497bbeae75e05189eaf2633c5ba4bde",
+      "read_only_hint": true
+    },
+    {
+      "name": "list_wiki_topics",
+      "title": "Wiki 主题列表",
+      "description_sha256": "da18ce33c16f3f5ca1fd19c395835f40cda567c1777ccf49e10632b82c63a4d7",
+      "input_schema_sha256": "f135b28f2e068e00dc24f14351f563653ffc30299db864d24039708ff7d8e247",
+      "read_only_hint": true
+    },
+    {
+      "name": "list_wiki_pages",
+      "title": "Wiki 页面列表",
+      "description_sha256": "c932f5604ce476e0712672ad11f29e7e54122abdf02bea6343a81616ac38771d",
+      "input_schema_sha256": "f8c747fd2d12c8467e1633b3c650285c527801da991943d26977990a8b721eda",
+      "read_only_hint": true
+    },
+    {
+      "name": "read_wiki_page",
+      "title": "读取 Wiki 页面",
+      "description_sha256": "844a687df0100dff3a61b56ce1eb14452cb84ec509978ad304e3ff93c048b7f2",
+      "input_schema_sha256": "20978e71112726bdca557695895cfde09a516b613911977463320945232e1129",
+      "read_only_hint": true
+    },
+    {
+      "name": "expand_wiki_links",
+      "title": "Wiki 链接展开",
+      "description_sha256": "fda052d7fcf27bbabd354a4afaed5035fa35f06254bcc3e275fe073347ee3fa3",
+      "input_schema_sha256": "69ef49629308d1cde792c2b3716b2c647e49bd0feaaff87507681fb73858fa1a",
+      "read_only_hint": true
+    },
+    {
+      "name": "list_wiki_claims",
+      "title": "Wiki 溯源明细",
+      "description_sha256": "6f90bec3ca3e749f47e328697388e8145e7f03c31f27ec1a3f9928ea6b940b84",
+      "input_schema_sha256": "b2a5ccf366e0db6e06a9f31aa434fea2a1b42aa1b68aba79a5f0fb66df2e6133",
+      "read_only_hint": true
+    },
+    {
+      "name": "search_ontology",
+      "title": "本体知识检索",
+      "description_sha256": "b6e15e525c2db6e78b573ba796700a126c7f2ea8e6701b9ca540ca699f1c24dd",
+      "input_schema_sha256": "bc1458dc47ee6f6b7e8c81caa07baf5231c8319129e2b44995833da777302b85",
+      "read_only_hint": true
+    },
+    {
+      "name": "search_deep",
+      "title": "深度检索",
+      "description_sha256": "aeb0d7270de334b84c384d0fe26380bf9d13079b61c1da2aee56e4ffc646be71",
+      "input_schema_sha256": "cd4d8893401449f165edc9d8bb4a1f49817d3e3d652b4b35182670306c149f36",
+      "read_only_hint": true
+    },
+    {
+      "name": "search_llmwiki",
+      "title": "LLM Wiki 检索",
+      "description_sha256": "f928cb9ffcb8128307ad063c1b9c56e2c1982ba9e3eed8ef659f8fe1f0d62bdc",
+      "input_schema_sha256": "ce5c1a871bb9e2ac237227aad4594696b8daba348e97e9dcb5e15065b511707b",
+      "read_only_hint": true
+    },
+    {
+      "name": "search_jonex_wiki",
+      "title": "Jonex Wiki 检索",
+      "description_sha256": "f62b791bbda52fa4442ad256e66371ec9f3d6c03a2d27436f89a93f64bcb1b1b",
+      "input_schema_sha256": "aa91006b62525b286b06a20bddae3d50802396f2e301cb07ffad36524efd226a",
+      "read_only_hint": true
+    },
+    {
+      "name": "search_mix",
+      "title": "混合检索",
+      "description_sha256": "bdcb3a3e6904e012f894e66b53852b1a644598643381227dde3f043887acc41e",
+      "input_schema_sha256": "59c2eb7a8a3de501d3813c132ea56473d47dc4be6a386bf18137241acb56d9a3",
+      "read_only_hint": true
+    },
+    {
+      "name": "read_source",
+      "title": "读取原文",
+      "description_sha256": "96250505fbdf0f7b416b92de5216eb1b7e1d59beac966d7fbd6829bda9926556",
+      "input_schema_sha256": "66f5e95d2a6b6981f579cbda1b7e2bd018a25054c22e869096c7b95aacf28b53",
+      "read_only_hint": true
+    },
+    {
+      "name": "list_data_sources",
+      "title": "列出数据源",
+      "description_sha256": "c2cf11ee8a1a03ca60bf6dfe2a2d911574560ebd404d901733dad6c5a514fef7",
+      "input_schema_sha256": "430b32bed8fc7a344e1a8a05ea22da651b0fc300e56fe49d6ecdce93e7bfc973",
+      "read_only_hint": true
+    },
+    {
+      "name": "ask_data",
+      "title": "数据问答",
+      "description_sha256": "4f1e23e29e6adaa2fdc5b81e27d9d9f0cfcd0ac50e7ae6798824d3831bbf51c4",
+      "input_schema_sha256": "aeda14bb0f780e822df91b791e3dde24e8643e3a08e9dcde56b1910030804014",
+      "read_only_hint": true
+    },
+    {
+      "name": "ask_data_multi",
+      "title": "跨源数据问答",
+      "description_sha256": "c1242b0974c0de9dad23d21e875c7d332b01f34acf38e7a6df92690fd4049ec8",
+      "input_schema_sha256": "cfd83e9f622f671a2c87fed360686746162e8c42c02d4048a3d4df753e7f7e69",
+      "read_only_hint": true
+    },
+    {
+      "name": "ask_metric",
+      "title": "指标问答",
+      "description_sha256": "3d4cc80b7840e09809d415824c8794d0061a84024ab557b98d51ceedff4453ec",
+      "input_schema_sha256": "4cc981d2c7a1a72266b65a3795e4b3bfb379f8827830e69ef0bcd91205272794",
+      "read_only_hint": true
+    },
+    {
+      "name": "get_schema",
+      "title": "读取数据结构",
+      "description_sha256": "fdeadc912506623d690a1a40de533a02c548d9cc38add8990c3de42ad97163a6",
+      "input_schema_sha256": "a7041dd22ab9fb12687150725d5021991dd79d4912f6f864609bd010b42581ae",
+      "read_only_hint": true
+    }
+  ]
+}

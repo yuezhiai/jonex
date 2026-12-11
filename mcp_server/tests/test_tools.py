@@ -673,7 +673,10 @@ class TestConfirmUpload:
         )
         token = McpAuthContext.set(ctx)
         try:
-            with patch("mcp_server.tools.call_gateway", mock_call):
+            with patch(
+                "mcp_server.tools.write_target_block_reason",
+                AsyncMock(return_value=None),
+            ), patch("mcp_server.tools.call_gateway", mock_call):
                 result = await confirm_upload(
                     service_id="svc-1",
                     file_name="report.pdf",
@@ -760,7 +763,10 @@ class TestConfirmUpload:
         )
         token = McpAuthContext.set(ctx)
         try:
-            with patch("mcp_server.tools.call_gateway", mock_call):
+            with patch(
+                "mcp_server.tools.write_target_block_reason",
+                AsyncMock(return_value=None),
+            ), patch("mcp_server.tools.call_gateway", mock_call):
                 result = await confirm_upload(
                     service_id="svc-1",
                     file_name="test.pdf",
@@ -878,7 +884,10 @@ class TestGenerateUploadUrl:
         )
         token = McpAuthContext.set(ctx)
         try:
-            with patch("mcp_server.tools.call_gateway", mock_call):
+            with patch(
+                "mcp_server.tools.write_target_block_reason",
+                AsyncMock(return_value=None),
+            ), patch("mcp_server.tools.call_gateway", mock_call):
                 result = await generate_upload_url(
                     "svc-1", "kb-1", "test.pdf", "application/pdf"
                 )
@@ -909,12 +918,18 @@ class TestGenerateUploadUrl:
         token = McpAuthContext.set(ctx)
         try:
             mock_call = AsyncMock(return_value={})
-            with patch("mcp_server.tools.call_gateway", mock_call):
+            with patch(
+                "mcp_server.tools.write_target_block_reason",
+                AsyncMock(return_value=None),
+            ), patch("mcp_server.tools.call_gateway", mock_call):
                 await generate_upload_url("svc-1", "kb-1", "test.pdf", file_size=12345)
                 assert mock_call.call_args[0][3]["file_size"] == 12345
 
             mock_call = AsyncMock(return_value={})
-            with patch("mcp_server.tools.call_gateway", mock_call):
+            with patch(
+                "mcp_server.tools.write_target_block_reason",
+                AsyncMock(return_value=None),
+            ), patch("mcp_server.tools.call_gateway", mock_call):
                 await generate_upload_url("svc-1", "kb-1", "test.pdf", file_size=0)
                 assert "file_size" not in mock_call.call_args[0][3]
         finally:
@@ -937,6 +952,17 @@ class TestGenerateUploadUrl:
             assert exc_info.value.code == -32602
         finally:
             McpAuthContext.reset(token)
+
+    @pytest.mark.asyncio
+    async def test_file_size_non_integer_rejected(self):
+        """file_size 必须是严格整数；字符串 / 布尔值 → -32602（鉴权前即拒）。"""
+        from mcp_server.tools import generate_upload_url
+
+        for bad in ("123", True, 2.0):
+            exc_info = _tool_error(
+                await generate_upload_url("svc-1", "kb-1", "test.pdf", file_size=bad)
+            )
+            assert exc_info.value.code == -32602, bad
 
     @pytest.mark.asyncio
     async def test_specified_mode_rejected(self):
@@ -1196,6 +1222,17 @@ class TestSearchOntology:
         # top_k=101 (above maximum)
         exc_info = _tool_error(await search_ontology("svc-1", "test query", top_k=101))
         assert exc_info.value.code == -32602
+
+    @pytest.mark.asyncio
+    async def test_validation_top_k_requires_strict_integer(self):
+        """JSON 字符串 / 布尔值不得被宽松转换，一律 -32602。"""
+        from mcp_server.tools import search_ontology
+
+        for bad in ("5", True, 2.0):
+            exc_info = _tool_error(
+                await search_ontology("svc-1", "test query", top_k=bad)
+            )
+            assert exc_info.value.code == -32602, bad
 
     @pytest.mark.asyncio
     async def test_validation_strict_mode_true(self, mock_service_scope_db):
@@ -2093,6 +2130,40 @@ class TestSubmitSearchFeedback:
         assert "feedback_comment" not in payload
 
     @pytest.mark.asyncio
+    async def test_non_integer_version_rejected(self):
+        """version 必须是严格整数；字符串 / 布尔值 → -32602（鉴权前即拒）。"""
+        from mcp_server.tools import submit_search_feedback
+
+        for bad in ("2", True, 2.0):
+            exc_info = _tool_error(
+                await submit_search_feedback("req-1", "svc-1", "like", version=bad)
+            )
+            assert exc_info.value.code == -32602, bad
+
+    @pytest.mark.asyncio
+    async def test_version_out_of_range_rejected(self):
+        """version 范围 1..2,147,483,647（与 int32 列对齐，鉴权前即拒）。
+
+        0 / 负数 / 2**31 / 2**40 → -32602；边界值 1 与 2**31-1 放行。
+        """
+        from mcp_server.tools import submit_search_feedback
+
+        for bad in (0, -1, 2**31, 2**40):
+            exc_info = _tool_error(
+                await submit_search_feedback("req-1", "svc-1", "like", version=bad)
+            )
+            assert exc_info.value.code == -32602, bad
+
+        for good in (1, 2**31 - 1):
+            mock_call = AsyncMock(return_value={})
+            with patch("mcp_server.tools.require_mcp_auth", return_value=_feedback_auth()):
+                with patch("mcp_server.tools.call_gateway", mock_call):
+                    await submit_search_feedback(
+                        "req-1", "svc-1", "like", version=good
+                    )
+            assert mock_call.call_args[0][3]["version"] == good
+
+    @pytest.mark.asyncio
     async def test_blank_required_params_rejected(self):
         """request_id / service_id / feedback_type 为空 → McpToolError(-32602)。"""
         from mcp_server.tools import McpToolError, submit_search_feedback
@@ -2110,7 +2181,7 @@ class TestSubmitSearchFeedback:
 # TestMcpToolNameReport — 工具名请求级上报
 # ============================================================================
 
-# app.py 中 19 个 @mcp.tool() 的公开名，必须与 tools.py 注入的 __mcp_tool_name__ 一致。
+# 单层注册后的 25 个公开工具名，必须与 tools.py 注入的 __mcp_tool_name__ 一致。
 _MCP_PUBLIC_TOOLS = [
     "list_domain_services",
     "list_documents",
@@ -2210,7 +2281,7 @@ class TestMcpToolNameReport:
     async def test_all_public_tools_send_their_name(
         self, tool_name, args, response_datas, auth_kind
     ):
-        """19 个公开工具经装饰后，真实业务请求都带本工具名。
+        """25 个公开工具经装饰后，真实业务请求都带本工具名。
 
         工具内部的前置校验 ``get_service`` 不是公开 MCP 工具，必须不带工具名：
         否则一次工具调用会在 ``monitor.call_log`` 落两条同名记录。
@@ -2226,7 +2297,11 @@ class TestMcpToolNameReport:
             with patch("mcp_server.tools.require_mcp_auth", return_value=auth):
                 with patch("mcp_server.tools.require_write_scope"):
                     with patch("mcp_server.tools.touch_service_call_async"):
-                        await getattr(tools, tool_name)(*args)
+                        with patch(
+                            "mcp_server.tools.write_target_block_reason",
+                            AsyncMock(return_value=None),
+                        ):
+                            await getattr(tools, tool_name)(*args)
 
         bodies = _tool_request_bodies(client)
         assert bodies, f"{tool_name} 未发出 Gateway 请求"
@@ -2496,57 +2571,48 @@ class TestMcpToolNameReport:
 
 
 class TestMcpToolStaticCoverage:
-    """静态覆盖：app.py 注册的每个工具所委托的 tools 函数都必须带注入标记。"""
-
-    @staticmethod
-    def _app_tool_references():
-        """解析 app.py 的 @mcp.tool() 函数体，返回 {公开名: {tools.<attr>...}}。"""
-        import ast
-        from pathlib import Path
-
-        app_path = Path(__file__).resolve().parents[1] / "app.py"
-        tree = ast.parse(app_path.read_text(encoding="utf-8"))
-
-        def _is_mcp_tool(decorator) -> bool:
-            if isinstance(decorator, ast.Call):
-                decorator = decorator.func
-            return (
-                isinstance(decorator, ast.Attribute)
-                and decorator.attr == "tool"
-                and isinstance(decorator.value, ast.Name)
-                and decorator.value.id == "mcp"
-            )
-
-        refs: dict[str, set[str]] = {}
-        for node in tree.body:
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            if not any(_is_mcp_tool(d) for d in node.decorator_list):
-                continue
-            attrs = {
-                sub.attr
-                for sub in ast.walk(node)
-                if isinstance(sub, ast.Attribute)
-                and isinstance(sub.value, ast.Name)
-                and sub.value.id == "tools"
-            }
-            refs[node.name] = attrs
-        return refs
+    """单层注册覆盖：公开工具名、handler 标记与注册对象三方一致。"""
 
     def test_every_registered_tool_handler_is_marked(self):
         import mcp_server.tools as tools
+        from registry import mcp
 
-        refs = self._app_tool_references()
-        assert set(refs) == set(_MCP_PUBLIC_TOOLS), (
-            f"app.py 注册的工具与预期不一致: {sorted(refs)}"
+        marked = {
+            name
+            for name in dir(tools)
+            if getattr(getattr(tools, name), "__mcp_tool_name__", None)
+        }
+        assert marked == set(_MCP_PUBLIC_TOOLS), (
+            f"tools.py 注入标记的工具与预期不一致: {sorted(marked)}"
         )
-        for public_name, attrs in refs.items():
-            assert attrs, f"@{public_name} 未委托任何 tools 函数"
-            for attr in attrs:
-                handler = getattr(tools, attr)
-                assert getattr(handler, "__mcp_tool_name__", None) == public_name, (
-                    f"tools.{attr} 未注入工具名标记（期望 {public_name}）"
-                )
+        for public_name in sorted(marked):
+            handler = getattr(tools, public_name)
+            assert handler.__mcp_tool_name__ == public_name
+            registered = mcp._tool_manager.get_tool(public_name)
+            assert registered is not None, f"{public_name} 未注册到 FastMCP"
+            assert registered.fn is handler, (
+                f"{public_name} 注册的不是 tools.py 中的 handler 对象"
+            )
+            assert registered.title, f"{public_name} 缺人类可读 title"
+            assert registered.annotations is not None, (
+                f"{public_name} 缺 ToolAnnotations"
+            )
+
+    def test_write_tools_are_marked_non_readonly(self):
+        """写操作工具必须标 readOnlyHint=False；其余工具标只读。"""
+        from registry import mcp
+
+        write_tools = {
+            "confirm_upload",
+            "generate_upload_url",
+            "submit_search_feedback",
+        }
+        for name in _MCP_PUBLIC_TOOLS:
+            tool = mcp._tool_manager.get_tool(name)
+            assert tool.annotations is not None, name
+            assert tool.annotations.readOnlyHint is (name not in write_tools), name
+            if name in write_tools:
+                assert tool.annotations.destructiveHint is False, name
 
 
 # ============================================================================

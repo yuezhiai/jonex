@@ -5,7 +5,7 @@
 单一文件包含 4 个逻辑块：
   1. HTTP 客户端 getter（参照 db._pool 模式）
   2. call_gateway() — POST Gateway /internal/kb/invoke
-  3. tool handler 函数（由 app.py 通过 @mcp.tool() 注册）
+  3. tool handler 函数（经 registry 注册为公开 MCP 工具）
   4. __all__ 导出
 
 约束：
@@ -14,7 +14,6 @@
 """
 import asyncio
 import logging
-import os
 import re
 import time
 from collections import deque
@@ -22,14 +21,19 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from functools import wraps
+from typing import Annotated, Any
 from uuid import uuid4
 
 import httpx
-from mcp.types import CallToolResult, TextContent
+from pydantic import WithJsonSchema
 
 from auth import (
+    SERVICE_BLOCK_SPACE_DISABLED,
     SERVICE_BLOCK_UNPUBLISHED,
     SYSTEM_SERVICE_ID,
+    WRITE_BLOCK_KB_NOT_FOUND,
+    WRITE_BLOCK_SERVICE_DISABLED,
+    WRITE_BLOCK_SPACE_DISABLED,
     McpAuthContext,
     McpAuthError,
     block_reasons_for_services,
@@ -37,37 +41,57 @@ from auth import (
     require_mcp_auth,
     require_write_scope,
     touch_service_call_async,
+    write_target_block_reason,
 )
 from config import settings
+from registry import register_tool
+from tool_common import (
+    McpToolError,
+    _apply_kb_whitelist,
+    _degrade_wiki_internal_outcomes,
+    _ERROR_AUTH,
+    _ERROR_CONFLICT,
+    _ERROR_INTERNAL,
+    _ERROR_INVALID_PARAMS,
+    _ERROR_RATE_LIMITED,
+    _ERROR_SERVICE_UNAVAILABLE,
+    _mcp_error_result,
+    _normalize_ontology_kb_ids,
+    _ONTOLOGY_MAX_FANOUT_KBS,
+    _ontology_int_param,
+    _ontology_optional_str,
+    _ontology_required_str,
+    _optional_non_negative_int,
+    _optional_str,
+    _raise_if_all_ontology_groups_failed,
+    _raise_if_all_wiki_groups_failed,
+    _require_service_id,
+    _require_str_list,
+    _validate_ontology_kb_selection,
+    _validate_wiki_kb_selection,
+    build_search_payload,
+    build_wiki_search_payload,
+)
+from tool_descriptions import (
+    public_description,
+    public_title,
+    tool_annotations,
+)
+from tool_projection import (
+    _CONFIDENCE_STRIP_ACTIONS,
+    _absolute_url,
+    _drop_url_fields,
+    _mcp_download_base,
+    _project_location_urls,
+    _strip_confidence,
+    _strip_reference_urls,
+)
 
 logger = logging.getLogger("mcp.tools")
 
 
 # ============================================================================
-# Block 0: 异常类
-# ============================================================================
-
-
-class McpToolError(Exception):
-    """MCP Tool 执行异常——参数校验、上游服务、限流等非鉴权错误。
-
-    与 McpAuthError 语义严格分离：
-      - McpAuthError: 仅鉴权/授权失败（auth.py 内部，被中间件捕获返回 401）
-      - McpToolError: tool 执行层面的所有非鉴权错误（参数校验、Gateway 故障、限流等）
-
-    code 使用 JSON-RPC error code（MCP 协议标准）。
-    data 用于传递结构化错误上下文（如 retry_after 秒数）。
-    """
-
-    def __init__(self, code: int, message: str, data: dict | None = None):
-        self.code = code
-        self.message = message
-        self.data = data
-        super().__init__(message)
-
-
-# ============================================================================
-# Block 0.5: MCP 工具名请求级上下文
+# 工具名请求级上下文
 # ============================================================================
 
 # 当前正在执行的 MCP 公开工具名。工具入口装饰器负责 set/reset，
@@ -86,47 +110,40 @@ def _reset_current_mcp_tool(token) -> None:
     _current_mcp_tool.reset(token)
 
 
-def _mcp_error_result(code: int, message: str, data: dict | None = None) -> CallToolResult:
-    """把工具侧错误翻译成带机器可读码值的 ``CallToolResult``。
-
-    为什么不是 JSON-RPC error 对象：MCP 规范里 tool 执行错误本就该走
-    ``isError=true``，JSON-RPC error 留给协议层错误。MCP Python SDK 只有一个
-    逃生口 —— ``UrlElicitationRequiredError``（-32042）会被 lowlevel server
-    re-raise 成 JSON-RPC error，但劫持它语义错误（客户端会误触发 URL
-    elicitation 流程），所以不走。
-
-    SDK 的 ``Tool.run`` 会把未捕获异常包成 ``ToolError("Error executing tool
-    xxx: ...")`` —— 文本没了码值、还多一层前缀；lowlevel server 随后只把它
-    转成 ``CallToolResult(isError=True)``，没有 code 位置。把 tool 返回的
-    ``CallToolResult`` 原样透传（``func_metadata.convert_result`` 与 lowlevel
-    server 两条路径都认）是唯一不改 SDK 又能带上码值的出口。
-
-    ``structuredContent`` 承载 ``{code, message, data}``，``content`` 保留人类
-    可读文本以兼容只读文本的老客户端。``data`` 缺省补 ``{}``，避免客户端读
-    不到键；限流场景的 ``retry_after`` 就在 ``data`` 里。
-
-    接收通用参数而不是异常对象，是因为两类异常要共用同一出口：
-      - ``McpToolError``：码值自带（-32602 / -32000 / -32001 / -32002 / -32003），
-        ``data`` 原样透传（如 ``retry_after``）；
-      - ``McpAuthError``：只有 HTTP ``status_code``（401/403），统一映射为契约
-        约定的 ``-32002``（「认证 / 授权失败」），原始状态码放
-        ``data.status_code`` 供客户端区分「不在授权范围」(401) 与「权限级别
-        不够」(403)；不把 HTTP 码当 MCP 码用，避免两套语义混在一起。
-    """
-    return CallToolResult(
-        content=[TextContent(type="text", text=message)],
-        structuredContent={"code": code, "message": message, "data": data or {}},
-        isError=True,
-    )
+# FastMCP 会用 pydantic lax 模式先解析函数签名里的 int 注解：JSON `"2"`、`2.0`、
+# `true` 会在进入 handler 前被静默转成 int，handler 看不到原始值。严格整数参数
+# 因此用 Any 接收原始值，由 handler 校验并返回结构化 -32602；WithJsonSchema
+# 保证 tools/list 中仍是 integer。schema 常量必须与对外契约逐字段一致。
+_DEPTH_SCHEMA = {"type": "integer", "default": 1, "title": "Depth"}
+_WIKI_DEPTH_SCHEMA = {"type": "integer", "default": 1, "title": "Depth"}
+_WIKI_LINKS_LIMIT_SCHEMA = {"type": "integer", "default": 50, "title": "Limit"}
+_WIKI_PAGE_SCHEMA = {"type": "integer", "default": 1, "title": "Page"}
+_WIKI_PAGE_SIZE_SCHEMA = {"type": "integer", "default": 20, "title": "Page size"}
+_WIKI_CLAIMS_LIMIT_SCHEMA = {"type": "integer", "default": 200, "title": "Limit"}
+# 其余严格整数参数（title 与 SDK 自动生成值逐字节一致，保证 tools/list 不变）。
+_TOP_K_SCHEMA = {"type": "integer", "default": 5, "title": "Top K"}
+_OFFSET_SCHEMA = {"type": "integer", "default": 0, "title": "Offset"}
+_LIMIT_50_SCHEMA = {"type": "integer", "default": 50, "title": "Limit"}
+_LIMIT_0_SCHEMA = {"type": "integer", "default": 0, "title": "Limit"}
+_FILE_SIZE_SCHEMA = {"type": "integer", "default": 0, "title": "File Size"}
+_VERSION_SCHEMA = {"type": "integer", "default": 1, "title": "Version"}
+# 与 knowledge_base.knowledge_answer_feedback.version（PostgreSQL int32）对齐：
+# 超出该列能存的范围必须在 MCP 侧拒掉，否则会变成写库错误，或把乱序水位抬死。
+_FEEDBACK_VERSION_MAX = 2_147_483_647
+_PAGE_SCHEMA = {"type": "integer", "default": 1, "title": "Page"}
+_PAGE_SIZE_SCHEMA = {"type": "integer", "default": 20, "title": "Page Size"}
+_MAX_CHARS_SCHEMA = {"type": "integer", "default": 12000, "title": "Max Chars"}
 
 
 def _inject_mcp_tool(name: str):
-    """装饰 MCP 工具入口：执行期间注入工具名，返回前复位；统一翻译工具错误。
+    """装饰 MCP 工具入口：注册公开工具，执行期间注入工具名，统一翻译工具错误。
 
-    ``name`` 必须与 ``app.py`` 中 ``@mcp.tool()`` 注册的公开名一致；
-    装饰器把它写入 ``__mcp_tool_name__``，供静态覆盖测试断言「新增工具漏注入」。
+    单层注册：handler 本身就是公开定义，装饰器按 ``name`` 把它注册进
+    ``registry.mcp``，公开描述从 ``tool_descriptions`` 显式传入（handler 的
+    docstring 是内部 ``Action/Guard/Args`` 说明，不能顶替对外契约）。
+    装饰器同时把名字写入 ``__mcp_tool_name__``，供静态覆盖测试断言「新增工具漏注入」。
 
-    全部 19 个工具都罩在这层下，故工具错误的线上翻译只此一处，两类异常共用
+    所有公开工具都罩在这层下，故工具错误的线上翻译只此一处，两类异常共用
     ``_mcp_error_result``：
       - ``McpToolError`` → 用它自带的码值 / data；
       - ``McpAuthError``（handler 内 ``require_mcp_auth`` / ``require_write_scope``
@@ -157,6 +174,14 @@ def _inject_mcp_tool(name: str):
                 _reset_current_mcp_tool(token)
 
         wrapper.__mcp_tool_name__ = name
+        # 单层注册：handler 即公开定义，名字/标题/描述/注解在此一次性注册。
+        register_tool(
+            wrapper,
+            name=name,
+            title=public_title(name),
+            description=public_description(name),
+            annotations=tool_annotations(name),
+        )
         return wrapper
 
     return decorator
@@ -210,77 +235,35 @@ def _resp_biz_code(resp) -> int | None:
     return None
 
 
-async def call_gateway_ext(
-    action: str,
-    tenant_id: str,
-    mcp_key_id: str,
-    data: dict | None = None,
-    *,
-    report_tool: bool = True,
-    degraded_as_error: bool = False,
-) -> tuple[dict, str | None]:
-    """向 Gateway /internal/kb/invoke 发送请求，返回 (capability 响应 data, request_id)。
+_INVOKE_PATH = "/internal/kb/invoke"
+# Wiki 检索链路走的解析/编译更重，单独放宽超时；其余 action 用客户端默认值。
+_WIKI_SEARCH_ACTIONS = frozenset({"search_jonex_wiki", "search_mix", "deep_query"})
 
-    `request_id` 取自 Gateway 响应顶层，与 Sidecar 能力信封及
-    `search_request_event.request_id` 同源；检索工具把它返回给调用方，
-    作为提交该次检索反馈的锚点。旧 Gateway 响应不带顶层 request_id 时为 None。
 
-    异常统一转换为 McpToolError(code=-32000, message="知识库服务暂不可用")，
-    消息脱敏，不暴露 Gateway URL、堆栈、内部错误详情。
+async def _post_invoke(client, body: dict, action: str, tenant_id: str) -> Any:
+    """第一段：发送 invoke 请求，把 httpx 异常翻译成 McpToolError。
 
-    Args:
-        action: capability action 名称（list_knowledge_info/search/get_raw_url）
-        tenant_id: 租户 ID（从 McpAuthContext 获取）
-        mcp_key_id: MCP Key ID（从 McpAuthContext 获取，用于审计）
-        data: action 所需参数（可选）
-        report_tool: 是否上报当前 MCP 工具名（默认 True）。工具 handler 内部
-            的前置校验调用（如 ``get_service`` 取 kb_ids）传 False。
-            ⚠ 语义归属在 Gateway（``_INTERNAL_CHECK_ACTIONS`` 会省略
-            ``context.source="mcp"``，使其落成普通 invoke 记录）；MCP 侧这层
-            只是 belt-and-braces 双保险，任一层回归都不会让同名记录复发。
-            真实业务 action 调用保持默认 True，同一工具的多 action / 多 KB
-            循环仍归属该工具。
-        degraded_as_error: 是否把响应 ``data.degraded`` 为真的结果翻译成
-            失败（默认 False，完全保持既有行为）。本体只读工具（实体类型 /
-            实例）启用它：服务端在 Neo4j 不可用时返回 200 + ``degraded=true``，
-            而 MCP 的调用方是 AI agent，会把「空列表 + total=0」误判成
-            「这个知识库没有数据」，所以对外必须仍表现为 ``-32000``。
-            邻居展开不启用（契约允许它透传 degraded）。
-
-    Returns:
-        tuple: (capability 响应数据, 能力信封 request_id 或 None)
-
-    Raises:
-        McpToolError(code=-32000): 知识库服务不可用（HTTP 错误 / 超时 / 传输错误 /
-            业务失败 / ``degraded=true`` 且启用 ``degraded_as_error``）
-        McpToolError(code=-32003): 内容重复（409 + 业务码 1003），调用方应按「已存在」处理而非重试
+    错误分档是检索 fallback 的判据（400/404/422 → -32602），改动前先看
+    `search_llmwiki` / `search_jonex_wiki` 的降级逻辑。消息统一脱敏，
+    不暴露 Gateway URL、堆栈与内部错误详情。
     """
-    client = await get_http_client()
-    body: dict = {
-        "action": action,
-        "tenant_id": tenant_id,
-        "mcp_key_id": mcp_key_id,
-        "data": data or {},
-    }
-    # 工具名只在 MCP 工具调用栈内上报；无值时完全省略该键，
-    # 兼容尚未识别该字段的旧网关（不要把 null 发出去）。``report_tool=False``
-    # 用于工具内部前置校验调用：仍走同一出口与错误映射，但不打工具标记。
-    mcp_tool = _current_mcp_tool.get() if report_tool else None
-    if mcp_tool:
-        body["mcp_tool"] = mcp_tool
+    timeout = (
+        {"timeout": float(settings.MCP_WIKI_SEARCH_TIMEOUT_SEC)}
+        if action in _WIKI_SEARCH_ACTIONS
+        else {}
+    )
     try:
         resp = await client.post(
-            "/internal/kb/invoke",
+            _INVOKE_PATH,
             json=body,
             headers={
                 "X-Internal-API-Key": settings.INTERNAL_API_KEY,
                 "X-Tenant-ID": tenant_id,
             },
-            **({"timeout": float(os.getenv("MCP_WIKI_SEARCH_TIMEOUT_SEC", "360"))}
-               if action in {"search_jonex_wiki", "search_mix", "deep_query"} else {}),
+            **timeout,
         )
         resp.raise_for_status()
-        result = resp.json()
+        return resp.json()
     except httpx.HTTPStatusError as e:
         # SEC-03: Sidecar 429 限流 → MCP JSON-RPC error（含 retry_after）
         if e.response.status_code == 429:
@@ -361,6 +344,15 @@ async def call_gateway_ext(
         )
         raise McpToolError(code=_ERROR_INTERNAL, message="知识库服务暂不可用")
 
+
+def _unwrap_invoke_envelope(
+    result: Any, action: str, tenant_id: str
+) -> tuple[Any, str | None]:
+    """第二段：业务信封拆包——非 0 code 转错，取出 data 与 request_id。
+
+    1xxx 业务码映射 ``-32602``（允许上游安全 fallback），其余业务码按
+    服务端错误处理；响应没有 ``data`` 时原样透传（兼容旧网关）。
+    """
     # 业务失败：响应 code 非 0
     if isinstance(result, dict) and result.get("code", 0) != 0:
         biz_code = result.get("code")
@@ -370,24 +362,37 @@ async def call_gateway_ext(
             tenant_id,
             biz_code,
         )
-        # 内容重复：与上面的 409 分支保持同一分档（防中间层把 409 吞成 200 的情形）
+        # 内容重复：与 409 分支保持同一分档（防中间层把 409 吞成 200 的情形）
         if biz_code == _BIZ_CODE_CONTENT_DUPLICATE:
             raise McpToolError(
                 code=_ERROR_CONFLICT,
                 message="知识库中已存在相同内容的文档，请勿重复上传",
             )
         # 1xxx = 通用参数/管线不匹配错误，映射为 INVALID_PARAMS 以便上游安全 fallback
-        mcp_code = _ERROR_INVALID_PARAMS if isinstance(biz_code, int) and 1000 <= biz_code < 2000 else _ERROR_INTERNAL
+        mcp_code = (
+            _ERROR_INVALID_PARAMS
+            if isinstance(biz_code, int) and 1000 <= biz_code < 2000
+            else _ERROR_INTERNAL
+        )
         raise McpToolError(code=mcp_code, message="知识库服务暂不可用")
 
     request_id = result.get("request_id") if isinstance(result, dict) else None
-
     # 提取 data 字段（标准 success_response 格式），否则返回原始结果
     if isinstance(result, dict) and "data" in result:
         payload = result["data"]
     else:
         payload = result
+    return payload, request_id
 
+
+def _postprocess_invoke_payload(
+    payload: Any,
+    action: str,
+    tenant_id: str,
+    *,
+    degraded_as_error: bool,
+) -> Any:
+    """第三段：响应后处理——degraded 翻译为失败 + 本体浏览置信度收口。"""
     # 降级信号对 AI 调用方有毒：空列表 + total=0 会被读成「库里没有数据」。
     # 启用了 degraded_as_error 的工具必须把它翻译回失败，对外行为与
     # Neo4j 异常直接返回 5xx 时一致。
@@ -404,6 +409,77 @@ async def call_gateway_ext(
         )
         raise McpToolError(code=_ERROR_INTERNAL, message="知识库服务暂不可用")
 
+    # 置信度收口：confidence 是内部抽取指标，默认不向第三方暴露。
+    # 只收口本体列式浏览三工具；检索响应（ontology_instances 等）保持原样。
+    # MCP_EXPOSE_CONFIDENCE=true 可整体回滚（只影响展示，不影响检索/排序）。
+    if action in _CONFIDENCE_STRIP_ACTIONS and not settings.EXPOSE_CONFIDENCE:
+        payload = _strip_confidence(payload)
+    return payload
+
+
+async def call_gateway_ext(
+    action: str,
+    tenant_id: str,
+    mcp_key_id: str,
+    data: dict | None = None,
+    *,
+    report_tool: bool = True,
+    degraded_as_error: bool = False,
+) -> tuple[dict, str | None]:
+    """向 Gateway /internal/kb/invoke 发送请求，返回 (capability 响应 data, request_id)。
+
+    `request_id` 取自 Gateway 响应顶层，与 Sidecar 能力信封及
+    `search_request_event.request_id` 同源；检索工具把它返回给调用方，
+    作为提交该次检索反馈的锚点。旧 Gateway 响应不带顶层 request_id 时为 None。
+
+    异常统一转换为 McpToolError(code=-32000, message="知识库服务暂不可用")，
+    消息脱敏，不暴露 Gateway URL、堆栈、内部错误详情。
+
+    Args:
+        action: capability action 名称（list_knowledge_info/search/get_raw_url）
+        tenant_id: 租户 ID（从 McpAuthContext 获取）
+        mcp_key_id: MCP Key ID（从 McpAuthContext 获取，用于审计）
+        data: action 所需参数（可选）
+        report_tool: 是否上报当前 MCP 工具名（默认 True）。工具 handler 内部
+            的前置校验调用（如 ``get_service`` 取 kb_ids）传 False。
+            ⚠ 语义归属在 Gateway（``_INTERNAL_CHECK_ACTIONS`` 会省略
+            ``context.source="mcp"``，使其落成普通 invoke 记录）；MCP 侧这层
+            只是 belt-and-braces 双保险，任一层回归都不会让同名记录复发。
+            真实业务 action 调用保持默认 True，同一工具的多 action / 多 KB
+            循环仍归属该工具。
+        degraded_as_error: 是否把响应 ``data.degraded`` 为真的结果翻译成
+            失败（默认 False，完全保持既有行为）。本体只读工具（实体类型 /
+            实例）启用它：服务端在 Neo4j 不可用时返回 200 + ``degraded=true``，
+            而 MCP 的调用方是 AI agent，会把「空列表 + total=0」误判成
+            「这个知识库没有数据」，所以对外必须仍表现为 ``-32000``。
+            邻居展开不启用（契约允许它透传 degraded）。
+
+    Returns:
+        tuple: (capability 响应数据, 能力信封 request_id 或 None)
+
+    Raises:
+        McpToolError(code=-32000): 知识库服务不可用（HTTP 错误 / 超时 / 传输错误 /
+            业务失败 / ``degraded=true`` 且启用 ``degraded_as_error``）
+        McpToolError(code=-32003): 内容重复（409 + 业务码 1003），调用方应按「已存在」处理而非重试
+    """
+    client = await get_http_client()
+    body: dict = {
+        "action": action,
+        "tenant_id": tenant_id,
+        "mcp_key_id": mcp_key_id,
+        "data": data or {},
+    }
+    # 工具名只在 MCP 工具调用栈内上报；无值时完全省略该键，
+    # 兼容尚未识别该字段的旧网关（不要把 null 发出去）。``report_tool=False``
+    # 用于工具内部前置校验调用：仍走同一出口与错误映射，但不打工具标记。
+    mcp_tool = _current_mcp_tool.get() if report_tool else None
+    if mcp_tool:
+        body["mcp_tool"] = mcp_tool
+    result = await _post_invoke(client, body, action, tenant_id)
+    payload, request_id = _unwrap_invoke_envelope(result, action, tenant_id)
+    payload = _postprocess_invoke_payload(
+        payload, action, tenant_id, degraded_as_error=degraded_as_error
+    )
     return payload, request_id
 
 
@@ -486,16 +562,18 @@ async def _check_service_scope(
     ``get_service`` 取 ``kb_ids``，否则绕过白名单。返回值恒为 ``[]`` 仅为
     向后兼容保留（旧调用方按「空 = 全部允许」处理，现已无生产使用）。
 
-    服务可用性拦截（领域服务自身停用/禁用、运营停用或取消发布后，已建 Key 也不得
-    再调）：权限校验通过后先查 ``knowledge_base.services``（无行、``status`` 非
-    active 或 ``enabled=0`` → ``"disabled"``），再查发布表（``stopped_at`` 非空 →
-    ``"stopped"``、``is_published=0`` → ``"unpublished"``）。放在这里而不是鉴权
-    中间件，是为了保持「逐服务」语义——同一 Key 授权的其他服务不受影响；发布表
-    无记录（如系统写服务）按可用放行（见 ``auth.service_block_reason``）。
+    服务可用性拦截（领域服务自身停用/禁用、所属空间停用、运营停用或取消发布后，
+    已建 Key 也不得再调）：权限校验通过后先查 ``knowledge_base.services`` 及其
+    所属空间（无行、``status`` 非 active 或 ``enabled=0`` → ``"disabled"``；
+    空间行缺失/软删/非 active → ``"space_disabled"``），再查发布表
+    （``stopped_at`` 非空 → ``"stopped"``、``is_published=0`` → ``"unpublished"``）。
+    放在这里而不是鉴权中间件，是为了保持「逐服务」语义——同一 Key 授权的其他服务
+    不受影响；发布表无记录（如系统写服务）按可用放行（见
+    ``auth.service_block_reason``）。
 
     Raises:
         McpAuthError(401/403): 服务不在授权范围 / 权限级别不够。
-        McpToolError(-32004): 领域服务已停用/禁用、运营已停用或未发布。
+        McpToolError(-32004): 领域服务已停用/禁用、所属空间已停用、运营已停用或未发布。
 
     Returns:
         list[str]: 恒为 []（向后兼容保留；KB 范围请用 ``_service_kb_ids``）
@@ -523,16 +601,18 @@ async def _check_service_scope(
     # 用 McpToolError 而非 McpAuthError——这是运营治理状态，不是 Key 失效；
     # 若用 401，客户端会误判 Key 过期并触发重复换 Key。
     #
-    # 文案映射：只有 unpublished 说「服务未发布」；stopped 与 disabled 对用户是
-    # 同一现象（服务不可用），统一说「服务已停用」；data.reason 保留原值便于诊断。
-    # 用「非 unpublished 即已停用」而非白名单，未来新增原因也不会漏判成可调用。
+    # 文案映射：只有 unpublished 说「服务未发布」、space_disabled 说「所属空间
+    # 已停用」；stopped 与 disabled 对用户是同一现象（服务不可用），统一说
+    # 「服务已停用」；data.reason 保留原值便于诊断。用「非 unpublished /
+    # space_disabled 即已停用」而非白名单，未来新增原因也不会漏判成可调用。
     block_reason = await service_block_reason(auth.tenant_id, service_id)
     if block_reason is not None:
-        message = (
-            "服务未发布"
-            if block_reason == SERVICE_BLOCK_UNPUBLISHED
-            else "服务已停用"
-        )
+        if block_reason == SERVICE_BLOCK_UNPUBLISHED:
+            message = "服务未发布"
+        elif block_reason == SERVICE_BLOCK_SPACE_DISABLED:
+            message = "服务所属领域空间已停用"
+        else:
+            message = "服务已停用"
         raise McpToolError(
             code=_ERROR_SERVICE_UNAVAILABLE,
             message=message,
@@ -576,6 +656,46 @@ def _grant_mode_for_kb(auth: McpAuthContext, kb_id: str) -> str | None:
     return None
 
 
+def _write_block_message(reason: str) -> str:
+    """写入目标不可用原因 → 对外文案。
+
+    ``kb_not_found`` 不区分「不存在 / 跨租户 / 已删除」，避免写 Key 被用于探测
+    其他租户的知识库；另外两种原因对用户是同一现象（写入目标不可用），但文案
+    分别指出空间与服务，便于运营定位。
+    """
+    if reason == WRITE_BLOCK_KB_NOT_FOUND:
+        return "知识库不存在或已删除"
+    if reason == WRITE_BLOCK_SPACE_DISABLED:
+        return "知识库所属领域空间已停用"
+    if reason == WRITE_BLOCK_SERVICE_DISABLED:
+        return "知识库关联的领域服务已停用"
+    return "知识库写入目标不可用"
+
+
+async def _check_write_target_available(auth: McpAuthContext, kb_id: str) -> None:
+    """写入前置校验：目标 KB 的依赖项（租户/空间/领域服务）必须可用。
+
+    ``require_mcp_auth("write")`` 只证明 Key 有写入授权；Key 的停用、撤销、过期、
+    删除与所属租户状态已由鉴权中间件每次请求校验，``require_write_scope`` 证明
+    目标 KB 仍在授权范围内。这里补最后一环：KB 所属空间与绑定领域服务在使用时
+    仍可用。
+
+    放在 ``require_write_scope`` 之后、``call_gateway`` 之前：范围外的 KB 先在
+    scope 层被拒，不触发依赖查询；合法目标才承担这次查询。
+
+    Raises:
+        McpToolError(code=-32004): 目标 KB 不存在、空间停用或绑定服务全部停用。
+    """
+    reason = await write_target_block_reason(auth.tenant_id, kb_id)
+    if reason is None:
+        return
+    raise McpToolError(
+        code=_ERROR_SERVICE_UNAVAILABLE,
+        message=_write_block_message(reason),
+        data={"kb_id": kb_id, "reason": reason},
+    )
+
+
 @_inject_mcp_tool("confirm_upload")
 async def confirm_upload(
     service_id: str,
@@ -609,6 +729,7 @@ async def confirm_upload(
     Raises:
         McpToolError(code=-32602): 参数校验失败。
         McpAuthError(401): 未认证 / 缺少 "write" 权限 / KB 不在授权范围。
+        McpToolError(code=-32004): 目标 KB 不存在、所属空间停用或绑定领域服务全部停用。
         McpToolError(code=-32000): Gateway 错误 / 超时 / 传输失败。
     """
     # Step 1 — Parameter non-empty validation
@@ -635,11 +756,13 @@ async def confirm_upload(
             message="目录级写入（specified 模式）暂不支持 MCP 上传，请改用 all 模式写 Key",
         )
     require_write_scope(auth, kb_id)  # grants 级：kb 在 grants 且 mode=all，否则 401
+    # 授权范围通过后，再复核写入目标的空间/领域服务是否仍可用（-32004）。
+    await _check_write_target_available(auth, kb_id)
 
     # Step 4 — 确认入库（直传闭环）
     # [jonex] S3 兼容：storage_backend 跟随平台全局配置，不硬编码 cos——
     # 否则 S3 部署下上传的文档被标成 cos，后续取原文会用错客户端。
-    _backend = (os.getenv("OBJECT_STORAGE_BACKEND", "local") or "local").strip().lower()
+    _backend = settings.OBJECT_STORAGE_BACKEND
     data: dict = {
         "knowledge_base_id": kb_id,
         "storage_key": storage_key,
@@ -664,7 +787,7 @@ async def generate_upload_url(
     knowledge_base_id: str,
     file_name: str,
     content_type: str = "",
-    file_size: int = 0,
+    file_size: Annotated[Any, WithJsonSchema(_FILE_SIZE_SCHEMA)] = 0,
 ) -> dict:
     """生成 COS 预签名上传 URL，用于文件直传对象存储。
 
@@ -687,6 +810,7 @@ async def generate_upload_url(
     Raises:
         McpToolError(code=-32602): 参数校验失败。
         McpAuthError(401): 未认证 / 缺少 "write" 权限 / KB 不在授权范围。
+        McpToolError(code=-32004): 目标 KB 不存在、所属空间停用或绑定领域服务全部停用。
         McpToolError(code=-32000): Gateway 错误 / 超时 / 传输失败。
     """
     # Step 1 — Parameter non-empty validation
@@ -696,6 +820,8 @@ async def generate_upload_url(
         raise McpToolError(code=-32602, message="knowledge_base_id 为必填参数，不能为空")
     if not file_name or not file_name.strip():
         raise McpToolError(code=-32602, message="file_name 为必填参数，不能为空")
+    if isinstance(file_size, bool) or not isinstance(file_size, int):
+        raise McpToolError(code=-32602, message="file_size 必须为非负整数")
     if file_size < 0:
         raise McpToolError(code=-32602, message="file_size 不能为负数")
 
@@ -715,6 +841,8 @@ async def generate_upload_url(
             message="目录级写入（specified 模式）暂不支持 MCP 直传，请改用 all 模式写 Key",
         )
     require_write_scope(auth, kb_id)  # grants 级：kb 在 grants 且 mode=all，否则 401
+    # 授权范围通过后，再复核写入目标的空间/领域服务是否仍可用（-32004）。
+    await _check_write_target_available(auth, kb_id)
 
     # Step 4 — Invoke capability generate_upload_url via Gateway
     data: dict = {
@@ -739,10 +867,10 @@ async def submit_search_feedback(
     request_id: str,
     service_id: str,
     feedback_type: str,
-    feedback_reason: str | None = None,
-    feedback_comment: str | None = None,
-    operation_id: str | None = None,
-    version: int = 1,
+    feedback_reason: str = "",
+    feedback_comment: str = "",
+    operation_id: str = "",
+    version: Annotated[Any, WithJsonSchema(_VERSION_SCHEMA)] = 1,
 ) -> dict:
     """提交检索反馈（点赞/点踩）——以检索工具返回的 request_id 锚定本次检索。
 
@@ -777,6 +905,13 @@ async def submit_search_feedback(
         raise McpToolError(code=-32602, message="service_id 为必填参数，不能为空")
     if not feedback_type or not feedback_type.strip():
         raise McpToolError(code=-32602, message="feedback_type 为必填参数，不能为空")
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise McpToolError(code=-32602, message="version 必须为整数")
+    if not 1 <= version <= _FEEDBACK_VERSION_MAX:
+        raise McpToolError(
+            code=-32602,
+            message=f"version 必须在 1 到 {_FEEDBACK_VERSION_MAX} 之间",
+        )
 
     auth = require_mcp_auth("view")
     await _check_service_scope(auth, service_id, required_permission="call")
@@ -789,9 +924,11 @@ async def submit_search_feedback(
         "operation_id": operation_id or uuid4().hex,
         "version": version,
     }
-    if feedback_reason is not None:
+    # 单层注册后默认值是空串（保持对外 schema 的 type=string/default=""），
+    # 空串按未提供处理，不下发空字段。
+    if feedback_reason:
         payload["feedback_reason"] = feedback_reason
-    if feedback_comment is not None:
+    if feedback_comment:
         payload["feedback_comment"] = feedback_comment
 
     return await call_gateway(
@@ -937,104 +1074,10 @@ async def list_domain_services() -> dict:
     raise McpToolError(code=-32000, message="领域服务列表返回格式异常")
 
 
-# ── JSON-RPC 错误码常量（per JSON-RPC 2.0 spec + MCP extension） ──
-_ERROR_INVALID_PARAMS = -32602  # 参数校验失败（JSON-RPC standard）
-_ERROR_INTERNAL = -32000  # 内部服务错误
-_ERROR_RATE_LIMITED = -32001  # 限流（自定义 MCP extension）
-_ERROR_AUTH = -32002  # 认证/授权失败（401/403 → 禁止管线 fallback）
-_ERROR_CONFLICT = -32003  # 资源冲突/内容重复（409 + 业务码 1003；同样禁止管线 fallback）
-_ERROR_SERVICE_UNAVAILABLE = -32004  # 服务不可用：已停用/未发布（自定义 MCP extension；不在 -32602/-32000 的检索 fallback 判据内）
-
-
-# ── 检索原文收口（2026-12-02） ─────────────────────────────────────
-# 第三方 MCP 客户端默认不应拿到对象存储预签名地址：
-#   - raw_url 一律剥离（按需用 read_source 换平台票据）；
-#   - 图片只保留平台短链（KB 检索富化签发的 asset_view_url），并补绝对前缀；
-#   - 平台相对路径（Wiki 的 /api/v1/...）同样绝对化。
-# 开关 MCP_SEARCH_EXPOSE_RAW_URL=true 可整体回滚旧行为。
-_URL_FIELD_KEYS = ("raw_url", "asset_url", "url", "download_url", "presigned_url")
-
-
-def _mcp_download_base(auth) -> str | None:
-    """下载地址前缀：配置覆盖 > 本次请求 Host 推导；都拿不到返回 None。"""
-    configured = (getattr(settings, "DOWNLOAD_BASE_URL", "") or "").strip()
-    if configured:
-        return configured.rstrip("/")
-    base = getattr(auth, "public_base_url", None)
-    return base.rstrip("/") if base else None
-
-
-def _absolute_url(auth, path: str) -> str:
-    """把平台相对路径拼成绝对地址；拿不到下载前缀时报错（不猜）。"""
-    if path.startswith(("http://", "https://")):
-        return path
-    base = _mcp_download_base(auth)
-    if not base:
-        raise McpToolError(
-            code=_ERROR_INTERNAL,
-            message=(
-                "无法确定平台下载地址：请配置 MCP_DOWNLOAD_BASE_URL，"
-                "或确保反向代理透传 Host / X-Forwarded-Proto"
-            ),
-        )
-    return base + (path if path.startswith("/") else "/" + path)
-
-
-def _drop_url_fields(node) -> None:
-    """递归剥掉引用对象里的 URL 字段（Wiki claim 等只保留文本与定位）。"""
-    if isinstance(node, dict):
-        for key in _URL_FIELD_KEYS:
-            node.pop(key, None)
-        for value in node.values():
-            if isinstance(value, (dict, list)):
-                _drop_url_fields(value)
-    elif isinstance(node, list):
-        for item in node:
-            _drop_url_fields(item)
-
-
-def _project_location_urls(loc: dict, auth) -> None:
-    """图片 location 的链接改成平台绝对地址；无平台路径则移除。"""
-    view = loc.pop("asset_view_url", None)
-    legacy = loc.pop("asset_url", None)
-    candidate = view or legacy
-    if not candidate:
-        return
-    # 只认平台相对路径（/api/v1/...）；对象存储直链（COS/S3）一律丢弃。
-    if not str(candidate).startswith("/"):
-        return
-    try:
-        loc["asset_url"] = _absolute_url(auth, candidate)
-    except McpToolError:
-        # 搜索不因拿不到下载前缀而失败：宁可不给图片地址。
-        loc.pop("asset_url", None)
-
-
-def _strip_reference_urls(node, auth) -> None:
-    """检索响应引用收口：剥 raw_url，图片链接换平台短链并绝对化。"""
-    if isinstance(node, dict):
-        refs = node.get("references")
-        if isinstance(refs, list):
-            for ref in refs:
-                if not isinstance(ref, dict):
-                    continue
-                ref.pop("raw_url", None)
-                locations = ref.get("locations")
-                if isinstance(locations, list):
-                    for loc in locations:
-                        if isinstance(loc, dict):
-                            _project_location_urls(loc, auth)
-        for value in node.values():
-            if isinstance(value, (dict, list)):
-                _strip_reference_urls(value, auth)
-    elif isinstance(node, list):
-        for item in node:
-            _strip_reference_urls(item, auth)
-
 # LLM-Wiki 检索开关（Feature Flag，默认开启）。
 # ⚠ 只由环境变量控制，**不再由启动健康检查翻转**（同 SEARCH_JONEX_WIKI_ENABLED：
 # 依赖晚启动是部署常态，一次性探测失败永久禁用会让工具无法自愈）。
-SEARCH_LLMWIKI_ENABLED = os.getenv("SEARCH_LLMWIKI_ENABLED", "true").lower() in ("1", "true", "yes", "on")
+SEARCH_LLMWIKI_ENABLED = settings.SEARCH_LLMWIKI_ENABLED
 
 
 def is_search_llmwiki_enabled() -> bool:
@@ -1046,7 +1089,7 @@ def is_search_llmwiki_enabled() -> bool:
 # ⚠ 只由环境变量控制，**不再由启动健康检查翻转**：jonex-wiki 晚于 mcp-server 就绪
 # 是部署常态，一次性探测失败若永久禁用，工具会一直报「暂未开放」且无法自愈。
 # 服务真不可用时，调用会返回 -32000 并由 handler 的 fallback 回退到 search_mix。
-SEARCH_JONEX_WIKI_ENABLED = os.getenv("SEARCH_JONEX_WIKI_ENABLED", "true").lower() in ("1", "true", "yes", "on")
+SEARCH_JONEX_WIKI_ENABLED = settings.SEARCH_JONEX_WIKI_ENABLED
 
 
 def is_search_jonex_wiki_enabled() -> bool:
@@ -1156,148 +1199,12 @@ async def list_documents(
 # 只调用白名单内的读 action；KB 归属唯一活路径是 get_service → kb_ids。
 
 
-def _ontology_required_str(value, field: str, max_len: int) -> str:
-    """校验必填字符串参数：非空、去首尾空格、长度上限。"""
-    if not isinstance(value, str):
-        raise McpToolError(code=_ERROR_INVALID_PARAMS, message=f"{field} 必须为字符串")
-    value = value.strip()
-    if not value:
-        raise McpToolError(
-            code=_ERROR_INVALID_PARAMS, message=f"{field} 为必填参数，不能为空"
-        )
-    if len(value) > max_len:
-        raise McpToolError(
-            code=_ERROR_INVALID_PARAMS,
-            message=f"{field} 长度不能超过 {max_len} 字符",
-        )
-    return value
-
-
-def _ontology_optional_str(value, field: str, max_len: int) -> str:
-    """校验可选字符串参数：允许空串，去首尾空格，长度上限。"""
-    if not isinstance(value, str):
-        raise McpToolError(code=_ERROR_INVALID_PARAMS, message=f"{field} 必须为字符串")
-    value = value.strip()
-    if len(value) > max_len:
-        raise McpToolError(
-            code=_ERROR_INVALID_PARAMS,
-            message=f"{field} 长度不能超过 {max_len} 字符",
-        )
-    return value
-
-
-def _ontology_int_param(value, field: str, minimum: int, maximum: int) -> int:
-    """校验整数参数上下界（MCP 不经 REST 的 le 约束，必须自校验）。"""
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise McpToolError(code=_ERROR_INVALID_PARAMS, message=f"{field} 必须为整数")
-    if not minimum <= value <= maximum:
-        raise McpToolError(
-            code=_ERROR_INVALID_PARAMS,
-            message=f"{field} 必须在 {minimum}-{maximum} 之间",
-        )
-    return value
-
-
-# 单次跨库聚合的 KB 数量上限：超过则要求调用方显式收窄范围。
-_ONTOLOGY_MAX_FANOUT_KBS = settings.ONTOLOGY_MAX_FANOUT_KBS
-
 # 同 KB 多跳（D11）：深度上限与多 KB 扇出整体截止时间。
 # 上限与 Gateway / capability 读同名 env；deadline 仅 depth>1 的多 KB 扇出生效。
 _ONTOLOGY_NEIGHBOR_DEPTH_MAX = settings.ONTOLOGY_NEIGHBOR_DEPTH_MAX
 _MULTIHOP_DEADLINE_SECONDS = settings.ONTOLOGY_MULTIHOP_DEADLINE_SECONDS
-
-
-def _normalize_ontology_kb_ids(value) -> list[str]:
-    """校验并归一 ``knowledge_base_ids``：list、元素非空字符串、去重保序、≤配置上限。
-
-    ``None`` 表示未提供（返回空列表）；显式 ``[]`` 视为参数错误，避免被
-    「都不传 = 查全服务」静默放大成一次全量扇出。
-    """
-    if value is None:
-        return []
-    if not isinstance(value, list):
-        raise McpToolError(
-            code=_ERROR_INVALID_PARAMS, message="knowledge_base_ids 必须为字符串数组"
-        )
-    ids: list[str] = []
-    seen: set[str] = set()
-    for raw in value:
-        if not isinstance(raw, str):
-            raise McpToolError(
-                code=_ERROR_INVALID_PARAMS,
-                message="knowledge_base_ids 的元素必须为字符串",
-            )
-        kb_id = raw.strip()
-        if not kb_id:
-            raise McpToolError(
-                code=_ERROR_INVALID_PARAMS,
-                message="knowledge_base_ids 不能包含空字符串",
-            )
-        if len(kb_id) > 128:
-            raise McpToolError(
-                code=_ERROR_INVALID_PARAMS,
-                message="knowledge_base_ids 的单个 ID 长度不能超过 128 字符",
-            )
-        if kb_id in seen:
-            continue
-        seen.add(kb_id)
-        ids.append(kb_id)
-    if not ids:
-        raise McpToolError(
-            code=_ERROR_INVALID_PARAMS, message="knowledge_base_ids 不能为空列表"
-        )
-    if len(ids) > _ONTOLOGY_MAX_FANOUT_KBS:
-        raise McpToolError(
-            code=_ERROR_INVALID_PARAMS,
-            message=f"knowledge_base_ids 最多 {_ONTOLOGY_MAX_FANOUT_KBS} 个",
-        )
-    return ids
-
-
-def _validate_ontology_kb_selection(
-    knowledge_base_id: str,
-    knowledge_base_ids,
-) -> tuple[str, list[str]]:
-    """纯参数校验（先于鉴权）：单值/列表互斥 + 列表归一。
-
-    Returns:
-        (single, explicit)：single 为空串表示未提供单值；explicit 为归一后的
-        显式列表（未提供时为空列表）。
-    """
-    explicit = _normalize_ontology_kb_ids(knowledge_base_ids)
-    single = (knowledge_base_id or "").strip()
-    if single and knowledge_base_ids is not None:
-        raise McpToolError(
-            code=_ERROR_INVALID_PARAMS,
-            message="knowledge_base_id 与 knowledge_base_ids 不能同时提供",
-        )
-    return single, explicit
-
-
-async def _apply_kb_whitelist(
-    auth: McpAuthContext, service_kb_ids: list[str]
-) -> list[str]:
-    """把 Key 级 KB 白名单（``allowed_kb_ids``）作为**上界**应用到服务库范围。
-
-    语义（统一 Key 重构暂停后重新启用）：
-
-    - 白名单为空 = 不限制，原样返回（存量 Key 行为不变）；
-    - 白名单非空 = 返回 ``服务关联库 ∩ 白名单``，顺序沿用服务侧；
-    - 交集为空 = 该 Key 对这个服务没有可用库，显式抛 -32002。
-
-    最后一条是必须的：若返回空列表，调用方会按「空 = 全部允许」的旧约定退化，
-    等于白名单失效——安全能力不能靠调用方各自判断，必须在这里硬失败。
-    """
-    if not auth.allowed_kb_ids:
-        return list(service_kb_ids)
-    allowed = set(auth.allowed_kb_ids)
-    effective = [kb_id for kb_id in service_kb_ids if kb_id in allowed]
-    if not effective:
-        raise McpToolError(
-            code=_ERROR_AUTH,
-            message="该 Key 未授权此服务的任何知识库",
-        )
-    return effective
+# 每节点每层扇出上限（契约固定 20）；仅用于旧上游缺字段时的兜底。
+_ONTOLOGY_MULTIHOP_FANOUT = 20
 
 
 async def _resolve_ontology_kb_ids(
@@ -1442,33 +1349,11 @@ async def _fanout_ontology_action(
     return outcomes
 
 
-def _raise_if_all_ontology_groups_failed(outcomes: list[dict]) -> None:
-    """全部 KB 失败时归一为 -32002 / -32001 / -32000；部分失败不抛。"""
-    errors = [o["error"] for o in outcomes if "error" in o]
-    if not errors or len(errors) != len(outcomes):
-        return
-    logger.error("本体浏览全部知识库不可访问: errors=%s", errors)
-    if any(err["code"] == _ERROR_AUTH for err in errors):
-        raise McpToolError(code=_ERROR_AUTH, message="知识库不可访问")
-    if all(err["code"] == _ERROR_RATE_LIMITED for err in errors):
-        retry_after = max(
-            (o.get("retry_after") or 60 for o in outcomes if "error" in o),
-            default=60,
-        )
-        raise McpToolError(
-            code=_ERROR_RATE_LIMITED,
-            message=f"Rate limit exceeded. Retry after {retry_after} seconds.",
-            data={"retry_after": retry_after},
-        )
-    # 注意：密级 404 映射来的 -32602 也落到这里 → -32000，绝不归一为参数错误。
-    raise McpToolError(code=_ERROR_INTERNAL, message="知识库服务暂不可用")
-
-
 @_inject_mcp_tool("list_ontology_entity_types")
 async def list_ontology_entity_types(
     service_id: str,
     knowledge_base_id: str = "",
-    knowledge_base_ids=None,
+    knowledge_base_ids: Any = None,
 ) -> dict:
     """浏览本体知识库的实体类型目录（本体列式浏览第一列）。
 
@@ -1563,9 +1448,9 @@ async def list_ontology_instances(
     knowledge_base_id: str = "",
     entity_type: str = "",
     keyword: str = "",
-    page: int = 1,
-    page_size: int = 20,
-    knowledge_base_ids=None,
+    page: Annotated[Any, WithJsonSchema(_PAGE_SCHEMA)] = 1,
+    page_size: Annotated[Any, WithJsonSchema(_PAGE_SIZE_SCHEMA)] = 20,
+    knowledge_base_ids: Any = None,
 ) -> dict:
     """分页浏览某个实体类型下的本体实例（本体列式浏览第二列）。
 
@@ -1589,8 +1474,8 @@ async def list_ontology_instances(
               "groups": [...]}，groups 每项含 knowledge_base_id + items/total/
               page/page_size（各库独立分页），失败组只含 errors；多 KB 时
               **没有**顶层 items/page/page_size。顶层 total 为成功组 total 之和。
-              item 含 name、type、aliases、attributes、description、confidence、
-              doc_ids —— 没有 id。
+              item 含 name、type、aliases、attributes、description、doc_ids
+              —— 没有 id；confidence 默认已在 MCP 出口剥离。
 
     Raises:
         McpAuthError(401): 未认证 / service 不在授权范围
@@ -1681,9 +1566,9 @@ async def expand_ontology_neighbors(
     knowledge_base_id: str = "",
     entity_type: str = "",
     canonical_name: str = "",
-    limit: int = 50,
-    knowledge_base_ids=None,
-    depth: int = 1,
+    limit: Annotated[Any, WithJsonSchema(_LIMIT_50_SCHEMA)] = 50,
+    knowledge_base_ids: Any = None,
+    depth: Annotated[Any, WithJsonSchema(_DEPTH_SCHEMA)] = 1,
 ) -> dict:
     """展开一个本体实例的邻居（本体列式浏览第三列；depth>1 时同 KB 多跳）。
 
@@ -1696,8 +1581,9 @@ async def expand_ontology_neighbors(
         knowledge_base_id: 单个知识库 ID（可选，与 knowledge_base_ids 互斥）
         entity_type: 起点实体类型（必填，≤ 128 字符）
         canonical_name: 起点规范名称（必填，≤ 512 字符）
-        limit: 边数上限（1-200，默认 50；多 KB 时对每个库独立生效）；
-            节点按 id 去重后不超过 limit
+        limit: 总边数上限（1-200，默认 50；多 KB 时对每个库独立生效）；
+            `depth>1` 时每个节点每层还固定限制 20 条邻居，**调大 limit
+            不能解除该扇出上限**；节点按 id 去重
         knowledge_base_ids: 知识库 ID 列表（可选，去重后不超过配置上限；与单值互斥）；
             两者都不传时查询服务下全部可读知识库（上限同配置）
 
@@ -1708,6 +1594,9 @@ async def expand_ontology_neighbors(
               degraded（+ degraded_reason），失败组只含 errors；多 KB 时
               **没有**顶层 nodes/edges/degraded。node 含稳定 id
               （"类型:名称"，不含知识库），edge 的 source/target 是名称不是节点 id。
+              `depth>1` 时另含 depth / limit / returned / truncated /
+              truncated_reason（list，limit|fanout）/ fanout（每节点每层上限）/
+              capped_nodes（命中扇出的节点 id）。
 
     Raises:
         McpAuthError(401): 未认证 / service 不在授权范围
@@ -1790,6 +1679,10 @@ async def expand_ontology_neighbors(
             group["limit"] = data.get("limit", limit)
             group["returned"] = data.get("returned", len(group["edges"]))
             group["truncated"] = bool(data.get("truncated", False))
+            # 截断诊断：与单 KB 形态一致；降级组也带空值，键集合不随降级变化。
+            group["truncated_reason"] = list(data.get("truncated_reason") or [])
+            group["fanout"] = data.get("fanout", _ONTOLOGY_MULTIHOP_FANOUT)
+            group["capped_nodes"] = list(data.get("capped_nodes") or [])
         groups.append(group)
     # 多 KB：不提供顶层 nodes / edges / degraded（节点 id 不含 kb，跨库会撞 id）。
     return {"groups": groups}
@@ -1810,25 +1703,6 @@ _WIKI_FANOUT_PER_NODE = 20
 _WIKI_BACKLINK_LIMIT = 30
 _WIKI_CLAIM_TEXT_LIMIT = 400
 _WIKI_TRUNCATION_ORDER = ("limit", "fanout", "source_pages", "source_links")
-
-
-def _validate_wiki_kb_selection(
-    knowledge_base_id: str,
-    knowledge_base_ids,
-) -> tuple[str, list[str]]:
-    """纯参数校验（先于鉴权）：单值/列表互斥 + 列表归一。
-
-    归一复用本体侧 ``_normalize_ontology_kb_ids``（同一扇出上限变量，
-    契约 §4.2 明确复用 ``ONTOLOGY_MAX_FANOUT_KBS``）。
-    """
-    explicit = _normalize_ontology_kb_ids(knowledge_base_ids)
-    single = (knowledge_base_id or "").strip()
-    if single and knowledge_base_ids is not None:
-        raise McpToolError(
-            code=_ERROR_INVALID_PARAMS,
-            message="knowledge_base_id 与 knowledge_base_ids 不能同时提供",
-        )
-    return single, explicit
 
 
 async def _resolve_wiki_kb_ids(
@@ -2007,58 +1881,6 @@ async def _fanout_wiki_action(
                 }
             )
     return outcomes
-
-
-def _raise_if_all_wiki_groups_failed(outcomes: list[dict]) -> None:
-    """全部 KB 失败时归一为 -32002 / -32001 / -32000；部分失败不抛。
-
-    契约 §4.10：任一失败组为鉴权/授权 → -32002；全部为限流 → -32001；
-    其余 → -32000；**绝不归一为 -32602**（密级 404 映射来的 -32602 也落到
-    -32000）。
-    """
-    errors = [o["error"] for o in outcomes if "error" in o]
-    if not errors or len(errors) != len(outcomes):
-        return
-    logger.error("Jonex Wiki 浏览全部知识库不可访问: errors=%s", errors)
-    if any(err["code"] == _ERROR_AUTH for err in errors):
-        raise McpToolError(code=_ERROR_AUTH, message="知识库不可访问")
-    if all(err["code"] == _ERROR_RATE_LIMITED for err in errors):
-        retry_after = max(
-            (o.get("retry_after") or 60 for o in outcomes if "error" in o),
-            default=60,
-        )
-        raise McpToolError(
-            code=_ERROR_RATE_LIMITED,
-            message=f"Rate limit exceeded. Retry after {retry_after} seconds.",
-            data={"retry_after": retry_after},
-        )
-    raise McpToolError(code=_ERROR_INTERNAL, message="知识库服务暂不可用")
-
-
-def _degrade_wiki_internal_outcomes(outcomes: list[dict]) -> list[dict]:
-    """把上游 -32000（非超时）失败组转成降级组。
-
-    目录/页面工具的数据源是 ``get_wiki_outline``：契约 §4.5 要求上游内部
-    错误表现为 ``wiki_degraded=true`` + 空增量，而不是工具错误。超时仍按
-    「该组 errors」处理（§4.12）。
-    """
-    normalized: list[dict] = []
-    for outcome in outcomes:
-        error = outcome.get("error")
-        if (
-            isinstance(error, dict)
-            and error.get("code") == _ERROR_INTERNAL
-            and not outcome.get("timed_out")
-        ):
-            normalized.append(
-                {
-                    "knowledge_base_id": outcome["knowledge_base_id"],
-                    "degraded": True,
-                }
-            )
-            continue
-        normalized.append(outcome)
-    return normalized
 
 
 def _wiki_error_outcome(kb_id: str, exc: McpToolError) -> dict:
@@ -2647,7 +2469,7 @@ def _degraded_wiki_claims(
 async def list_wiki_topics(
     service_id: str,
     knowledge_base_id: str = "",
-    knowledge_base_ids=None,
+    knowledge_base_ids: Any = None,
 ) -> dict:
     """浏览 Jonex Wiki 知识库的目录/主题树（列式浏览第一列）。
 
@@ -2761,11 +2583,11 @@ async def list_wiki_topics(
 async def list_wiki_pages(
     service_id: str,
     knowledge_base_id: str = "",
-    knowledge_base_ids=None,
+    knowledge_base_ids: Any = None,
     topic: str = "",
     type: str = "",
-    page: int = 1,
-    page_size: int = 20,
+    page: Annotated[Any, WithJsonSchema(_WIKI_PAGE_SCHEMA)] = 1,
+    page_size: Annotated[Any, WithJsonSchema(_WIKI_PAGE_SIZE_SCHEMA)] = 20,
 ) -> dict:
     """浏览 Jonex Wiki 知识库的页面列表（列式浏览第二列）。
 
@@ -2928,8 +2750,13 @@ async def list_wiki_pages(
 
 
 @_inject_mcp_tool("read_wiki_page")
-async def read_wiki_page(service_id: str, knowledge_base_id: str, path: str,
-                         offset: int = 0, max_chars: int = 12000) -> dict:
+async def read_wiki_page(
+    service_id: str,
+    knowledge_base_id: str,
+    path: str,
+    offset: Annotated[Any, WithJsonSchema(_OFFSET_SCHEMA)] = 0,
+    max_chars: Annotated[Any, WithJsonSchema(_MAX_CHARS_SCHEMA)] = 12000,
+) -> dict:
     """Read one authorized Wiki article or page in bounded character windows.
 
     References identify linked source documents; they do not independently
@@ -2963,10 +2790,10 @@ async def read_wiki_page(service_id: str, knowledge_base_id: str, path: str,
 async def expand_wiki_links(
     service_id: str,
     knowledge_base_id: str = "",
-    knowledge_base_ids=None,
+    knowledge_base_ids: Any = None,
     path: str = "",
-    depth: int = 1,
-    limit: int = 50,
+    depth: Annotated[Any, WithJsonSchema(_WIKI_DEPTH_SCHEMA)] = 1,
+    limit: Annotated[Any, WithJsonSchema(_WIKI_LINKS_LIMIT_SCHEMA)] = 50,
 ) -> dict:
     """沿 Jonex Wiki 页面出链做多跳展开，并附一跳链入（列式浏览第三列）。
 
@@ -3093,10 +2920,10 @@ async def expand_wiki_links(
 async def list_wiki_claims(
     service_id: str,
     knowledge_base_id: str = "",
-    knowledge_base_ids=None,
+    knowledge_base_ids: Any = None,
     path: str = "",
     document_id: str = "",
-    limit: int = 200,
+    limit: Annotated[Any, WithJsonSchema(_WIKI_CLAIMS_LIMIT_SCHEMA)] = 200,
 ) -> dict:
     """读取 Jonex Wiki 页面/文档的 claim 级溯源明细（列式浏览第四列）。
 
@@ -3244,7 +3071,7 @@ async def _validate_search_params(
     service_id: str,
     query: str,
     mode: str,
-    top_k: int,
+    top_k: Any,
 ) -> tuple[str, str, "McpAuthContext", list[str]]:
     """统一的搜索参数校验 + 鉴权。
 
@@ -3278,8 +3105,8 @@ async def _validate_search_params(
     # 与 capabilities/knowledge_base/dtos/search.py 的 le=50 对齐：
     # 51-100 若放行会被后端 400 拒绝，再被 call_gateway 误映射成
     # 「知识库服务请求参数有误」，调用方看不出真正的边界。
-    if not 1 <= top_k <= 50:
-        raise McpToolError(code=-32602, message="top_k 必须在 1-50 之间")
+    # 严格整数：字符串 "5"、true、2.0 一律 -32602，不做 lax 转换。
+    _ontology_int_param(top_k, "top_k", 1, 50)
 
     auth = require_mcp_auth("view")
     await _check_service_scope(auth, service_id, required_permission="call")
@@ -3294,7 +3121,7 @@ async def search_ontology(
     service_id: str,
     query: str,
     mode: str = "hybrid",
-    top_k: int = 5,
+    top_k: Annotated[Any, WithJsonSchema(_TOP_K_SCHEMA)] = 5,
     strict_mode: bool = False,
     with_reasoning: bool = False,
 ) -> dict:
@@ -3323,18 +3150,15 @@ async def search_ontology(
         McpToolError(code=-32000): 知识库服务不可用
     """
     query_norm, mode_norm, auth, kb_ids = await _validate_search_params(service_id, query, mode, top_k)
-    payload: dict = {
-        "service_id": service_id,
-        "query": query_norm,
-        "mode": mode_norm,
-        "top_k": top_k,
-        "strict_mode": strict_mode,
-        "with_reasoning": with_reasoning,
-        # MCP 检索固定不写搜索历史（不提供调用方开关）
-        "save_history": False,
-    }
-    if kb_ids:
-        payload["knowledge_base_ids"] = kb_ids
+    payload = build_search_payload(
+        service_id,
+        query_norm,
+        mode_norm,
+        top_k,
+        kb_ids=kb_ids,
+        with_reasoning=with_reasoning,
+        strict_mode=strict_mode,
+    )
     return await _call_search_gateway("query_with_ontology", auth, payload)
 
 
@@ -3343,7 +3167,7 @@ async def search_deep(
     service_id: str,
     query: str,
     mode: str = "hybrid",
-    top_k: int = 5,
+    top_k: Annotated[Any, WithJsonSchema(_TOP_K_SCHEMA)] = 5,
     strict_mode: bool = False,
     with_reasoning: bool = False,
 ) -> dict:
@@ -3373,18 +3197,15 @@ async def search_deep(
         McpToolError(code=-32602): 参数校验失败（空值 / 长度超限 / mode 不合法 / top_k 超范围）
     """
     query_norm, mode_norm, auth, kb_ids = await _validate_search_params(service_id, query, mode, top_k)
-    payload: dict = {
-        "service_id": service_id,
-        "query": query_norm,
-        "mode": mode_norm,
-        "top_k": top_k,
-        "strict_mode": strict_mode,
-        "with_reasoning": with_reasoning,
-        # MCP 检索固定不写搜索历史（不提供调用方开关）
-        "save_history": False,
-    }
-    if kb_ids:
-        payload["knowledge_base_ids"] = kb_ids
+    payload = build_search_payload(
+        service_id,
+        query_norm,
+        mode_norm,
+        top_k,
+        kb_ids=kb_ids,
+        with_reasoning=with_reasoning,
+        strict_mode=strict_mode,
+    )
     return await _call_search_gateway("deep_query", auth, payload)
 
 
@@ -3393,7 +3214,7 @@ async def search_llmwiki(
     service_id: str,
     query: str,
     mode: str = "hybrid",
-    top_k: int = 5,
+    top_k: Annotated[Any, WithJsonSchema(_TOP_K_SCHEMA)] = 5,
     with_reasoning: bool = False,
 ) -> dict:
     """OpenKB Wiki 检索——仅适用于 OpenKB 管线知识库，不适用于 LightRAG 管线。
@@ -3423,17 +3244,14 @@ async def search_llmwiki(
     if not SEARCH_LLMWIKI_ENABLED:
         raise McpToolError(code=-32000, message="LLM-Wiki 检索暂未开放")
     query_norm, mode_norm, auth, kb_ids = await _validate_search_params(service_id, query, mode, top_k)
-    payload: dict = {
-        "service_id": service_id,
-        "query": query_norm,
-        "mode": mode_norm,
-        "top_k": top_k,
-        "with_reasoning": with_reasoning,
-        # MCP 检索固定不写搜索历史（不提供调用方开关）
-        "save_history": False,
-    }
-    if kb_ids:
-        payload["knowledge_base_ids"] = kb_ids
+    payload = build_search_payload(
+        service_id,
+        query_norm,
+        mode_norm,
+        top_k,
+        kb_ids=kb_ids,
+        with_reasoning=with_reasoning,
+    )
     try:
         return await _call_search_gateway("search_llmwiki", auth, payload)
     except McpToolError as e:
@@ -3487,16 +3305,13 @@ async def search_jonex_wiki(
             message="thinking_mode 必须为 fast / standard / deep 之一",
         )
     query_norm, _, auth, kb_ids = await _validate_search_params(service_id, query, "hybrid", 5)
-    payload: dict = {
-        "service_id": service_id,
-        "query": query_norm,
-        "with_reasoning": with_reasoning,
-        "thinking_mode": thinking_mode,
-        # MCP 检索固定不写搜索历史（不提供调用方开关）
-        "save_history": False,
-    }
-    if kb_ids:
-        payload["knowledge_base_ids"] = kb_ids
+    payload = build_wiki_search_payload(
+        service_id,
+        query_norm,
+        kb_ids=kb_ids,
+        with_reasoning=with_reasoning,
+        thinking_mode=thinking_mode,
+    )
     try:
         return await _call_search_gateway("search_jonex_wiki", auth, payload)
     except McpToolError as e:
@@ -3517,7 +3332,7 @@ async def search_mix(
     service_id: str,
     query: str,
     mode: str = "hybrid",
-    top_k: int = 5,
+    top_k: Annotated[Any, WithJsonSchema(_TOP_K_SCHEMA)] = 5,
     with_reasoning: bool = False,
 ) -> dict:
     """混合管线检索统一入口——同时查询 LightRAG 和 OpenKB 管线知识库。
@@ -3543,17 +3358,14 @@ async def search_mix(
         McpToolError(code=-32602): 参数校验失败（空值 / 长度超限 / mode 不合法 / top_k 超范围）
     """
     query_norm, mode_norm, auth, kb_ids = await _validate_search_params(service_id, query, mode, top_k)
-    payload: dict = {
-        "service_id": service_id,
-        "query": query_norm,
-        "mode": mode_norm,
-        "top_k": top_k,
-        "with_reasoning": with_reasoning,
-        # MCP 检索固定不写搜索历史（不提供调用方开关）
-        "save_history": False,
-    }
-    if kb_ids:
-        payload["knowledge_base_ids"] = kb_ids
+    payload = build_search_payload(
+        service_id,
+        query_norm,
+        mode_norm,
+        top_k,
+        kb_ids=kb_ids,
+        with_reasoning=with_reasoning,
+    )
     return await _call_search_gateway("search_mix", auth, payload)
 
 
@@ -3667,16 +3479,6 @@ _SCHEMA_DETAIL_LEVELS = ("names", "full")
 _ASK_ABORT_CODES = frozenset(
     {_ERROR_AUTH, _ERROR_INVALID_PARAMS, _ERROR_RATE_LIMITED}
 )
-
-
-def _require_service_id(service_id: str) -> str:
-    """问数工具的 service_id 必填校验（其余工具同款：去空格后判空）。"""
-    sid = (service_id or "").strip()
-    if not sid:
-        raise McpToolError(
-            code=_ERROR_INVALID_PARAMS, message="service_id 为必填参数，不能为空"
-        )
-    return sid
 
 
 async def _service_kb_ids(auth: McpAuthContext, service_id: str) -> list[str]:
@@ -3797,7 +3599,7 @@ async def ask_data(
     knowledge_base_id: str = "",
     data_source_id: str = "",
     entity_name: str = "",
-    offset: int = 0,
+    offset: Annotated[Any, WithJsonSchema(_OFFSET_SCHEMA)] = 0,
 ) -> dict:
     """按问题查结构化数据（NL→SQL，一问一源一条只读 SQL），返回表格结果。
 
@@ -3892,49 +3694,6 @@ async def ask_data(
     }
 
 
-def _require_str_list(value, name: str) -> list[str]:
-    """校验「字符串数组」入参（缺失/None 返回空列表），非法即 -32602。"""
-    if value is None:
-        return []
-    if not isinstance(value, (list, tuple)):
-        raise McpToolError(
-            code=_ERROR_INVALID_PARAMS, message=f"{name} 必须是字符串数组"
-        )
-    out: list[str] = []
-    for item in value:
-        if not isinstance(item, str) or not item.strip():
-            raise McpToolError(
-                code=_ERROR_INVALID_PARAMS,
-                message=f"{name} 的每一项都必须是非空字符串",
-            )
-        text = item.strip()
-        if text not in out:
-            out.append(text)
-    return out
-
-
-def _optional_str(value, name: str) -> str:
-    """可选的字符串入参：None → ''，非字符串 → -32602。"""
-    if value is None:
-        return ""
-    if not isinstance(value, str):
-        raise McpToolError(
-            code=_ERROR_INVALID_PARAMS, message=f"{name} 必须是字符串"
-        )
-    return value.strip()
-
-
-def _optional_non_negative_int(value, name: str) -> int:
-    """可选的非负整数入参：None → 0，bool/负数/非整数 → -32602。"""
-    if value is None:
-        return 0
-    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-        raise McpToolError(
-            code=_ERROR_INVALID_PARAMS, message=f"{name} 必须是非负整数"
-        )
-    return value
-
-
 @_inject_mcp_tool("ask_data_multi")
 async def ask_data_multi(
     service_id: str,
@@ -4024,8 +3783,8 @@ async def ask_metric(
     time_grain: str = "",
     time_from: str = "",
     time_to: str = "",
-    limit: int = 0,
-    offset: int = 0,
+    limit: Annotated[Any, WithJsonSchema(_LIMIT_0_SCHEMA)] = 0,
+    offset: Annotated[Any, WithJsonSchema(_OFFSET_SCHEMA)] = 0,
 ) -> dict:
     """按**已登记指标**确定性问数（不猜意图、不调 LLM），返回可溯源的结果。
 

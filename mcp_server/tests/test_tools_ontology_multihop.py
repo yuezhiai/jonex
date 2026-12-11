@@ -33,7 +33,14 @@ from mcp_server.tests.test_tools_ontology_multi_kb import (  # noqa: E402
 _JWT_SECRET_ADDED = not os.environ.get("JWT_SECRET")
 if _JWT_SECRET_ADDED:
     os.environ["JWT_SECRET"] = "multihop_depth_schema_secret_7c1e"
+# 启动配置守卫（INTERNAL_API_KEY / MCP_KEY_SECRET 非空）与本文件无关，
+# 导入期用逃生阀跳过；仅临时设置，import 完立即还原。
+_STARTUP_GUARD_ADDED = not os.environ.get("ALLOW_INSECURE_MCP_CONFIG")
+if _STARTUP_GUARD_ADDED:
+    os.environ["ALLOW_INSECURE_MCP_CONFIG"] = "1"
 import app as _mcp_app  # noqa: E402
+if _STARTUP_GUARD_ADDED:
+    os.environ.pop("ALLOW_INSECURE_MCP_CONFIG", None)
 if _JWT_SECRET_ADDED:
     os.environ.pop("JWT_SECRET", None)
 
@@ -255,52 +262,37 @@ async def test_multikb_depth_partial_failure_error_group_only_errors():
     assert bad_group["errors"][0]["code"] == -32000
 
 
-def test_app_and_tools_expand_signature_match():
-    """app.py 注册签名与 tools.py handler 的参数名/顺序/默认值一致（含 depth=1）。"""
-    import ast
+def test_expand_signature_is_single_source():
+    """单层注册后只有 handler 一处签名：参数顺序稳定、depth 默认 1、注册对象同一。"""
     import inspect
-    from pathlib import Path
 
-    # 不 import mcp_server.app：模块级 assert_secure_jwt_secret 会拒绝无 secret 启动。
-    app_path = Path(__file__).resolve().parents[2] / "mcp_server" / "app.py"
-    tree = ast.parse(app_path.read_text(encoding="utf-8"))
+    from mcp_server.tools import expand_ontology_neighbors
+    from registry import mcp
 
-    app_fn = next(
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.AsyncFunctionDef)
-        and node.name == "expand_ontology_neighbors"
+    signature = inspect.signature(expand_ontology_neighbors)
+    assert list(signature.parameters) == [
+        "service_id",
+        "knowledge_base_id",
+        "entity_type",
+        "canonical_name",
+        "limit",
+        "knowledge_base_ids",
+        "depth",
+    ]
+    assert signature.parameters["depth"].default == 1
+    assert (
+        mcp._tool_manager.get_tool("expand_ontology_neighbors").fn
+        is expand_ontology_neighbors
     )
 
-    def _defaults(fn):
-        result = {}
-        positional = fn.args.args
-        defaults = fn.args.defaults
-        for arg, default in zip(positional[-len(defaults):], defaults):
-            result[arg.arg] = ast.literal_eval(default)
-        return [a.arg for a in positional], result
 
-    app_args, app_defaults = _defaults(app_fn)
-    tools_signature = inspect.signature(
-        __import__("mcp_server.tools", fromlist=["expand_ontology_neighbors"]).expand_ontology_neighbors
-    )
-    tools_args = list(tools_signature.parameters)
-    tools_defaults = {
-        name: param.default
-        for name, param in tools_signature.parameters.items()
-        if param.default is not inspect.Parameter.empty
-    }
-
-    assert app_args == tools_args
-    assert app_defaults.get("depth") == 1
-    assert tools_defaults.get("depth") == 1
-
-
-def test_app_depth_schema_stays_integer_and_keeps_raw_value():
+def test_depth_schema_stays_integer_and_keeps_raw_value():
     """注册层 depth 仍是 integer，且 raw 值不再被 pydantic 静默转成 int。"""
     from mcp.server.fastmcp.utilities.func_metadata import func_metadata
 
-    meta = func_metadata(_mcp_app.expand_ontology_neighbors)
+    from mcp_server.tools import expand_ontology_neighbors
+
+    meta = func_metadata(expand_ontology_neighbors)
     assert meta.arg_model.model_json_schema()["properties"]["depth"] == {
         "default": 1,
         "title": "Depth",
