@@ -36,6 +36,42 @@ from .table_ref import ref_matches, table_ref
 _SQLITE_BOOL_AGG = {"logical_and": "bool_and", "logical_or": "bool_or"}
 
 
+def patch_table_suffix(sql: str, allowed_tables, *, engine: str = "") -> str:
+    """把 `t_xxx` 补成白名单里的 `t_xxx_0`（管理发布表的物理表名后缀）。
+
+    只在“补后缀后恰好命中白名单”时替换：不猜表、不扩白名单。模型偶尔把
+    编译实体名当表名写（`t_8f7877cf0`），补后缀不会改变它查询的表。
+    """
+    if not sql or not allowed_tables:
+        return sql
+    allowed = {str(table) for table in allowed_tables}
+    dialect = normalize_engine(engine) or None
+    try:
+        tree = sqlglot.parse_one(str(sql), read=dialect)
+    except Exception:  # noqa: BLE001 —— 补丁是增益项，解析失败原样返回
+        return sql
+    if tree is None:
+        return sql
+    changed = False
+    for table in tree.find_all(exp.Table):
+        name = str(table.name or "")
+        if not name:
+            continue
+        db = str(table.db or "")
+        full = f"{db}.{name}" if db else name
+        if full in allowed or name in allowed:
+            continue
+        candidates = [f"{name}_0"]
+        if db:
+            candidates.append(f"{db}.{name}_0")
+        if any(candidate in allowed for candidate in candidates):
+            table.set("this", exp.to_identifier(f"{name}_0"))
+            changed = True
+    if not changed:
+        return sql
+    return tree.sql(dialect=dialect) if dialect else tree.sql()
+
+
 def normalize_dialect_sql(sql: str, engine: str) -> str:
     """按方言修正已知的跨方言函数名（只做确定性替换，不猜测语义）。"""
     if normalize_engine(engine) != "postgres" or not sql:
@@ -93,6 +129,31 @@ _UNPARSEABLE_TABLE = "<无法解析的表名>"
 #: `FROM` / `JOIN` 右边可接受的 AST 节点：普通表、派生表、括号连接组、LATERAL、VALUES。
 #: 其余（`UNNEST` / 表函数等）不认识 → 回退正则，走旧的 fail-closed 口径。
 _TABLE_SOURCE_NODES = (exp.Table, exp.Subquery, exp.Paren, exp.Lateral, exp.Values)
+
+
+def _is_parenthesized_union(body: str, engine: str) -> bool:
+    """`(SELECT …) UNION ALL (SELECT …)` 是否可放行。
+
+    PostgreSQL 里 UNION 分支要带 `ORDER BY`/`LIMIT` 时必须用括号（题 17/35：
+    “最高和最低分别是什么”的正确形状）；它仍然只是 SELECT 的联合，不该被
+    “必须以 SELECT 开头”误杀。只认**顶层是 UNION、每个分支都是 SELECT**
+    的形状；括号里出现任何非查询语句一律不放行（后续表作用域校验照常生效）。
+    """
+    try:
+        tree = sqlglot.parse_one(body, read=_DIALECT_BY_ENGINE.get(engine))
+    except Exception:  # noqa: BLE001 —— 解析失败 fail-closed
+        return False
+    if tree is None or not isinstance(tree, exp.Union):
+        return False
+
+    def _is_select_branch(node) -> bool:
+        if isinstance(node, exp.Subquery):
+            node = node.this
+        if isinstance(node, exp.Union):
+            return _is_select_branch(node.this) and _is_select_branch(node.expression)
+        return isinstance(node, exp.Select)
+
+    return _is_select_branch(tree.this) and _is_select_branch(tree.expression)
 
 
 def _clean_ref(name) -> str:
@@ -371,7 +432,8 @@ def guard_sql(sql: str, *, engine: str, max_rows: int,
         if hash_reason is not None:
             return _reject(sql, hash_reason)
     if not re.match(r"^\s*(select|with)\b", body, re.IGNORECASE):
-        return _reject(sql, "只允许 SELECT / WITH…SELECT")
+        if not _is_parenthesized_union(body, engine_key):
+            return _reject(sql, "只允许 SELECT / WITH…SELECT")
     hit = _FORBIDDEN_RE.search(body)
     if hit:
         return _reject(sql, f"只允许只读查询，语句里出现了 `{hit.group(1)}`")

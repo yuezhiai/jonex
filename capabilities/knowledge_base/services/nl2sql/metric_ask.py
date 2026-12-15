@@ -356,6 +356,16 @@ class MetricAskMixin:
             return fail("no_readonly_creds",
                         "该数据源未登记只读凭据", metric=metric_name)
         source, cfg = target
+        if str(cfg.get("semantic_mode") or "") == "managed":
+            return fail("managed_source_snapshot_only",
+                        "该数据源已启用受管入湖，外部库实时查询已关闭；"
+                        "请查询平台语义快照",
+                        metric=metric_name)
+        if (str(cfg.get("semantic_mode") or "") == "virtual"
+                and not cfg.get("virtual_publication_id")):
+            return fail("virtual_source_not_published",
+                        "该数据源尚未发布虚拟语义契约，或 active 发布已归档",
+                        metric=metric_name)
         engine = str(cfg.get("engine") or "")
         compiled_row = await schema_read.load_compiled_row(
             tenant_id, kb_id, data_source_id)
@@ -396,15 +406,43 @@ class MetricAskMixin:
             tenant_id, kb_id, data_source_id, user_id or None)
         forbidden_pairs = await _load_forbidden_pairs(
             tenant_id, kb_id, data_source_id)
+        virtual_tables = cfg.get("table_allowlist")
+        allowed_tables = (
+            set(virtual_tables) if virtual_tables else set(compiled.tables)
+        )
         guarded = guard_sql(
             normalize_dialect_sql(compiled.sql, engine),
             engine=engine, max_rows=row_limit,
-            allowed_tables=set(compiled.tables),
+            allowed_tables=allowed_tables,
             forbidden_pairs=forbidden_pairs,
         )
         if not guarded.ok:
             return fail("rejected_unsafe_sql", guarded.reason,
                         metric=metric_name, rejected_sql=compiled.sql)
+        if cfg.get("virtual_publication_id"):
+            from ..virtual_publication_rules import (  # noqa: PLC0415
+                validate_sql_against_publication,
+            )
+            contract = cfg.get("column_contract") or {}
+            contract_columns = {
+                str(table): [
+                    str(item.get("name") or "")
+                    for item in (items or [])
+                    if isinstance(item, dict) and item.get("name")
+                ]
+                for table, items in contract.items()
+            }
+            contract_ok, contract_reason = validate_sql_against_publication(
+                guarded.sql, engine=engine,
+                allowed_tables=allowed_tables,
+                join_allowlist=cfg.get("join_allowlist") or [],
+                column_allowlist=contract_columns or None,
+                max_tables=int(cfg.get("max_tables") or 5),
+                max_joins=int(cfg.get("max_joins") or 3),
+            )
+            if not contract_ok:
+                return fail("virtual_join_not_allowed", contract_reason,
+                            metric=metric_name, rejected_sql=guarded.sql)
         exec_sql = guarded.sql
         if gov.get("active"):
             from ..governance.sql_rewrite import apply_governance  # noqa: PLC0415

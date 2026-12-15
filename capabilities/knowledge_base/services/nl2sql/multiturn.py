@@ -116,6 +116,15 @@ class MultiturnContext:
         for e in self.entity_types:
             if isinstance(e, dict) and str(e.get("name") or "") == name:
                 return e
+        # 模型手里常同时有实体名和物理表名（payload 的 `table` 是物理表名），
+        # 它可能拿表名来调工具；按 `source_object_id` 再匹配一次，避免
+        # 「unknown_entity」把本来能答的表判成不可答。
+        for e in self.entity_types:
+            if (
+                isinstance(e, dict)
+                and str(e.get("source_object_id") or "").strip() == name
+            ):
+                return e
         return None
 
 
@@ -205,9 +214,18 @@ def _resolve_entity(ctx: MultiturnContext, args: dict) -> dict:
                             for c in filter_constraints(ctx.constraints, entity)],
             # 物理列名：属性名可能是 slug（`academic_year`），SQL 必须用物理名
             # （`"Academic Year"`）。没有物理名时回退属性名（存量行行为不变）。
-            "columns": [{"name": str(a.get("physical_name") or a.get("name") or ""),
-                         "type": str(a.get("type") or "")}
-                        for a in (e.get("attributes") or []) if isinstance(a, dict)]}
+            "columns": [
+                {
+                    "name": str(a.get("physical_name") or a.get("name") or ""),
+                    "type": str(a.get("type") or ""),
+                    **(
+                        {"description": str(a.get("description") or "")[:160]}
+                        if str(a.get("description") or "").strip()
+                        else {}
+                    ),
+                }
+                for a in (e.get("attributes") or []) if isinstance(a, dict)
+            ]}
 
 
 _TOOLS = {"list_related": _list_related, "sample_values": _sample_values,
@@ -381,6 +399,11 @@ async def generate_sql_multiturn(
     few_shots: list[dict] | None = None,
     retry_note: str | None = None,
     today: str | None = None,
+    table_coverage: dict | None = None,
+    question_time: dict | None = None,
+    table_note: str = "",
+    cross_table: list[str] | None = None,
+    cross_table_join_hint: str = "",
     tool_overrides: dict[str, str] | None = None,
     disabled_tools: set[str] | None = None,
 ) -> dict:
@@ -505,6 +528,17 @@ async def generate_sql_multiturn(
     # payload，键追加在尾部 —— 未传时 payload 与旧版逐字节相同）。
     if today:
         payload_kwargs["today"] = today
+    # 日期覆盖（2026-12-09）：发布 spec 有日期列覆盖时由调用方给；未传 ⇒ 键不出现。
+    if table_coverage:
+        payload_kwargs["table_coverage"] = table_coverage
+    if question_time:
+        payload_kwargs["question_time"] = question_time
+    if table_note:
+        payload_kwargs["table_note"] = table_note
+    if cross_table:
+        payload_kwargs["cross_table"] = cross_table
+    if cross_table_join_hint:
+        payload_kwargs["cross_table_join_hint"] = cross_table_join_hint
     payload = build_sql_payload(
         question, engine=engine, table_name=table_name, columns=columns,
         joins=plan.joins, related_tables=plan.related_tables,
@@ -555,6 +589,7 @@ async def generate_sql_multiturn(
             # 才渲染 4y —— 多轮档与单次档同一判据（同一份 `_prompt_columns` 产品）。
             with_column_semantics=bool(config.NL2SQL_COLUMN_SEMANTICS
                                        and has_column_semantics(columns)),
+            with_cross_table_hint=bool(cross_table),
             few_shots=few_shots,
             with_exec_tool=exec_offered,
             tool_specs=tool_specs)},
@@ -650,20 +685,24 @@ def _parse_final(content: str) -> dict:
 
     ⚠️ 续档（2026-10-02）：多轮档的终答**常带一句前置话**（"Confirmed: …  {json}"）——
     实测（top5 题）整串 `json.loads` 直接炸、整次提问归 llm_failed。这里**先整串、再退一步
-    取首个 `{` 到末个 `}` 的子串**（只对多轮档；单次档 `generate_sql` 的解析保持严格）。
+    取首个 `{` 起的第一个完整 JSON 对象**（`raw_decode` 忽略尾部；只对多轮档，单次档
+    `generate_sql` 的解析保持严格）。
+
+    2026-12-08：模型常把终答写成「JSON + 说明」或「JSON + 第二个对象」；原「首个 `{`
+    到末个 `}` 的子串」会跨对象解析，报 `Extra data: line 3 column 1`。`raw_decode`
+    从首个 `{` 只取第一个对象，尾部内容一律忽略。
     """
     if not content:
         raise RuntimeError("多轮生成：模型返回空正文")
     try:
         data = json.loads(content)
     except json.JSONDecodeError as exc:
-        start, end = content.find("{"), content.rfind("}")
-        if start != -1 and end > start:
-            try:
-                data = json.loads(content[start:end + 1])
-            except json.JSONDecodeError:
-                raise RuntimeError(f"多轮生成：正文不是合法 JSON（{exc}）") from exc
-        else:
+        start = content.find("{")
+        if start == -1:
+            raise RuntimeError(f"多轮生成：正文不是合法 JSON（{exc}）") from exc
+        try:
+            data, _ = json.JSONDecoder().raw_decode(content, start)
+        except json.JSONDecodeError:
             raise RuntimeError(f"多轮生成：正文不是合法 JSON（{exc}）") from exc
     if not isinstance(data, dict):
         raise RuntimeError("多轮生成：正文不是 JSON 对象")

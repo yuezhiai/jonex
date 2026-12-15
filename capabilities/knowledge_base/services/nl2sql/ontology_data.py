@@ -101,7 +101,7 @@ def _targets(
         ent = str(cand.get("entity_name") or "").strip()
         meta[ds] = (kb, str(cand.get("source_name") or ds), ent)
 
-    targets: list[tuple[str, str, str, str]] = []
+    targets: list[tuple[str, str, str, str, list[str]]] = []
     pinned_kbs: set[str] = set()
     for ds, ent in pins.items():
         got = meta.get(ds)
@@ -109,7 +109,7 @@ def _targets(
             continue
         kb, name, _ = got
         pinned_kbs.add(kb)
-        targets.append((kb, ds, name, str(ent or "")))
+        targets.append((kb, ds, name, str(ent or ""), []))
 
     groups: dict[str, dict[str, list[tuple[str, str, str]]]] = {}
     for ds, (kb, name, ent) in meta.items():
@@ -123,7 +123,7 @@ def _targets(
             # 多实体（真歧义）→ 不猜，留在候选 chips。
             continue
         for ds, name, ent in next(iter(entries.values())):
-            targets.append((kb, ds, name, ent))
+            targets.append((kb, ds, name, ent, []))
     return targets
 
 

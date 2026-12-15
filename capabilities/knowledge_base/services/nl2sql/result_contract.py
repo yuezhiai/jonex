@@ -35,6 +35,9 @@ _TIME_NAME = re.compile(
 )
 _DATE_TEXT = re.compile(r"^\d{4}-\d{2}(-\d{2})?([ T]\d{2}:\d{2}(:\d{2})?)?$")
 
+#: 列级可选元数据（方案 §9.4 前端最小契约）；缺失时保持旧渲染。
+_COLUMN_META_KEYS = ("display_name", "unit", "precision", "dimension")
+
 
 def _column_names(columns) -> list[str]:
     out: list[str] = []
@@ -44,6 +47,33 @@ def _column_names(columns) -> list[str]:
         else:
             name = str(column or "").strip()
         out.append(name or f"col_{index}")
+    return out
+
+
+def _column_meta_from(column) -> dict:
+    if not isinstance(column, dict):
+        return {}
+    out: dict = {}
+    for key in _COLUMN_META_KEYS:
+        value = column.get(key)
+        if value is None or value == "":
+            continue
+        out[key] = value
+    return out
+
+
+def _columns_with_meta(columns, column_meta) -> list:
+    """把顶层 `column_meta`（按位置对齐）合并进列定义；列本身是 dict 时优先。"""
+    meta_list = column_meta if isinstance(column_meta, list) else []
+    out: list = []
+    for index, column in enumerate(columns or []):
+        merged = dict(column) if isinstance(column, dict) else {"name": column}
+        meta = meta_list[index] if index < len(meta_list) else None
+        if isinstance(meta, dict):
+            for key in _COLUMN_META_KEYS:
+                if key not in merged and meta.get(key) not in (None, ""):
+                    merged[key] = meta[key]
+        out.append(merged)
     return out
 
 
@@ -83,13 +113,19 @@ def normalize_table(columns, rows) -> dict:
             normalized_rows.append([row.get(name) for name in names])
         else:
             normalized_rows.append(list(row or []))
+    source_columns = list(columns or [])
+    normalized_columns = []
+    for index, name in enumerate(names):
+        column = {
+            "name": name,
+            "type": _infer_type([row[index] for row in normalized_rows
+                                 if index < len(row)]),
+        }
+        if index < len(source_columns):
+            column.update(_column_meta_from(source_columns[index]))
+        normalized_columns.append(column)
     return {
-        "columns": [
-            {"name": name,
-             "type": _infer_type([row[index] for row in normalized_rows
-                                  if index < len(row)])}
-            for index, name in enumerate(names)
-        ],
+        "columns": normalized_columns,
         "rows": normalized_rows,
         "row_count": len(normalized_rows),
     }
@@ -112,15 +148,27 @@ def infer_chart(table: dict) -> dict | None:
     if not dimensions:
         return None
     x_column = dimensions[0]
+    # 量纲门禁（方案 §9.4）：同一 Y 轴只承载兼容单位；单位不同的数值列
+    # 一期直接不生成图表（不做双轴猜测）。单位缺失视为未知，不阻断。
+    units = {
+        str(column.get("unit") or "").strip()
+        for column in numeric
+        if str(column.get("unit") or "").strip()
+    }
+    if len(units) > 1:
+        return None
     series = [{"name": column["name"], "field": column["name"]}
               for column in numeric]
     is_time = (x_column["type"] == "date"
                or bool(_TIME_NAME.search(x_column["name"])))
-    return {
+    chart = {
         "chart_type": "line" if is_time else "bar",
         "x": x_column["name"],
         "series": series,
     }
+    if units:
+        chart["y_unit"] = next(iter(units))
+    return chart
 
 
 def build_blocks(*, text: str = "", table: dict | None = None,
@@ -155,7 +203,9 @@ def attach_blocks(result: dict, *, text: str = "") -> dict:
         return result
     table = None
     if result.get("columns") is not None and result.get("rows") is not None:
-        table = normalize_table(result.get("columns"), result.get("rows"))
+        columns = _columns_with_meta(
+            result.get("columns"), result.get("column_meta"))
+        table = normalize_table(columns, result.get("rows"))
         table["truncated"] = bool(result.get("truncated"))
     chart = infer_chart(table) if table else None
     result["contract_version"] = CONTRACT_VERSION

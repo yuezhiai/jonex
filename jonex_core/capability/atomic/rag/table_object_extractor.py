@@ -48,6 +48,50 @@ _TABLE_NODE_TYPE = "Table"
 _TABLE_NODE_PREFIX = "表·"
 
 
+def table_metadata(
+    caption: str,
+    header: List[str],
+    data_rows: List[List[str]],
+    *,
+    file_name: str = "",
+    table_idx: Any = None,
+    table_sig: str = "",
+    notes: str = "",
+) -> Tuple[str, Dict[str, Any], str]:
+    """确定性表级元数据（不含行值），供「表格不进图」模式保留 Table 实体。
+
+    返回 `(canonical_name, attributes, description)`。属性全部是标量：
+    文件、表序号、行列数、列名清单（含单位文本），供结构化/非结构化混合
+    问数时定位「这张表有哪些字段」。
+    """
+    columns = [str(value or "").strip() for value in header or []]
+    columns = [value for value in columns if value]
+    name = caption or file_name or "数据表"
+    canonical = (
+        table_node_name(table_sig) if table_sig
+        else f"表·{str(name)[:24]}"
+    )
+    attributes: Dict[str, Any] = {
+        "name": str(name),
+        "file_name": str(file_name or ""),
+        "table_index": int(table_idx or 0),
+        "row_count": len(data_rows or []),
+        "column_count": len(header or []),
+        "columns": "、".join(columns)[:2000],
+    }
+    if table_sig:
+        attributes["table_sig"] = str(table_sig)
+    clean_notes = str(notes or "").strip()[:2000]
+    if clean_notes:
+        attributes["notes"] = clean_notes
+    description = (
+        f"数据表「{name}」：{len(data_rows or [])} 行 × {len(header or [])} 列"
+        + (f"；列：{'、'.join(columns)[:500]}" if columns else "")
+        + (f"；说明：{clean_notes[:800]}" if clean_notes else "")
+    )
+    return canonical, attributes, description
+
+
 def table_node_name(table_sig: str) -> str:
     """[jonex] row-to-table：表节点名 = ``表·{table_sig}``。
 

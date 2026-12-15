@@ -62,9 +62,43 @@ from jonex_core.common.tenant import require_tenant
 from ...models.evolution import EvolutionRun
 from ...repository.data_source_repository import KnowledgeDataSourceRepository
 from ...repository.knowledge_info_repository import KnowledgeInfoRepository
+from ...repository.ontology_abstract_schema_repository import (
+    OntologyAbstractSchemaRepository,
+)
 from ..concept_expansion import expand_candidates
 from ..concept_filter import filter_candidates
 from ..metrics import shadow as metric_shadow
+from ..metrics.time_hint import (
+    coverage_violation,
+    missing_time_dimension_violation,
+    parse_time_hint,
+    resolve_question_time,
+)
+from .date_predicate import (
+    date_predicate_violation,
+    latest_date_violation,
+    negative_duration_violation,
+    now_based_duration_violation,
+    patch_time_casts,
+    time_cast_violation,
+)
+from .metric_semantics import (
+    aoi_defect_rate_violation,
+    deleted_filter_violation,
+    difference_violation,
+    extremes_pair_violation,
+    file_token_literal_violation,
+    group_count_violation,
+    group_marker_filter_violation,
+    machine_ranking_threshold_violation,
+    metric_semantics_violation,
+    patch_extremes_pair,
+    rank_filter_violation,
+    retest_recovery_violation,
+    strip_inspection_positive_filter,
+    top_n_limit_violation,
+    yield_scope_violation,
+)
 from ..metrics.compiler import MetricCompileError
 from ..metrics.executor import MetricExecutionRejected, execute_metric
 from ..metrics.validation import preflight
@@ -97,6 +131,7 @@ from .left_join_hint import wants_negative_case
 from .lineage_search import LineageSearchMixin
 from .metric_ask import MetricAskMixin
 from .result_contract import attach_blocks
+from .result_units import attribute_map, build_column_meta
 from .unit_grounding import scale_candidates
 from .unit_tester import (
     build_repair_note, evaluate_assertions, failed_assertions, generate_assertions,
@@ -127,10 +162,13 @@ from .value_mapping import map_question_values
 from .value_grounding import (build_lookup_sql, extract_literals, pick_case_match,
                               pick_value_match, replace_literals)
 from .forbidden import filter_joins, prompt_note
-from .guard import guard_sql, normalize_dialect_sql
+from .guard import guard_sql, normalize_dialect_sql, patch_table_suffix
 from .joins import JoinPlan, all_join_edges, eligible_joins
 from .lineage_source import load_forbidden_pairs_from_db, load_lineage_edges_from_db
-from .runner import run_readonly
+from .runner import QueryConcurrencyExceeded, run_readonly
+from ..virtual_semantic_publication_service import (
+    VirtualSemanticPublicationService,
+)
 from .result_vote import vote_index
 
 logger = logging.getLogger(__name__)
@@ -146,6 +184,67 @@ def _on_shadow_done(task: asyncio.Task) -> None:
     exc = task.exception()
     if exc is not None:
         logger.warning("[metric-shadow] 后台任务异常（已吞）: %s", exc)
+
+
+#: 虚拟发布源执行失败 → 明确的原因码（不回落快照 / 历史答案）。
+_VIRTUAL_REASON_BY_CATEGORY = {
+    "timeout": "virtual_source_timeout",
+    "connection": "virtual_source_unavailable",
+    "permission": "virtual_source_readonly_violation",
+}
+
+
+def _virtual_exec_reason(exc: BaseException) -> str:
+    if isinstance(exc, QueryConcurrencyExceeded):
+        return "virtual_concurrency_limit"
+    return _VIRTUAL_REASON_BY_CATEGORY.get(
+        classify_exec_error(exc).category, "exec_failed")
+
+
+async def _managed_result_meta(
+    tenant_id: str, knowledge_base_id: str, source_object_id: str,
+) -> dict:
+    """受管入湖结果附带的 active 批次时间 / 来源 / 新鲜度。
+
+    只对 `source_kind=db_table` 的发布返回；文件表格发布不改变既有响应。
+    """
+    table_ref = str(source_object_id or "").strip()
+    if not table_ref:
+        return {}
+    parts = table_ref.split(".")
+    if len(parts) == 2:
+        schema, table_name = parts
+    else:
+        from ..structured_data_asset_service import semantic_schema_name
+
+        schema = semantic_schema_name(tenant_id, knowledge_base_id)
+        table_name = table_ref
+    try:
+        from ...repository.structured_data_asset_repository import (
+            KbSemanticPublicationRepository,
+        )
+        from ..managed_semantic_ingestion_service import _freshness
+
+        async with get_db_session() as session:
+            publication = await KbSemanticPublicationRepository(
+                session).get_active_by_table(
+                    tenant_id, knowledge_base_id, schema, table_name)
+        if publication is None or publication.source_kind != "db_table":
+            return {}
+        return {
+            "source_mode": "managed",
+            "managed_publication_id": publication.id,
+            "managed_batch_id": publication.source_batch_id or "",
+            "source_schema": publication.source_schema or "",
+            "source_table": publication.source_table or "",
+            "source_observed_at": (
+                publication.source_observed_at.isoformat()
+                if publication.source_observed_at else ""),
+            "freshness": _freshness(publication.source_observed_at),
+        }
+    except Exception as exc:  # noqa: BLE001 —— 元数据是增益项，不阻断答案
+        logger.debug("受管入湖结果元数据读取失败: %s", exc)
+        return {}
 
 #: B（锚错兜底）：执行失败且属「可修复」白名单时的重试预算（次数，不含首发）。
 #: 常量而非开关：纯失败路径上的增益、无行为争议；回滚 = revert。
@@ -508,17 +607,20 @@ def _build_exec_tool(*, source, cfg: dict, engine: str, allowed_tables: set[str]
     return executor
 
 
-def _prompt_columns(columns: list[dict]) -> list[dict]:
+def _prompt_columns(
+    columns: list[dict], *, include_desc: bool = False,
+) -> list[dict]:
     """喂模型的列清单：只留 `name`（物理列名）/ `type` / `samples`。
 
     `logical_name` 是内部对账用的（证据、概念落点、治理标签都按本体属性名登记），
     不进 payload —— 模型看到两个名字会犹豫该用哪个。`NL2SQL_COLUMN_DESC=1` 时
-    额外带 `description`（截 120 字符）；默认关 ⇒ payload 逐字节不变。
+    额外带 `description`（截 120 字符）；`include_desc` 供 semantic 发布数据源
+    按源强制打开（列注释就是该表的语义契约，不带就等于 c0..cN 裸列名）。
     """
     out = []
     for column in columns or []:
         item = {k: v for k, v in column.items() if k in ("name", "type", "samples")}
-        if config.NL2SQL_COLUMN_DESC:
+        if config.NL2SQL_COLUMN_DESC or include_desc:
             desc = str(column.get("description") or "").strip()[:120]
             if desc:
                 item["description"] = desc
@@ -532,6 +634,99 @@ def _prompt_columns(columns: list[dict]) -> list[dict]:
                 item["values"] = values
         out.append(item)
     return out
+
+
+_ORG_KEY_WORDS = ("机构名称", "分支名称", "所属分支", "分公司名称", "分支机构")
+
+
+def _pick_org_column(entity: dict) -> tuple[str, str] | None:
+    """实体的机构维度列（physical_name, description）；没有返回 None。"""
+    for attr in entity.get("attributes") or []:
+        if not isinstance(attr, dict):
+            continue
+        desc = str(attr.get("description") or "")
+        if any(word in desc for word in _ORG_KEY_WORDS):
+            physical = str(attr.get("physical_name") or attr.get("name") or "")
+            if physical:
+                return physical, desc
+    return None
+
+
+def _org_join_hint(anchor_entity: dict, extra_entity: dict) -> str:
+    """跨表 join 键提示：两表都有机构维度列时，指出等值 join 的列。
+
+    真机（题 99）：b8 的“分支名称”与 b7 的“机构名称”是同一分公司维度；
+    不提示时模型会照表名/直觉猜 join 列或干脆不 join。
+    """
+    anchor_column = _pick_org_column(anchor_entity)
+    extra_column = _pick_org_column(extra_entity)
+    if not anchor_column or not extra_column:
+        return ""
+    anchor_physical, anchor_desc = anchor_column
+    extra_physical, extra_desc = extra_column
+    return (
+        f"主表的 {anchor_desc}（{anchor_physical}）与附加表的 {extra_desc}"
+        f"（{extra_physical}）表示同一分公司（机构维度），"
+        f"请按 {anchor_physical} = {extra_physical} 等值 join；"
+        f"时间按各自日期列等值匹配"
+    )
+
+
+def _entity_description_from_row(row: dict, entity_name: str) -> str:
+    """编译行里该实体的表级描述（发布时写入的业务约定）；没有则空串。"""
+    for entity in (row or {}).get("entity_types") or []:
+        if not isinstance(entity, dict):
+            continue
+        if str(entity.get("name") or "") == str(entity_name or ""):
+            return str(entity.get("description") or "").strip()
+    return ""
+
+
+def _candidates_in_entity_scope(candidates: list, entity_scope: list[str] | None) -> list:
+    """按规则层缩小后的实体池过滤候选；空/None = 不限制（保持原行为）。
+
+    `data_search._org_scope_candidates` 已经按机构粒度缩小了选表池，但若最终
+    没 pin（池内打不出唯一最优），`ask_data_source` 原先会回退到**全库候选**，
+    于是“分公司”问题可能落到营业部表（41/43 的真机错答）。这里把池带进来，
+    池外候选一律排除；若过滤后没有候选，按 `no_candidate` 拒答，不再回退。
+    """
+    allowed = {
+        str(name).strip() for name in (entity_scope or [])
+        if str(name or "").strip()
+    }
+    if not allowed:
+        return candidates
+    return [
+        candidate for candidate in candidates
+        if isinstance(candidate, dict)
+        and str(candidate.get("entity_name") or "") in allowed
+    ]
+
+
+def _entity_coverage_from_row(row: dict, entity_name: str) -> dict | None:
+    """编译行里该实体的日期覆盖（`{from, to}`）；没有该键/形状不完整返回 None。
+
+    `coverage` 由发布 spec 的 `table.coverage` 写入（`_apply_semantic_coverage`），
+    经 `_normalize_entity_types` 透传；旧行没有该键 ⇒ 覆盖校验直接跳过（不误伤）。
+    """
+    for entity in (row or {}).get("entity_types") or []:
+        if not isinstance(entity, dict):
+            continue
+        if str(entity.get("name") or "") != str(entity_name or ""):
+            continue
+        coverage = entity.get("coverage")
+        if not isinstance(coverage, dict):
+            return None
+        cover_from = str(coverage.get("from") or "").strip()
+        cover_to = str(coverage.get("to") or "").strip()
+        if not (cover_from and cover_to):
+            return None
+        return {
+            "from": cover_from, "to": cover_to,
+            **({"columns": list(coverage["columns"])}
+               if isinstance(coverage.get("columns"), list) else {}),
+        }
+    return None
 
 
 _DATE_IN_QUESTION = re.compile(
@@ -651,6 +846,54 @@ def _abstract_tool_overrides(row: dict | None) -> tuple[dict[str, str], set[str]
         row.get("schema"), str(row.get("status") or ""))
 
 
+async def _abstract_default_deleted_columns(
+    tenant_id: str, kb_id: str, ds_id: str, entity_names: set[str],
+) -> set[str]:
+    """active 抽象 Schema 里声明了默认删除口径的列（物理列名）。
+
+    只认 attribute description 写了「默认只统计 deleted=0」的落点，并限定当前
+    数据源与当前编译实体——不能按列名全局收集（工单表 c15 = client_name 与过站表
+    c15 = deleted 同名列会互相误伤）。任何失败返回空集（fail-open）。
+    """
+    names = {str(name) for name in (entity_names or ()) if str(name or "")}
+    if not names:
+        return set()
+    try:
+        async with get_db_session() as session:
+            row = await OntologyAbstractSchemaRepository(session).get_by_kb(
+                tenant_id, kb_id)
+        if row is None or str(getattr(row, "status", "") or "") != "active":
+            return set()
+        schema = getattr(row, "schema", None)
+        if not isinstance(schema, dict):
+            return set()
+        out: set[str] = set()
+        for entity in schema.get("entities") or []:
+            if not isinstance(entity, dict):
+                continue
+            for attr in entity.get("attributes") or []:
+                if not isinstance(attr, dict):
+                    continue
+                desc = str(attr.get("description") or "")
+                if "默认只统计" not in desc and "默认过滤" not in desc:
+                    continue
+                for attr_src in attr.get("sources") or []:
+                    if not isinstance(attr_src, dict):
+                        continue
+                    if str(attr_src.get("data_source_id") or "") != ds_id:
+                        continue
+                    if str(attr_src.get("entity_name") or "") not in names:
+                        continue
+                    column = str(attr_src.get("attribute_name") or "")
+                    if column:
+                        out.add(column)
+        return out
+    except Exception as exc:  # noqa: BLE001 —— 默认口径是增益项
+        logger.info("抽象 Schema 默认删除列读取失败（跳过）: kb=%s err=%s",
+                    kb_id, exc)
+        return set()
+
+
 def _build_retry_note(sql: str, err: str, *, with_tools: bool) -> str:
     """重试时附在首条 user 消息尾部的反馈文本（两档文案见 spec §4.1，逐字给死）。"""
     if with_tools:
@@ -659,8 +902,31 @@ def _build_retry_note(sql: str, err: str, *, with_tools: bool) -> str:
     else:
         tail = ("The exact column and join names are in the information you were given — "
                 "check them again and rewrite the SQL. Do not guess names.")
-    return (f"Your previous SQL failed at execution: {err}\n"
+    lowered = str(err or "").casefold()
+    hints: list[str] = []
+    if "must appear in the group by clause" in lowered or "groupingerror" in lowered:
+        hints.append(
+            "Every non-aggregated SELECT column (and every ORDER BY expression) must "
+            "appear in GROUP BY. Prefer computing COUNT(*) in a subquery grouped by the "
+            "entity column, then JOIN that subquery to the other table — do not GROUP BY "
+            "again in the outer query.")
+    if "does not exist" in lowered or "undefinedcolumn" in lowered:
+        hints.append(
+            "A column or alias does not exist: use only physical column names from "
+            "schema_preview, and make sure every alias used in ORDER BY is defined in "
+            "SELECT. In an outer query over a subquery, reference only the subquery's "
+            "output aliases — never the original table columns or aggregate expressions.")
+    if ("invalid input syntax for type numeric" in lowered
+            or "operator does not exist: text -" in lowered):
+        hints.append(
+            "A column may already be numeric in the database even when the schema "
+            "says text. Do not clean numeric columns with NULLIF(col, '') or string "
+            "functions; operate on the column directly (SUM(col), col - other).")
+    note = (f"Your previous SQL failed at execution: {err}\n"
             f"Previous SQL: {sql}\n{tail}")
+    if hints:
+        note += "\n" + "\n".join(hints)
+    return note
 
 
 def _build_projection_note(violation: ProjectionViolation) -> str:
@@ -671,6 +937,49 @@ def _build_projection_note(violation: ProjectionViolation) -> str:
         "question asks for; keep helper columns (ids, names used only for ordering, "
         "join keys, intermediate counts) in WHERE/JOIN/ORDER BY, not in SELECT."
     )
+
+
+_GROUP_COUNT_WORD = re.compile(r"归属最多|数量最多|家数最多")
+_MULTI_ENTITY_WORD = re.compile(r"分别|哪些|哪几家|几家")
+_TOP_N_RANGE = re.compile(r"前\s*(\d{1,4})\s*(?:家|名|个|位|只)")
+_LATEST_WORD = re.compile(r"最新")
+_EXTREME_HIGH = re.compile(r"最高|最大")
+_EXTREME_LOW = re.compile(r"最低|最小")
+
+
+def _static_guard_notes(
+    question: str, date_column_tables: dict[str, str],
+) -> list[str]:
+    """与问题相关的完整口径清单（随首次违规反馈一起给模型）。
+
+    校验按 SQL 现状逐条报；模型重写一次时可能修好 A 又踩坏 B（真机：题 99
+    重写加上了最新日期、却把 LIMIT 3 改回 LIMIT 1）。首轮就把问题要求的全部
+    口径一次说清，减少第二轮才暴露的问题。
+    """
+    text = str(question or "")
+    notes: list[str] = []
+    if _GROUP_COUNT_WORD.search(text):
+        notes.append(
+            "按归属列 GROUP BY 并用 COUNT(*) 计数，ORDER BY COUNT(*) DESC 返回 "
+            "TopN（LIMIT 10 更稳，可覆盖边界并列），不要 LIMIT 1 只取一家。")
+    if _MULTI_ENTITY_WORD.search(text):
+        notes.append("问题要多个对象的数值：结果返回多行（TopN），不要 LIMIT 1。")
+    for match in _TOP_N_RANGE.finditer(text):
+        number = match.group(1)
+        notes.append(
+            f"问题限定了“前{number}家/名”：SQL 要带数量条件"
+            f"（排名/得分列 <= {number}，或 ORDER BY 排名 LIMIT {number}）。")
+    if _LATEST_WORD.search(text) and date_column_tables:
+        examples = "；".join(
+            f"{column} = (SELECT MAX({column}) FROM {table})"
+            for column, table in list(date_column_tables.items())[:2])
+        notes.append(f"“最新”数值要先取最新一天：{examples}。")
+    if _EXTREME_HIGH.search(text) and _EXTREME_LOW.search(text):
+        notes.append(
+            "问题同时要“最高”和“最低”：返回两行，写成 SELECT ... ORDER BY 指标 "
+            "DESC LIMIT 1 UNION ALL SELECT ... ORDER BY 指标 ASC LIMIT 1"
+            "（每个 SELECT 前不要加括号），或用 MIN/MAX 两列。")
+    return notes
 
 
 
@@ -747,6 +1056,10 @@ def _near_miss_rows(pre: list[dict], post: list[dict], filter_status: str) -> li
     return [_row(c, c.get("_score")) for c in ranked[:observe.MAX_NEAR_MISS]]
 
 
+_CALIBER_RE = re.compile(
+    r"仅|必须|默认|口径|=0|≠0|>0|归一|首测|剔除|互斥|不可相加|剥离")
+
+
 def _collect_concept_fields(entities: list, ds_id: str, source_entity: str,
                             column_index: dict[str, str] | None = None,
                             ) -> tuple[list[dict], int]:
@@ -821,14 +1134,23 @@ def _collect_concept_fields(entities: list, ds_id: str, source_entity: str,
                 columns.append(item)
             if not columns:
                 continue
+            description = str(attr.get("description") or "").strip()
+            # 只注入**口径型**描述（过滤/归一/首测等业务约定）；普通注释不注入，
+            # 避免给存量 KB 的概念字段增加噪声（2026-12-10：国投 99 因描述注入选错列）。
+            has_caliber = bool(description and _CALIBER_RE.search(description))
             if ({c["name"] for c in columns} == {attr_name}
+                    and not has_caliber
                     and not any(k in c for c in columns
                                 for k in ("role", "filter", "aggregation", "grain"))):
-                continue  # **纯**同名 1:1（无 role、无槽）：列清单里同名同义，注入无增量
+                continue  # **纯**同名 1:1（无 role、无槽、无口径）：注入无增量
             group: dict = {"name": attr_name}
             display = str(attr.get("display_name") or "").strip()
             if display:
                 group["display_name"] = display
+            if has_caliber:
+                # 属性口径（如“=0 订单 / ≠0 工单”“仅 inspection_qty>0 有效”）
+                # 随概念字段进 payload，让模型按业务约定生成 SQL。
+                group["description"] = description[:240]
             group["columns"] = columns
             groups.append(group)
             n_columns += len(columns)
@@ -875,6 +1197,9 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
         record_evidence: bool = True, observe_only: bool = False,
         evolution_run_id: str = "", hints: list[str] | str | None = None,
         offset: int = 0,
+        entity_scope: list[str] | None = None,
+        extra_entities: list[str] | None = None,
+        cross_table_join_hint: str = "",
         extra_value_aliases: list[dict] | None = None,
         extra_metric_hints: list[str] | str | None = None,
         extra_metric_names: list[str] | None = None,
@@ -1019,6 +1344,33 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
                 scene=bench_scene, kb_id=kb_id, record_evidence=record_evidence,
             )
 
+        # 虚拟语义发布：数据源一旦声明为 virtual，没有 active 发布就明确不可用，
+        # 不能继续用旧编译 Schema 去召回候选或放宽 allowlist。
+        virtual_mode, virtual_publication = "", None
+        if data_source_id:
+            try:
+                virtual_mode, virtual_publication = await self._ds.virtual_query_state(
+                    tenant_id, data_source_id)
+            except ResourceNotFoundError:
+                # 源被删的情况留给后面的 query_config 统一归成 source_gone。
+                virtual_mode, virtual_publication = "", None
+            if virtual_mode == "virtual" and virtual_publication is None:
+                return fail(
+                    tenant_id, user_id, username, ip, q, data_source_id,
+                    "virtual_source_not_published",
+                    "该数据源尚未发布虚拟语义契约，或 active 发布已归档",
+                    kb_id=kb_id, entity_name="",
+                    record_evidence=record_evidence,
+                )
+            if virtual_mode == "managed":
+                return fail(
+                    tenant_id, user_id, username, ip, q, data_source_id,
+                    "managed_source_snapshot_only",
+                    "该数据源已启用受管入湖，外部库实时查询已关闭；请查询平台语义快照",
+                    kb_id=kb_id, entity_name="",
+                    record_evidence=record_evidence,
+                )
+
         # 值同义词改写（2026-11-05）：候选召回 / 生成看**改写后**的问句，审计与观测
         # 仍留原问句。此前 P1 只把别名注入 SQL 生成 payload，召回更早看到的是原词面
         # （「华东环保」选不中 `GroupMaster`），于是 no_candidate 卡在注入之前。
@@ -1093,6 +1445,11 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
                         schema_retrieval_stats.get("embed_degraded")),
                     "anchor_choice": "",
                 }
+        # 规则层缩小的实体池（2026-12-09）：池外候选（含检索补进的）一律不参与；
+        # 池内没有可用候选就按 no_candidate 拒答，不再回退到全库（41/43 真机错答
+        # 的直接原因是“分公司”问题在池内打平后回退到营业部表）。
+        if entity_scope:
+            candidates = _candidates_in_entity_scope(candidates, entity_scope)
         # 近失池（运行时观测，设计 §5.3b）：筛前留一份 —— `filter_candidates` 的各返回
         # 路径恒过 `strip_private_keys`（`_score` 被剥），score 回填只能从这份拿。
         pre_filter = list(candidates)
@@ -1144,6 +1501,7 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
         # 无候选兜底（dev 线 W?）：候选为空且允许回退时，按源选一个锚点再试。
         if (picked is None and config.NL2SQL_NO_CANDIDATE_FALLBACK
                 and not entity_name and data_source_id
+                and not entity_scope
                 and failure is not None
                 and failure.get("reason_code") == "no_candidate"):
             picked = await self._fallback_anchor(
@@ -1185,10 +1543,53 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
                                           schema_retrieval=schema_retrieval_scene),
                 kb_id=kb_id, entity_name=ent,
                 record_evidence=record_evidence)
+        # 生成前的确定性覆盖校验（2026-12-09）：问题解析出的期间起点不在该表日期
+        # 覆盖内 → 直接拒答，不调模型。模型只会「尽力而为」拿部分数据充数
+        # （问 5 月却给 11 月、问今年以来却给 16 天日度）。
+        compiled_row = await self._compiled_row(tenant_id, kb_id, ds_id)
+        coverage = _entity_coverage_from_row(compiled_row, ent)
+        table_note = _entity_description_from_row(compiled_row, ent)
+        question_time_hint = resolve_question_time(q, coverage)
+        if coverage is not None:
+            violation = coverage_violation(question_time_hint, coverage)
+        else:
+            # 表完全没有日期维度（无 coverage）：问题要按某月统计 → 拒答。
+            # 列名/描述已用期间承载（如“2026年截止10月综合得分”）时不拒答。
+            violation = missing_time_dimension_violation(
+                question_time_hint, q, resolved[1])
+        if violation:
+            return fail(
+                tenant_id, user_id, username, ip, q, ds_id,
+                "time_out_of_coverage", violation,
+                scene=observe.build_scene(
+                    multiturn=config.NL2SQL_MULTITURN,
+                    hints_meta=hints_meta,
+                    evolution_run=evolution_run_id,
+                    verified_stale=verified_stale_code,
+                    value_alias_rewrite=alias_rewrites or None,
+                    anchor=ent, recorder=recorder,
+                    mapping_slots=mapping_slots,
+                    schema_retrieval=schema_retrieval_scene),
+                kb_id=kb_id, entity_name=ent,
+                record_evidence=record_evidence)
+        question_time_payload = (
+            {
+                "from": question_time_hint.time_from,
+                "to": question_time_hint.time_to,
+                "label": question_time_hint.label,
+            }
+            if question_time_hint is not None else None
+        )
         source_object_id, columns, join_plan, samples_by_column, raw_constraints = resolved
         # N1-3：一次提问构建一个 run 级 Scope —— 禁止对 / 治理快照 / 密级 / 表
         # 白名单都从这里出；后续 guard / 治理改写 / 生成前过滤不再各自传参。
         scope = await build_scope(tenant_id, kb_id, ds_id, user_id)
+        # 默认删除口径（抽象 Schema 声明）：只读一次，供生成后的 deleted 校验用。
+        # 只取当前锚点主表：跨表 SQL 里各表同名删除列会互相误判（过站 c15 与
+        # 工单 c15=client_name），extras 表的删除过滤交给模型按列描述自行处理。
+        soft_deleted_columns = await _abstract_default_deleted_columns(
+            tenant_id, kb_id, ds_id,
+            {str(ent)} if ent else set())
         forbidden_pairs = list(scope.forbidden_pairs)
         join_plan = _filter_join_plan(join_plan, forbidden_pairs)
         gov = scope.gov
@@ -1349,6 +1750,59 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
                         preview_kwargs.update(include_details=True)
                     schema_preview, preview_tables = build_schema_preview(
                         entity_types, **preview_kwargs)
+        # 跨表（P1，2026-12-09）：问题点名多个源文件（“结合 b1 和 b4”“b6 和 b7”）时，
+        # 把额外表的列清单并入预览并扩 guard 白名单，模型据此写同源 join。
+        extra_date_columns: dict[str, str] = {}
+        if extra_entities:
+            extra_preview: list[dict] = []
+            extra_tables: set[str] = set()
+            anchor_entity = next(
+                (entity for entity in (compiled_row.get("entity_types") or [])
+                 if isinstance(entity, dict)
+                 and str(entity.get("name") or "") == ent),
+                None,
+            )
+            for extra_name in extra_entities:
+                extra_entity = next(
+                    (entity for entity in (compiled_row.get("entity_types") or [])
+                     if isinstance(entity, dict)
+                     and str(entity.get("name") or "") == extra_name),
+                    None,
+                )
+                if extra_entity is None:
+                    continue
+                extra_table = str(
+                    extra_entity.get("source_object_id") or extra_name)
+                extra_columns = []
+                for attr in extra_entity.get("attributes") or []:
+                    if not isinstance(attr, dict):
+                        continue
+                    physical = str(
+                        attr.get("physical_name") or attr.get("name") or "")
+                    if not physical:
+                        continue
+                    item = {"name": physical,
+                            "type": str(attr.get("type") or "string")}
+                    desc = str(attr.get("description") or "").strip()[:120]
+                    if desc:
+                        item["description"] = desc
+                        if "日期" in desc:
+                            extra_date_columns[physical] = extra_table
+                    extra_columns.append(item)
+                if not extra_columns:
+                    continue
+                extra_preview.append({
+                    "table": extra_table,
+                    "entity": extra_name,
+                    "columns": extra_columns,
+                })
+                extra_tables.add(extra_table)
+                if anchor_entity is not None and not cross_table_join_hint:
+                    cross_table_join_hint = _org_join_hint(
+                        anchor_entity, extra_entity)
+            if extra_preview:
+                schema_preview = list(schema_preview) + extra_preview
+                preview_tables = set(preview_tables) | extra_tables
         # N1-2：把检索命中的**物理列**前缀注入预览同名表（只加列、不加表 ——
         # `preview_tables`/安全闸白名单因此不受影响）。开关关 / 无检索列 → 不调用，
         # 预览与今天逐字节相同。
@@ -1448,8 +1902,44 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
                                           schema_retrieval=schema_retrieval_scene),
                 kb_id=kb_id, entity_name=ent,
                 record_evidence=record_evidence)
+        if not data_source_id:
+            try:
+                virtual_mode, virtual_publication = await self._ds.virtual_query_state(
+                    tenant_id, ds_id)
+            except ResourceNotFoundError:
+                virtual_mode, virtual_publication = "", None
+            if virtual_mode == "virtual" and virtual_publication is None:
+                return fail(
+                    tenant_id, user_id, username, ip, q, ds_id,
+                    "virtual_source_not_published",
+                    "该数据源尚未发布虚拟语义契约，或 active 发布已归档",
+                    kb_id=kb_id, entity_name=ent,
+                    record_evidence=record_evidence,
+                )
+            if virtual_mode == "managed":
+                return fail(
+                    tenant_id, user_id, username, ip, q, ds_id,
+                    "managed_source_snapshot_only",
+                    "该数据源已启用受管入湖，外部库实时查询已关闭；请查询平台语义快照",
+                    kb_id=kb_id, entity_name=ent,
+                    record_evidence=record_evidence,
+                )
         source, cfg = target
         engine = str(cfg.get("engine") or "")
+        virtual_allowed_tables = (
+            set(virtual_publication.get("table_allowlist") or [])
+            if virtual_publication else None
+        )
+        effective_max_rows = config.NL2SQL_MAX_ROWS
+        if virtual_publication:
+            effective_max_rows = min(
+                config.NL2SQL_MAX_ROWS,
+                int((virtual_publication.get("limits") or {}).get("max_rows")
+                    or config.NL2SQL_MAX_ROWS),
+            )
+        # semantic 发布源的列注释就是语义契约（源表头 + 单位），必须进提示；
+        # 其它源仍按 NL2SQL_COLUMN_DESC 开关的既有口径。
+        semantic_store = bool(cfg.get("semantic_store"))
         # ── N1-1 已验证查询快路径 ───────────────────────────────────────────
         # 命中 KB 级带参模板 ⇒ 渲染后走**同一条** guard → 治理 → 执行链，不调 LLM。
         # 开关关 / 演化基准流量 / 未命中 / stale 都直接落到下面的正常链路；
@@ -1475,9 +1965,13 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
                           if _vq_row is not None else None))
             if _vq_row is not None:
                 _vq_tables = verified.template_tables(_vq_sql, engine) or set()
+                _vq_allowed = (
+                    virtual_allowed_tables
+                    if virtual_allowed_tables is not None else _vq_tables
+                )
                 _vq_guarded = scope.guard(
                     _vq_sql, engine=engine,
-                    max_rows=config.NL2SQL_MAX_ROWS, allowed_tables=_vq_tables)
+                    max_rows=effective_max_rows, allowed_tables=_vq_allowed)
                 if not _vq_guarded.ok:
                     return fail(
                         tenant_id, user_id, username, ip, q, ds_id,
@@ -1487,6 +1981,19 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
                         audit_extra={"verified_query_id": _vq_row["id"]},
                         scene=_vq_scene, kb_id=kb_id, entity_name=ent,
                         record_evidence=record_evidence)
+                if virtual_publication:
+                    _vq_contract_ok, _vq_contract_reason = (
+                        VirtualSemanticPublicationService.validate_query_contract(
+                            _vq_guarded.sql, engine=engine,
+                            publication=virtual_publication))
+                    if not _vq_contract_ok:
+                        return fail(
+                            tenant_id, user_id, username, ip, q, ds_id,
+                            "virtual_join_not_allowed", _vq_contract_reason,
+                            rejected_sql=_vq_guarded.sql,
+                            audit_extra={"verified_query_id": _vq_row["id"]},
+                            scene=_vq_scene, kb_id=kb_id, entity_name=ent,
+                            record_evidence=record_evidence)
                 _vq_exec_sql = _vq_guarded.sql
                 if gov_active:
                     from ..governance.sql_rewrite import apply_governance
@@ -1514,8 +2021,12 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
                         "NL→SQL verified 执行失败: ds=%s engine=%s category=%s err=%s",
                         ds_id, engine, _vq_info.category, exc)
                     return fail(
-                        tenant_id, user_id, username, ip, q, ds_id, "exec_failed",
-                        _vq_info.safe_message, sql=_vq_exec_sql,
+                        tenant_id, user_id, username, ip, q, ds_id,
+                        (_virtual_exec_reason(exc) if virtual_publication
+                         else "exec_failed"),
+                        (str(exc) if isinstance(exc, QueryConcurrencyExceeded)
+                         else _vq_info.safe_message),
+                        sql=_vq_exec_sql,
                         audit_extra={
                             "verified_query_id": _vq_row["id"],
                             "exec_error_category": _vq_info.category,
@@ -1543,6 +2054,8 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
                 logger.info(
                     "NL→SQL verified 命中: ds=%s vq=%s rows=%d elapsed_ms=%d",
                     ds_id, _vq_row["id"], _vq_result["row_count"], _vq_elapsed_ms)
+                managed_meta = await _managed_result_meta(
+                    tenant_id, kb_id, source_object_id)
                 return {
                     "ok": True,
                     "not_answerable": False,
@@ -1558,6 +2071,7 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
                     "source": "verified",
                     "verified_query_id": _vq_row["id"],
                     "verified_query_name": _vq_row["name"],
+                    **managed_meta,
                 }
         # A1b：执行前 schema 级校验用的表→列索引。优先用编译行（缓存命中零会话）；
         # 行缺失时用本次已加载的锚点/1 跳/预览拼一份（缺表会让校验 fail-open）。
@@ -1603,7 +2117,7 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
             try:
                 answer_format = await predict_format(
                     q_retrieval, engine=engine, table_name=source_object_id or ent,
-                    columns=_prompt_columns(columns), joins=join_plan.joins,
+                    columns=_prompt_columns(columns, include_desc=semantic_store), joins=join_plan.joins,
                     hints=hint_texts or None, tenant_id=tenant_id,
                     kb_id=kb_id, user_id=user_id or "", trace_id=trace_id)
             except Exception as exc:  # noqa: BLE001 —— 预测是增能，失败不影响生成
@@ -1621,7 +2135,7 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
         if config.NL2SQL_PLANNER and (
                 not config.NL2SQL_PLANNER_SELECTIVE or join_plan.joins):
             plan_text = await plan_sql(
-                q_retrieval, table_name=source_object_id or ent, columns=_prompt_columns(columns),
+                q_retrieval, table_name=source_object_id or ent, columns=_prompt_columns(columns, include_desc=semantic_store),
                 joins=join_plan.joins, related_tables=join_plan.related_tables,
                 constraints=constraints, hints=hint_texts or None, today=today_text,
                 tenant_id=tenant_id, kb_id=kb_id, user_id=user_id or "",
@@ -1671,12 +2185,15 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
         b_retries = 0
         # LLM 生成失败重试（2026-10-30）：与 B/投影/空结果预算独立，最多一次。
         llm_retries = 0
+        # 生成后口径重写（日期谓词 + 复合口径，2026-12-09）：与 B/投影/空结果预算
+        # 独立，合计最多一次。
+        predicate_retried = False
         # payload 版本指纹（Task 4）：每次成功生成后从结果里取出（只送观测 scene）。
         # 循环外初始化：llm_failed 那一档拿不到当次指纹（生成没成），键不落。
         payload_version = ""
         # N1-5：语义条目 digest（只在开关开时算；关档不传 ⇒ payload 逐字节不变）。
         # 同一问句、同一结构下语义（role/unit/grain/values/description）变了 ⇒ 指纹变。
-        semantic_digest = (semantics.columns_digest(_prompt_columns(columns))
+        semantic_digest = (semantics.columns_digest(_prompt_columns(columns, include_desc=semantic_store))
                            if config.NL2SQL_COLUMN_SEMANTICS else "")
         # A3 执行工具的每问统计（跨尝试共享，只进观测 scene；开关关时恒 0）。
         exec_stats = {"calls": 0, "rows": 0, "errors": 0}
@@ -1687,7 +2204,9 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
                         + (1 if config.NL2SQL_PRECOMPILE_CHECK else 0)
                         + (1 if config.NL2SQL_EMPTY_REPAIR else 0)
                         + (1 if config.NL2SQL_LLM_RETRY else 0)
-                        + (1 if config.NL2SQL_UNIT_TESTER else 0))
+                        + (1 if config.NL2SQL_UNIT_TESTER else 0)
+                        + (1 if (config.NL2SQL_DATE_GUARD
+                                or config.NL2SQL_METRIC_SEMANTICS_GUARD) else 0))
         for attempt in range(max_attempts):
             value_stats = {"calls": 0, "hits": 0}
             if recorder is not None:
@@ -1725,16 +2244,19 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
                         known_tables.discard("")
                         exec_tool = _build_exec_tool(
                             source=source, cfg=cfg, engine=engine,
-                            allowed_tables=_exec_allowed_tables(
-                                # 物理名优先的回退只在 `exec_allowed_tables` 里实现一次。
-                                anchor_entity=ent, anchor_table=source_object_id,
-                                related_tables=join_plan.related_tables,
-                                known_tables=known_tables,
-                                lineage_edges=lineage_edges,
-                                join_edges=all_join_edges(
-                                    row["relation_types"], row["entity_types"],
-                                    forbidden_pairs=forbidden_pairs),
-                                max_hops=config.NL2SQL_JOIN_PATHS_MAX_HOPS),
+                            allowed_tables=(
+                                set(virtual_allowed_tables)
+                                if virtual_allowed_tables is not None
+                                else _exec_allowed_tables(
+                                    # 物理名优先的回退只在 `exec_allowed_tables` 里实现一次。
+                                    anchor_entity=ent, anchor_table=source_object_id,
+                                    related_tables=join_plan.related_tables,
+                                    known_tables=known_tables,
+                                    lineage_edges=lineage_edges,
+                                    join_edges=all_join_edges(
+                                        row["relation_types"], row["entity_types"],
+                                        forbidden_pairs=forbidden_pairs),
+                                    max_hops=config.NL2SQL_JOIN_PATHS_MAX_HOPS)),
                             scope=scope, stats=exec_stats,
                             schema_map=precompile_schema)
                     generated = await asyncio.wait_for(
@@ -1760,7 +2282,7 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
                                 execute_sql=exec_tool),
                             # `columns` 传**同一份**（samples 已由 evidence 那步按需合并进去）：
                             # 列清单与口径 / join 图同为该源那一行的直传语义（见上方注释）。
-                            engine=engine, table_name=source_object_id or ent, columns=_prompt_columns(columns),
+                            engine=engine, table_name=source_object_id or ent, columns=_prompt_columns(columns, include_desc=semantic_store),
                             max_rounds=config.NL2SQL_MULTITURN_MAX_ROUNDS,
                             max_tool_calls_per_round=config.NL2SQL_MULTITURN_MAX_TOOL_CALLS_PER_ROUND,
                             tenant_id=tenant_id, kb_id=kb_id, user_id=user_id,
@@ -1794,6 +2316,11 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
                             answer_format=answer_format or None,
                             few_shots=few_shots or None,
                             today=today_text,
+                            table_coverage=coverage,
+                            question_time=question_time_payload,
+                            table_note=table_note,
+                            cross_table=extra_entities or None,
+                            cross_table_join_hint=cross_table_join_hint,
                             tool_overrides=tool_overrides or None,
                             disabled_tools=disabled_tools or None),
                         timeout=float(config.NL2SQL_MULTITURN_TIMEOUT),
@@ -1813,7 +2340,7 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
                             # 编译 schema 行，回退后行为与修复前完全一致、不更坏。
                             # 实测 2026-09-30：四个源的编译 schema 已全部带满 `source_object_id`，
                             # 所以回退这一档现在只是保险 —— 它真被触发时值得看一眼是不是重生成漏了。
-                            table_name=source_object_id or ent, columns=_prompt_columns(columns),
+                            table_name=source_object_id or ent, columns=_prompt_columns(columns, include_desc=semantic_store),
                             # join 图（P0-2）：同源 1 跳、已校验可用；空时 payload 与单表版一致。
                             joins=join_plan.joins,
                             related_tables=join_plan.related_tables,
@@ -1853,6 +2380,10 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
                             tenant_id=tenant_id, kb_id=kb_id, user_id=user_id,
                             trace_id=trace_id,
                             retry_note=retry_note, today=today_text,
+                            table_coverage=coverage,
+                            question_time=question_time_payload,
+                            table_note=table_note,
+                            cross_table=extra_entities or None,
                         ),
                         timeout=float(config.NL2SQL_LLM_TIMEOUT),
                     )
@@ -1958,7 +2489,7 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
                     return await asyncio.wait_for(
                         generate_sql(
                             q, engine=engine, table_name=source_object_id or ent,
-                            columns=_prompt_columns(columns),
+                            columns=_prompt_columns(columns, include_desc=semantic_store),
                             joins=join_plan.joins,
                             related_tables=join_plan.related_tables,
                             joins_truncated=join_plan.truncated,
@@ -1988,7 +2519,12 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
                                    for t in (join_plan.related_tables or [])}),
                             tenant_id=tenant_id, kb_id=kb_id, user_id=user_id,
                             trace_id=trace_id,
-                            retry_note=note, today=today_text),
+                            retry_note=note, today=today_text,
+                            table_coverage=coverage,
+                            question_time=question_time_payload,
+                            table_note=table_note,
+                            cross_table=extra_entities or None,
+                            cross_table_join_hint=cross_table_join_hint),
                         timeout=float(config.NL2SQL_LLM_TIMEOUT),
                     )
 
@@ -2061,7 +2597,7 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
                     alt = await asyncio.wait_for(
                         generate_sql(
                             q_retrieval, engine=engine, table_name=source_object_id or ent,
-                            columns=_prompt_columns(columns),
+                            columns=_prompt_columns(columns, include_desc=semantic_store),
                             joins=join_plan.joins,
                             related_tables=join_plan.related_tables,
                             joins_truncated=join_plan.truncated,
@@ -2094,7 +2630,11 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
                                    for t in (join_plan.related_tables or [])}),
                             tenant_id=tenant_id, kb_id=kb_id, user_id=user_id,
                             trace_id=trace_id,
-                            retry_note=alt_note, today=today_text),
+                            retry_note=alt_note, today=today_text,
+                            table_coverage=coverage,
+                            question_time=question_time_payload,
+                            table_note=table_note,
+                            cross_table=extra_entities or None),
                         timeout=float(config.NL2SQL_LLM_TIMEOUT),
                     )
                 except Exception as exc:  # noqa: BLE001 —— 候选是增能，失败保 baseline
@@ -2184,6 +2724,10 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
                               | {t["table"] for t in (join_plan.related_tables or [])}
                               | (path_tables & known_tables)
                               | preview_tables)
+            # 虚拟发布源的白名单只认发布契约；编译 Schema 再旧、Join 规划再宽，
+            # 都不能把未发布表带进 SQL。
+            if virtual_allowed_tables is not None:
+                allowed_tables = set(virtual_allowed_tables)
             # 先做方言函数名归一（SQLite 的 logical_and → Postgres bool_and），
             # 再进安全闸：安全闸只管读写边界，不负责跨方言函数名。
             generated_sql = normalize_dialect_sql(generated["sql"], engine)
@@ -2196,12 +2740,16 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
                     # 确定性改写也可能让 SQL 变形；先过一次安全闸，不通过就用原文。
                     probe = scope.guard(
                         candidate_sql, engine=engine,
-                        max_rows=config.NL2SQL_MAX_ROWS,
+                        max_rows=effective_max_rows,
                         allowed_tables=allowed_tables)
                     if probe.ok:
                         generated_sql = candidate_sql
+            # 管理发布表名有 `_0` 后缀；模型偶尔把编译实体名当表名写，
+            # 只在补后缀后恰好命中白名单时做确定性替换（不猜表、不扩白名单）。
+            generated_sql = patch_table_suffix(
+                generated_sql, allowed_tables, engine=engine)
             guarded = scope.guard(generated_sql, engine=engine,
-                                  max_rows=config.NL2SQL_MAX_ROWS,
+                                  max_rows=effective_max_rows,
                                   allowed_tables=allowed_tables,
                                   offset=offset)
             if not guarded.ok:
@@ -2254,6 +2802,46 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
                             kb_id=kb_id, entity_name=ent,
                             record_evidence=record_evidence)
 
+            if virtual_publication:
+                _contract_ok, _contract_reason = (
+                    VirtualSemanticPublicationService.validate_query_contract(
+                        guarded.sql, engine=engine,
+                        publication=virtual_publication))
+                if not _contract_ok:
+                    return fail(
+                        tenant_id, user_id, username, ip, q, ds_id,
+                        "virtual_join_not_allowed", _contract_reason,
+                        rejected_sql=guarded.sql,
+                        audit_extra=_audit_extra(llm_extra, retried, first_error),
+                        scene=observe.build_scene(
+                            evolution_run=evolution_run_id,
+                            verified_stale=verified_stale_code,
+                            value_alias_rewrite=alias_rewrites or None,
+                            multiturn=config.NL2SQL_MULTITURN,
+                            hints_meta=hints_meta, anchor=ent,
+                            recorder=recorder, retried=retried,
+                            first_error=first_error or "",
+                            guard_reason=_contract_reason,
+                            rejection_kind="virtual_publication",
+                            concept_fields=len(concept_fields),
+                            concept_columns=n_concept_cols,
+                            mapping_slots=mapping_slots,
+                            payload_version=payload_version,
+                            projection_violation=projection_code,
+                            projection_retried=projection_retried,
+                            precompile_violation=precompile_code,
+                            precompile_retried=precompile_retried,
+                            exec_stats=exec_stats,
+                            empty_retried=empty_retried,
+                            value_stats=value_stats,
+                            plan_stats=plan_stats,
+                            preview_stats=preview_stats,
+                            format_stats=format_stats,
+                            candidate_stats=candidate_stats,
+                            schema_retrieval=schema_retrieval_scene),
+                        kb_id=kb_id, entity_name=ent,
+                        record_evidence=record_evidence)
+
             # A1b：执行前可构建性校验（列/别名）。只在 guard 通过后做；违规回一次
             # retry_note 再生成。它**不是安全闸**：解析失败/缺表一律 fail-open。
             if config.NL2SQL_PRECOMPILE_CHECK:
@@ -2271,7 +2859,7 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
                         generated_sql = normalize_dialect_sql(generated["sql"], engine)
                         guarded = scope.guard(
                             generated_sql, engine=engine,
-                            max_rows=config.NL2SQL_MAX_ROWS,
+                            max_rows=effective_max_rows,
                             allowed_tables=allowed_tables)
                         if not guarded.ok:
                             # 首发 SQL 反而不安全（理论不可达：它此前已过 guard）：
@@ -2280,7 +2868,7 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
                             generated_sql = _pc_second_sql
                             guarded = scope.guard(
                                 generated_sql, engine=engine,
-                                max_rows=config.NL2SQL_MAX_ROWS,
+                                max_rows=effective_max_rows,
                                 allowed_tables=allowed_tables)
                     precompile_code = _pc_v.code
                 elif _pc_v is not None:
@@ -2318,8 +2906,221 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
                     continue
 
             exec_sql = guarded.sql
+            # “最高+最低”若模型只写了单行（ORDER BY … LIMIT 1），确定性补成两行
+            # UNION（题 17/35）；补丁同样要过安全闸，失败则原样走下面的校验。
+            if _EXTREME_HIGH.search(q) and _EXTREME_LOW.search(q):
+                patched_sql = patch_extremes_pair(exec_sql, engine=engine)
+                if patched_sql:
+                    repaired = scope.guard(
+                        patched_sql, engine=engine,
+                        max_rows=effective_max_rows,
+                        allowed_tables=allowed_tables)
+                    if repaired.ok:
+                        exec_sql = repaired.sql
+                        logger.info(
+                            "NL→SQL 极值成对补丁: kb=%s ds=%s", kb_id, ds_id)
+            # 生成后、执行前的口径校验（2026-12-09）：日期谓词（单日等值 / LIKE 月词）
+            # + 复合口径（期初/期末不能用极值差、增幅必须带除法）+ 源文件标识 +
+            # 归属计数 TopN + “前N家”范围 + 多对象 LIMIT + 最新日期谓词。
+            # 命中 → 汇总反馈重写一次；二次仍违规 → 拒答（不执行，避免拿口径错的
+            # SQL 当答案）。
+            violations: list[tuple[str, str]] = []
+            check_date_columns = (
+                set((coverage or {}).get("columns") or ())
+                | set(extra_date_columns))
+            date_column_tables = {
+                str(column): str(source_object_id or ent)
+                for column in ((coverage or {}).get("columns") or ())
+                if str(column or "").strip()
+            }
+            date_column_tables.update(extra_date_columns)
+            text_time_columns = {
+                str(column.get("name") or "")
+                for column in columns
+                if isinstance(column, dict)
+                and str(column.get("type") or "") == "text"
+                and ("time" in str(column.get("description") or "").casefold()
+                     or "时间" in str(column.get("description") or ""))
+            }
+            # 文本时间列的裸 ::timestamp 确定性补丁（模型重试常忽略 NULLIF 提示）；
+            # 补丁同样过安全闸，失败则保持原 SQL 交给下面的校验。
+            if text_time_columns:
+                patched_sql = patch_time_casts(
+                    exec_sql, time_columns=text_time_columns)
+                if patched_sql:
+                    repaired = scope.guard(
+                        patched_sql, engine=engine,
+                        max_rows=effective_max_rows,
+                        allowed_tables=allowed_tables)
+                    if repaired.ok:
+                        exec_sql = repaired.sql
+                        logger.info(
+                            "NL→SQL 时间转换补丁: kb=%s ds=%s", kb_id, ds_id)
+            inspection_columns = {
+                str(column.get("name") or "")
+                for column in columns
+                if isinstance(column, dict)
+                and "inspection_qty" in str(column.get("description") or "")
+            }
+            deleted_columns = {
+                str(column.get("name") or "")
+                for column in columns
+                if isinstance(column, dict)
+                and "deleted" in str(column.get("description") or "").casefold()
+            }
+            test_type_columns = {
+                str(column.get("name") or "")
+                for column in columns
+                if isinstance(column, dict)
+                and ("test_type" in str(column.get("description") or "").casefold()
+                     or "测试类型" in str(column.get("description") or ""))
+            }
+            marker_columns = {
+                str(column.get("name") or "")
+                for column in columns
+                if isinstance(column, dict)
+                and ("标识" in str(column.get("description") or "")
+                     or "标志" in str(column.get("description") or ""))
+            }
+            group_columns = {
+                str(column.get("name") or "")
+                for column in columns
+                if isinstance(column, dict)
+                and ("组别" in str(column.get("description") or "")
+                     or "分组" in str(column.get("description") or ""))
+            }
+            if config.NL2SQL_DATE_GUARD and check_date_columns:
+                reason = date_predicate_violation(
+                    exec_sql, engine=engine,
+                    date_columns=check_date_columns,
+                    question_time=question_time_hint)
+                if reason:
+                    violations.append(("date_predicate_mismatch", reason))
+            if config.NL2SQL_METRIC_SEMANTICS_GUARD:
+                reason = metric_semantics_violation(
+                    exec_sql, engine=engine, question=q)
+                if reason:
+                    violations.append(("metric_semantics_mismatch", reason))
+            # “相差多少”必须返回差值（题 28：只列出两个原始值）。
+            reason = difference_violation(exec_sql, engine=engine, question=q)
+            if reason:
+                violations.append(("difference_missing", reason))
+            # 文本时间列不能裸 ::timestamp（题 9：空串转换失败）。
+            reason = time_cast_violation(
+                exec_sql, engine=engine, question=q,
+                text_time_columns=text_time_columns)
+            if reason:
+                violations.append(("time_cast_unsafe", reason))
+            # 时间差必须剔除负时长（题 7：出站早于进站拉低均值）。
+            reason = negative_duration_violation(
+                exec_sql, engine=engine, question=q,
+                time_columns=text_time_columns)
+            if reason:
+                violations.append(("negative_duration", reason))
+            # 卡单/停留时长不能以 NOW() 为基准（题 8：历史快照）。
+            reason = now_based_duration_violation(
+                exec_sql, engine=engine, question=q)
+            if reason:
+                violations.append(("now_based_duration", reason))
+            # AOI 缺陷率必须只统计 inspection_qty>0 的行（题 6 异常行放大 19 倍）。
+            reason = aoi_defect_rate_violation(
+                exec_sql, engine=engine, question=q,
+                inspection_columns=inspection_columns)
+            if reason:
+                violations.append(("aoi_defect_rate_unsafe", reason))
+            # 有删除标记的表默认过滤 deleted = 0（题 6 漏过滤导致总量偏差）。
+            reason = deleted_filter_violation(
+                exec_sql, engine=engine, question=q,
+                deleted_columns=deleted_columns,
+                default_columns=soft_deleted_columns)
+            if reason:
+                violations.append(("deleted_filter_missing", reason))
+            # 良率没指定首测时不能只算正常测试（题：上机测试良率按产品类型）。
+            reason = yield_scope_violation(
+                exec_sql, engine=engine, question=q,
+                test_type_columns=test_type_columns)
+            if reason:
+                violations.append(("yield_scope_mismatch", reason))
+            # 机台良率排名需过滤批次太少的机台（题 4 口径）。
+            reason = machine_ranking_threshold_violation(
+                exec_sql, engine=engine, question=q)
+            if reason:
+                violations.append(("machine_ranking_threshold", reason))
+            # 重测回收必须给出 BIN1 回收率（题 5 短问）。
+            reason = retest_recovery_violation(
+                exec_sql, engine=engine, question=q)
+            if reason:
+                violations.append(("retest_recovery_missing", reason))
+            # 源文件标识（b5/b7）不能当数据值过滤（题 96：c0 LIKE '%b5%' → None）。
+            reason = file_token_literal_violation(exec_sql, engine=engine)
+            if reason:
+                violations.append(("file_token_literal", reason))
+            # “归属最多/数量最多”必须是 GROUP BY + COUNT 的 TopN（题 99）。
+            reason = group_count_violation(exec_sql, engine=engine, question=q)
+            if reason:
+                violations.append(("group_count_mismatch", reason))
+            # 组别问题不能用“重点标识/标志”列过滤（题 66：c1='重点' → 0 行）。
+            reason = group_marker_filter_violation(
+                exec_sql, engine=engine, question=q,
+                marker_columns=marker_columns,
+                group_columns=group_columns)
+            if reason:
+                violations.append(("group_marker_filter_mismatch", reason))
+            # “前 100 家”这类范围条件不能丢（题 99：SQL 少了排名 <= 100）。
+            reason = rank_filter_violation(exec_sql, engine=engine, question=q)
+            if reason:
+                violations.append(("rank_filter_missing", reason))
+            # “分别/哪些”要多个对象：GROUP BY 后不能 LIMIT 1（题 99）。
+            reason = top_n_limit_violation(exec_sql, engine=engine, question=q)
+            if reason:
+                violations.append(("top_n_limit_mismatch", reason))
+            # “最高和最低”要成对返回（题 17/35：只答了一半）。
+            reason = extremes_pair_violation(exec_sql, engine=engine, question=q)
+            if reason:
+                violations.append(("extremes_pair_mismatch", reason))
+            # “最新”必须按日期列取最新一天（题 99：join 后未限日期 → 多天）。
+            reason = latest_date_violation(
+                exec_sql, engine=engine, question=q,
+                date_columns=check_date_columns, coverage=coverage,
+                column_tables=date_column_tables)
+            if reason:
+                violations.append(("latest_date_missing", reason))
+            if violations:
+                predicate_code = violations[0][0]
+                predicate_violation = "\n".join(text for _, text in violations)
+                if not predicate_retried:
+                    predicate_retried = True
+                    retry_note = predicate_violation
+                    extra_notes = _static_guard_notes(q, date_column_tables)
+                    if extra_notes:
+                        retry_note += "\n" + "\n".join(
+                            note for note in extra_notes
+                            if note not in retry_note)
+                    logger.info(
+                        "NL→SQL 口径违规，重写一次: kb=%s ds=%s code=%s "
+                        "detail=%s sql=%s",
+                        kb_id, ds_id, predicate_code, predicate_violation,
+                        exec_sql[:600])
+                    continue
+                logger.info(
+                    "NL→SQL 口径违规（重试后），拒答: kb=%s ds=%s code=%s sql=%s",
+                    kb_id, ds_id, predicate_code, exec_sql[:600])
+                return fail(
+                    tenant_id, user_id, username, ip, q, ds_id,
+                    predicate_code, predicate_violation,
+                    scene=observe.build_scene(
+                        multiturn=config.NL2SQL_MULTITURN,
+                        hints_meta=hints_meta,
+                        evolution_run=evolution_run_id,
+                        verified_stale=verified_stale_code,
+                        value_alias_rewrite=alias_rewrites or None,
+                        anchor=ent, recorder=recorder,
+                        mapping_slots=mapping_slots,
+                        schema_retrieval=schema_retrieval_scene),
+                    kb_id=kb_id, entity_name=ent,
+                    record_evidence=record_evidence)
             if gov_active:
-                gov_result = scope.rewrite(guarded.sql, engine=engine)
+                gov_result = scope.rewrite(exec_sql, engine=engine)
                 if not gov_result.ok:
                     if empty_fallback is not None:
                         logger.warning("NL→SQL 空结果重写被治理拒绝，回退原始空结果: kb=%s ds=%s",
@@ -2404,8 +3205,12 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
                         exec_sql, err, with_tools=bool(config.NL2SQL_MULTITURN))
                     logger.warning("NL→SQL 执行失败(可修复)，将重试一次: ds=%s err=%s", ds_id, err)
                     continue
-                return fail(tenant_id, user_id, username, ip, q, ds_id, "exec_failed",
-                            info.safe_message, sql=exec_sql,
+                return fail(tenant_id, user_id, username, ip, q, ds_id,
+                            (_virtual_exec_reason(exc) if virtual_publication
+                             else "exec_failed"),
+                            (str(exc) if isinstance(exc, QueryConcurrencyExceeded)
+                             else info.safe_message),
+                            sql=exec_sql,
                             audit_extra={
                                 **(_audit_extra(llm_extra, retried, first_error) or {}),
                                 "exec_error_category": info.category,
@@ -2442,7 +3247,7 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
                     and int(result.get("row_count") or 0) == 0):
                 for factor, candidate in scale_candidates(exec_sql, q):
                     probe = guard_sql(candidate, engine=engine,
-                                      max_rows=config.NL2SQL_MAX_ROWS,
+                                      max_rows=effective_max_rows,
                                       allowed_tables=allowed_tables,
                                       forbidden_pairs=forbidden_pairs)
                     if not probe.ok:
@@ -2547,6 +3352,23 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
         )
         logger.info("NL→SQL 问答: ds=%s engine=%s rows=%d truncated=%s elapsed_ms=%d",
                     ds_id, engine, result["row_count"], guarded.limit_applied, elapsed_ms)
+        # 阶段一：字段级单位/展示名（来自编译 schema 的属性 description）。
+        # 映射失败只回退列名，不猜单位；不影响主结果。
+        column_meta: list[dict] = []
+        try:
+            row = await schema_read.load_compiled_row(tenant_id, kb_id, ds_id)
+            attrs = attribute_map((row or {}).get("entity_types") or [], ent)
+            column_meta = build_column_meta(
+                exec_sql, result["columns"], attrs, engine=engine,
+            )
+        except Exception as exc:  # noqa: BLE001 — 单位是增益项，失败不影响答案
+            logger.debug("result column meta failed: %s", exc)
+            column_meta = [
+                {"name": str(column), "display_name": str(column), "unit": ""}
+                for column in result["columns"]
+            ]
+        managed_meta = await _managed_result_meta(
+            tenant_id, kb_id, source_object_id)
         response = {
             "ok": True,
             "not_answerable": False,
@@ -2555,6 +3377,7 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
             "entity_name": ent,
             "sql": exec_sql,
             "columns": result["columns"],
+            "column_meta": column_meta,
             "rows": [[_jsonable(v) for v in row] for row in result["rows"]],
             "row_count": result["row_count"],
             "truncated": guarded.limit_applied,
@@ -2562,7 +3385,36 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
             "next_offset": (
                 offset + len(result["rows"])
                 if guarded.limit_applied else None),
+            **managed_meta,
         }
+        # AOI 双口径（题 6）：主 SQL 已剔除 inspection_qty=0 的异常行（推荐口径），
+        # 再按「原始汇总（未清洗）」跑一次对照，回答里同时给出两个口径——
+        # 这是题库演示「系统比人细心」的关键对照。对照是增益项，任何失败都忽略。
+        caliber_compare = None
+        raw_sql = strip_inspection_positive_filter(
+            exec_sql, engine=engine, question=q,
+            inspection_columns=inspection_columns)
+        if raw_sql:
+            probe = scope.guard(
+                raw_sql, engine=engine, max_rows=effective_max_rows,
+                allowed_tables=allowed_tables)
+            if probe.ok:
+                try:
+                    raw_result = await run_readonly(source, cfg, probe.sql)
+                except Exception as exc:  # noqa: BLE001 —— 对照失败不影响主答案
+                    logger.info("AOI 原始口径对照执行失败（忽略）: %s", exc)
+                else:
+                    if int(raw_result.get("row_count") or 0) > 0:
+                        caliber_compare = {
+                            "label": "原始汇总（未清洗，含检验数为 0 的异常行）",
+                            "columns": list(raw_result.get("columns") or []),
+                            "rows": [[_jsonable(v) for v in row]
+                                     for row in (raw_result.get("rows") or [])],
+                            "row_count": raw_result.get("row_count"),
+                            "sql": probe.sql,
+                        }
+        if caliber_compare:
+            response["caliber_compare"] = caliber_compare
         return attach_blocks(response)
 
     @staticmethod
@@ -2777,11 +3629,52 @@ class Nl2SqlService(MetricAskMixin, LineageSearchMixin):
         by_table = {str(e.get("source_object_id") or "").strip(): e
                     for e in entity_types if isinstance(e, dict)}
         related = []
+        seen_tables: set[str] = set()
         for table in (join_plan.related_tables or [])[:MAX_RELATED_ENTITIES]:
             name = str((table or {}).get("table") or "").strip()
             compiled_entity = by_table.get(name)
             if compiled_entity is not None:
                 related.append((compiled_entity, None))
+                seen_tables.add(name)
+
+        # 按抽象实体的落点补 hints：同一概念在其他数据源的物理表/列
+        # 也参与本次提问的列语义提示，而不是只看当前数据源。
+        anchor_abstract = next(
+            (item for item in abstract_entities or []
+             if isinstance(item, dict)
+             and str(item.get("name") or "").strip() == ent),
+            None,
+        )
+        if anchor_abstract is not None:
+            for source in (anchor_abstract.get("sources") or []):
+                if not isinstance(source, dict) or source.get("included") is False:
+                    continue
+                source_id = str(source.get("data_source_id") or "").strip()
+                source_entity = str(source.get("entity_name") or "").strip()
+                if not source_id or not source_entity or source_id == ds_id:
+                    continue
+                if len(related) >= MAX_RELATED_ENTITIES:
+                    break
+                source_row = await schema_read.load_compiled_row(
+                    tenant_id, kb_id, source_id,
+                )
+                if not source_row:
+                    continue
+                for entity in source_row.get("entity_types") or []:
+                    if not isinstance(entity, dict):
+                        continue
+                    table = str(entity.get("source_object_id") or "").strip()
+                    if (
+                        str(entity.get("name") or "").strip() != source_entity
+                        and table.split(".")[-1] != source_entity
+                    ):
+                        continue
+                    if table and table in seen_tables:
+                        break
+                    related.append((entity, None))
+                    if table:
+                        seen_tables.add(table)
+                    break
         try:
             return build_auto_hints(
                 question=question, entity_name=ent, entity_types=entity_types,
