@@ -92,6 +92,12 @@ export interface KnowledgeSearchHistoryItem {
   pendingActions?: PendingActionView[];
   /** 服务端回写的动作执行结果（历史回放） */
   actionResults?: ActionExecutionRecord[];
+  /** [问数] 历史快照：数据路径结构化块（来自 metadata.data_blocks，回放用） */
+  dataBlocks?: DataBlock[] | null;
+  /** [问数] 历史快照：数据引用（SQL/表格单独展示） */
+  dataReferences?: DataReference[] | null;
+  /** [问数] 历史快照：血缘解释块（有内容才存） */
+  dataLineage?: DataLineageBlock | null;
 }
 
 /** 问答动作提案卡片（服务端待办脱敏视图）。 */
@@ -262,6 +268,8 @@ export interface KnowledgeSearchStreamParams {
    * 该端点拒绝异管线知识库，调用方需先把 kbIds 收敛为 kb_type=jonex_wiki 的库。
    */
   wiki?: boolean;
+  /** 仅显式追问时传入上一轮 Wiki 流的会话 ID */
+  previousSearchSessionId?: string;
   /** 严格模式配置（缺省时后端使用默认值） */
   strictConfig?: KnowledgeSearchStrictConfig;
   /**
@@ -416,6 +424,18 @@ export interface DataBlock {
   /** N1-1：② 命中已验证查询时由后端下发；老后端不带 ⇒ 前端不渲染标记。 */
   source?: 'verified' | null;
   verified_query_name?: string | null;
+  /** 阶段二 B：受管入湖结果的来源与批次新鲜度。 */
+  source_mode?: 'managed' | null;
+  managed_publication_id?: string | null;
+  managed_batch_id?: string | null;
+  source_schema?: string | null;
+  source_table?: string | null;
+  source_observed_at?: string | null;
+  freshness?: {
+    age_seconds: number | null;
+    stale: boolean;
+    active_batch_at: string;
+  } | null;
 }
 
 /** [①②] `/search/data` 路线的数据引用（SQL/表格单独展示，不混进正文）。 */
@@ -738,6 +758,8 @@ export interface SearchSession {
   wikiProgress?: WikiProgressEvent[];
   /** [jonex] 后端 Wiki 检索会话 id：刷新 / 离开页面回来后凭它恢复订阅 */
   wikiSessionId?: string;
+  /** 当前标签页实际提交的唯一 Wiki 知识库 */
+  wikiKnowledgeBaseId?: string;
   queryOutcomes?: KnowledgeSearchHistoryItem['queryOutcomes'];
   /** 本次检索使用的档位（块头标签用；历史回放可为空） */
   mode?: KnowledgeSearchUiMode;

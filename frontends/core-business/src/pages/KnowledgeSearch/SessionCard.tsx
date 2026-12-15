@@ -1052,6 +1052,7 @@ interface SessionCardProps {
   /** [jonex] 以图问知识：把**整个会话**交回去 —— 重新检索要沿用它的图片、原话等，
    *  只传 query+domainId 会丢掉附图，且新历史不带图。 */
   onReSearch: (session: SearchSession) => void;
+  onFollowup?: () => void;
   /** [①②] 候选 chip 提交：`{ds_id: entity_name}`（可多个源），父级走 handleSearch 的 pins 通道 */
   onPickCandidate?: (pins: Record<string, string>) => void;
   onClear: () => void;
@@ -1086,6 +1087,7 @@ export default function SessionCard({
   onToggleRefs,
   onStop,
   onReSearch,
+  onFollowup,
   onPickCandidate,
   onClear,
   onTextOnlyRetry,
@@ -1329,6 +1331,11 @@ export default function SessionCard({
               {new Date(session.startedAt).toLocaleString()}
             </span>
           ) : null}
+          {onFollowup && (
+            <Button size="small" onClick={onFollowup}>
+              {t('knowledgeSearch.followup')}
+            </Button>
+          )}
           {running ? (
             <Button size="small" icon={<StopOutlined />} onClick={onStop}>
               {t('knowledgeSearch.stopGenerate')}

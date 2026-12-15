@@ -2,6 +2,7 @@ import React from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button, message } from 'antd';
 import { CaretDownOutlined, CaretRightOutlined, CopyOutlined } from '@ant-design/icons';
+import copyToClipboard from 'copy-to-clipboard';
 import type { ReasoningIOItem, ReasoningStep } from '@/types/knowledgeSearch';
 
 /** 单元格取值：缺失显示「—」（缺失 ≠ 0 / 空字符串），对象折叠为 JSON 文本。 */
@@ -259,14 +260,14 @@ export function ReasoningRawJson({ step }: { step: ReasoningStep }) {
   const truncated = raw.length > 20000;
 
   const onCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(raw);
-      setCopied(true);
-      message.success(t('knowledgeSearch.ioCopied'));
-      window.setTimeout(() => setCopied(false), 1500);
-    } catch {
+    // 走 copy-to-clipboard：非安全上下文（内网 http）下 navigator.clipboard 不存在，它会回落到 execCommand。
+    if (!(await copyToClipboard(raw))) {
       message.warning(t('knowledgeSearch.ioCopyFailed'));
+      return;
     }
+    setCopied(true);
+    message.success(t('knowledgeSearch.ioCopied'));
+    window.setTimeout(() => setCopied(false), 1500);
   };
 
   return (

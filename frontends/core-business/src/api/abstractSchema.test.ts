@@ -143,6 +143,21 @@ describe('mapConstructResult', () => {
     });
   });
 
+  it('全部重来的差异摘要与孤儿概念映射', () => {
+    const mapped = mapConstructResult({
+      diff: {
+        kept_concepts: 2, added_concepts: 1, merged_concepts: 0,
+        landings_cleared: 3, landings_kept: 4, landings_added: 1,
+        orphan_concepts: [{ name: '旧概念', was_existing: true }],
+      },
+    });
+    expect(mapped.diff).toEqual({
+      keptConcepts: 2, addedConcepts: 1, mergedConcepts: 0,
+      landingsCleared: 3, landingsKept: 4, landingsAdded: 1,
+      orphanConcepts: [{ name: '旧概念', displayName: undefined, wasExisting: true }],
+    });
+  });
+
   it('空/畸形回包给全零兜底，不抛', () => {
     expect(mapConstructResult(undefined)).toEqual({
       schemaVersion: 0,
@@ -178,6 +193,7 @@ describe('mapFocusPreview', () => {
     });
     expect(mapped.seeds[0]).toEqual({
       dataSourceId: 'ds_a', entityName: 'Job', sourceName: '招聘库',
+      displayName: '', sourceTable: '',
       description: '职位', role: 'focus', concept: '职位',
     });
     expect(mapped.seeds[2].role).toBe('focus'); // 脏 role 归一到 focus
@@ -219,6 +235,61 @@ describe('mapGenerateResult', () => {
   it('无 focus 键（全量路径）→ undefined', () => {
     expect(mapGenerateResult({}).focus).toBeUndefined();
     expect(mapGenerateResult({}).droppedSources).toBe(0);
+  });
+});
+
+describe('全部重来 diff / 孤儿概念映射', () => {
+  it('diff：snake → camel；孤儿概念列表原样带回', () => {
+    const mapped = mapGenerateResult({
+      id: 'oas_1',
+      schema: { entities: [], relations: [] },
+      diff: {
+        kept_concepts: 4,
+        added_concepts: 2,
+        merged_concepts: 1,
+        landings_cleared: 3,
+        landings_kept: 5,
+        landings_added: 2,
+        orphan_concepts: [
+          { name: '旧概念', display_name: 'Old', was_existing: true },
+          { name: '新孤儿', was_existing: false },
+        ],
+      },
+    });
+    expect(mapped.diff).toEqual({
+      keptConcepts: 4,
+      addedConcepts: 2,
+      mergedConcepts: 1,
+      landingsCleared: 3,
+      landingsKept: 5,
+      landingsAdded: 2,
+      orphanConcepts: [
+        { name: '旧概念', displayName: 'Old', wasExisting: true },
+        { name: '新孤儿', wasExisting: false },
+      ],
+    });
+  });
+
+  it('无 diff 键 → undefined（旧服务端回包不报错）', () => {
+    expect(mapGenerateResult({ id: 'oas_1', schema: { entities: [], relations: [] } }).diff)
+      .toBeUndefined();
+  });
+
+  it('实体级 orphan 与行级 orphan_count 映射', () => {
+    const mapped = mapGenerateResult({
+      id: 'oas_1',
+      orphan_count: 1,
+      schema: {
+        entities: [
+          { name: '孤儿', sources: [], attributes: [], orphan: true },
+          { name: '有效', sources: [], attributes: [] },
+        ],
+        relations: [],
+      },
+    });
+    expect(mapped.schema.entities[0].orphan).toBe(true);
+    expect(mapped.schema.entities[1].orphan).toBe(false);
+    expect(mapped.orphanCount).toBe(1);
   });
 });
 

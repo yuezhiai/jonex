@@ -1,5 +1,5 @@
 import React from 'react';
-import { Image } from 'antd';
+import { Button, Image } from 'antd';
 import type { WikiSourceImage } from '@/types/domainKnowledge';
 
 /** Only authenticated metadata can supply URLs. Markdown src is never fetched. */
@@ -37,7 +37,7 @@ export default function WikiSourcePicture({
         </span>
       )}
       <span style={{ display: 'block', fontSize: 12, color: 'var(--yx-text-secondary)', marginTop: 6 }}>
-        {label} · {image.source_name}
+        <span className="wiki-image-caption">{label}</span><span className="wiki-image-caption-divider" aria-hidden="true"> · </span>{image.source_name}
         {page ? ` · 第 ${page} 页` : ''}
         {image.usage === 'visual_evidence' ? ' · 已读图' : ' · 原文配图'}
         {isWikiPictureUrl(image.original_url) && (
@@ -56,6 +56,17 @@ export default function WikiSourcePicture({
           </>
         )}
       </span>
+      {image.context_evidence?.filter(context => context.text !== label || context.page_number !== page).map(context => (
+        <span key={`${context.path}:${context.start_char}:${context.end_char}`}
+          style={{ display: 'block', fontSize: 12, color: 'var(--yx-text-secondary)', marginTop: 4 }}>
+          {context.text}
+          {onOpenSource && context.page_number != null && (
+            <> · <Button type="link" size="small" onClick={() => onOpenSource({ ...image,
+              source_locator: { ...image.source_locator, page_number: context.page_number ?? undefined },
+            })}>第 {context.page_number} 页</Button></>
+          )}
+        </span>
+      ))}
     </span>
   );
 }

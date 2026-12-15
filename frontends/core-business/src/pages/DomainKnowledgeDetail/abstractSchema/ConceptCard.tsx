@@ -24,10 +24,12 @@ interface Props {
   selected: boolean;
   onToggleSelect: (uid: string) => void;
   onChange: (next: AbstractEntity) => void;
+  /** 人工确认删除整条概念（不是「删源」）。父组件按 uid 移除。 */
+  onDelete: () => void;
 }
 
 export default function ConceptCard({
-  concept, uid, readOnly, selected, onToggleSelect, onChange,
+  concept, uid, readOnly, selected, onToggleSelect, onChange, onDelete,
 }: Props) {
   const { t } = useTranslation();
 
@@ -87,15 +89,29 @@ export default function ConceptCard({
           <Text type="secondary">
             {t('abstractSchema.sourceCount', { count: concept.sources.length })}
           </Text>
+          {concept.orphan && (
+            <Tag icon={<WarningOutlined />} color="warning">
+              {t('abstractSchema.orphanTag')}
+            </Tag>
+          )}
         </Space>
       }
       extra={
         <Popconfirm
           title={t('abstractSchema.deleteConceptConfirm', { name: concept.name })}
-          onConfirm={() => onChange({ ...concept, sources: [], aliases: [] })}
+          okText={t('common.delete')}
+          cancelText={t('common.cancel')}
+          onConfirm={onDelete}
           disabled={readOnly}
         >
-          <Button type="text" danger size="small" icon={<DeleteOutlined />} disabled={readOnly} />
+          <Button
+            type="text"
+            danger
+            size="small"
+            icon={<DeleteOutlined />}
+            aria-label={t('abstractSchema.deleteConceptConfirm', { name: concept.name })}
+            disabled={readOnly}
+          />
         </Popconfirm>
       }
     >

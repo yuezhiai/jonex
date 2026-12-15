@@ -73,6 +73,7 @@ import type {
 } from '@/types/knowledgeSearch';
 import { PageContent } from '@jonex/shared-lib';
 import SearchPanel from './SearchPanel';
+import { getWikiFollowupSessionId } from './searchPanelUtils';
 import SearchHistorySidebar from './SearchHistorySidebar';
 import { resolveDomainWarning } from './searchDomainAvailability';
 import { isNoAnswerResponse } from './noAnswerDetection';
@@ -80,6 +81,9 @@ import { useStickyScroll } from './useStickyScroll';
 import SessionCard from './SessionCard';
 import WelcomeEmpty from './WelcomeEmpty';
 import WikiEvidenceDrawer from './WikiEvidenceDrawer';
+import { isWikiAuthoredCitation } from './WikiAuthoredCitation';
+import { preferredLocation } from './citationIndex';
+import { resolveWikiEvidencePlayback } from './wikiEvidencePlayback';
 import styles from './PageLayout.module.scss';
 
 const STAT_CARD_CONFIG: {
@@ -389,6 +393,7 @@ const KnowledgeSearch = function KnowledgeSearch() {
   // [jonex] 检索模式（按钮组）：fast=快速检索 /search/mix，deep=深度检索 /search/deep，
   // wiki=Wiki 检索 /search/jonex_wiki（只落在 jonex_wiki 链路的库上）
   const [searchMode, setSearchMode] = useState<KnowledgeSearchUiMode>('fast');
+  const [followupSessionId, setFollowupSessionId] = useState<string>();
   const [strictConfig, setStrictConfig] = useState<KnowledgeSearchStrictConfig>(DEFAULT_FAST_STRICT_CONFIG);
 
   const [overview, setOverview] = useState<KnowledgeSearchOverview | null>(null);
@@ -414,6 +419,7 @@ const KnowledgeSearch = function KnowledgeSearch() {
    * 回到页面直接接着看（见 `store/knowledgeSearchRuntime.ts`）。
    */
   const activeSearch = useKnowledgeSearchRuntimeStore((s) => s.session);
+  const activeSpaceId = useKnowledgeSearchRuntimeStore((s) => s.spaceId);
   const setActiveSearch = useKnowledgeSearchRuntimeStore((s) => s.setSession);
   const beginSearchRun = useKnowledgeSearchRuntimeStore((s) => s.beginRun);
   const setSearchContext = useKnowledgeSearchRuntimeStore((s) => s.setContext);
@@ -674,32 +680,45 @@ const KnowledgeSearch = function KnowledgeSearch() {
   const [refsExpandedMap, setRefsExpandedMap] = useState<Record<string, boolean>>({});
 
   // 查看原文：全部走统一弹层；视频/音频带时间锚点时定位到时间点
-  const [wikiEvidence, setWikiEvidence] = useState<KnowledgeReference | null>(null);
-  const openReference = useCallback(
-    (ref: KnowledgeReference, loc?: KnowledgeReferenceLocation) => {
-      if (ref.query_id && ref.evidence_handle && ref.kb_id) {
-        setWikiEvidence(ref);
-        return;
-      }
+  const [wikiEvidence, setWikiEvidence] = useState<{
+    reference: KnowledgeReference; location?: KnowledgeReferenceLocation;
+  } | null>(null);
+  const openReferenceDocument = useCallback(
+    (ref: KnowledgeReference, loc?: KnowledgeReferenceLocation, evidencePage?: number | null) => {
       // [jonex] §image-refs P3-2: 图片引用也走统一弹层。
       // asset_url 是对象存储预签名直链，预览还是下载全由对象的 Content-Type 决定
       // （文档内嵌图资产的类型由入库侧写，历史对象可能是 octet-stream）——一旦被浏览器
       // 判成下载，链接就没法在应用内看，「下载原始文件」入口也随弹层一起丢了。
       // 引用命中 chunk + 位置字段 → 文档查看器按需加载 bbox 高亮
       const { chunkIndex, expect } = toSpanRequest(loc);
+      const locatedPage = loc?.page_no != null ? loc.page_no + 1 : null;
+      const pinnedMedia = (ref.media_type === 'video' || ref.media_type === 'audio')
+        && loc?.evidence_ref?.kind === 'media_segment' ? () => resolveWikiEvidencePlayback(ref, loc) : undefined;
       openDocument({
         docId: ref.doc_id,
         fileName: ref.file_name,
         mediaType: ref.media_type,
         timeStart: loc?.time_start ?? null,
         timeEnd: loc?.time_end ?? null,
+        pinnedMedia,
         // 后端 page_no 为 0-based（MinerU page_idx），PDF viewer #page=N 为 1-based
-        page: loc?.page_no != null ? loc.page_no + 1 : null,
+        page: loc?.type === 'image' ? locatedPage ?? evidencePage : evidencePage ?? locatedPage,
         chunkIndex,
         spanExpect: expect,
       });
     },
     [openDocument],
+  );
+  const openReference = useCallback(
+    (ref: KnowledgeReference, loc?: KnowledgeReferenceLocation) => {
+      const location = loc ?? preferredLocation(ref);
+      if ((ref.query_id && ref.evidence_handle && ref.kb_id) || isWikiAuthoredCitation(location)) {
+        setWikiEvidence({ reference: ref, location });
+        return;
+      }
+      openReferenceDocument(ref, loc);
+    },
+    [openReferenceDocument],
   );
 
   /**
@@ -721,6 +740,7 @@ const KnowledgeSearch = function KnowledgeSearch() {
     });
     attachEpochRef.current += 1;
     setActiveHistoryIndex(null);
+    setFollowupSessionId(undefined);
     setQuery('');
     setSessionVote(null);
     setDislikeOpen(false);
@@ -819,6 +839,23 @@ const KnowledgeSearch = function KnowledgeSearch() {
     },
     [visibleDomains],
   );
+
+  const eligibleFollowupId = !historySnapshotLoadingId
+    && (activeSpaceId ?? null) === (global.currentSpaceId ?? null)
+    && activeSearch?.status === 'done' && !!parseThink(activeSearch.rawAnswer).answer
+    ? getWikiFollowupSessionId(activeSearch, visibleDomains.find((domain) => domain.id === selectedDomain), searchMode)
+    : undefined;
+  const isFollowingUp = Boolean(eligibleFollowupId && followupSessionId === eligibleFollowupId);
+
+  useEffect(() => {
+    if (!isFollowingUp) setFollowupSessionId(undefined);
+  }, [isFollowingUp]);
+
+  const handleFollowup = () => {
+    if (!eligibleFollowupId || !activeSearch) return;
+    setFollowupSessionId(eligibleFollowupId);
+    setQuery((value) => (value === activeSearch.query || value === activeSearch.imageQuestion ? '' : value));
+  };
 
   /** 拉取某条检索历史（history_id）的权威反馈状态，覆盖本地缓存与选中态 */
   const fetchAnswerFeedback = useCallback(async (historyId: string, sessionId: string) => {
@@ -976,9 +1013,12 @@ const KnowledgeSearch = function KnowledgeSearch() {
       imageIds?: string[];
       imageQuestion?: string;
       keepHistoryActive?: boolean;
+      /** [问数] 本次结果的数据块数量：数据检索没有引用，侧栏「N 条结果」按它计 */
+      dataBlockCount?: number;
     }) => {
       const domain = visibleDomains.find((d) => d.id === params.domainId);
       const refCount = params.references.length;
+      const resultCount = Math.max(refCount, params.dataBlockCount ?? 0);
       saveKnowledgeSearchHistory('', {
         // 后端已经写过这条历史时更新同一条，避免重复行丢掉卡片元数据
         historyId: params.historyId,
@@ -991,7 +1031,7 @@ const KnowledgeSearch = function KnowledgeSearch() {
         domain: domain?.name ?? '',
         answerPreview: buildAnswerPreview(params.accumulatedAnswer),
         referenceCount: refCount,
-        resultCount: refCount,
+        resultCount,
         status: 'done',
         durationMs: params.elapsedMs,
         // [jonex] 检索历史快照：完整答案 + 引用 + 推理链落库，点击历史直接展示（不重新检索）
@@ -1064,6 +1104,7 @@ const KnowledgeSearch = function KnowledgeSearch() {
         domainId?: string;
         strictConfig?: KnowledgeSearchStrictConfig | null;
         wiki?: boolean;
+        previousSearchSessionId?: string;
         /** [jonex] 以图问知识：历史「重新检索」时沿用原来的图片 id（不重新识别） */
         imageIds?: string[];
         /** [jonex] 以图问知识：「重试」时复用会话里留着的那组压缩图（输入区已清空） */
@@ -1090,6 +1131,7 @@ const KnowledgeSearch = function KnowledgeSearch() {
         !options?.imageIds?.length &&
         (attachedImages.length > 0 || retryFiles.length > 0);
       if (!trimmedQuery && !usingAttached) return;
+      setFollowupSessionId(undefined);
 
       // [jonex] 以图问知识：**用户原话只在当次附图检索时取输入框**。
       //
@@ -1164,6 +1206,16 @@ const KnowledgeSearch = function KnowledgeSearch() {
           && kbTypes.length > 0
           && kbTypes.length === scopedKbIds.length
           && kbTypes.every((kbType) => kbType === 'jonex_wiki'));
+      const wikiKnowledgeBaseId = isWikiSession && scopedKbIds.length === 1 ? scopedKbIds[0] : undefined;
+      const previousSearchSessionId = options?.previousSearchSessionId;
+      if (previousSearchSessionId) {
+        const runtime = useKnowledgeSearchRuntimeStore.getState();
+        const currentFollowupId = getWikiFollowupSessionId(runtime.session, pickedDomain, effectiveSearchMode);
+        if (!wikiKnowledgeBaseId || runtime.spaceId !== spaceIdAtStart || currentFollowupId !== previousSearchSessionId) {
+          message.warning(t('knowledgeSearch.followupUnavailable'));
+          return;
+        }
+      }
       // ── [jonex] 以图问知识：先识别、再检索（两步式）────────────────
       // 会话与输入框的处理：
       // - 输入框文字**保持现状**（下面的 setQuery(trimmedQuery)，既不，也不回填识别结果）
@@ -1208,6 +1260,7 @@ const KnowledgeSearch = function KnowledgeSearch() {
           startedAt: Date.now(),
           mode: effectiveSearchMode,
           wiki: isWikiSession,
+          wikiKnowledgeBaseId,
           rawAnswer: '',
           // 有图时先进识别阶段，卡片上显示「识别图片中…」
           status: usingAttached ? 'recognizing' : 'searching',
@@ -1272,6 +1325,7 @@ const KnowledgeSearch = function KnowledgeSearch() {
           kbTypes,
           deep: effectiveSearchMode === 'deep',
           wiki: effectiveSearchMode === 'wiki',
+          previousSearchSessionId,
           ontologyData: effectiveSearchMode === 'ontologyData',
           data: effectiveSearchMode === 'data',
           queryImageIds: imageIdsForHistory,
@@ -1283,6 +1337,8 @@ const KnowledgeSearch = function KnowledgeSearch() {
         let streamError: Error | null = null;
         let accumulatedAnswer = '';
         let finalReferences: KnowledgeReference[] = [];
+        // [问数] 数据检索没有引用，侧栏「N 条结果」按数据块数量计；落库也在后端
+        let finalDataBlockCount = 0;
         // 后端搜索已写历史时返回的 id：前端补存用它更新同一条，避免重复历史
         let backendHistoryId: string | undefined;
         const startTime = Date.now();
@@ -1325,6 +1381,7 @@ const KnowledgeSearch = function KnowledgeSearch() {
                 Array.isArray(meta?.data_references) && meta.data_references.length > 0
                   ? (meta.data_references as DataReference[])
                   : null;
+              if (metaBlocks) finalDataBlockCount = metaBlocks.length;
               setActiveSearch((prev) =>
                 prev?.id === sessionId
                   ? {
@@ -1362,6 +1419,9 @@ const KnowledgeSearch = function KnowledgeSearch() {
               // [jonex] answer-feedback 锚点：检索响应下发检索历史 id
               if (applied.historyId) backendHistoryId = applied.historyId;
               finalReferences = applied.references;
+              if (Array.isArray(meta?.data_blocks) && meta.data_blocks.length > 0) {
+                finalDataBlockCount = meta.data_blocks.length;
+              }
             },
           },
           controller.signal,
@@ -1389,6 +1449,7 @@ const KnowledgeSearch = function KnowledgeSearch() {
           imageIds: imageIdsForHistory,
           imageQuestion: userQuestion || undefined,
           keepHistoryActive: options?.keepHistoryActive,
+          dataBlockCount: finalDataBlockCount,
         });
       } catch (error) {
         if (controller.signal.aborted) return;
@@ -1396,11 +1457,20 @@ const KnowledgeSearch = function KnowledgeSearch() {
         // 超限类错误带回了后端生效中的上限，顺手刷新前端缓存（下次就不会再撞）
         syncLimitsFromError(error);
         const msg = error instanceof Error ? error.message : t('knowledgeSearch.searchFailed');
+        const code = (error as { code?: string } | null)?.code;
+        const followupUnavailable = previousSearchSessionId
+          && (code === 'query_followup_unavailable' || code === 'query_followup_publication_changed');
         // ⚠️ 识别失败时**不会**自动退化成纯文字检索（D2）：
         // 那样用户会以为图片参与了检索，而实际上没有。所以这里只把卡片置成错误态，
         // 由用户自己选「仅用文字检索」或「重试」。
         setActiveSearch((prev) =>
-          prev?.id === sessionId ? { ...prev, status: 'error' as const, errorMessage: msg } : prev,
+          prev?.id === sessionId
+            ? {
+                ...prev,
+                status: 'error' as const,
+                errorMessage: followupUnavailable ? t('knowledgeSearch.followupUnavailable') : msg,
+              }
+            : prev,
         );
         setThinkExpandedMap((prev) => ({ ...prev, [sessionId]: false }));
       } finally {
@@ -1612,6 +1682,7 @@ const KnowledgeSearch = function KnowledgeSearch() {
 
   const handleHistoryClick = useCallback(
     async (item: KnowledgeSearchHistoryItem, index: number) => {
+      setFollowupSessionId(undefined);
       // [jonex] 以图问知识：`query` 存的是识别产出的检索文本，不是用户输入。
       // 点击这类历史时输入框保持空白，避免把识别结果当成用户原话回填。
       setQuery(item.queryImages?.length ? '' : item.query);
@@ -1675,6 +1746,11 @@ const KnowledgeSearch = function KnowledgeSearch() {
           toolResults: item.toolResults ?? null,
           pendingActions: item.pendingActions ?? null,
           actionResults: item.actionResults ?? null,
+          // [问数] 数据检索的结果产物（表格块/SQL/血缘）随历史快照回放；
+          // 老数据没有这些键 ⇒ null（与改造前的空态一致）
+          dataBlocks: snapshot.dataBlocks ?? null,
+          dataReferences: snapshot.dataReferences ?? null,
+          dataLineage: snapshot.dataLineage ?? null,
         });
         // 历史回放也记进运行态：离开页面再回来时这张卡片仍要留着（不是被当成空态清掉）
         setSearchContext({
@@ -1728,6 +1804,7 @@ const KnowledgeSearch = function KnowledgeSearch() {
   }, [abortActiveSearch, clearPendingWikiSearch, setActiveSearch]);
 
   const handleClearSearch = useCallback(() => {
+    setFollowupSessionId(undefined);
     // 清空 = 主动放弃当前检索：终止后台任务，别让它继续跑
     abortActiveSearch();
     const pending = activeSearchRef.current?.wikiSessionId;
@@ -1933,6 +2010,7 @@ const KnowledgeSearch = function KnowledgeSearch() {
         onToggleReasoning={(id) => setReasoningExpandedMap((prev) => ({ ...prev, [id]: !prev[id] }))}
         onToggleRefs={(id) => setRefsExpandedMap((prev) => ({ ...prev, [id]: !prev[id] }))}
         onStop={handleStopSearch}
+        onFollowup={eligibleFollowupId ? handleFollowup : undefined}
         onReSearch={(session) =>
           void handleSearch(session.query, {
             domainId: session.domainId,
@@ -2052,13 +2130,23 @@ const KnowledgeSearch = function KnowledgeSearch() {
                   query={query}
                   isSearching={isSearching}
                   searchMode={searchMode}
-                  onSearchModeChange={setSearchMode}
+                  onSearchModeChange={(mode) => {
+                    setFollowupSessionId(undefined);
+                    setSearchMode(mode);
+                  }}
                   strictConfig={strictConfig}
                   onStrictConfigChange={setStrictConfig}
                   onDomainChange={handleDomainChange}
                   onQueryChange={setQuery}
-                  onSearch={() => void handleSearch()}
+                  onSearch={() => void handleSearch(undefined, {
+                    previousSearchSessionId: isFollowingUp ? eligibleFollowupId : undefined,
+                  })}
                   onStop={handleStopSearch}
+                  followup={isFollowingUp && eligibleFollowupId && activeSearch ? {
+                    sessionId: eligibleFollowupId,
+                    question: activeSearch.imageQuestion || activeSearch.query,
+                    onCancel: () => setFollowupSessionId(undefined),
+                  } : undefined}
                   attachedImages={attachedImages}
                   onAttachImages={(files) => void handleAttachImages(files)}
                   onRemoveImage={handleRemoveImage}
@@ -2088,10 +2176,11 @@ const KnowledgeSearch = function KnowledgeSearch() {
 
         {/* 统一文档查看弹层（视频/音频可定位到时间点） */}
         {viewer}
-        <WikiEvidenceDrawer reference={wikiEvidence} onClose={() => setWikiEvidence(null)}
-          onOriginal={(ref, page) => {
+        <WikiEvidenceDrawer reference={wikiEvidence?.reference ?? null} location={wikiEvidence?.location}
+          onClose={() => setWikiEvidence(null)}
+          onOriginal={(ref, location, page) => {
             setWikiEvidence(null);
-            openDocument({ docId: ref.doc_id, fileName: ref.file_name, mediaType: ref.media_type, page: page ?? null });
+            openReferenceDocument(ref, location, page);
           }} />
       </PageContent>
     </>

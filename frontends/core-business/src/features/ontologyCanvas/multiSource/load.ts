@@ -6,14 +6,17 @@
 import { request, getData, type ApiResponse } from '@/api/request';
 import { listDataSources } from '@/api/dataSource';
 import { getAbstractSchema } from '@/api/abstractSchema';
+import { listStructuredDataAssets } from '@/api/structuredDataAssets';
 import { compiledSchemaSources } from '@/utils/dataSourceDisplay';
 
 import type { ServerSchema } from '../adapters.js';
-import type { ConceptInput, SourceInput } from './model.js';
+import type { ConceptInput, ManagedTableInfo, SourceInput } from './model.js';
 
 export interface MultiSourceData {
   sources: SourceInput[];
   concepts: ConceptInput[];
+  /** 平台 semantic 表全名 / 裸表名 → 受管来源信息。 */
+  managedTables: Record<string, ManagedTableInfo>;
   /** 抽象 schema 的状态（proposed = 草稿，未参与检索）；没有抽象 schema 时为 null */
   abstractStatus: 'proposed' | 'active' | null;
 }
@@ -29,7 +32,29 @@ export async function getCompiledSchema(kbId: string, dataSourceId: string): Pro
 }
 
 export async function loadMultiSourceData(kbId: string): Promise<MultiSourceData> {
-  const [dsList, abstract] = await Promise.all([listDataSources(kbId), getAbstractSchema(kbId)]);
+  const [dsList, abstract, publications] = await Promise.all([
+    listDataSources(kbId),
+    getAbstractSchema(kbId),
+    listStructuredDataAssets(kbId),
+  ]);
+  const dataSourceNames = new Map(dsList.map((source) => [source.id, source.name]));
+  const managedTables: Record<string, ManagedTableInfo> = {};
+  for (const publication of publications.items || []) {
+    if (publication.source_kind !== 'db_table') continue;
+    const info: ManagedTableInfo = {
+      semanticSchema: publication.semantic_schema,
+      tableName: publication.table_name,
+      dataSourceId: publication.data_source_id,
+      dataSourceName: publication.data_source_id
+        ? dataSourceNames.get(publication.data_source_id)
+        : undefined,
+      sourceSchema: publication.source_schema,
+      sourceTable: publication.source_table,
+      sourceObservedAt: publication.source_observed_at,
+    };
+    managedTables[`${publication.semantic_schema}.${publication.table_name}`] = info;
+    managedTables[publication.table_name] = info;
+  }
 
   // ETL 来源没有自己的编译 schema（config 指向一个 database 源）→ 不进多源视图，
   // 否则会多出一条永远没有 schema 的幻影源列。
@@ -37,6 +62,9 @@ export async function loadMultiSourceData(kbId: string): Promise<MultiSourceData
     compiledSchemaSources(dsList).map(async (ds) => ({
       id: ds.id,
       name: ds.name,
+      sourceOrigin: ds.sourceOrigin,
+      semanticMode: String(ds.configJson?.semantic_mode || ''),
+      virtualActive: ds.virtualActive === true,
       schema: await getCompiledSchema(kbId, ds.id),
     })),
   );
@@ -54,5 +82,10 @@ export async function loadMultiSourceData(kbId: string): Promise<MultiSourceData
       })),
   }));
 
-  return { sources, concepts, abstractStatus: abstract?.status ?? null };
+  return {
+    sources,
+    concepts,
+    managedTables,
+    abstractStatus: abstract?.status ?? null,
+  };
 }

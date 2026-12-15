@@ -20,6 +20,8 @@ export interface DataSourceInstance {
   accessMethodId?: string;
   accessType: AccessType;
   name: string;
+  /** 来源：系统自动创建（上传默认源 / 语义发布）或用户手动接入 */
+  sourceOrigin?: 'system_upload' | 'semantic_publish' | 'user_added';
   configJson: Record<string, any>;
   syncMode: 'manual' | 'scheduled';
   status: 'active' | 'paused' | 'error';
@@ -27,6 +29,10 @@ export interface DataSourceInstance {
   lastSyncStatus?: string | null;
   lastSyncMessage?: string | null;
   documentCount: number;
+  /** 该数据源是否已有编译 Schema（有则前端只保留「编辑 Schema」）。 */
+  hasSchema?: boolean;
+  /** 是否存在 active 虚拟语义发布（归档后仍可能是 virtual 模式）。 */
+  virtualActive?: boolean;
   createdAt?: string | null;
   updatedAt?: string | null;
   // 仅创建 api_push / 重置 key 时一次性返回

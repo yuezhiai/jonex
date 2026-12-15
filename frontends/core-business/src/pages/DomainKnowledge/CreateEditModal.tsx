@@ -15,6 +15,8 @@ interface CreateEditModalProps {
     kb_type?: KnowledgeBaseType;
     /** 结构化开关：创建默认 false；编辑回填当前值。始终为布尔（后端按布尔落库） */
     structured_enabled: boolean;
+    /** 解析完成后自动发布 verified 简单单表；默认 true，可关 */
+    auto_publish_verified_tables?: boolean;
   }) => void;
   onCancel: () => void;
   /**
@@ -72,6 +74,7 @@ const KB_DESCRIPTION_MAX_LENGTH = 200;
 export default function CreateEditModal({ open, editingKb, submitting, onOk, onCancel, kbTypes, defaultKbType }: CreateEditModalProps) {
   const { t } = useTranslation();
   const [form] = Form.useForm();
+  const structuredEnabled = Form.useWatch('structured_enabled', form);
   const isEdit = !!editingKb;
 
   // [jonex] KB_ENABLED_TYPES 过滤：**只作用于创建时的单选组**。
@@ -98,6 +101,9 @@ export default function CreateEditModal({ open, editingKb, submitting, onOk, onC
         kb_type: editingKb?.kbType ?? defaultType,
         // 结构化开关：创建默认关；编辑回填当前值（缺省按关处理）
         structured_enabled: editingKb?.structuredEnabled ?? false,
+        // 自动发布：缺省开（与后端列默认一致）
+        auto_publish_verified_tables:
+          editingKb?.autoPublishVerifiedTables ?? true,
       });
     }
   }, [open, editingKb, form, defaultType]);
@@ -110,6 +116,8 @@ export default function CreateEditModal({ open, editingKb, submitting, onOk, onC
         name: values.name,
         description: values.description,
         structured_enabled: values.structured_enabled === true,
+        auto_publish_verified_tables:
+          values.auto_publish_verified_tables !== false,
         ...(isEdit ? {} : { kb_type: values.kb_type as KnowledgeBaseType }),
       });
     } catch {
@@ -238,6 +246,17 @@ export default function CreateEditModal({ open, editingKb, submitting, onOk, onC
         >
           <Switch />
         </Form.Item>
+
+        {structuredEnabled === true && (
+          <Form.Item
+            name="auto_publish_verified_tables"
+            label={t('domainKnowledge.autoPublishVerifiedTables')}
+            valuePropName="checked"
+            extra={t('domainKnowledge.autoPublishVerifiedTablesDesc')}
+          >
+            <Switch />
+          </Form.Item>
+        )}
 
         {/* [jonex] 新建 KB 默认配置说明（仅创建模式） */}
         {!isEdit && (

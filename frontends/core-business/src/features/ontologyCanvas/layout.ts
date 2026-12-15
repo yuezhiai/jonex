@@ -55,6 +55,8 @@ export const REGION_PAD = 16;
 export const REGION_HEADER = 28;
 /** 相邻区域之间的横向间距 */
 const REGION_GAP = 96;
+/** 父源内容与嵌套子分区之间的纵向间距 */
+const CHILD_GAP = 44;
 
 /**
  * 节点高度的保守预算：徽章（**included** 落点、按源去重）超过 `NODE_HEIGHT` 已覆盖的两行时，
@@ -180,4 +182,99 @@ export function layoutRegions(
   }
 
   return { positions, regions };
+}
+
+export interface NestedLayoutGroup {
+  sourceId: string;
+  entityIds: readonly string[];
+  children?: ReadonlyArray<{
+    sourceId: string;
+    entityIds: readonly string[];
+  }>;
+}
+
+export interface NestedSourceRegion extends SourceRegion {
+  parentSourceId?: string;
+  nested?: boolean;
+}
+
+/**
+ * 带子分区的区域布局：父源一块大框，子分区（如受管入湖）排在自己的
+ * 网格下方，并作为**嵌套框**返回。父框宽度同时容纳自身与子分区。
+ */
+export function layoutNestedRegions(
+  groups: ReadonlyArray<NestedLayoutGroup>,
+  columns = COLUMNS,
+  heightOf: (id: string) => number = () => NODE_HEIGHT,
+): {
+  positions: Record<string, { x: number; y: number }>;
+  regions: SourceRegion[];
+  nestedRegions: NestedSourceRegion[];
+} {
+  const positions: Record<string, { x: number; y: number }> = {};
+  const regions: SourceRegion[] = [];
+  const nestedRegions: NestedSourceRegion[] = [];
+  let cursorX = ORIGIN_X;
+
+  for (const group of groups) {
+    const ownIds = group.entityIds;
+    const children = group.children ?? [];
+    let y = ORIGIN_Y + REGION_HEADER;
+    let ownWidth = 0;
+    let ownHeight = 0;
+
+    if (ownIds.length) {
+      const cols = Math.max(1, Math.min(columns, ownIds.length));
+      const grid = layoutGrid(ownIds, cols, cursorX, y, heightOf);
+      Object.assign(positions, grid.positions);
+      ownWidth = cols * NODE_WIDTH + (cols - 1) * GAP_X;
+      ownHeight = grid.height;
+      y += ownHeight + (children.length ? CHILD_GAP : 0);
+    }
+
+    let contentWidth = ownWidth;
+    for (const child of children) {
+      const childTop = y;
+      const childIds = child.entityIds;
+      const childCols = Math.max(1, Math.min(columns, childIds.length || 1));
+      const childGrid = layoutGrid(
+        childIds, childCols, cursorX + REGION_PAD,
+        childTop + REGION_HEADER, heightOf,
+      );
+      Object.assign(positions, childGrid.positions);
+      const childGridWidth = childIds.length
+        ? childCols * NODE_WIDTH + (childCols - 1) * GAP_X
+        : NODE_WIDTH;
+      const childRegionHeight = REGION_HEADER
+        + (childIds.length ? childGrid.height : NODE_HEIGHT)
+        + REGION_PAD * 2;
+      nestedRegions.push({
+        sourceId: child.sourceId,
+        parentSourceId: group.sourceId,
+        nested: true,
+        x: cursorX,
+        y: childTop,
+        width: childGridWidth + REGION_PAD * 2,
+        height: childRegionHeight,
+      });
+      contentWidth = Math.max(contentWidth, childGridWidth + REGION_PAD * 2);
+      y = childTop + childRegionHeight + CHILD_GAP;
+    }
+
+    const width = contentWidth + REGION_PAD * 2;
+    const height = y - (children.length ? CHILD_GAP : 0) + REGION_PAD
+      - (ORIGIN_Y - REGION_PAD);
+    regions.push({
+      sourceId: group.sourceId,
+      x: cursorX - REGION_PAD,
+      y: ORIGIN_Y - REGION_PAD,
+      width,
+      height: (ownIds.length || children.length)
+        ? height
+        : REGION_HEADER + NODE_HEIGHT + REGION_PAD * 2,
+    });
+    cursorX += width + REGION_GAP;
+  }
+
+  return { positions, regions, nestedRegions };
 }

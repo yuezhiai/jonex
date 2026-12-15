@@ -200,6 +200,7 @@ const DomainKnowledge = function DomainKnowledge() {
     description?: string;
     kb_type?: KnowledgeBaseType;
     structured_enabled: boolean;
+    auto_publish_verified_tables?: boolean;
   }) => {
     setCreateSubmitting(true);
     try {
@@ -208,6 +209,8 @@ const DomainKnowledge = function DomainKnowledge() {
         space_id: global.currentSpaceId!,
         description: values.description?.trim() || undefined,
         structured_enabled: values.structured_enabled === true,
+        auto_publish_verified_tables:
+          values.auto_publish_verified_tables !== false,
       };
       if (editingKb) {
         // [jonex] 编辑时绝不能带 kb_type：类型创建后不可变，后端会抛 err.kb.kb_type_immutable

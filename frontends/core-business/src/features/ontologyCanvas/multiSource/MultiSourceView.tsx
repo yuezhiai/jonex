@@ -6,17 +6,18 @@
  * 其余压暗。只读——编辑走数据源级画布（`OntologyCanvasPage`）与知识库级抽象编辑器
  * （`AbstractSchemaEditorPage`）。
  */
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Alert, Button, Checkbox, Empty, Spin, Tag } from 'antd';
 import { ReloadOutlined } from '@ant-design/icons';
 import { Controls, MarkerType, ReactFlow, ReactFlowProvider, ViewportPortal, type Edge } from '@xyflow/react';
 import { useTranslation } from 'react-i18next';
 
-import { layoutRegions, orderByDegree } from '../layout.js';
+import { layoutNestedRegions, orderByDegree } from '../layout.js';
 import { MultiSourceEntityNode, type MultiSourceNodeType } from './MultiSourceEntityNode.js';
 import { buildMultiSourceModel } from './model.js';
 import { loadMultiSourceData, type MultiSourceData } from './load.js';
 import { sourceColor } from './palette.js';
+import { dataSourceOriginLabel, dataSourceOriginShort } from '@/utils/dataSourceDisplay';
 import './styles.scss';
 
 /** 首屏缩放：与单源画布一致（节点宽 220px，0.75 下约 165px，正文可读）。 */
@@ -24,7 +25,9 @@ const READABLE_ZOOM = 0.75;
 
 const nodeTypes = { msEntity: MultiSourceEntityNode };
 
-export function MultiSourceView({ kbId }: { kbId: string }): ReactNode {
+export function MultiSourceView({ kbId }: {
+  kbId: string;
+}): ReactNode {
   const { t } = useTranslation();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string>();
@@ -33,6 +36,7 @@ export function MultiSourceView({ kbId }: { kbId: string }): ReactNode {
   const [disabledSources, setDisabledSources] = useState<Set<string>>(new Set());
   /** 选中的概念（高亮其全部落点）；undefined = 无 */
   const [selectedConcept, setSelectedConcept] = useState<string>();
+  const [expandedNodes, setExpandedNodes] = useState<Set<string>>(new Set());
   const [crossOnly, setCrossOnly] = useState(false);
   const [reloadTick, setReloadTick] = useState(0);
 
@@ -51,23 +55,73 @@ export function MultiSourceView({ kbId }: { kbId: string }): ReactNode {
     return () => { cancelled = true; };
   }, [kbId, reloadTick]);
 
+  /**
+   * 「全部数据源」是只读快照：上传/发布/增量构造发生在别的页签时，
+   * 本视图不会自己收到通知。页签重新可见、窗口聚焦、或每 30 秒做一次
+   * **静默刷新**（不重置过滤/选中、不闪 loading），新表/新概念就能自动出现。
+   */
+  const silentRef = useRef(false);
+  const silentRefresh = useCallback(async () => {
+    if (silentRef.current) return;
+    silentRef.current = true;
+    try {
+      setData(await loadMultiSourceData(kbId));
+    } catch {
+      // 静默刷新失败保留旧视图；用户仍可手动点「刷新」看错误。
+    } finally {
+      silentRef.current = false;
+    }
+  }, [kbId]);
+
+  useEffect(() => {
+    const onFocus = () => {
+      if (document.visibilityState === 'visible') void silentRefresh();
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onFocus);
+    const timer = window.setInterval(onFocus, 30000);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onFocus);
+      window.clearInterval(timer);
+    };
+  }, [silentRefresh]);
+
   const model = useMemo(
-    () => (data ? buildMultiSourceModel(data.sources, data.concepts) : undefined),
+    () => (data ? buildMultiSourceModel(
+      data.sources, data.concepts, data.managedTables,
+    ) : undefined),
     [data],
   );
 
-  /** 布局：每个源一组，组内按连接度排（hub 在前）；空源也给区域框 */
+  /** 布局：父源一块区域，受管入湖等子分区嵌在父源区域内。 */
   const layout = useMemo(() => {
     if (!model) return undefined;
-    const groups = model.sources.map((source) => {
+    const topLevel = model.sources.filter((source) => !source.parentSourceId);
+    const groups = topLevel.map((source) => {
       const own = model.entities.filter((entity) => entity.sourceId === source.id);
       const ordered = orderByDegree(
         own,
         model.relations.filter((relation) => relation.sourceId === source.id),
       );
-      return { sourceId: source.id, entityIds: ordered.map((entity) => entity.id) };
+      const children = model.sources
+        .filter((child) => child.parentSourceId === source.id)
+        .map((child) => {
+          const childOwn = model.entities.filter(
+            (entity) => entity.sourceId === child.id,
+          );
+          return {
+            sourceId: child.id,
+            entityIds: childOwn.map((entity) => entity.id),
+          };
+        });
+      return {
+        sourceId: source.id,
+        entityIds: ordered.map((entity) => entity.id),
+        children,
+      };
     });
-    return layoutRegions(groups);
+    return layoutNestedRegions(groups);
   }, [model]);
 
   /** 跨源概念面板行：有跨源连线的排前面，只剩失效落点的殿后 */
@@ -98,6 +152,15 @@ export function MultiSourceView({ kbId }: { kbId: string }): ReactNode {
     );
   }, [model, disabledSources, crossOnly]);
 
+  const toggleExpanded = useCallback((id: string) => {
+    setExpandedNodes((previous) => {
+      const next = new Set(previous);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
   const nodes = useMemo<MultiSourceNodeType[]>(() => {
     if (!model || !layout) return [];
     return model.entities
@@ -109,12 +172,17 @@ export function MultiSourceView({ kbId }: { kbId: string }): ReactNode {
           id: entity.id,
           type: 'msEntity' as const,
           position: layout.positions[entity.id] ?? { x: 0, y: 0 },
-          data: { entity, color: sourceColor(entity.sourceIndex) },
+          data: {
+            entity,
+            color: sourceColor(entity.sourceIndex),
+            expanded: expandedNodes.has(entity.id),
+            onToggle: toggleExpanded,
+          },
           draggable: false,
           className: [highlighted ? 'ms-node-hl' : '', dimmed ? 'ms-node-dim' : ''].filter(Boolean).join(' '),
         };
       });
-  }, [model, layout, visibleEntityIds, selectedConcept]);
+  }, [model, layout, visibleEntityIds, selectedConcept, expandedNodes, toggleExpanded]);
 
   const edges = useMemo<Edge[]>(() => {
     if (!model) return [];
@@ -200,6 +268,37 @@ export function MultiSourceView({ kbId }: { kbId: string }): ReactNode {
               <span className="ms-source-name">{source.name}</span>
               <span className="ms-source-count">
                 {source.hasSchema ? t('multiSource.entityCount', { n: source.entityCount }) : t('multiSource.noSchema')}
+                {source.managedCount > 0 && !source.isManagedGroup
+                  ? ` · ${t('multiSource.managedCount', { n: source.managedCount })}`
+                  : ''}
+              </span>
+              <span className="ms-source-tags">
+                {dataSourceOriginShort(source.sourceOrigin, t) ? (
+                  <Tag
+                    color={source.sourceOrigin === 'user_added' ? undefined : 'blue'}
+                    title={dataSourceOriginLabel(source.sourceOrigin, t)}
+                    style={{ marginInlineEnd: 0 }}
+                  >
+                    {dataSourceOriginShort(source.sourceOrigin, t)}
+                  </Tag>
+                ) : null}
+                {source.semanticMode === 'managed' ? (
+                  <Tag color="cyan" style={{ marginInlineEnd: 0 }}>
+                    {source.managedCount > 0
+                      ? t('managedIngestion.entry')
+                      : t('multiSource.managedSourceTag')}
+                  </Tag>
+                ) : null}
+                {source.semanticMode === 'virtual' ? (
+                  <Tag
+                    color={source.virtualActive ? 'geekblue' : 'default'}
+                    style={{ marginInlineEnd: 0 }}
+                  >
+                    {source.virtualActive
+                      ? t('virtualPublication.entry')
+                      : t('virtualPublication.archivedTag')}
+                  </Tag>
+                ) : null}
               </span>
             </label>
           ))}
@@ -274,6 +373,26 @@ export function MultiSourceView({ kbId }: { kbId: string }): ReactNode {
                       <span className="ms-region-label" style={{ color: sourceColor(index) }}>
                         {source?.name}
                         {source && !source.hasSchema ? ` · ${t('multiSource.noSchema')}` : ''}
+                      </span>
+                    </div>
+                  );
+                })}
+                {layout.nestedRegions.map((region) => {
+                  const source = model.sources.find((item) => item.id === region.sourceId);
+                  const index = model.sources.findIndex((item) => item.id === region.sourceId);
+                  return (
+                    <div
+                      key={region.sourceId}
+                      className="ms-region ms-region-nested"
+                      style={{
+                        transform: `translate(${region.x}px, ${region.y}px)`,
+                        width: region.width,
+                        height: region.height,
+                        borderColor: `${sourceColor(index)}88`,
+                      }}
+                    >
+                      <span className="ms-region-label" style={{ color: sourceColor(index) }}>
+                        {source?.name || t('managedIngestion.entry')}
                       </span>
                     </div>
                   );

@@ -6,6 +6,10 @@ export interface ResultTextBlock {
 
 export interface ResultColumn {
   name: string;
+  display_name?: string;
+  unit?: string;
+  precision?: number | string;
+  dimension?: string;
   type?: string;
 }
 
@@ -27,6 +31,8 @@ export interface ResultChartBlock {
   chart_type: 'line' | 'bar';
   x: string;
   series: ResultChartSeries[];
+  /** Y 轴单位；后端量纲门禁通过时提供。 */
+  y_unit?: string;
 }
 
 export type ResultBlock = ResultTextBlock | ResultTableBlock | ResultChartBlock;

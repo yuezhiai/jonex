@@ -12,7 +12,9 @@ import { useTranslation } from 'react-i18next';
 import { useEffect, useState } from 'react';
 import type { AbstractMetric } from '../../api/abstractSchema';
 import { listDataSources } from '@/api/dataSource';   // 同目录 LandingSection.tsx:21 同款；元素形状 { id, name }
-import { compiledSchemaSources } from '@/utils/dataSourceDisplay';
+import {
+  compiledSchemaSources, dataSourceOriginLabel,
+} from '@/utils/dataSourceDisplay';
 
 const ADDITIVITY_OPTIONS = [
   { value: 'additive', label: 'additive（可加）' },
@@ -38,7 +40,13 @@ export default function MetricsPanel({ kbId, value, onChange, disabled }: Props)
       .then((list) => {
         if (!alive) return;
         // ETL 来源没有自己的编译 schema，不能当指标落点目标；其余类型原样保留。
-        setDsOptions(compiledSchemaSources(list || []).map((d: any) => ({ value: d.id, label: d.name || d.id })));
+        setDsOptions(compiledSchemaSources(list || []).map((d: any) => {
+          const origin = dataSourceOriginLabel(d.sourceOrigin, t);
+          return {
+            value: d.id,
+            label: origin ? `${d.name || d.id} · ${origin}` : (d.name || d.id),
+          };
+        }));
       })
       .catch(() => undefined);      // ds 名单拉不到不阻塞编辑：下拉空、手输仍可（未知值原样保留）
     return () => { alive = false; };

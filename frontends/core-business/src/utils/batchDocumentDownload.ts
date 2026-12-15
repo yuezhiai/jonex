@@ -29,9 +29,10 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
  * 而 <a> 导航由 Content-Disposition: attachment 承载文件名，无跨域要求。
  * 同源（local 后端 / gateway proxy）与 302 直连对象存储两种形态都适用。
  */
-export function clickDownloadLink(url: string): void {
+export function clickDownloadLink(url: string, fileName?: string): void {
   const a = document.createElement('a');
   a.href = url;
+  if (fileName) a.download = fileName;
   a.style.display = 'none';
   document.body.appendChild(a);
   a.click();

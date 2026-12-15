@@ -57,6 +57,27 @@ export interface AbstractEntity {
   aliases: string[];
   sources: AbstractLanding[];
   attributes: AbstractAttribute[];
+  /** 读时派生：没有任何**有效**落点（零落点 / 落点全失效）。这类概念是
+   *  「全部重来」保留人工内容的产物 —— 落点置空、概念留下，删除只能由人确认。 */
+  orphan?: boolean;
+}
+
+/** 生成/落点重算后的概念差异摘要（后端 `diff`；人工确认的依据）。 */
+export interface OrphanConcept {
+  name: string;
+  displayName?: string;
+  /** true = 旧概念（概念保留、落点被置空）；false = 本次新增却无落点。 */
+  wasExisting: boolean;
+}
+
+export interface SchemaDiff {
+  keptConcepts: number;
+  addedConcepts: number;
+  mergedConcepts: number;
+  landingsCleared: number;
+  landingsKept: number;
+  landingsAdded: number;
+  orphanConcepts: OrphanConcept[];
 }
 
 export interface AbstractBacking {
@@ -117,11 +138,15 @@ export interface AbstractSchema {
   status: 'proposed' | 'active';
   schema: AbstractSchemaBody;
   sourceHash?: string | null;
+  sourceChanged?: boolean;
+  sourceHashCurrent?: string | null;
   editedAt?: string | null;
   editedBy?: string | null;
   createdAt?: string | null;
   updatedAt?: string | null;
   staleCount: number;
+  /** 读时派生：无任何有效落点、等待人工确认删除的概念数。 */
+  orphanCount?: number;
 }
 
 /** 保存历史列表项（不含 schema 内容）。 */
@@ -130,8 +155,9 @@ export interface AbstractSchemaHistoryItem {
   schemaVersion: number;
   status: 'proposed' | 'active';
   savedBy: string | null;
-  /** `manual` = 手动保存 / 确认 / 导入；`restore` = 由历史快照还原产生。 */
-  source: 'manual' | 'restore';
+  /** `manual` = 手动保存 / 确认 / 导入；`restore` = 历史快照还原；
+   *  `agent` = 落点 agent 回写；`auto` = 源变化自动增量（系统自动）。 */
+  source: 'manual' | 'restore' | 'agent' | 'auto';
   createdAt: string | null;
 }
 
@@ -150,6 +176,8 @@ export interface AbstractSchemaHistoryList {
 export interface FocusSeed {
   dataSourceId: string;
   entityName: string;
+  displayName?: string;
+  sourceTable?: string;
   sourceName?: string;
   description?: string;
   role: 'focus' | 'partner';
@@ -173,6 +201,8 @@ export interface FocusVia {
 export interface FocusNeighbor {
   dataSourceId: string;
   entityName: string;
+  displayName?: string;
+  sourceTable?: string;
   sourceName?: string;
   via: FocusVia[];
 }
@@ -199,6 +229,8 @@ export interface GenerateResult extends AbstractSchema {
   landings: { entities: number; attributes: number; error: string | null };
   /** 仅聚焦路径存在（无 focus_seeds 的全量生成不返回该字段）。 */
   focus?: FocusSummary;
+  /** 保留/新增/合并/落点清理/孤儿概念摘要（旧服务端回包没有该键）。 */
+  diff?: SchemaDiff;
 }
 
 function mapLanding(raw: any): AbstractLanding {
@@ -249,6 +281,7 @@ function mapEntity(raw: any): AbstractEntity {
     aliases: raw?.aliases || [],
     sources: (raw?.sources || []).map(mapLanding),
     attributes: (raw?.attributes || []).map(mapAttribute),
+    orphan: raw?.orphan === true,
   };
 }
 
@@ -320,11 +353,14 @@ function mapSchema(raw: any): AbstractSchema | null {
     status: raw.status === 'active' ? 'active' : 'proposed',
     schema: mapSchemaBody(raw?.schema),
     sourceHash: raw.source_hash ?? null,
+    sourceChanged: raw.source_changed === true,
+    sourceHashCurrent: raw.source_hash_current ?? null,
     editedAt: raw.edited_at ?? null,
     editedBy: raw.edited_by ?? null,
     createdAt: raw.created_at ?? null,
     updatedAt: raw.updated_at ?? null,
     staleCount: raw.stale_count ?? 0,
+    orphanCount: raw.orphan_count ?? 0,
   };
 }
 
@@ -472,13 +508,18 @@ export async function saveAbstractSchema(payload: {
 }
 
 function mapHistoryItem(raw: any): AbstractSchemaHistoryItem {
+  // 未知/缺失按手动处理（快照表默认值就是 manual）；auto/agent 必须原样带到 UI，
+  // 否则系统自动生成的历史会被误标成「手动」。
+  const source = raw?.source;
   return {
     id: raw?.id || '',
     schemaVersion: raw?.schema_version ?? 1,
     status: raw?.status === 'active' ? 'active' : 'proposed',
     savedBy: raw?.saved_by ?? null,
-    // 只认这两种来源；未知/缺失按手动处理（快照表默认值就是 manual）。
-    source: raw?.source === 'restore' ? 'restore' : 'manual',
+    source:
+      source === 'restore' || source === 'auto' || source === 'agent'
+        ? source
+        : 'manual',
     createdAt: raw?.created_at ?? null,
   };
 }
@@ -582,6 +623,48 @@ export function mapImportResult(raw: any): ImportTboxResult {
  * 正式导入带 `expectedSchemaVersion`——**首次导入传 0**（后端 upsert 对「行不存在」
  * 走 INSERT、不看该值；行已存在时 0 被 CAS 判 1003）。
  */
+export interface AbstractSchemaBundle {
+  /** 后端 schema 形状（snake_case；落点带 entity_label / attribute_label）。 */
+  schema: Record<string, unknown>;
+  meta: {
+    format_version: number;
+    knowledge_base_id: string;
+    schema_version: number;
+    status: string;
+    exported_at: string;
+  };
+}
+
+/** 导出抽象 schema（含落点语义标签）：跨系统导入后按标签重映射落点。 */
+export async function exportAbstractSchemaBundle(
+  kbId: string,
+): Promise<AbstractSchemaBundle> {
+  const body = await getData<AbstractSchemaBundle>(
+    request.post('/knowledge-base/ontology/abstract-schema/export', {
+      knowledge_base_id: kbId,
+    }),
+  );
+  return body;
+}
+
+/** 导入抽象 schema JSON（含参考落点）：保存返回里带 `landing_reconcile`。 */
+export async function importAbstractSchemaJson(
+  kbId: string,
+  schema: Record<string, unknown>,
+  expectedSchemaVersion: number,
+  status: 'proposed' | 'active' = 'proposed',
+): Promise<Record<string, unknown>> {
+  const body = await getData<Record<string, unknown>>(
+    request.put('/knowledge-base/ontology/abstract-schema', {
+      knowledge_base_id: kbId,
+      schema,
+      status,
+      expected_schema_version: expectedSchemaVersion,
+    }),
+  );
+  return body;
+}
+
 export async function importAbstractSchema(kbId: string, payload: {
   yamlText: string; expectedSchemaVersion: number; dryRun: boolean;
 }): Promise<ImportTboxResult> {
@@ -610,6 +693,8 @@ export interface ConstructResult {
     error: string | null;
   };
   warnings: string[];
+  /** 保留/新增/合并/落点清理/孤儿概念摘要（旧服务端回包没有该键）。 */
+  diff?: SchemaDiff;
 }
 
 /** 后端摘要 → 前端形状（缺键安全回落；导出供单测）。 */
@@ -628,6 +713,7 @@ export function mapConstructResult(raw: any): ConstructResult {
       error: typeof raw?.landings?.error === 'string' ? raw.landings.error : null,
     },
     warnings: Array.isArray(raw?.warnings) ? raw.warnings : [],
+    diff: mapSchemaDiff(raw?.diff),
   };
 }
 
@@ -639,6 +725,8 @@ export function mapFocusPreview(raw: any): FocusPreview {
     seeds: seeds.map((s: any) => ({
       dataSourceId: s?.data_source_id ?? '',
       entityName: s?.entity_name ?? '',
+      displayName: s?.display_name ?? '',
+      sourceTable: s?.source_table ?? '',
       sourceName: s?.source_name ?? '',
       description: s?.description ?? '',
       role: s?.role === 'partner' ? 'partner' : 'focus',
@@ -647,6 +735,8 @@ export function mapFocusPreview(raw: any): FocusPreview {
     neighbors: neighbors.map((n: any) => ({
       dataSourceId: n?.data_source_id ?? '',
       entityName: n?.entity_name ?? '',
+      displayName: n?.display_name ?? '',
+      sourceTable: n?.source_table ?? '',
       sourceName: n?.source_name ?? '',
       via: (Array.isArray(n?.via) ? n.via : []).map((v: any) => ({
         seedDataSourceId: v?.seed_data_source_id ?? '',
@@ -659,6 +749,24 @@ export function mapFocusPreview(raw: any): FocusPreview {
 }
 
 /** 生成回包 → GenerateResult（含可选 focus 摘要）。 */
+function mapSchemaDiff(raw: any): SchemaDiff | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  return {
+    keptConcepts: raw.kept_concepts ?? 0,
+    addedConcepts: raw.added_concepts ?? 0,
+    mergedConcepts: raw.merged_concepts ?? 0,
+    landingsCleared: raw.landings_cleared ?? 0,
+    landingsKept: raw.landings_kept ?? 0,
+    landingsAdded: raw.landings_added ?? 0,
+    orphanConcepts: (Array.isArray(raw.orphan_concepts) ? raw.orphan_concepts : [])
+      .map((o: any) => ({
+        name: o?.name ?? '',
+        displayName: o?.display_name ?? undefined,
+        wasExisting: o?.was_existing === true,
+      })),
+  };
+}
+
 export function mapGenerateResult(raw: any): GenerateResult {
   const base = mapSchema(raw) as AbstractSchema;
   const f = raw?.focus;
@@ -680,6 +788,7 @@ export function mapGenerateResult(raw: any): GenerateResult {
           droppedSeeds: f.dropped_seeds ?? 0,
         }
       : undefined,
+    diff: mapSchemaDiff(raw?.diff),
   };
 }
 

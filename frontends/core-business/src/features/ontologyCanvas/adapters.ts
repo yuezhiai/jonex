@@ -40,6 +40,8 @@ export interface ServerAttribute {
   is_primary_key?: boolean;
   enum_values?: string[];
   source_attribute_id?: string | null;
+  /** 物理列名：重新生成合并时的身份键，人工改名后也要保留。 */
+  physical_name?: string | null;
 }
 
 export interface ServerEntityType {
@@ -260,7 +262,9 @@ function fromAttribute(raw: Attribute): ServerAttribute {
  */
 const ENTITY_EXTRAS = ['status', 'requirement', 'source_object_id', 'extraction_skills'] as const;
 const RELATION_EXTRAS = ['status', 'aliases', 'source_relation_id', 'source_column', 'target_column', 'origin'] as const;
-const ATTRIBUTE_EXTRAS = ['display_name', 'source_attribute_id'] as const;
+// `physical_name` 必须回贴：它是「重新生成时保留人工调整」的物理列身份键，
+// 画布上改了属性 name 之后不能丢，否则合并时会被当成「删旧列 + 加新列」。
+const ATTRIBUTE_EXTRAS = ['display_name', 'source_attribute_id', 'physical_name'] as const;
 
 /** 从基线里挑出这些键——只挑基线里**存在**的，不凭空造字段。 */
 function pickExtras(source: object | undefined, keys: readonly string[]): Record<string, unknown> {

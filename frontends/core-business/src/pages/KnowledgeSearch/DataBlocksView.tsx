@@ -249,6 +249,28 @@ export default function DataBlocksView({ blocks, onPick }: {
                 {t('knowledgeSearch.verifiedBadge')}
               </span>
             )}
+            {b.source_mode === 'managed' && (
+              <span
+                title={`${b.source_schema || ''}.${b.source_table || ''} · ${b.source_observed_at || ''}`}
+                style={{
+                  fontSize: 12,
+                  lineHeight: '18px',
+                  color: b.freshness?.stale ? '#92400e' : '#166534',
+                  border: `1px solid ${b.freshness?.stale ? '#fde68a' : '#bbf7d0'}`,
+                  background: b.freshness?.stale ? '#fffbeb' : '#f0fdf4',
+                  borderRadius: 4,
+                  padding: '0 6px',
+                }}
+              >
+                {b.freshness?.stale
+                  ? t('knowledgeSearch.managedStaleBadge', {
+                    table: `${b.source_schema || ''}.${b.source_table || ''}`,
+                  })
+                  : t('knowledgeSearch.managedBadge', {
+                    table: `${b.source_schema || ''}.${b.source_table || ''}`,
+                  })}
+              </span>
+            )}
             {b.truncated && <span style={{ fontSize: 12, color: '#b45309' }}>（结果已截断）</span>}
           </div>
           {b.blocks && b.blocks.some((block) =>

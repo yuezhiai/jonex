@@ -1,4 +1,5 @@
 import React from 'react';
+import { useTranslation } from 'react-i18next';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
@@ -11,6 +12,7 @@ import { PictureOutlined } from '@ant-design/icons';
 import MarkdownTable, { markdownTableCell } from './MarkdownTable';
 import WikiSourcePicture from './WikiSourcePicture';
 import type { WikiSourceImage } from '@/types/domainKnowledge';
+import { getWikiAuthoredAsset } from '@/api/wikiAuthoredEdit';
 import { normalizeMathDelimiters } from './wikiMarkdownMath';
 import { splitWikiSection, wikiSectionSlug } from './wikiSection';
 
@@ -29,7 +31,7 @@ interface MarkdownContentProps {
   /** Open an explicitly linked, registered source document. */
   onSourceLink?: (documentId: string, href: string) => void;
   wikiMath?: boolean;
-  wikiSections?: 'lead' | 'body';
+  wikiSections?: 'lead' | 'body' | 'appendix';
   onSectionLink?: (section: string) => void;
   /**
    * [jonex] 依次挂到 h2~h4 上的锚点 id（页内目录跳转用）。
@@ -38,6 +40,7 @@ interface MarkdownContentProps {
   headingIds?: string[];
   images?: WikiSourceImage[];
   onOpenImageSource?: (image: WikiSourceImage) => void;
+  authoredAssets?: { kbId: string; revision?: string; draft?: boolean };
 }
 
 // 安全白名单：在 react-markdown 默认 schema 基础上，额外放行 HTML 表格相关标签（table/tr/td/th/br）
@@ -49,6 +52,7 @@ const sanitizeSchema = {
     table: ['border', 'width', 'cellspacing', 'cellpadding'],
     td: ['colspan', 'rowspan'],
     th: ['colspan', 'rowspan'],
+    img: [...(defaultSchema.attributes?.img ?? []), 'width'],
   },
 };
 
@@ -154,6 +158,40 @@ interface ComponentsOptions {
   wikiSections?: MarkdownContentProps['wikiSections'];
   onSectionLink?: (section: string) => void;
   imagePlaceholder: string;
+  authoredAssets?: MarkdownContentProps['authoredAssets'];
+}
+
+function WikiAuthoredPicture({ assetId, alt, width, scope }: {
+  assetId: string;
+  alt: string;
+  width?: string | number;
+  scope: NonNullable<MarkdownContentProps['authoredAssets']>;
+}) {
+  const { t } = useTranslation();
+  const { kbId, revision, draft } = scope;
+  const [picture, setPicture] = React.useState<string | null>();
+  React.useEffect(() => {
+    let active = true;
+    let url: string | undefined;
+    setPicture(undefined);
+    getWikiAuthoredAsset(kbId, assetId, { revision, draft }).then((asset) => {
+      if (!active) return;
+      url = URL.createObjectURL(asset);
+      setPicture(url);
+    }).catch(() => { if (active) setPicture(null); });
+    return () => {
+      active = false;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [kbId, assetId, revision, draft]);
+  const size = Number(width);
+  return (
+    <span style={{ display: 'block', marginBlock: 14 }}>
+      {picture ? <img src={picture} alt={alt} style={{ width: size > 0 ? Math.min(size, 1600) : undefined, maxWidth: '100%', height: 'auto' }} />
+        : <span role="status">{t(picture === null ? 'wikiEditing.imageUnavailable' : 'wikiEditing.imageLoading')}</span>}
+      {alt && <span style={{ display: 'block', color: 'var(--yx-text-secondary)', fontSize: 12 }}>{alt}</span>}
+    </span>
+  );
 }
 
 /** 顶层与子文档共用的渲染管线外壳 */
@@ -186,12 +224,13 @@ function buildComponents({
   imagePlaceholder,
   images,
   onOpenImageSource,
+  authoredAssets,
 }: ComponentsOptions): Components {
   // 每次渲染重置游标：h2~h4 渲染顺序 = 正文出现顺序，与 headingIds 一一对应。
   let headingCursor = 0;
   const usedHeadings = new Set<string>();
   const headingAttributes = (children: React.ReactNode) => {
-    if (!wikiSections) return { id: headingIds?.[headingCursor++] };
+    if (!wikiSections || wikiSections === 'appendix') return { id: headingIds?.[headingCursor++] };
     const label = toText(children, true).trim();
     const base = wikiSectionSlug(label) || 'section';
     let id = base;
@@ -199,6 +238,10 @@ function buildComponents({
     usedHeadings.add(id);
     return { id: `wiki-heading-${wikiSections}-${id}`, 'data-wiki-section': id, 'data-wiki-title': label };
   };
+
+  const numericCell = (children: React.ReactNode) => wikiSections &&
+    /^(?:—|–|-|[($+−-]?(?:\$\s*)?\d[\d,.]*(?:%|x)?\)?)$/i.test(toText(children, true).trim());
+  const markNumber = (children: React.ReactNode) => numericCell(children) ? 'true' : undefined;
 
   return {
     h1: ({ children }) => <h1 style={{ ...headingStyle, fontSize: headingSizes.h1 }}>{children}</h1>,
@@ -216,7 +259,8 @@ function buildComponents({
     ),
     h5: ({ children }) => <h5 style={{ ...headingStyle, fontSize: headingSizes.h5 }}>{children}</h5>,
     h6: ({ children }) => <h6 style={{ ...headingStyle, fontSize: headingSizes.h6 }}>{children}</h6>,
-    p: ({ children }) => <p style={{ margin: '0 0 10px' }}>{children}</p>,
+    p: ({ children, node }) => wikiSections && node?.children.some(child => child.type === 'element' && child.tagName === 'img')
+      ? <div>{children}</div> : <p style={{ margin: '0 0 10px' }}>{children}</p>,
     strong: ({ children }) => <strong style={{ color: 'var(--yx-brand-dark)' }}>{children}</strong>,
     ul: ({ children }) => <ul style={{ margin: '0 0 10px', paddingLeft: 22 }}>{children}</ul>,
     ol: ({ children }) => <ol style={{ margin: '0 0 10px', paddingLeft: 22 }}>{children}</ol>,
@@ -243,7 +287,8 @@ function buildComponents({
         return <a href={target} onClick={(event) => {
           event.preventDefault();
           if (documentId) onSourceLink(documentId, target);
-        }} style={{ color: '#2563eb', cursor: 'pointer' }}>{children}</a>;
+        }} className={wikiSections ? 'wiki-reader-citation' : undefined}
+          style={wikiSections ? undefined : { color: '#2563eb', cursor: 'pointer' }}>{children}</a>;
       }
       if (onSectionLink && target.startsWith('#') && target.length > 1 && !target.startsWith('#wiki')) {
         return <a href={target} onClick={(event) => {
@@ -266,7 +311,8 @@ function buildComponents({
               event.preventDefault();
               if (decoded) onInternalLink(decoded);
             }}
-            style={{ color: '#2563eb', cursor: 'pointer' }}
+            className={wikiSections ? (/^(?:wiki\/)?(?:full-tables|tables)\//.test(decoded) ? 'wiki-reader-citation' : 'wiki-reader-link') : undefined}
+            style={wikiSections ? undefined : { color: '#2563eb', cursor: 'pointer' }}
           >
             {children}
           </a>
@@ -298,7 +344,7 @@ function buildComponents({
               <MarkdownBody
                 content={source}
                 wikiMath={wikiMath}
-                components={buildComponents({ markdownFence: false, onInternalLink, onSourceLink, onSectionLink, wikiMath, imagePlaceholder, images, onOpenImageSource })}
+                components={buildComponents({ markdownFence: false, onInternalLink, onSourceLink, onSectionLink, wikiMath, imagePlaceholder, images, onOpenImageSource, authoredAssets })}
               />
             </div>
           );
@@ -310,11 +356,13 @@ function buildComponents({
     // 表格与答案正文共用一套渲染（`@/components/MarkdownTable`）：带边框/斑马纹、
     // 窄容器可横向滚动，单元格是 ☑/□ 一类符号时换成可读色块
     table: ({ children }) => <MarkdownTable>{children}</MarkdownTable>,
-    th: ({ node: _node, ...rest }) => <th {...rest} />,
+    th: ({ node: _node, children, ...rest }) => <th {...rest} data-wiki-numeric={markNumber(children)}>{children}</th>,
     td: ({ node: _node, children, ...rest }) => (
-      <td {...rest}>{markdownTableCell(children)}</td>
+      <td {...rest} data-wiki-numeric={markNumber(children)}>{markdownTableCell(children)}</td>
     ),
-    img: ({ alt, src }) => {
+    img: ({ alt, src, width }) => {
+      const authoredId = typeof src === 'string' ? src.match(/^#wiki-authored-asset\/([a-f0-9]{64})$/)?.[1] : undefined;
+      if (authoredId && authoredAssets) return <WikiAuthoredPicture key={`${authoredAssets.revision || ''}:${authoredId}`} assetId={authoredId} alt={alt || ''} width={width} scope={authoredAssets} />;
       const id = typeof src === 'string' && src.startsWith('#wiki-image/') ? src.slice('#wiki-image/'.length) : '';
       const image = images?.find((item) => item.asset_id === id);
       return image ? <WikiSourcePicture image={image} onOpenSource={onOpenImageSource} /> : (
@@ -342,13 +390,14 @@ export default function MarkdownContent({
   wikiMath,
   wikiSections,
   onSectionLink,
+  authoredAssets,
 }: MarkdownContentProps) {
   return (
     <div style={{ fontSize: wikiMath ? 'var(--wiki-prose-size, 14px)' : 14, lineHeight: 1.8, color: 'var(--yx-text-body)', wordBreak: 'break-word' }}>
       <MarkdownBody
         content={content}
         wikiMath={wikiMath}
-        components={buildComponents({ markdownFence: true, headingIds, onInternalLink, onSourceLink, wikiMath, wikiSections, onSectionLink, imagePlaceholder, images, onOpenImageSource })}
+        components={buildComponents({ markdownFence: true, headingIds, onInternalLink, onSourceLink, wikiMath, wikiSections, onSectionLink, imagePlaceholder, images, onOpenImageSource, authoredAssets })}
       />
     </div>
   );

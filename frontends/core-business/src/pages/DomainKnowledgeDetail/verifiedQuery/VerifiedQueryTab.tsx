@@ -241,6 +241,7 @@ export default function VerifiedQueryTab({ kbId, canWrite = false }: Props) {
 
       <VerifiedQueryFormModal
         open={modalOpen}
+        kbId={kbId}
         editing={editing}
         dataSources={dbSources}
         submitting={submitting}

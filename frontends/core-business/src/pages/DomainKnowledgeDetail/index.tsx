@@ -60,7 +60,7 @@ import CompileTab from './compile/CompileTab';
 import { AbstractSchemaEditorPage } from '@/features/abstractSchema/AbstractSchemaEditorPage';
 import { MultiSourceView } from '@/features/ontologyCanvas/multiSource/MultiSourceView';
 import LlmWikiSchemaTab from './llmWikiSchema/LlmWikiSchemaTab';
-import JonexWikiPromptTab from './llmWikiSchema/JonexWikiPromptTab';
+import JonexWikiCompositionTab from './llmWikiSchema/JonexWikiCompositionTab';
 import SynonymTab from './synonym/SynonymTab';
 import GovernanceTab from './governance/GovernanceTab';
 import ToolsTab from './toolBinding/ToolsTab';
@@ -92,7 +92,7 @@ function getTabs(t: (key: string) => string, kbType?: KnowledgeBaseType) {
     },
     {
       key: 'compile',
-      label: t('domainKnowledge.tab.compile'),
+      label: t(kbType === 'jonex_wiki' ? 'jonexWikiPrompt.title' : 'domainKnowledge.tab.compile'),
       icon: CodeOutlined,
     },
     {
@@ -190,7 +190,7 @@ const DomainKnowledgeDetail = function DomainKnowledgeDetail() {
   const location = useLocation();
   const { global } = useStore();
   const currentSpaceId = global.currentSpaceId;
-  const [activeTab, setActiveTab] = useState('datasource');
+  const [activeTab, setActiveTab] = useState(() => new URLSearchParams(location.search).get('tab') === 'compile' ? 'compile' : 'datasource');
   /** 「编译 schema」页签内的视图档：知识库级（编辑）/ 全部数据源（只读多源） */
   const [schemaMode, setSchemaMode] = useState<'kb' | 'all'>('kb');
   const dsStatusLabel = (status: string) => {
@@ -213,6 +213,7 @@ const DomainKnowledgeDetail = function DomainKnowledgeDetail() {
   // ── detail header ────────────────────────────────────
   const [detail, setDetail] = useState<DomainKnowledgeDetailType | null>(null);
   const [detailLoading, setDetailLoading] = useState(true);
+
   // LLM-Wiki 的 Wiki 主题/概念不在 KB 详情里（detail 的 entityCount/relationCount 是
   // Wiki 图谱的节点/边计数），得单独取一份全库 Wiki 内容。null = 还没拿到，标签按 0 渲染。
   const [wikiStats, setWikiStats] = useState<WikiStats | null>(null);
@@ -220,7 +221,9 @@ const DomainKnowledgeDetail = function DomainKnowledgeDetail() {
   // 结构化开关关闭时隐藏依赖结构化数据的页签（schema/血缘/ETL/治理/抽象 schema）。
   // 「数据源」页签不受该开关控制：接数据是基础知识库能力，恒展示（见 tabVisibility.ts）。
   // 详情未到达前按「开启」处理：避免首帧闪一下「页签被隐藏」，加载后再纠正。
-  const structuredEnabled = detail?.structuredEnabled ?? true;
+  // 详情未加载时按「关闭」处理：数据资产/模型对齐等结构化页签在确认开关
+  // 之前不出现，避免关闭结构化的库先闪出一个点不到的页签。
+  const structuredEnabled = detail?.structuredEnabled ?? false;
   const tabs = visibleTabs(getTabs(t, detail?.kbType), structuredEnabled);
 
   // detail 到达后若 activeTab 落在被隐藏的页签上（默认初始值就是 datasource），
@@ -458,7 +461,7 @@ const DomainKnowledgeDetail = function DomainKnowledgeDetail() {
 
       case 'compile':
         // [jonex] 管线分流（方案 §10）三引擎显式：
-        // jonex_wiki → compile_main prompt 编辑；openkb → LLM-Wiki Schema（词表）；
+        // jonex_wiki → 内容编排；openkb → LLM-Wiki Schema（词表）；
         // lightrag → 本体 CompileTab。
         //
         // 库型随 KB 详情返回（本页带 with_stats，慢时数秒），在此之前**不能**按 lightrag
@@ -474,7 +477,7 @@ const DomainKnowledgeDetail = function DomainKnowledgeDetail() {
           );
         }
         if (detail.kbType === 'jonex_wiki')
-          return <JonexWikiPromptTab kbId={id!} canWrite={detail.can_write} />;
+          return <JonexWikiCompositionTab key={id} kbId={id!} canWrite={detail.can_write} />;
         if (detail.kbType === 'openkb')
           return <LlmWikiSchemaTab kbId={id!} canWrite={detail.can_write} />;
         return <CompileTab kbId={id!} canWrite={detail.can_write} />;

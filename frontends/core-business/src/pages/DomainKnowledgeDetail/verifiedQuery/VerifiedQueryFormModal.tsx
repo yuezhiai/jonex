@@ -1,12 +1,15 @@
 /** 已验证查询：新建 / 编辑弹窗。 */
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import {
-  Button, Form, Input, Modal, Select, Space, Switch, Typography,
+  Button, Form, Input, message, Modal, Select, Space, Switch, Typography,
 } from 'antd';
 import { MinusCircleOutlined, PlusOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
-import type {
-  VerifiedParamType, VerifiedQuery, VerifiedQueryParam, VerifiedQuerySavePayload,
+import {
+  captureVerifiedSummary,
+  type VerifiedExpectedSummary, type VerifiedParamType,
+  type VerifiedQuery, type VerifiedQueryParam,
+  type VerifiedQuerySavePayload,
 } from '@/api/verifiedQuery';
 
 export interface VerifiedQueryFormValues {
@@ -16,10 +19,12 @@ export interface VerifiedQueryFormValues {
   questions: string;
   sql_template: string;
   params: VerifiedQueryParam[];
+  expected_summary?: string;
 }
 
 interface Props {
   open: boolean;
+  kbId: string;
   editing: VerifiedQuery | null;
   dataSources: { id: string; name: string }[];
   submitting: boolean;
@@ -29,11 +34,17 @@ interface Props {
 
 const PARAM_TYPES: VerifiedParamType[] = ['string', 'number', 'date', 'boolean', 'enum'];
 
+function summaryText(value?: VerifiedExpectedSummary): string {
+  if (!value || Object.keys(value).length === 0) return '';
+  return JSON.stringify(value, null, 2);
+}
+
 export default function VerifiedQueryFormModal({
-  open, editing, dataSources, submitting, onSubmit, onCancel,
+  open, kbId, editing, dataSources, submitting, onSubmit, onCancel,
 }: Props) {
   const { t } = useTranslation();
   const [form] = Form.useForm<VerifiedQueryFormValues>();
+  const [capturing, setCapturing] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -44,8 +55,30 @@ export default function VerifiedQueryFormModal({
       questions: (editing?.questions || []).join('\n'),
       sql_template: editing?.sql_template || '',
       params: editing?.params || [],
+      expected_summary: summaryText(editing?.expected_summary),
     });
   }, [open, editing, dataSources, form]);
+
+  const capture = async () => {
+    if (!editing) return;
+    setCapturing(true);
+    try {
+      const result = await captureVerifiedSummary(
+        kbId,
+        editing.id,
+        (editing.questions || [])[0] || '',
+      );
+      form.setFieldValue(
+        'expected_summary',
+        JSON.stringify(result.summary, null, 2),
+      );
+      message.success(t('domainKnowledge.verifiedQuery.captureOk'));
+    } catch (e: any) {
+      message.error(e?.message || t('domainKnowledge.verifiedQuery.captureFailed'));
+    } finally {
+      setCapturing(false);
+    }
+  };
 
   const submit = async () => {
     const values = await form.validateFields();
@@ -67,6 +100,9 @@ export default function VerifiedQueryFormModal({
           ? { enum: (p.enum || []).map((v) => String(v).trim()).filter(Boolean) }
           : {}),
       })),
+      expected_summary: values.expected_summary?.trim()
+        ? JSON.parse(values.expected_summary)
+        : {},
       ...(editing ? { verified_query_id: editing.id, expected_version: editing.version } : {}),
     });
   };
@@ -112,6 +148,41 @@ export default function VerifiedQueryFormModal({
           rules={[{ required: true, whitespace: true, max: 10000 }]}
         >
           <Input.TextArea rows={5} className="yx-kb-vq-sql" />
+        </Form.Item>
+        <Form.Item
+          name="expected_summary"
+          label={t('domainKnowledge.verifiedQuery.expectedSummary')}
+          extra={t('domainKnowledge.verifiedQuery.expectedSummaryHint')}
+          rules={[{
+            validator: async (_rule, value) => {
+              if (!value || !String(value).trim()) return;
+              try {
+                const parsed = JSON.parse(String(value));
+                if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                  throw new Error('not-object');
+                }
+              } catch {
+                throw new Error(t('domainKnowledge.verifiedQuery.expectedSummaryInvalid'));
+              }
+            },
+          }]}
+        >
+          <Input.TextArea rows={4} className="yx-kb-vq-sql" />
+          <div style={{ marginTop: 6 }}>
+            <Button
+              size="small"
+              loading={capturing}
+              disabled={!editing}
+              onClick={() => void capture()}
+            >
+              {t('domainKnowledge.verifiedQuery.captureExpectedSummary')}
+            </Button>
+            {!editing && (
+              <Typography.Text type="secondary" style={{ marginLeft: 8, fontSize: 12 }}>
+                {t('domainKnowledge.verifiedQuery.captureAfterSave')}
+              </Typography.Text>
+            )}
+          </div>
         </Form.Item>
 
         <Typography.Text strong>

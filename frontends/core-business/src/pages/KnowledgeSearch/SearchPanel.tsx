@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Select, Button, Switch, InputNumber, Divider, Dropdown, Modal, Tooltip, Upload } from 'antd';
 import { SettingOutlined, DownOutlined, PictureOutlined, CloseOutlined } from '@ant-design/icons';
@@ -41,6 +41,7 @@ interface SearchPanelProps {
   onQueryChange: (value: string) => void;
   onSearch: () => void;
   onStop: () => void;
+  followup?: { sessionId: string; question: string; onCancel: () => void };
   // ── [jonex] 以图问知识 ──
   /** 已附的图片（压缩后的字节 + 本地预览地址）；状态由页面持有 */
   attachedImages?: AttachedImage[];
@@ -82,12 +83,18 @@ export default function SearchPanel({
   onQueryChange,
   onSearch,
   onStop,
+  followup,
   attachedImages = [],
   onAttachImages,
   onRemoveImage,
   maxImages = 4,
 }: SearchPanelProps) {
   const { t } = useTranslation();
+  const senderRef = useRef<React.ComponentRef<typeof Sender>>(null);
+  const followupSessionId = followup?.sessionId;
+  useEffect(() => {
+    if (followupSessionId) senderRef.current?.focus();
+  }, [followupSessionId]);
   const imagesFull = attachedImages.length >= maxImages;
   // 「检索」在「有文字或有图片」时可用；两者都没有就禁用
   const canSearch = canSubmitSearch(query, attachedImages.length);
@@ -174,6 +181,16 @@ export default function SearchPanel({
     <>
     <div className={styles.dock}>
       <div className={styles.composer}>
+      {followup && (
+        <div className={styles.followup}>
+          <span className={styles.followupQuestion} title={followup.question}>
+            {t('knowledgeSearch.followupTo', { question: followup.question })}
+          </span>
+          <Button type="text" size="small" onClick={followup.onCancel}>
+            {t('knowledgeSearch.cancelFollowup')}
+          </Button>
+        </div>
+      )}
       {/* [jonex] 以图问知识：已附图片的缩略图（只在输入框上方做本地预览，不发请求、不显示识别状态） */}
       {attachedImages.length > 0 && (
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 12 }}>
@@ -200,6 +217,7 @@ export default function SearchPanel({
       )}
 
       <Sender
+        ref={senderRef}
         value={query}
         onChange={(value) => onQueryChange(value)}
         // Sender 的 `disabled` 会连输入一起禁掉 —— 空输入时禁用就等于开不了头，

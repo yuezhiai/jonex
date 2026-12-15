@@ -36,6 +36,9 @@ import type {
   PendingActionView,
   ActionExecutionRecord,
   ToolCallResult,
+  DataBlock,
+  DataReference,
+  DataLineageBlock,
 } from '../types/knowledgeSearch';
 
 /**
@@ -104,6 +107,10 @@ interface RawKnowledgeSearchHistoryItem {
     pending_actions?: PendingActionView[];
     action_results?: ActionExecutionRecord[];
     tool_results?: ToolCallResult[];
+    /** [问数] 数据检索的结构化结果（后端统一落历史，点击历史回放） */
+    data_blocks?: DataBlock[] | null;
+    data_references?: DataReference[] | null;
+    data_lineage?: DataLineageBlock | null;
   };
   /** [jonex] 以图问知识：这条历史附带的查询图片（后端已按顺序返回） */
   query_images?: RawQueryImageRef[];
@@ -192,6 +199,11 @@ function normalizeHistoryItem(item: RawKnowledgeSearchHistoryItem): KnowledgeSea
     toolResults: metadata.tool_results ?? [],
     pendingActions: metadata.pending_actions ?? [],
     actionResults: metadata.action_results ?? [],
+    // [问数] 数据检索的结果产物随 metadata 落库（后端统一写入），点击历史时回放；
+    // 老数据没有这些键 ⇒ null（渲染零回归）
+    dataBlocks: (metadata.data_blocks as DataBlock[] | null | undefined) ?? null,
+    dataReferences: (metadata.data_references as DataReference[] | null | undefined) ?? null,
+    dataLineage: (metadata.data_lineage as DataLineageBlock | null | undefined) ?? null,
   };
 }
 
@@ -616,6 +628,9 @@ export async function streamKnowledgeSearch(
   if (normalized.kbIds.length > 0) {
     body.knowledge_base_ids = normalized.kbIds;
   }
+  if (wikiStream && normalized.kbIds.length === 1 && params.previousSearchSessionId) {
+    body.previous_search_session_id = params.previousSearchSessionId;
+  }
   // [jonex] 检索维度：用户选的是服务还是空间（二选一），供后端做领域服务可用性判定。
   // 历史回放时若选中项已不在候选里，调用方不传这两个字段，后端按 kb_ids 的空间兜底。
   if (normalized.serviceId) body.service_id = normalized.serviceId;
@@ -989,11 +1004,13 @@ export interface WikiEvidenceView {
   exact_location: boolean;
   query_id: string;
   bundle_sha: string;
+  original_url?: string;
   segments: { text: string; highlight: boolean }[];
   spans?: number[][];
   page_number?: number | null;
   sheet_name?: string | null;
   table_title?: string;
+  source_header_stub?: string;
   rows?: number[];
   columns?: number[];
   cells?: { row: number; column: number; coordinate: string; value: string | null; formula?: string | null; highlight: boolean }[];

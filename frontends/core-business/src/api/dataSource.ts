@@ -17,6 +17,7 @@ interface BackendDataSource {
   connection_id?: string | null;
   access_method_id?: string | null;
   access_type: string;
+  source_origin?: string;
   name: string;
   config_json: Record<string, any>;
   sync_mode: string;
@@ -25,6 +26,8 @@ interface BackendDataSource {
   last_sync_status?: string | null;
   last_sync_message?: string | null;
   document_count: number;
+  has_schema?: boolean;
+  virtual_active?: boolean;
   created_at?: string | null;
   updated_at?: string | null;
   ingest_key?: string;
@@ -39,6 +42,7 @@ function mapDataSource(b: BackendDataSource): DataSourceInstance {
     accessMethodId: b.access_method_id || undefined,
     accessType: b.access_type as DataSourceInstance['accessType'],
     name: b.name,
+    sourceOrigin: (b.source_origin as DataSourceInstance['sourceOrigin']) || 'user_added',
     configJson: b.config_json || {},
     syncMode: (b.sync_mode as DataSourceInstance['syncMode']) || 'manual',
     status: (b.status as DataSourceInstance['status']) || 'active',
@@ -46,6 +50,8 @@ function mapDataSource(b: BackendDataSource): DataSourceInstance {
     lastSyncStatus: b.last_sync_status,
     lastSyncMessage: b.last_sync_message,
     documentCount: b.document_count || 0,
+    hasSchema: b.has_schema === true,
+    virtualActive: b.virtual_active === true,
     createdAt: b.created_at,
     updatedAt: b.updated_at,
     ingestKey: b.ingest_key,
@@ -148,17 +154,346 @@ export async function listConnections(spaceId: string): Promise<ConnectionItem[]
  */
 export async function generateDataSourceSchema(
   dsId: string,
-): Promise<{ schema_version?: number; stats?: Record<string, unknown>; warnings?: string[] }> {
-  return getData(request.post(`/knowledge-base/data-sources/${dsId}/generate-schema`));
+  options: { preserveManual?: boolean } = {},
+): Promise<{
+  schema_version?: number;
+  stats?: Record<string, unknown>;
+  warnings?: string[];
+  preserve_manual?: boolean;
+  merge?: {
+    entities_kept: number;
+    entities_added: number;
+    entities_removed: number;
+    attributes_kept: number;
+    attributes_added: number;
+    attributes_removed: number;
+    relations_kept: number;
+    relations_added: number;
+    relations_removed: number;
+  } | null;
+}> {
+  return getData(request.post(`/knowledge-base/data-sources/${dsId}/generate-schema`, {
+    ...(options.preserveManual === undefined
+      ? {}
+      : { preserve_manual: options.preserveManual }),
+  }));
 }
 
-/** 读该数据源的库表结构统计（生成前给用户看一眼有多少表）。 */
-export async function readDataSourceCatalog(dsId: string): Promise<{
+// ── 阶段二 A：外部 PostgreSQL 虚拟语义发布 ──
+export interface VirtualPublicationColumn {
+  name: string;
+  type?: string;
+  nullable?: boolean;
+  comment?: string | null;
+  is_pk?: boolean;
+}
+
+export interface VirtualPublicationTable {
+  name: string;
+  schema?: string;
+  comment?: string | null;
+  primary_key?: string[];
+  foreign_keys?: Array<{
+    column: string;
+    ref_table: string;
+    ref_column: string;
+  }>;
+  columns: VirtualPublicationColumn[];
+}
+
+export interface VirtualPublicationJoin {
+  left_table: string;
+  left_column: string;
+  right_table: string;
+  right_column: string;
+}
+
+export interface VirtualPublicationLimits {
+  statement_timeout_ms: number;
+  max_rows: number;
+  max_concurrency: number;
+  max_tables: number;
+  max_joins: number;
+}
+
+export interface VirtualPublicationExclusions {
+  tables: string[];
+  columns: Record<string, string[]>;
+}
+
+export interface VirtualPublicationDiff {
+  has_previous: boolean;
+  added_tables: string[];
+  removed_tables: string[];
+  added_columns: Array<{ table: string; column: string; type: string }>;
+  removed_columns: Array<{ table: string; column: string }>;
+  type_changed_columns: Array<{
+    table: string;
+    column: string;
+    from: string;
+    to: string;
+  }>;
+  has_changes: boolean;
+}
+
+export interface VirtualPublicationPreview {
+  data_source_id: string;
+  knowledge_base_id: string;
+  engine: string;
+  database: string;
+  schema_name: string;
+  reader_role: string;
+  readonly_ready: boolean;
+  tables: VirtualPublicationTable[];
+  suggested_joins: VirtualPublicationJoin[];
+  default_limits: VirtualPublicationLimits;
+  semantic_mode?: string;
+  /** 上一版黑名单：新表默认纳入，人只维护例外。 */
+  contract_exclusions?: VirtualPublicationExclusions;
+  previous_publication?: {
+    id: string;
+    version: number;
+    status: 'active' | 'archived';
+    published_at?: string | null;
+    table_allowlist: string[];
+    column_contract: Record<string, Array<Record<string, unknown>>>;
+  } | null;
+  source_changed?: boolean;
+  source_catalog_hash?: string | null;
+  /** 上一版契约 vs 当前契约的差异；没有上一版时为空。 */
+  diff?: VirtualPublicationDiff | null;
+}
+
+export interface VirtualPublicationColumnSuggestion {
+  table: string;
+  column: string;
+  display_name: string;
+  unit: string;
+  precision: string;
+  dimension: string;
+  confidence: 'high' | 'medium' | 'low';
+}
+
+export interface VirtualPublication {
+  id: string;
+  knowledge_base_id: string;
+  data_source_id: string;
+  schema_name: string;
+  table_allowlist: string[];
+  column_contract: Record<string, Array<Record<string, unknown>>>;
+  join_allowlist: VirtualPublicationJoin[];
+  reader_role: string;
+  limits: VirtualPublicationLimits;
+  status: 'active' | 'archived';
+  version: number;
+  contract_meta?: {
+    exclusions?: VirtualPublicationExclusions;
+    catalog?: Record<string, unknown>;
+  };
+  source_catalog_hash?: string | null;
+  published_by?: string | null;
+  published_at?: string | null;
+  last_tested_at?: string | null;
+  reason_code?: string | null;
+  reason?: string | null;
+}
+
+export async function previewVirtualPublication(
+  dsId: string,
+  payload: { knowledge_base_id: string; schema_name: string },
+): Promise<VirtualPublicationPreview> {
+  return getData(
+    request.post(
+      `/knowledge-base/data-sources/${dsId}/virtual-publications/preview`,
+      payload,
+    ),
+  );
+}
+
+export async function inferVirtualPublicationColumns(
+  dsId: string,
+  payload: {
+    knowledge_base_id: string;
+    schema_name: string;
+    tables: string[];
+  },
+): Promise<{
+  columns: VirtualPublicationColumnSuggestion[];
+  warnings: string[];
+}> {
+  return getData(
+    request.post(
+      `/knowledge-base/data-sources/${dsId}/virtual-publications/infer-columns`,
+      payload,
+      { timeout: 180000 },
+    ),
+  );
+}
+
+export async function publishVirtualPublication(
+  dsId: string,
+  payload: {
+    knowledge_base_id: string;
+    schema_name: string;
+    /** 黑名单：只传要排除的表/列；不传 = 整 schema 全量发布。 */
+    contract_exclusions?: VirtualPublicationExclusions;
+    /** 旧白名单（兼容旧客户端；新前端不再发送）。 */
+    table_allowlist?: string[];
+    column_contract?: Record<string, Array<Record<string, unknown>>>;
+    join_allowlist?: VirtualPublicationJoin[];
+    limits?: Partial<VirtualPublicationLimits>;
+  },
+): Promise<VirtualPublication> {
+  return getData(
+    request.post(`/knowledge-base/data-sources/${dsId}/virtual-publications`, payload),
+  );
+}
+
+export async function listVirtualPublications(
+  dsId: string,
+  kbId: string,
+): Promise<VirtualPublication[]> {
+  const res = await getData<{ items: VirtualPublication[] }>(
+    request.get(`/knowledge-base/data-sources/${dsId}/virtual-publications`, {
+      params: { knowledge_base_id: kbId },
+    }),
+  );
+  return res.items || [];
+}
+
+export async function archiveVirtualPublication(
+  publicationId: string,
+  kbId: string,
+): Promise<VirtualPublication> {
+  return getData(
+    request.post(`/knowledge-base/virtual-publications/${publicationId}/archive`, {
+      knowledge_base_id: kbId,
+    }),
+  );
+}
+
+// ── 阶段二 B：外部 PostgreSQL 受管入湖 ──
+export interface ManagedIngestionColumn {
+  name: string;
+  type: string;
+  comment?: string | null;
+  is_pk?: boolean;
+}
+
+export interface ManagedIngestionPreview {
+  data_source_id: string;
+  knowledge_base_id: string;
+  engine: string;
+  source_schema: string;
+  source_table: string;
+  source_columns: ManagedIngestionColumn[];
+  source_primary_key: string[];
+  primary_key_mode: 'source' | 'manual' | '_row_id';
+  target_schema: string;
+  target_table: string;
+  asset_id: string;
+  source_catalog_hash: string;
+  reader_role: string;
+}
+
+export interface ManagedIngestionBatch {
+  id: string;
+  knowledge_base_id: string;
+  data_source_id: string;
+  asset_id: string;
+  source_schema: string;
+  source_table: string;
+  status: string;
+  stage: string;
+  mode: string;
+  source_snapshot_hash: string;
+  build_spec_hash: string;
+  row_count: number;
+  column_count: number;
+  source_observed_at: string;
+  task_center_task_id: string;
+  execution_id: string;
+  error_message: string;
+  started_at: string;
+  finished_at: string;
+  raw_manifest: Record<string, unknown>;
+}
+
+export async function previewManagedPublication(
+  dsId: string,
+  payload: {
+    knowledge_base_id: string;
+    schema_name: string;
+    table_name: string;
+    columns?: string[];
+    primary_key?: string[];
+  },
+): Promise<ManagedIngestionPreview> {
+  return getData(
+    request.post(
+      `/knowledge-base/data-sources/${dsId}/managed-publications/preview`,
+      payload,
+    ),
+  );
+}
+
+export async function createManagedPublication(
+  dsId: string,
+  payload: {
+    knowledge_base_id: string;
+    schema_name: string;
+    table_name: string;
+    columns: string[];
+    primary_key?: string[];
+    column_contract?: Record<string, Record<string, unknown>>;
+  },
+): Promise<{ batch_id: string; task_id: string; asset_id: string }> {
+  return getData(
+    request.post(`/knowledge-base/data-sources/${dsId}/managed-publications`, payload),
+  );
+}
+
+export async function refreshManagedPublication(
+  publicationId: string,
+  kbId: string,
+): Promise<{ batch_id: string; task_id: string; asset_id: string }> {
+  return getData(
+    request.post(`/knowledge-base/managed-publications/${publicationId}/refresh`, {
+      knowledge_base_id: kbId,
+    }),
+  );
+}
+
+export async function listManagedIngestionBatches(
+  kbId: string,
+  dataSourceId = '',
+): Promise<ManagedIngestionBatch[]> {
+  const res = await getData<{ items: ManagedIngestionBatch[] }>(
+    request.get('/knowledge-base/managed-ingestion-batches', {
+      params: { knowledge_base_id: kbId, data_source_id: dataSourceId },
+    }),
+  );
+  return res.items || [];
+}
+
+/** 读该数据源的库表结构（生成前看表数；受管入湖用它填表名下拉）。 */
+export async function readDataSourceCatalog(
+  dsId: string,
+  schemaName?: string,
+): Promise<{
   engine: string;
   database: string;
   stats: { tables: number; columns: number; columns_with_comment: number };
+  tables?: Array<{
+    name: string;
+    schema?: string;
+    comment?: string | null;
+    columns?: Array<{ name: string; type: string }>;
+  }>;
 }> {
-  return getData(request.get(`/knowledge-base/data-sources/${dsId}/catalog`));
+  return getData(request.get(`/knowledge-base/data-sources/${dsId}/catalog`, {
+    params: schemaName?.trim() ? { schema_name: schemaName.trim() } : undefined,
+  }));
 }
 
 // ── 数据源同步/接收文档（后端 /documents 暂不按 ds 过滤，前端按 metadata 过滤）──

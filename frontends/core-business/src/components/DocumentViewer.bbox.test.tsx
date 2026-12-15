@@ -29,6 +29,8 @@ vi.mock('@/api/domainKnowledge', () => ({
   getDocumentSourceSpans: vi.fn(),
 }));
 
+vi.mock('@/components/MarkdownContent', () => ({ default: () => null }));
+
 // 替身只渲染一个可断言的标记，绕开 pdf.js / canvas。
 vi.mock('@/components/PdfBboxViewer', async () => {
   const ReactModule = await import('react');
@@ -135,6 +137,17 @@ afterEach(() => {
 });
 
 describe('DocumentViewer bbox decision', () => {
+  it('keeps a signed encyclopedia PDF and does not request current-generation spans or a current ticket', async () => {
+    const url = '/api/v1/knowledge-base/wiki/source-original/doc?revision=old&token=expired';
+    render(<Harness />);
+    act(() => viewerApi!.openDocument({
+      docId: 'doc', fileName: 'a.pdf', page: 2, chunkIndex: 1, pinnedPdfUrl: url,
+    }));
+    await waitFor(() => expect(iframe()?.getAttribute('src')).toBe(`${url}#page=2`));
+    expect(mockTicket).not.toHaveBeenCalled();
+    expect(mockSpans).not.toHaveBeenCalled();
+  });
+
   it('a) renders the iframe with #page=N before spans resolve', async () => {
     const pending = deferred<SpansResponse>();
     mockTicket.mockImplementation(ticketFor);

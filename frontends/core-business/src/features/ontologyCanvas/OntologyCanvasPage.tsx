@@ -11,11 +11,12 @@
  */
 
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { Alert, Button, Empty, Input, Space, Spin, Tag, Tooltip, message } from 'antd';
-import { ArrowLeftOutlined, PartitionOutlined, PlusOutlined, RedoOutlined, SaveOutlined, UndoOutlined } from '@ant-design/icons';
+import { Alert, Button, Checkbox, Empty, Modal, Space, Spin, Tag, Tooltip, message } from 'antd';
+import { ArrowLeftOutlined, PartitionOutlined, PlusOutlined, RedoOutlined, SaveOutlined, SyncOutlined, UndoOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { useNavigate, useParams } from 'react-router-dom';
 
+import { generateDataSourceSchema } from '@/api/dataSource';
 import { getData, putData, request, type ApiResponse } from '@/api/request';
 
 import { AbstractSchemaEditorPage } from '../abstractSchema/AbstractSchemaEditorPage.js';
@@ -74,6 +75,9 @@ export function OntologyCanvasPage({ kbId, dsId }: Props): ReactNode {
   const navigate = useNavigate();
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [regenerating, setRegenerating] = useState(false);
+  /** 重新生成成功后递增，触发加载 effect 重拉整份 schema。 */
+  const [reloadTick, setReloadTick] = useState(0);
   const [error, setError] = useState<string>();
   /** 读、写、锁三者共用的「这一份」——取代原来的裸 `schemaVersion` */
   const [schemaSlot, setSchemaSlot] = useState<SchemaSlot>({ version: 0, fellBack: false });
@@ -146,7 +150,7 @@ export function OntologyCanvasPage({ kbId, dsId }: Props): ReactNode {
     return () => { cancelled = true; };
     // store 是稳定引用（zustand），不进依赖
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [kbId, dataSourceId]);
+  }, [kbId, dataSourceId, reloadTick]);
 
   const issues = useMemo(() => (document ? checkForExport(document) : []), [document]);
   const mustFix = issues.filter((item) => item.level === 'mustFix');
@@ -196,6 +200,64 @@ export function OntologyCanvasPage({ kbId, dsId }: Props): ReactNode {
       setSaving(false);
     }
   }, [document, kbId, schemaSlot, store, t]);
+
+  /**
+   * 从库表结构重新生成数据源级 schema。
+   *
+   * 默认保留人工调整：只移除已不存在的表/列，人工命名、描述、关系原样保留；
+   * 勾选「覆盖人工修改」才整份按 catalog 重写。弹窗本身就是二次确认。
+   */
+  const regenerate = useCallback(() => {
+    if (!dataSourceId) return;
+    let overwrite = false;
+    Modal.confirm({
+      title: t('ontologyCanvas.regenerateTitle'),
+      width: 560,
+      content: (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div>{t('ontologyCanvas.regenerateBody')}</div>
+          {store.dirty ? (
+            <div style={{ color: 'var(--yx-danger, #cf1322)' }}>
+              {t('ontologyCanvas.regenerateDirtyWarning')}
+            </div>
+          ) : null}
+          <Checkbox
+            defaultChecked={false}
+            onChange={(event) => { overwrite = event.target.checked; }}
+          >
+            {t('ontologyCanvas.regenerateOverwrite')}
+          </Checkbox>
+        </div>
+      ),
+      okText: t('ontologyCanvas.regenerate'),
+      cancelText: t('common.cancel'),
+      onOk: async () => {
+        setRegenerating(true);
+        try {
+          const result = await generateDataSourceSchema(dataSourceId, {
+            preserveManual: !overwrite,
+          });
+          const merge = result.merge;
+          message.success(
+            merge
+              ? t('ontologyCanvas.regenerateDoneMerge', {
+                  kept: merge.entities_kept,
+                  added: merge.entities_added,
+                  removed: merge.entities_removed,
+                  attrsAdded: merge.attributes_added,
+                  attrsRemoved: merge.attributes_removed,
+                })
+              : t('ontologyCanvas.regenerateDone'),
+          );
+          setReloadTick((tick) => tick + 1);
+        } catch (e) {
+          message.error(e instanceof Error ? e.message : String(e));
+        } finally {
+          setRegenerating(false);
+        }
+      },
+    });
+  }, [dataSourceId, store.dirty, t]);
 
   const addEntity = useCallback(() => {
     if (!document) return;
@@ -278,6 +340,16 @@ export function OntologyCanvasPage({ kbId, dsId }: Props): ReactNode {
             </Button>
           </Tooltip>
           <Button icon={<PlusOutlined />} onClick={addEntity}>{t('ontologyCanvas.addEntity')}</Button>
+          <Tooltip title={t('ontologyCanvas.regenerateHint')}>
+            <Button
+              icon={<SyncOutlined />}
+              loading={regenerating}
+              disabled={!dataSourceId || schemaSlot.abstract}
+              onClick={regenerate}
+            >
+              {t('ontologyCanvas.regenerate')}
+            </Button>
+          </Tooltip>
           <Button type="primary" icon={<SaveOutlined />} loading={saving} onClick={save} disabled={schemaSlot.abstract}>{t('common.save')}</Button>
         </Space>
       </header>

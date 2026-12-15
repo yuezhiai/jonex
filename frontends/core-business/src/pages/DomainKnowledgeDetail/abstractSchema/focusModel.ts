@@ -10,6 +10,8 @@ import type { FocusNeighbor } from '@/api/abstractSchema';
 export interface NeighborItem {
   dataSourceId: string;
   entityName: string;
+  displayName?: string;
+  sourceTable?: string;
   sourceName: string;
 }
 
@@ -36,6 +38,8 @@ export function buildNeighborGroups(neighbors: FocusNeighbor[]): NeighborGroup[]
       g.items.push({
         dataSourceId: n.dataSourceId,
         entityName: n.entityName,
+        displayName: n.displayName,
+        sourceTable: n.sourceTable,
         sourceName: n.sourceName ?? '',
       });
     }

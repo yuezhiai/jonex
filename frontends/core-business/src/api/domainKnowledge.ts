@@ -190,6 +190,8 @@ interface BackendKBItem {
   extract_tool_calls?: boolean;
   /** 抽取期工具进程级总闸（仅 get 详情返回）。 */
   extract_tool_calls_available?: boolean;
+  /** 抽象 Schema 自动增量：源 Schema 变化后自动更新概念候选并直接 active。 */
+  abstract_auto_incremental?: boolean;
 }
 
 interface BackendKBListResponse {
@@ -238,6 +240,8 @@ export async function createKnowledgeInfo(data: {
   kb_type?: KnowledgeBaseType;
   /** 结构化开关；缺省由后端决定（默认关闭） */
   structured_enabled?: boolean;
+  /** 解析完成后自动发布 verified 简单单表；缺省开 */
+  auto_publish_verified_tables?: boolean;
 }): Promise<DomainKnowledgeItem> {
   const backendItem = await getData<BackendKBItem>(request.post('/knowledge-base/knowledge-info', data));
   return mapKBItem(backendItem);
@@ -253,10 +257,14 @@ export async function updateKnowledgeInfo(
     status?: string;
     /** 结构化开关（运行时可切换；缺省不改） */
     structured_enabled?: boolean;
+    /** 解析完成后自动发布 verified 简单单表（缺省不改） */
+    auto_publish_verified_tables?: boolean;
     similarity_check_enabled?: boolean;
     similarity_check_threshold?: number | null;
     procedural_extract?: boolean;
     extract_tool_calls?: boolean;
+    /** 抽象 Schema 自动增量：源 Schema 变化后自动更新概念候选并直接 active。 */
+    abstract_auto_incremental?: boolean;
   },
 ): Promise<DomainKnowledgeItem> {
   const backendItem = await getData<BackendKBItem>(request.patch(`/knowledge-base/knowledge-info/${kbId}`, data));
@@ -283,6 +291,8 @@ function mapKBItem(item: BackendKBItem): DomainKnowledgeItem {
     // [jonex] 知识库类型：列表/创建/更新响应都带，编辑弹窗与列表标签依赖它
     kbType: (item.kb_type as KnowledgeBaseType) || 'lightrag',
     structuredEnabled: item.structured_enabled === true,
+    autoPublishVerifiedTables:
+      (item as unknown as Record<string, unknown>).auto_publish_verified_tables !== false,
     // 权限字段（KB 权限：管理权 + 写权限 + 授权共享标识）
     can_manage_permissions: (item as unknown as Record<string, unknown>).can_manage_permissions === true,
     can_write: (item as unknown as Record<string, unknown>).can_write === true,
@@ -290,6 +300,7 @@ function mapKBItem(item: BackendKBItem): DomainKnowledgeItem {
     // 相似检测设置：列表/创建/更新响应统一映射，缺省 false / null
     similarityCheckEnabled: item.similarity_check_enabled === true,
     similarityCheckThreshold: item.similarity_check_threshold ?? null,
+    abstractAutoIncremental: item.abstract_auto_incremental === true,
   };
 }
 
@@ -375,7 +386,10 @@ export async function getDomainKnowledgeDetail(
     updatedAt: info.updated_at ? formatLocalDateTime(info.updated_at) : '—',
     ontologyDegraded: info.ontology_degraded ?? false,
     kbType: (info.kb_type as KnowledgeBaseType) || 'lightrag',
+    wikiGenerationPending: (info as unknown as Record<string, unknown>).wiki_generation_requested === false,
     structuredEnabled: info.structured_enabled === true,
+    autoPublishVerifiedTables:
+      (info as unknown as Record<string, unknown>).auto_publish_verified_tables !== false,
     can_manage_permissions: (info as unknown as Record<string, unknown>).can_manage_permissions === true,
     can_write: (info as unknown as Record<string, unknown>).can_write === true,
     similarityCheckEnabled: info.similarity_check_enabled === true,
@@ -384,6 +398,7 @@ export async function getDomainKnowledgeDetail(
     proceduralExtractAvailable: info.procedural_extract_available === true,
     extractToolCalls: info.extract_tool_calls === true,
     extractToolCallsAvailable: info.extract_tool_calls_available === true,
+    abstractAutoIncremental: info.abstract_auto_incremental === true,
   };
 }
 
@@ -399,9 +414,12 @@ export function getDomainKnowledgeDataSources(kbId: string, t?: (key: string) =>
       return {
         id: ds.id,
         name: dataSourceInstanceDisplayName(ds, _t),
+        sourceOrigin: ds.sourceOrigin,
         type: v.typeLabel,
         accessType: ds.accessType,
         configJson: ds.configJson || {},
+        hasSchema: ds.hasSchema === true,
+        virtualActive: ds.virtualActive === true,
         docs: ds.documentCount,
         status: dsStatusLabel(ds, _t),
         desc: dsDesc(ds, _t),
@@ -732,6 +750,7 @@ export function mapBackendDoc(doc: BackendDocItem, knowledgeBaseId: string, _t: 
     // [jonex] LLM-Wiki 编译状态（顶层字段；metadata 兼容旧 JSONB 读点）
     llmWikiCompileStatus: doc.llm_wiki_compile_status || (meta.openkb_compile_status as string) || undefined,
     llmWikiCompileError: doc.llm_wiki_compile_error || (meta.openkb_compile_error as string) || undefined,
+    stagedWikiReplacement: typeof meta.wiki_source_change_id === 'string' && Boolean(meta.wiki_source_change_id),
     // [jonex] 管线类型：metadata.kb_type（upload/reparse 时写入）——与 doc 详情同一次请求到达
     kbType: (meta.kb_type as KnowledgeBaseType) || undefined,
     // [jonex] 文档粘性入库后端：详情页据此决定是否显示独立的质量报告 Tab。
@@ -798,6 +817,8 @@ export async function getManualDocList(
 export interface UploadDocumentOptions {
   onUploadProgress?: (e: { loaded: number; total?: number }) => void;
   signal?: AbortSignal;
+  /** Register an upload for a confirmed Wiki source change without starting it independently. */
+  deferProcessing?: boolean;
   /**
    * 版本上传：跳过「高度相似是否同一文档新版本」的二次询问。
    * 用户在别处（如同名文档提示）已明确选择「作为新版本」时传 true。
@@ -837,7 +858,8 @@ export async function uploadManualDocument(
 
   // [jonex] R7: 上传接口单独放大 timeout 到 300s，避免大文件触发全局 30s 超时
   const result = await getData<BackendDocItem>(
-    request.post('/knowledge-base/documents/upload', formData, {
+    request.post(options?.deferProcessing
+      ? '/knowledge-base/documents/upload-only' : '/knowledge-base/documents/upload', formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
       timeout: 300000,  // 5 min
       onUploadProgress: options?.onUploadProgress,
@@ -2736,8 +2758,45 @@ interface BackendWikiContents {
 }
 
 /** Wiki 页面树（openkb 管线专用；documentId 缺省/空 = KB 级全库，编译资产 tab 用） */
+export const WIKI_SOURCE_CHANGE_LIMIT = 50;
+
+export type WikiSourceChangeStatus = 'preparing' | 'submitting' | 'compiling' | 'done' | 'failed' | 'cancelled';
+
+export interface WikiSourceChangeSummary {
+  change_id: string;
+  status: WikiSourceChangeStatus;
+  added_count: number;
+  removed_count: number;
+  published_bundle?: string | null;
+  error_code?: string | null;
+}
+
+export interface WikiSourceChangeRequest {
+  change_id: string;
+  parent_bundle: string;
+  add_document_ids: string[];
+  remove_document_ids: string[];
+}
+
+export interface WikiSourceChangeReceipt {
+  change_id: string;
+  status: WikiSourceChangeStatus;
+  add_document_ids: string[];
+  remove_document_ids: string[];
+  published_bundle?: string | null;
+}
+
+export function confirmWikiSourceChange(kbId: string, change: WikiSourceChangeRequest): Promise<WikiSourceChangeReceipt> {
+  return getData(request.post('/knowledge-base/wiki/source-changes', {
+    knowledge_base_id: kbId,
+    ...change,
+  }));
+}
+
 export interface WikiCompilationState {
   paused: boolean;
+  active_bundle?: string | null;
+  latest_source_change?: WikiSourceChangeSummary | null;
   pending_source_count?: number;
   waiting_source_count?: number;
   failed_source_count?: number;

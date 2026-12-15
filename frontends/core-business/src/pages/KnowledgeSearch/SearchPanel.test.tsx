@@ -6,11 +6,69 @@
  * - ontologyData 档复用 fast 的默认严格配置、且可配置（齿轮可见）；
  * - 中英文 i18n 文案都存在，且原「数据检索」文案保持不变（两档并存）。
  */
-import { describe, expect, it } from 'vitest';
-import { DEFAULT_CONFIG_BY_MODE, MODE_META } from './SearchPanel';
+import React from 'react';
+import { fireEvent, render } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+import SearchPanel, { DEFAULT_CONFIG_BY_MODE, MODE_META } from './SearchPanel';
+import { getWikiFollowupSessionId } from './searchPanelUtils';
 import { DEFAULT_FAST_STRICT_CONFIG } from '@/api/knowledgeSearch';
+import type { KnowledgeSearchDomain, SearchSession } from '@/types/knowledgeSearch';
 import zh from '@/locales/zh.json';
 import en from '@/locales/en.json';
+
+describe('Wiki 追问卡片范围', () => {
+  const session: SearchSession = {
+    id: 'current', query: 'Previous question', domainId: 'scope', mode: 'wiki',
+    wiki: true, wikiKnowledgeBaseId: 'wiki-kb', wikiSessionId: 'server-id',
+    rawAnswer: 'Previous answer', status: 'done', errorMessage: '',
+  };
+  const domain: KnowledgeSearchDomain = {
+    id: 'scope', name: 'Scope', kind: 'space', kb_ids: ['wiki-kb'], kb_types: ['jonex_wiki'],
+  };
+
+  it('接受当前范围的单库 Wiki 卡片，已有引用并非前置条件', () => {
+    expect(getWikiFollowupSessionId(session, domain, 'wiki')).toBe('server-id');
+    expect(getWikiFollowupSessionId({ ...session, mode: 'fast' }, domain, 'fast')).toBe('server-id');
+    const mixed: KnowledgeSearchDomain = {
+      ...domain, kb_ids: ['wiki-kb', 'other'], kb_types: ['jonex_wiki', 'lightrag'],
+    };
+    expect(getWikiFollowupSessionId(session, mixed, 'wiki')).toBe('server-id');
+    expect(getWikiFollowupSessionId({ ...session, mode: 'fast' }, mixed, 'fast')).toBeUndefined();
+  });
+
+  it('历史快照、未完成卡片、失败结果和已换范围不成为追问前序', () => {
+    expect(getWikiFollowupSessionId({ ...session, wikiSessionId: undefined }, domain, 'wiki')).toBeUndefined();
+    expect(getWikiFollowupSessionId({ ...session, wikiKnowledgeBaseId: undefined }, domain, 'wiki')).toBeUndefined();
+    expect(getWikiFollowupSessionId({ ...session, status: 'searching' }, domain, 'wiki')).toBeUndefined();
+    expect(getWikiFollowupSessionId({
+      ...session, queryOutcomes: [{ kb_id: 'wiki-kb', stop_reason: 'engine_error' }],
+    }, domain, 'wiki')).toBeUndefined();
+    expect(getWikiFollowupSessionId(session, { ...domain, kb_ids: ['another-kb'] }, 'wiki')).toBeUndefined();
+    expect(getWikiFollowupSessionId(session, { ...domain, id: 'another-scope' }, 'wiki')).toBeUndefined();
+    expect(getWikiFollowupSessionId(session, domain, 'fast')).toBeUndefined();
+  });
+
+  it('追问聚焦现有输入框，取消后保留已输入的问题', () => {
+    const props: React.ComponentProps<typeof SearchPanel> = {
+      selectedDomain: domain.id, visibleDomains: [domain], query: 'New draft',
+      isSearching: false, searchMode: 'wiki', strictConfig: DEFAULT_FAST_STRICT_CONFIG,
+      onSearchModeChange: vi.fn(), onStrictConfigChange: vi.fn(), onDomainChange: vi.fn(),
+      onQueryChange: vi.fn(), onSearch: vi.fn(), onStop: vi.fn(),
+    };
+    const onCancel = vi.fn();
+    const view = render(<SearchPanel {...props} />);
+    const input = view.getByRole('textbox') as HTMLTextAreaElement;
+    view.rerender(<SearchPanel {...props} followup={{ sessionId: 'server-id', question: session.query, onCancel }} />);
+    expect(view.getByRole('textbox')).toBe(input);
+    expect(input.ownerDocument.activeElement).toBe(input);
+
+    fireEvent.click(view.getByRole('button', { name: 'knowledgeSearch.cancelFollowup' }));
+    expect(onCancel).toHaveBeenCalledOnce();
+    view.rerender(<SearchPanel {...props} />);
+    expect(view.queryByRole('button', { name: 'knowledgeSearch.cancelFollowup' })).toBeNull();
+    expect(input.value).toBe('New draft');
+  });
+});
 
 describe('SearchPanel 模式列表', () => {
   it('顺序为 fast → deep → wiki → ontologyData → data（本体 + 数据在数据检索上方）', () => {

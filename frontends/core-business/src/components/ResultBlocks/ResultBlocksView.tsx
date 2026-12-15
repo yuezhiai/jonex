@@ -14,6 +14,19 @@ interface Props {
   includeText?: boolean;
 }
 
+/** 按列 precision 做展示舍入；非数值/未登记精度保持原样。 */
+function formatCell(value: unknown, column?: { precision?: number | string }) {
+  if (value === null || value === undefined) return '';
+  const digits = Number(column?.precision);
+  if (
+    typeof value === 'number' && Number.isFinite(digits) && digits >= 0
+    && Number.isInteger(digits)
+  ) {
+    return value.toFixed(Math.min(8, digits));
+  }
+  return String(value);
+}
+
 function chartOption(chart: ResultChartBlock, table: ResultTableBlock) {
   const names = table.columns.map((column) => column.name);
   const xIndex = names.indexOf(chart.x);
@@ -23,7 +36,12 @@ function chartOption(chart: ResultChartBlock, table: ResultTableBlock) {
     legend: chart.series.length > 1 ? { top: 0 } : undefined,
     grid: { left: 48, right: 16, top: chart.series.length > 1 ? 32 : 16, bottom: 32 },
     xAxis: { type: 'category', data: categories },
-    yAxis: { type: 'value' },
+    yAxis: {
+      type: 'value',
+      name: chart.y_unit || '',
+      nameTextStyle: { align: 'left' },
+      scale: true,
+    },
     series: chart.series.map((series) => {
       const index = names.indexOf(series.field);
       return {
@@ -79,7 +97,8 @@ export default function ResultBlocksView({ blocks, includeText = true }: Props) 
                     border: '1px solid #e2e8f0', padding: '4px 10px',
                     background: '#f8fafc', textAlign: 'left', fontWeight: 600,
                   }}>
-                    {column.name}
+                    {column.display_name || column.name}
+                    {column.unit ? `（${column.unit}）` : ''}
                   </th>
                 ))}
               </tr>
@@ -97,7 +116,7 @@ export default function ResultBlocksView({ blocks, includeText = true }: Props) 
                 <tr key={rowIndex}>
                   {row.map((value, valueIndex) => (
                     <td key={valueIndex} style={{ border: '1px solid #e2e8f0', padding: '4px 10px' }}>
-                      {value === null || value === undefined ? '' : String(value)}
+                      {formatCell(value, table.columns[valueIndex])}
                     </td>
                   ))}
                 </tr>

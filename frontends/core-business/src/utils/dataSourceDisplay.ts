@@ -67,9 +67,40 @@ export function accessMethodDisplayName(
   return BUILT_IN_ACCESS_METHOD_IDS.has(method.id) ? accessTypeDisplayName(method.accessType, t) : method.name;
 }
 
+/** 数据源来源：系统自动创建 / 用户手动接入。 */
+export function dataSourceOriginLabel(
+  origin: string | undefined,
+  t: Translate,
+): string {
+  if (origin === 'system_upload') {
+    return t('domainKnowledge.dataSourceOrigin.systemUpload');
+  }
+  if (origin === 'semantic_publish') {
+    return t('domainKnowledge.dataSourceOrigin.semanticPublish');
+  }
+  if (origin === 'user_added') {
+    return t('domainKnowledge.dataSourceOrigin.userAdded');
+  }
+  return '';
+}
+
+/** 标签用的短文案（下拉/侧栏里空间小）。 */
+export function dataSourceOriginShort(
+  origin: string | undefined,
+  t: Translate,
+): string {
+  if (origin === 'system_upload' || origin === 'semantic_publish') {
+    return t('domainKnowledge.dataSourceOrigin.shortSystem');
+  }
+  if (origin === 'user_added') {
+    return t('domainKnowledge.dataSourceOrigin.shortManual');
+  }
+  return '';
+}
+
 /**
  * Only localize the untouched names of product-owned seed instances.
- * A user-renamed instance—even when it retains a seed ID—must remain unchanged.
+ * A user-renamed instance—even if it retains a seed ID—must remain unchanged.
  */
 export function dataSourceInstanceDisplayName(
   source: { id: string; accessType: string; name: string },

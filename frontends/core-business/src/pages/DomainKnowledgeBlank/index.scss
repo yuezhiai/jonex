@@ -169,6 +169,36 @@
   }
 }
 
+.wiki-source-change-status {
+  flex-shrink: 0;
+  margin-bottom: 12px;
+}
+
+.wiki-source-change-review {
+  margin-bottom: 16px;
+  padding: 12px 16px;
+  border: 1px solid var(--yx-border-light);
+  border-radius: 6px;
+  background: var(--yx-bg-subtle);
+
+  ul {
+    max-height: 120px;
+    overflow: auto;
+    margin: 6px 0;
+    padding-inline-start: 20px;
+    overflow-wrap: anywhere;
+  }
+
+  p {
+    margin: 0;
+    color: var(--yx-text-secondary);
+  }
+}
+
+.wiki-source-change-review + .ant-alert {
+  margin-bottom: 16px;
+}
+
 // 设置标签弹窗
 .tag-modal-content {
   padding: 8px 0;

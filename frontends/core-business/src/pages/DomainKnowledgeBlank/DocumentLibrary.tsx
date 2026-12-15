@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useKbPermission } from '@/hooks/useKbPermission';
 import { useNavigate } from 'react-router-dom';
-import { Button, Space, Modal, Dropdown, message, Menu, Badge } from 'antd';
+import { Alert, Button, Space, Modal, Dropdown, message, Menu, Badge } from 'antd';
 import {
   PlusOutlined,
   ReloadOutlined,
@@ -29,6 +29,7 @@ import {
   deleteManualDocument,
   batchMoveDocuments,
   getDocumentViewTicket,
+  WIKI_SOURCE_CHANGE_LIMIT,
 } from '@/api/domainKnowledge';
 import { getShellContext, isPlatformAdmin } from '@jonex/shell-sdk';
 import { batchDownloadDocuments } from '@/utils/batchDocumentDownload';
@@ -38,6 +39,7 @@ import type { AccessMethodItem } from '@/types/dataSource';
 import { deriveDocPhase, FILTER_PHASES, PHASE_DISPLAY, type DocPhase } from '@/utils/docPhase';
 import { useDocumentViewer } from '@/components/DocumentViewer';
 import UploadModal from './UploadModal';
+import type { WikiReplacementSelection } from './UploadModal';
 import FolderNameModal from './FolderNameModal';
 import MoveDocModal from './MoveDocModal';
 import TagModal from './TagModal';
@@ -86,6 +88,7 @@ export default function DocumentLibrary({
   const [selectedKeys, setSelectedKeys] = useState<string[]>(['all']);
   const [folders, setFolders] = useState<FolderItem[]>([]);
   const [modalOpen, setModalOpen] = useState(false);
+  const [replacement, setReplacement] = useState<WikiReplacementSelection>();
   const [folderModalOpen, setFolderModalOpen] = useState(false);
   const [folderModalValue, setFolderModalValue] = useState('');
   const [folderModalLoading, setFolderModalLoading] = useState(false);
@@ -97,6 +100,7 @@ export default function DocumentLibrary({
   const [modelUpdateDoc, setModelUpdateDoc] = useState<ManualDocItem | null>(null);
   // 受控行选中（批量移动按钮可用性 + 移动目标文档集）
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
+  const [selectedDocuments, setSelectedDocuments] = useState<ManualDocItem[]>([]);
   const [moveModal, setMoveModal] = useState<{
     open: boolean;
     mode: 'single' | 'batch';
@@ -124,6 +128,22 @@ export default function DocumentLibrary({
    */
   const optimisticCompiling = useRef<Record<string, number>>({});
   const compilation = useWikiCompilation(kbId, kbType === 'jonex_wiki');
+  const sourceChange = compilation.state?.latest_source_change;
+  const sourceChangePending = Boolean(sourceChange
+    && ['preparing', 'submitting', 'compiling'].includes(sourceChange.status));
+  const activeBundle = compilation.state?.active_bundle;
+  const sourceChangeIssue = sourceChange?.error_code
+    ? t(`common.wikiSourceChange.errors.${sourceChange.error_code}`, { defaultValue: '' }) : '';
+  const selectedForReplacement = selectedDocuments.filter((doc) => selectedRowKeys.includes(doc.id));
+  const withdrawals = selectedForReplacement.filter((doc) => doc.docStatus === 'ready' && doc.llmWikiCompileStatus === 'compiled');
+  const staged = selectedForReplacement.filter((doc) => (doc.docStatus === 'pending' && !doc.llmWikiCompileStatus)
+    || (doc.docStatus === 'ready' && doc.stagedWikiReplacement && doc.llmWikiCompileStatus !== 'compiled'));
+  const validReplacementSelection = withdrawals.length > 0 && withdrawals.length <= WIKI_SOURCE_CHANGE_LIMIT
+    && staged.length <= WIKI_SOURCE_CHANGE_LIMIT && withdrawals.length + staged.length === selectedRowKeys.length;
+  const replacementHint = sourceChangePending
+    ? t('common.wikiSourceChange.busy') : !activeBundle
+      ? t('common.wikiSourceChange.noPublication') : !validReplacementSelection
+        ? t('common.wikiSourceChange.selectionRequired', { max: WIKI_SOURCE_CHANGE_LIMIT }) : undefined;
   useEffect(() => {
     if (!compilation.state) return;
     // 编译进度轮询触发的重取走 silent：编译中状态每隔几秒可能变一次，若照常置 loading，
@@ -659,6 +679,21 @@ export default function DocumentLibrary({
       <div className="doc-library-sidebar">{sidebarContent}</div>
 
       <div className="doc-library-main">
+        {canWrite && sourceChange && (
+          <div className="wiki-source-change-status" role="status" aria-live="polite">
+            <Alert showIcon type={compilation.error || sourceChange.status === 'failed'
+              ? 'warning' : sourceChange.status === 'done' ? 'success' : 'info'}
+              message={compilation.error ? t('common.wikiSourceChange.stateUnavailable')
+                : t(`common.wikiSourceChange.${sourceChange.status}`)}
+              description={<>
+                <div>{t('common.wikiSourceChange.summary', {
+                  added: sourceChange.added_count, removed: sourceChange.removed_count,
+                })}</div>
+                {sourceChangeIssue && <div>{sourceChangeIssue}</div>}
+              </>}
+            />
+          </div>
+        )}
         <div className="doc-library-table-host" ref={tableHostRef}>
           <CommonTable<ManualDocItem, DocQuery>
             ref={tableRef}
@@ -693,6 +728,23 @@ export default function DocumentLibrary({
                 <Button icon={<ReloadOutlined />} onClick={() => reload()}>
                   {t('common.refresh')}
                 </Button>
+                {kbType === 'jonex_wiki' && canWrite && (
+                  <Button
+                    disabled={Boolean(replacementHint) || (docReached && !staged.length) || compilation.error}
+                    title={replacementHint}
+                    onClick={() => {
+                      if (!activeBundle || !validReplacementSelection || sourceChangePending) return;
+                      setReplacement({
+                        parentBundle: activeBundle,
+                        withdrawals: withdrawals.map(({ id, name }) => ({ id, name })),
+                        staged: staged.map(({ id, name }) => ({ id, name })),
+                      });
+                      setModalOpen(true);
+                    }}
+                  >
+                    {t('common.wikiSourceChange.action')}
+                  </Button>
+                )}
                 <Button
                   type="primary"
                   icon={<PlusOutlined />}
@@ -734,7 +786,10 @@ export default function DocumentLibrary({
             columns={columns}
             size="middle"
             scroll={{ x: 1100, y: tableBodyHeight }}
-            rowSelection={{ type: 'checkbox', selectedRowKeys, onChange: setSelectedRowKeys }}
+            rowSelection={{ type: 'checkbox', selectedRowKeys, onChange: (keys: React.Key[], docs: ManualDocItem[]) => {
+              setSelectedRowKeys(keys);
+              setSelectedDocuments(docs);
+            } }}
             onRow={(record) => ({
               draggable: true,
               onDragStart: handleRowDragStart(record),
@@ -751,7 +806,15 @@ export default function DocumentLibrary({
         kbId={kbId}
         open={modalOpen}
         defaultFolderId={selectedKeys[0] !== 'all' ? selectedKeys[0] : ''}
-        onClose={() => setModalOpen(false)}
+        replacement={replacement}
+        onClose={() => {
+          setModalOpen(false);
+          setReplacement(undefined);
+        }}
+        onReplacementConfirmed={() => {
+          setSelectedRowKeys([]);
+          void compilation.refresh();
+        }}
         onSuccess={handleUploadSuccess}
       />
       <FolderNameModal

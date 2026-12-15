@@ -1,5 +1,5 @@
 import React, { useCallback, useState } from 'react';
-import { Button, Drawer, Modal, Tooltip, message } from 'antd';
+import { Button, Drawer, Modal, Tag, Tooltip, message } from 'antd';
 import { ApiOutlined, PlusOutlined, CloudOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { useNavigate, useParams } from 'react-router-dom';
@@ -8,6 +8,8 @@ import { dataSourceIconMap } from './index';
 import type { DataSourceConfig } from '@/types/domainKnowledge';
 import LineageTab from './lineage/LineageTab';
 import EtlTab from './etl/EtlTab';
+import VirtualPublicationDrawer from './VirtualPublicationDrawer';
+import ManagedIngestionDrawer from './ManagedIngestionDrawer';
 
 interface DataSourceTabProps {
   dataSources: DataSourceConfig[];
@@ -50,7 +52,7 @@ export default function DataSourceTab({
   const [preparing, setPreparing] = useState<string>();
   /** 数据源卡片上的「血缘 / ETL」抽屉：固定到该源。 */
   const [panel, setPanel] = useState<
-    { type: 'lineage' | 'etl'; ds: DataSourceConfig } | null>(null);
+    { type: 'lineage' | 'etl' | 'virtual' | 'managed'; ds: DataSourceConfig } | null>(null);
 
   /**
    * 生成该库自己那份 schema。
@@ -131,6 +133,10 @@ export default function DataSourceTab({
           // database 源的卡片跳「它自己那份 schema」画布 —— 结构化关闭时那条路由
           // 上的接口会 1004，进来就是错误页，所以这里不放行跳转，只留编辑/删除。
           const schemaEntryBlocked = ds.accessType === 'database' && !structuredEnabled;
+          // 系统 semantic 发布库是平台自己的 semantic store，不是外部源；
+          // 它不能作为 virtual / managed 的来源。否则会给出一个点了必然失败的入口。
+          const systemSemanticSource = ds.sourceOrigin === 'semantic_publish'
+            || Boolean(ds.configJson?.semantic_store);
           return (
             <div
               key={ds.id}
@@ -171,12 +177,47 @@ export default function DataSourceTab({
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div style={{ fontSize: 14, fontWeight: 500, color: '#1e293b' }}>
                   {ds.name} <span style={{ fontSize: 12, color: 'var(--yx-text-muted)', fontWeight: 400 }}>· {ds.type}</span>
+                  {ds.sourceOrigin === 'system_upload' && (
+                    <Tag color="blue" style={{ marginLeft: 8 }}>
+                      {t('domainKnowledge.dataSourceOrigin.systemUpload')}
+                    </Tag>
+                  )}
+                  {ds.sourceOrigin === 'semantic_publish' && (
+                    <Tag color="purple" style={{ marginLeft: 8 }}>
+                      {t('domainKnowledge.dataSourceOrigin.semanticPublish')}
+                    </Tag>
+                  )}
+                  {ds.sourceOrigin === 'user_added' && (
+                    <Tag style={{ marginLeft: 8 }}>
+                      {t('domainKnowledge.dataSourceOrigin.userAdded')}
+                    </Tag>
+                  )}
+                  {ds.configJson?.semantic_mode === 'virtual' && (
+                    <Tag color={ds.virtualActive ? 'geekblue' : 'default'} style={{ marginLeft: 8 }}>
+                      {ds.virtualActive
+                        ? t('virtualPublication.entry')
+                        : t('virtualPublication.archivedTag')}
+                    </Tag>
+                  )}
+                  {ds.configJson?.semantic_mode === 'managed' && (
+                    <Tag color="cyan" style={{ marginLeft: 8 }}>
+                      {t('managedIngestion.entry')}
+                    </Tag>
+                  )}
                 </div>
                 <div style={{ fontSize: 12, color: 'var(--yx-text-muted)', marginTop: 2 }}>{ds.desc}</div>
               </div>
               {/* 数据库数据源独有：生成**该库自己那份** schema。
-                  同一个连接被两个库引用时，两个库各生成各的、互不影响。 */}
-              {ds.accessType === 'database' && structuredEnabled ? (
+                  同一个连接被两个库引用时，两个库各生成各的、互不影响。
+                  virtual / managed 源由各自的发布流程生成，不再单独暴露「生成 Schema」
+                  —— 否则两个入口会写同一份编译 Schema，后跑的覆盖先跑的。 */}
+              {/* 只在「还没有 schema」时给生成入口：
+                  - 系统语义发布库的编译 Schema 由发布管线维护，手生成会覆盖；
+                  - 已有 schema 的源只保留「编辑 Schema」，避免误覆盖。 */}
+              {ds.accessType === 'database' && structuredEnabled
+                && !systemSemanticSource && !ds.hasSchema
+                && ds.configJson?.semantic_mode !== 'virtual'
+                && ds.configJson?.semantic_mode !== 'managed' ? (
                 <Tooltip title={t('domainKnowledge.generateSchemaHint')}>
                   <span
                     className="yx-kb-ds-link-edit"
@@ -202,6 +243,35 @@ export default function DataSourceTab({
                   }}
                 >
                   {t('domainKnowledge.editSchema')}
+                </span>
+              ) : null}
+              {/* managed 与 virtual 互斥：受管入湖源不再显示虚拟语义入口，
+                  避免在已经关闭实时查询的源上发布/查看虚拟契约。 */}
+              {ds.accessType === 'database' && structuredEnabled
+                && !systemSemanticSource
+                && ds.configJson?.semantic_mode !== 'managed' ? (
+                <span
+                  className="yx-kb-ds-link-edit"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setPanel({ type: 'virtual', ds });
+                  }}
+                >
+                  {t('virtualPublication.entry')}
+                </span>
+              ) : null}
+              {/* 与虚拟语义互斥：已选择 virtual 的源不再显示受管入湖入口。 */}
+              {ds.accessType === 'database' && structuredEnabled
+                && !systemSemanticSource
+                && ds.configJson?.semantic_mode !== 'virtual' ? (
+                <span
+                  className="yx-kb-ds-link-edit"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setPanel({ type: 'managed', ds });
+                  }}
+                >
+                  {t('managedIngestion.entry')}
                 </span>
               ) : null}
               {ds.accessType === 'database' && structuredEnabled ? (
@@ -264,7 +334,7 @@ export default function DataSourceTab({
         })
       )}
       <Drawer
-        open={panel !== null}
+        open={panel !== null && panel.type !== 'virtual'}
         width={1080}
         destroyOnClose
         onClose={() => setPanel(null)}
@@ -280,6 +350,26 @@ export default function DataSourceTab({
                   targetDataSourceId={panel.ds.id} />
         )}
       </Drawer>
+      {panel?.type === 'virtual' && (
+        <VirtualPublicationDrawer
+          open
+          kbId={kbId}
+          dataSource={panel.ds}
+          canWrite={canWrite}
+          onClose={() => setPanel(null)}
+          onPublished={onReload}
+        />
+      )}
+      {panel?.type === 'managed' && (
+        <ManagedIngestionDrawer
+          open
+          kbId={kbId}
+          dataSource={panel.ds}
+          canWrite={canWrite}
+          onClose={() => setPanel(null)}
+          onPublished={onReload}
+        />
+      )}
     </div>
   );
 }

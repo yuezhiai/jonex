@@ -12,8 +12,25 @@ import type { ServerSchema } from '../adapters.js';
 export interface SourceInput {
   id: string;
   name: string;
+  /** 系统自动创建（上传默认源 / 语义发布）或用户手动接入 */
+  sourceOrigin?: string;
+  /** virtual / managed；外部源发布后由后端写入 config_json。 */
+  semanticMode?: string;
+  /** 是否存在 active 虚拟语义发布（归档后模式仍可能是 virtual）。 */
+  virtualActive?: boolean;
   /** 该源 ds 级编译 schema；null = 该源还没编译过（或空壳） */
   schema: ServerSchema | null;
+}
+
+/** 平台 semantic 表的受管来源信息，用于在多源视图里标记具体表。 */
+export interface ManagedTableInfo {
+  semanticSchema: string;
+  tableName: string;
+  dataSourceId?: string;
+  dataSourceName?: string;
+  sourceSchema?: string;
+  sourceTable?: string;
+  sourceObservedAt?: string;
 }
 
 export interface ConceptLanding {
@@ -40,6 +57,8 @@ export interface MultiSourceEntity {
   sourceName: string;
   /** 在 sources 里的序号——调色板按下标取色 */
   sourceIndex: number;
+  /** 该实体对应平台受管入湖表时，带来源信息。 */
+  managed?: ManagedTableInfo;
 }
 
 export interface MultiSourceRelation {
@@ -61,7 +80,15 @@ export interface ConceptLink {
 export interface MultiSourceSource {
   id: string;
   name: string;
+  sourceOrigin?: string;
+  semanticMode?: string;
+  virtualActive?: boolean;
   entityCount: number;
+  managedCount: number;
+  /** true = 从 semantic store 拆出来的受管表分区，名称已含来源数据源。 */
+  isManagedGroup?: boolean;
+  /** 受管分区的父级外部数据源；有值时在多源视图里嵌进父级线框。 */
+  parentSourceId?: string;
   hasSchema: boolean;
 }
 
@@ -101,6 +128,7 @@ function toAttribute(nodeId: string, raw: {
 export function buildMultiSourceModel(
   sources: readonly SourceInput[],
   concepts: readonly ConceptInput[],
+  managedTables: Readonly<Record<string, ManagedTableInfo>> = {},
 ): MultiSourceModel {
   // ① 概念先落位：节点 id → 概念名集合（失效落点直接跳过）
   const conceptByNode = new Map<string, string[]>();
@@ -125,6 +153,11 @@ export function buildMultiSourceModel(
     for (const raw of rawEntities) {
       const id = entityNodeId(source.id, raw.name);
       nodeIds.add(id);
+      const objectId = String(raw.source_object_id || '').trim();
+      const managed = objectId
+        ? managedTables[objectId]
+          || managedTables[objectId.split('.').pop() || '']
+        : undefined;
       entities.push({
         id,
         name: raw.name,
@@ -134,6 +167,7 @@ export function buildMultiSourceModel(
         sourceId: source.id,
         sourceName: source.name,
         sourceIndex,
+        ...(managed ? { managed } : {}),
       });
     }
     for (const raw of source.schema?.relation_types ?? []) {
@@ -175,18 +209,97 @@ export function buildMultiSourceModel(
     }
   }
 
-  return {
-    sources: sources.map((source) => {
-      const rawEntities = source.schema?.entity_types ?? [];
-      return {
+  // 受管表在 semantic store 里与文件表格混在同一份编译 Schema。
+  // 这里把受管实体按「来源数据源」拆成独立分区，区域标题直接写明外部数据源，
+  // 不改后端 schema 归属，只影响多源视图的分组展示。
+  const managedGroups = new Map<
+    string,
+    Map<string, { name: string; entities: MultiSourceEntity[] }>
+  >();
+  for (const entity of entities) {
+    if (!entity.managed) continue;
+    const key = entity.managed.dataSourceId
+      || entity.managed.dataSourceName
+      || 'managed';
+    const byKey = managedGroups.get(entity.sourceId) ?? new Map();
+    const group = byKey.get(key) ?? {
+      name: entity.managed.dataSourceName
+        || entity.managed.dataSourceId
+        || '受管数据源',
+      entities: [],
+    };
+    group.entities.push(entity);
+    byKey.set(key, group);
+    managedGroups.set(entity.sourceId, byKey);
+  }
+
+  const finalSources: MultiSourceSource[] = [];
+  const finalEntities: MultiSourceEntity[] = [];
+  for (const source of sources) {
+    const own = entities.filter((entity) => entity.sourceId === source.id);
+    const unmanaged = own.filter((entity) => !entity.managed);
+    const groups = managedGroups.get(source.id);
+    if (unmanaged.length || !groups?.size) {
+      const sourceIndex = finalSources.length;
+      finalEntities.push(...unmanaged.map(
+        (entity) => ({ ...entity, sourceIndex }),
+      ));
+      finalSources.push({
         id: source.id,
         name: source.name,
-        entityCount: rawEntities.length,
-        hasSchema: rawEntities.length > 0 || (source.schema?.relation_types?.length ?? 0) > 0,
-      };
-    }),
-    entities,
-    relations,
+        sourceOrigin: source.sourceOrigin,
+        semanticMode: source.semanticMode,
+        virtualActive: source.virtualActive,
+        entityCount: unmanaged.length,
+        managedCount: 0,
+        hasSchema: unmanaged.length > 0
+          || (source.schema?.relation_types?.length ?? 0) > 0,
+      });
+    }
+    for (const [key, group] of groups ?? []) {
+      const sourceIndex = finalSources.length;
+      const groupId = `${source.id}::managed::${key}`;
+      const name = `${source.name} · 受管入湖 · ${group.name}`;
+      const parentSourceId = group.entities[0]?.managed?.dataSourceId;
+      finalEntities.push(...group.entities.map((entity) => ({
+        ...entity,
+        sourceId: groupId,
+        sourceName: name,
+        sourceIndex,
+      })));
+      finalSources.push({
+        id: groupId,
+        name,
+        sourceOrigin: source.sourceOrigin,
+        semanticMode: 'managed',
+        entityCount: group.entities.length,
+        managedCount: group.entities.length,
+        isManagedGroup: true,
+        parentSourceId: parentSourceId
+          && sources.some((candidate) => candidate.id === parentSourceId)
+          ? parentSourceId
+          : undefined,
+        hasSchema: true,
+      });
+    }
+  }
+
+  // 分区后实体所属源可能变化；只保留两端仍在同一分区的源内关系。
+  const entitySource = new Map(finalEntities.map(
+    (entity) => [entity.id, entity.sourceId],
+  ));
+  const finalRelations = relations.flatMap((relation) => {
+    const sourceId = entitySource.get(relation.sourceEntityId);
+    if (!sourceId || sourceId !== entitySource.get(relation.targetEntityId)) {
+      return [];
+    }
+    return [{ ...relation, sourceId }];
+  });
+
+  return {
+    sources: finalSources,
+    entities: finalEntities,
+    relations: finalRelations,
     conceptLinks,
     crossSourceEntityIds: [...linkedNodeIds],
   };

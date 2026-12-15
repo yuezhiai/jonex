@@ -6,6 +6,20 @@ import { request, getData } from './request';
 // service_api_keys 增删接口：Key 的创建/授权/停用统一收敛到生态管理的
 // 开放 API Key 管理页。
 
+/** 开放 API 单个端点（后端 access.api.endpoints，path 已含真实 service_id） */
+export interface ApiEndpointInfo {
+  key: string;
+  title?: string | null;
+  method: string;
+  path: string;
+  summary?: string;
+  description?: string;
+  permission_code?: string | null;
+  resource_authorization?: Record<string, unknown> | null;
+  notes?: string[];
+  operation_id_placeholder?: boolean;
+}
+
 /** 开放 API 接入信息（后端 access.api；认证为 Authorization: Bearer yxa_...） */
 export interface ApiAccessInfo {
   endpoint: string;
@@ -13,6 +27,9 @@ export interface ApiAccessInfo {
   auth: string;
   auth_header?: string | null;
   sample_payload?: Record<string, unknown> | null;
+  endpoints?: ApiEndpointInfo[];
+  /** 对外公开 origin；null 时展示相对路径 */
+  base_url?: string | null;
 }
 
 /** MCP 接入信息（本弹窗不展示，保留结构以便 access 整体透传） */
@@ -45,9 +62,14 @@ export interface AuthorizedKeySummary {
   total: number;
 }
 
-/** 查询领域服务详情（含 access.api 接入信息） */
-export async function getMcpServiceDetail(serviceId: string): Promise<McpServiceDetail> {
-  return getData<McpServiceDetail>(request.get(`/platform/mcp-services/${serviceId}`));
+/** 查询领域服务详情（含 access.api 接入信息）；space_id 为空间隔离必填参数 */
+export async function getMcpServiceDetail(
+  serviceId: string,
+  spaceId: string,
+): Promise<McpServiceDetail> {
+  return getData<McpServiceDetail>(
+    request.get(`/platform/mcp-services/${serviceId}`, { params: { space_id: spaceId } }),
+  );
 }
 
 /** 查询领域服务当前可用的已授权 Key 数量 */

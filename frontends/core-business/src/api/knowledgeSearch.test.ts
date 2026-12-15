@@ -59,6 +59,58 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe('显式 Wiki 追问请求', () => {
+  const query = 'Then what changed?';
+  const previousSearchSessionId = '9f73d146b8e744af8dc19e95d1376c05';
+
+  it('只给单 Wiki 流发送上一轮会话 ID', async () => {
+    fetchMock.mockResolvedValue(new Response('event: complete\ndata: {"answer":"Current answer"}\n\n'));
+    const { handlers, deltas } = collectors();
+    await streamKnowledgeSearch({
+      query, kbIds: ['wiki-kb'], kbTypes: ['jonex_wiki'], previousSearchSessionId,
+    }, handlers);
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toContain('/knowledge-base/search/jonex_wiki/stream');
+    expect(JSON.parse(init.body)).toEqual({
+      query, knowledge_base_ids: ['wiki-kb'], with_reasoning: true,
+      previous_search_session_id: previousSearchSessionId,
+    });
+    expect(deltas[0].delta).toBe('Current answer');
+  });
+
+  it('普通单库、多库和非 Wiki 请求不带上一轮会话 ID', async () => {
+    const calls = [
+      { query, wiki: true, kbIds: ['wiki-kb'] },
+      { query, wiki: true, kbIds: ['wiki-kb', 'another-wiki-kb'], previousSearchSessionId },
+      { query, data: true, kbIds: ['other-kb'], previousSearchSessionId },
+    ];
+    for (const params of calls) {
+      fetchMock.mockResolvedValueOnce(params.data
+        ? jsonResponse({ success: true, data: { answer: 'New answer', source: 'data' } })
+        : new Response('event: complete\ndata: {"answer":"New answer"}\n\n'));
+      await streamKnowledgeSearch(params, collectors().handlers);
+    }
+
+    for (const [, init] of fetchMock.mock.calls) {
+      expect(JSON.parse(init.body)).not.toHaveProperty('previous_search_session_id');
+    }
+  });
+
+  it.each(['query_followup_unavailable', 'query_followup_publication_changed'])(
+    '将 %s 交给调用方，原请求只发一次',
+    async (code) => {
+      fetchMock.mockResolvedValue(new Response(`event: error\ndata: ${JSON.stringify({ code })}\n\n`));
+      const { handlers, errors, deltas } = collectors();
+      await streamKnowledgeSearch({ query, wiki: true, kbIds: ['wiki-kb'], previousSearchSessionId }, handlers);
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toHaveProperty('code', code);
+      expect(deltas).toHaveLength(0);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    },
+  );
+});
+
 describe('本体+数据 / 纯数据两条路线', () => {
   it('ontologyData=true 时请求 /knowledge-base/search/ontology-data', async () => {
     fetchMock.mockResolvedValue(

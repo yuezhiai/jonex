@@ -46,6 +46,10 @@ interface OpenOptions {
   timeStart?: number | null;
   /** 视频/音频定位终点（秒） */
   timeEnd?: number | null;
+  /** 已按发布版本和来源权限解析的音视频位置与查看地址 */
+  pinnedMedia?: () => Promise<{ url: string; timeStart: number; timeEnd: number }>;
+  /** Wiki 发布页签发的同版 PDF 原件地址。预览与下载都使用该地址。 */
+  pinnedPdfUrl?: string;
   /** 文档页码（1-based；PDF 追加 #page=N 定位。后端 page_no 为 0-based，调用方须 +1） */
   page?: number | null;
   /** 引用命中的 chunk 序号；有值时 PDF 按需加载 bbox 并增强预览 */
@@ -63,6 +67,7 @@ interface ViewerState {
   name: string;
   /** 文档 ID：下载原始文件时用于**重新签发**查看票据（票据 TTL 仅 300s，不能复用 open 时的 URL） */
   docId: string;
+  pinnedPdfUrl?: string;
   timeStart?: number | null;
   timeEnd?: number | null;
   /** PDF 定位页码（1-based） */
@@ -99,9 +104,8 @@ export function useDocumentViewer() {
     if (kind === 'office' || (kind === 'other' && OFFICE_EXTS.has(extOf(opts.fileName)))) {
       kind = 'pdf';
     }
-    const timeStart = opts.timeStart ?? null;
-    const timeEnd = opts.timeEnd ?? null;
     const page = opts.page ?? null;
+    const pinnedPdfUrl = kind === 'pdf' ? opts.pinnedPdfUrl : undefined;
     const chunkIndex = opts.chunkIndex ?? null;
     const spanExpect = opts.spanExpect ?? {};
     const seq = ++openSeq.current;
@@ -112,7 +116,7 @@ export function useDocumentViewer() {
     // 引用 bbox 与 view-ticket 并行取：ticket 到了就先开 iframe，
     // spans 到了再把渲染增强为 PdfBboxViewer；空/失败/超时保持 iframe。
     let spansPromise: Promise<SourceSpan[] | null> | null = null;
-    if (kind === 'pdf' && chunkIndex != null) {
+    if (kind === 'pdf' && chunkIndex != null && !pinnedPdfUrl) {
       const controller = new AbortController();
       spansAbort.current = controller;
       const timer = window.setTimeout(() => controller.abort(), SOURCE_SPANS_TIMEOUT_MS);
@@ -124,15 +128,20 @@ export function useDocumentViewer() {
 
     // md / markdown 文件：拉取原文用 MarkdownContent 渲染（保留格式）
     const isMarkdown = /\.(md|markdown)$/i.test(opts.fileName || '');
-    getDocumentViewTicket(opts.docId)
-      .then(async ({ url }) => {
+    const timeStart = opts.timeStart ?? null;
+    const timeEnd = opts.timeEnd ?? null;
+    const source = pinnedPdfUrl
+      ? Promise.resolve({ url: pinnedPdfUrl, timeStart, timeEnd })
+      : opts.pinnedMedia?.() ?? getDocumentViewTicket(opts.docId).then(({ url }) => ({ url, timeStart, timeEnd }));
+    source
+      .then(async ({ url, timeStart, timeEnd }) => {
         if (seq !== openSeq.current) return;
         const sep = url.includes('?') ? '&' : '?';
         let finalUrl = url;
         if (kind === 'video' || kind === 'audio') {
           // 音视频：同源代理（网关透传 Range，仍可流式/拖动）。预签名直连的域名是
           // 对象存储的部署内地址（如 `minio:9000`），浏览器解析不了 → 播放白屏。
-          finalUrl = `${url}${sep}proxy=1`;
+          if (!opts.pinnedMedia) finalUrl = `${url}${sep}proxy=1`;
           if (timeStart != null) {
             finalUrl = `${finalUrl}#t=${timeStart}${timeEnd != null ? `,${timeEnd}` : ''}`;
           }
@@ -142,7 +151,7 @@ export function useDocumentViewer() {
           // ⚠️ 图片也必须走代理（2026-10-22 真机）：302 直连的预签名 URL 用的是
           // 对象存储的**部署内地址**（如 `http://minio:9000/...`），浏览器解析不了 →
           // 「查看原文件」白屏。代理由网关在服务端取字节，图片/PDF/文本都适用。
-          finalUrl = `${url}${sep}proxy=1`;
+          if (!pinnedPdfUrl) finalUrl = `${url}${sep}proxy=1`;
           // PDF 页码定位：#page=N 是浏览器 PDF viewer 的本地 fragment（不发送到
           // 服务器），Chrome/Firefox 均支持；N 为 1-based。
           // 注意：fragment 只在 iframe 分支拼（见渲染处），PdfBboxViewer 的 url 不带。
@@ -167,7 +176,7 @@ export function useDocumentViewer() {
         // image：302 直连对象存储即可（来源须在 CSP img-src 白名单内）
         setState({
           open: true, kind, url: finalUrl, name: opts.fileName, docId: opts.docId,
-          timeStart, timeEnd, page, chunkIndex, spanExpect, spans: opts.sourceSpans ?? null,
+          timeStart, timeEnd, page, chunkIndex, spanExpect, spans: opts.sourceSpans ?? null, pinnedPdfUrl,
           sourceContext: opts.sourceContext,
         });
         // bbox 增强：仅当仍是本次打开且拿到有效 spans 时切换查看器。
@@ -178,7 +187,11 @@ export function useDocumentViewer() {
             setState((s) => (s.open && s.docId === opts.docId ? { ...s, spans } : s));
           });
         }      })
-      .catch((err: any) => message.error(err?.message || t('common.openDocumentFailed')));
+      .catch((err: unknown) => {
+        if (seq !== openSeq.current) return;
+        message.error(opts.pinnedMedia ? t('common.openDocumentFailed')
+          : (err instanceof Error ? err.message : t('common.openDocumentFailed')));
+      });
   }, []);
 
   const close = useCallback(() => {
@@ -208,15 +221,19 @@ export function useDocumentViewer() {
     if (!state.docId || downloading) return;
     setDownloading(true);
     try {
-      const { url } = await getDocumentViewTicket(state.docId);
-      const sep = url.includes('?') ? '&' : '?';
-      clickDownloadLink(`${url}${sep}download=1`);
+      if (state.pinnedPdfUrl) {
+        clickDownloadLink(state.pinnedPdfUrl, state.name);
+      } else {
+        const { url } = await getDocumentViewTicket(state.docId);
+        const sep = url.includes('?') ? '&' : '?';
+        clickDownloadLink(`${url}${sep}download=1`);
+      }
     } catch (err: any) {
       message.error(err?.message || t('common.downloadOriginalFailed'));
     } finally {
       setDownloading(false);
     }
-  }, [state.docId, downloading, t]);
+  }, [state.docId, state.name, state.pinnedPdfUrl, downloading, t]);
 
   const seekOnLoad = (el: HTMLVideoElement | HTMLAudioElement) => {
     if (state.timeStart != null) {

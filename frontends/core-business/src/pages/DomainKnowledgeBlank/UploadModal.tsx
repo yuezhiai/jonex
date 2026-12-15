@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { Modal, Upload, Select, Space, Button, Progress, Tag, Tooltip, message } from 'antd';
+import { Alert, Modal, Upload, Select, Space, Button, Progress, Tag, Tooltip, message } from 'antd';
 import type { UploadProps } from 'antd/es/upload';
 import type { UploadFile } from 'antd';
 import { PlusOutlined, CloudUploadOutlined, QuestionCircleOutlined, DeleteOutlined } from '@ant-design/icons';
@@ -12,8 +12,10 @@ import {
   findDocumentByName,
   previewDocumentVersion,
   getFolderList,
+  confirmWikiSourceChange,
+  WIKI_SOURCE_CHANGE_LIMIT,
 } from '@/api/domainKnowledge';
-import type { VersionPreviewResult } from '@/api/domainKnowledge';
+import type { VersionPreviewResult, WikiSourceChangeRequest } from '@/api/domainKnowledge';
 import { ACCEPT_EXTENSIONS } from '@/constants/upload';
 import type { FolderItem } from '@/types/domainKnowledge';
 import { useQuota, fileSizeLimitBytes, formatMiB } from '@/hooks/useQuota';
@@ -30,6 +32,12 @@ import {
 
 type VersionChoice = 'version' | 'new' | 'cancel';
 
+export interface WikiReplacementSelection {
+  parentBundle: string;
+  withdrawals: { id: string; name: string }[];
+  staged: { id: string; name: string }[];
+}
+
 export interface UploadModalProps {
   kbId: string;
   open: boolean;
@@ -37,9 +45,13 @@ export interface UploadModalProps {
   onSuccess?: () => void;
   /** 打开弹窗时默认选中的目标目录（'' = 全部文档/根目录） */
   defaultFolderId?: string;
+  replacement?: WikiReplacementSelection;
+  onReplacementConfirmed?: () => void;
 }
 
-const UploadModal: React.FC<UploadModalProps> = ({ kbId, open, onClose, onSuccess, defaultFolderId }) => {
+const UploadModal: React.FC<UploadModalProps> = ({
+  kbId, open, onClose, onSuccess, defaultFolderId, replacement, onReplacementConfirmed,
+}) => {
   const { t } = useTranslation();
 
   // 配额视图：挂载即拉一次，每次打开弹窗重拉（打开时取最新上限）
@@ -49,7 +61,9 @@ const UploadModal: React.FC<UploadModalProps> = ({ kbId, open, onClose, onSucces
   }, [open, reloadQuota]);
 
   // 单次上传数量上限；quota 未就绪时为 null（不做前端拦截，最终以后端阻断为准）
-  const uploadFileCountLimit = getQuota('uploadFileCountLimit')?.limit ?? null;
+  const quotaCount = getQuota('uploadFileCountLimit')?.limit ?? null;
+  const uploadFileCountLimit = replacement
+    ? Math.min(quotaCount ?? WIKI_SOURCE_CHANGE_LIMIT, WIKI_SOURCE_CHANGE_LIMIT - replacement.staged.length) : quotaCount;
 
   const [selectedFolderId, setSelectedFolderId] = useState<string>('');
   const [folders, setFolders] = useState<FolderItem[]>([]);
@@ -62,6 +76,10 @@ const UploadModal: React.FC<UploadModalProps> = ({ kbId, open, onClose, onSucces
   const abortMapRef = useRef<Map<string, AbortController>>(new Map());
   const closedRef = useRef(false);
   const notifiedSuccessRef = useRef(0);
+  const stagedSources = useRef(new Map<string, string>());
+  const confirmation = useRef<WikiSourceChangeRequest>();
+  const [confirmationFailed, setConfirmationFailed] = useState(false);
+  const replacementRunning = useRef(false);
   // 每个文件的去向：同名文档命中时由用户选择「作为新版本」/「作为新文档」
   const modesRef = useRef<
     Map<
@@ -92,6 +110,10 @@ const UploadModal: React.FC<UploadModalProps> = ({ kbId, open, onClose, onSucces
       abortMapRef.current = new Map();
       closedRef.current = false;
       notifiedSuccessRef.current = 0;
+      stagedSources.current = new Map();
+      confirmation.current = undefined;
+      setConfirmationFailed(false);
+      replacementRunning.current = false;
       overflowNotifiedRef.current = false;
       modesRef.current = new Map();
       previewHintsRef.current = new Map();
@@ -355,10 +377,13 @@ const UploadModal: React.FC<UploadModalProps> = ({ kbId, open, onClose, onSucces
           }
         }
       } else {
-        await uploadManualDocument(kbId, item.file, selectedFolderId || undefined, t, {
+        const uploaded = await uploadManualDocument(kbId, item.file, selectedFolderId || undefined, t, {
           ...options,
-          suppressSimilarityTargetId: suppressedRef.current.get(item.uid),
+          ...(replacement ? { deferProcessing: true } : {
+            suppressSimilarityTargetId: suppressedRef.current.get(item.uid),
+          }),
         });
+        if (replacement) stagedSources.current.set(item.uid, uploaded.id);
       }
       patchItem(item.uid, { status: 'success', progress: 100 }, true);
     } catch (err: any) {
@@ -445,6 +470,42 @@ const UploadModal: React.FC<UploadModalProps> = ({ kbId, open, onClose, onSucces
     finishRound();
   };
 
+  const submitReplacement = async () => {
+    if (!replacement || replacementRunning.current) return;
+    replacementRunning.current = true;
+    setRunning(true);
+    setConfirmationFailed(false);
+    try {
+      if (!confirmation.current) {
+        // The acceptance sequence defines precedence. Stop at the first
+        // failed file so retry cannot register it after later entries.
+        const addDocumentIds = replacement.staged.map((source) => source.id);
+        for (const item of itemsRef.current) {
+          if (item.status !== 'success') await uploadOne(item);
+          const documentId = stagedSources.current.get(item.uid);
+          if (!documentId) return;
+          addDocumentIds.push(documentId);
+        }
+        const idBytes = crypto.getRandomValues(new Uint8Array(16));
+        confirmation.current = {
+          change_id: Array.from(idBytes, (byte) => byte.toString(16).padStart(2, '0')).join(''),
+          parent_bundle: replacement.parentBundle,
+          remove_document_ids: replacement.withdrawals.map((doc) => doc.id),
+          add_document_ids: addDocumentIds,
+        };
+      }
+      await confirmWikiSourceChange(kbId, confirmation.current);
+      notifySuccessIfNeeded();
+      onReplacementConfirmed?.();
+      onClose();
+    } catch {
+      setConfirmationFailed(true);
+    } finally {
+      replacementRunning.current = false;
+      setRunning(false);
+    }
+  };
+
   const doClose = () => {
     closedRef.current = true;
     versionPromptResolveRef.current?.('cancel');
@@ -457,6 +518,17 @@ const UploadModal: React.FC<UploadModalProps> = ({ kbId, open, onClose, onSucces
   };
 
   const handleCancel = () => {
+    if (replacementRunning.current) return;
+    if (replacement && stagedSources.current.size > 0) {
+      Modal.confirm({
+        title: t('common.cancel'),
+        content: t(confirmation.current ? 'common.wikiSourceChange.confirmUncertain' : 'common.wikiSourceChange.closeWithUploads'),
+        okText: t('common.confirm'),
+        cancelText: t('common.cancel'),
+        onOk: doClose,
+      });
+      return;
+    }
     if (running) {
       Modal.confirm({
         title: t('common.batchUploadCloseConfirm'),
@@ -495,7 +567,7 @@ const UploadModal: React.FC<UploadModalProps> = ({ kbId, open, onClose, onSucces
       case 'uploading':
         return t('common.uploading');
       case 'success':
-        return t('common.batchUploadStatusSubmitted');
+        return t(replacement ? 'common.wikiSourceChange.storedFile' : 'common.batchUploadStatusSubmitted');
       case 'error':
         return t('common.uploadFailed');
       case 'duplicate':
@@ -620,6 +692,9 @@ const UploadModal: React.FC<UploadModalProps> = ({ kbId, open, onClose, onSucces
 
   // 已达单次数量上限：禁止继续点击拖拽区（删除文件腾出名额后自动恢复）
   const countReached = uploadFileCountLimit != null && items.length >= uploadFileCountLimit;
+  const replacementLocked = Boolean(replacement && confirmation.current);
+  const replacementInvalid = (!items.length && !replacement?.staged.length)
+    || items.some(({ status }) => status === 'duplicate' || status === 'skipped');
 
   return (
     <>
@@ -627,15 +702,21 @@ const UploadModal: React.FC<UploadModalProps> = ({ kbId, open, onClose, onSucces
       title={
         <Space>
           <PlusOutlined style={{ color: 'var(--yx-accent)' }} />
-          <span>{t('common.addDocument')}</span>
+          <span>{t(replacement ? 'common.wikiSourceChange.action' : 'common.addDocument')}</span>
         </Space>
       }
       open={open}
       onCancel={handleCancel}
       width={640}
+      maskClosable={!replacement || !running}
+      keyboard={!replacement || !running}
       footer={
         <Space>
-          {running ? null : hasPending ? (
+          {replacement ? (
+            <Button type="primary" loading={running} disabled={replacementInvalid} onClick={submitReplacement}>
+              {t(confirmationFailed || hasErrorOrCanceled ? 'common.wikiSourceChange.retry' : 'common.wikiSourceChange.submit')}
+            </Button>
+          ) : running ? null : hasPending ? (
             <Button type="primary" onClick={startUpload}>
               {t('common.batchUploadStart')}
             </Button>
@@ -652,6 +733,24 @@ const UploadModal: React.FC<UploadModalProps> = ({ kbId, open, onClose, onSucces
         </Space>
       }
     >
+      {replacement && (
+        <div className="wiki-source-change-review">
+          <strong>{t('common.wikiSourceChange.withdrawals', { count: replacement.withdrawals.length })}</strong>
+          <ul aria-label={t('common.wikiSourceChange.withdrawals', { count: replacement.withdrawals.length })}>
+            {replacement.withdrawals.map((source) => <li key={source.id}>{source.name}</li>)}
+          </ul>
+          {replacement.staged.length > 0 && <>
+            <strong>{t('common.wikiSourceChange.staged', { count: replacement.staged.length })}</strong>
+            <ul aria-label={t('common.wikiSourceChange.staged', { count: replacement.staged.length })}>
+              {replacement.staged.map((source) => <li key={source.id}>{source.name}</li>)}
+            </ul>
+          </>}
+          <p>{t('common.wikiSourceChange.instructions')}</p>
+        </div>
+      )}
+      {confirmationFailed && (
+        <Alert type="warning" showIcon message={t('common.wikiSourceChange.confirmUncertain')} />
+      )}
       <div style={{ marginBottom: 16 }}>
         <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--yx-brand-dark)', marginBottom: 6 }}>
           {t('common.targetDirectory')}
@@ -661,7 +760,7 @@ const UploadModal: React.FC<UploadModalProps> = ({ kbId, open, onClose, onSucces
           onChange={setSelectedFolderId}
           placeholder={t('common.selectDirectory')}
           style={{ width: '100%' }}
-          disabled={running}
+          disabled={running || replacementLocked}
           options={[
             { value: '', label: t('common.allDocuments') },
             ...folders.map((f) => ({ value: f.id, label: f.name })),
@@ -677,7 +776,7 @@ const UploadModal: React.FC<UploadModalProps> = ({ kbId, open, onClose, onSucces
         fileList={[]}
         beforeUpload={() => false}
         onChange={onChange}
-        disabled={running || countReached}
+        disabled={running || countReached || replacementLocked}
       >
         <div style={{ padding: '20px 0' }}>
           <p className="ant-upload-drag-icon">
@@ -758,6 +857,7 @@ const UploadModal: React.FC<UploadModalProps> = ({ kbId, open, onClose, onSucces
                   size="small"
                   icon={<DeleteOutlined />}
                   aria-label={t('common.delete')}
+                  disabled={Boolean(replacement && (running || replacementLocked || it.status === 'success'))}
                   onClick={() => removeItem(it.uid)}
                   style={{ color: '#ef4444', flexShrink: 0 }}
                 />

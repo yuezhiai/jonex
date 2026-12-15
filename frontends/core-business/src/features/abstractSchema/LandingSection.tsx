@@ -8,7 +8,7 @@
  * 行内「打开源画布」跳数据源级画布（`/domain-knowledge/{kbId}/schema/{dsId}`）——查看类入口，
  * active 只读下照常可用。
  */
-import { useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Button, Checkbox, Modal, Select, Tag, Tooltip, message } from 'antd';
 import { BulbOutlined, PlusOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
@@ -18,6 +18,7 @@ import type { DomainCommand, EntityLanding, EntityType } from '../ontologyCanvas
 import type { Selection } from '../ontologyCanvas/store/editorStore.js';
 import type { ServerSchema } from '../ontologyCanvas/adapters.js';
 import { getCompiledSchema } from '../ontologyCanvas/multiSource/load.js';
+import { sourceColor } from '../ontologyCanvas/multiSource/palette.js';
 import { HIT_ORDER, type HitKind, type SynonymIndex } from '../ontologyCanvas/components/matchKernel';
 import { loadSynonymIndex } from '../ontologyCanvas/components/synonymIndexCache';
 import {
@@ -25,7 +26,9 @@ import {
 } from '../ontologyCanvas/components/suggestEntityLandings';
 import { canOpenSourceCanvas, excludeLanding, sourceCanvasPath } from './landings.js';
 import { listDataSources } from '@/api/dataSource';
-import { compiledSchemaSources } from '@/utils/dataSourceDisplay';
+import {
+  compiledSchemaSources, dataSourceOriginLabel, dataSourceOriginShort,
+} from '@/utils/dataSourceDisplay';
 
 /** 命中档 → i18n key（`abstractEditor.hitExact` / `hitDisplay` / …）。 */
 const hitLabelKey = (hit: HitKind): string =>
@@ -51,7 +54,11 @@ interface Props {
   readOnly: boolean;
 }
 
-interface SourceOption { id: string; name: string; }
+interface SourceOption {
+  id: string;
+  name: string;
+  sourceOrigin?: string;
+}
 
 export function LandingSection({ kbId, entity, entityNames, execute, readOnly }: Props): ReactNode {
   const { t } = useTranslation();
@@ -76,16 +83,32 @@ export function LandingSection({ kbId, entity, entityNames, execute, readOnly }:
 
   const landings = entity.landings ?? [];
 
+  /** 与「全部数据源（只读）」共用同一份调色板和同一数据源顺序。 */
+  const sourceColorById = useMemo(
+    () => new Map(sources.map((source, index) => [source.id, sourceColor(index)])),
+    [sources],
+  );
+
   const ensureSources = async () => {
     if (sources.length) return;
     try {
       // ETL 来源没有自己的编译 schema，不能当落点目标；其余类型原样保留。
       const list = compiledSchemaSources(await listDataSources(kbId));
-      setSources(list.map((ds) => ({ id: ds.id, name: ds.name })));
+      setSources(list.map((ds) => ({
+        id: ds.id, name: ds.name, sourceOrigin: ds.sourceOrigin,
+      })));
     } catch (e) {
       message.error(e instanceof Error ? e.message : String(e));
     }
   };
+
+  useEffect(() => {
+    // 落点行要显示来源标签；不打开选择弹窗也先取一次数据源列表。
+    if (landings.length > 0 && sources.length === 0) {
+      void ensureSources();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [landings.length, sources.length]);
 
   const updateLandings = (next: EntityType['landings']) => {
     execute({ type: 'entity.update', entityId: entity.id, changes: { landings: next } });
@@ -104,7 +127,9 @@ export function LandingSection({ kbId, entity, entityNames, execute, readOnly }:
       ]);
       // 同 ensureSources：ETL 来源没有自己的编译 schema，不参与建议落点。
       const dsList = compiledSchemaSources(allSources);
-      setSources(dsList.map((ds) => ({ id: ds.id, name: ds.name })));
+      setSources(dsList.map((ds) => ({
+        id: ds.id, name: ds.name, sourceOrigin: ds.sourceOrigin,
+      })));
 
       const candidates: CandidateEntity[] = [];
       let failed = 0;
@@ -268,14 +293,34 @@ export function LandingSection({ kbId, entity, entityNames, execute, readOnly }:
       </div>
       {landings.length === 0 ? (
         <p className="ae-landings-empty">{t('abstractEditor.noLanding')}</p>
-      ) : landings.map((l) => (
+      ) : landings.map((l) => {
+        const origin = sources.find((source) => source.id === l.dataSourceId)?.sourceOrigin;
+        const originShort = dataSourceOriginShort(origin, t);
+        // 与多源视图的源颜色对齐：同一个数据源在两处使用同一色值。
+        const color = sourceColorById.get(l.dataSourceId);
+        return (
         <div key={`${l.dataSourceId}:${l.entityName}`} className={`ae-landing ${l.included ? '' : 'is-off'}`}>
           <Checkbox
             checked={l.included}
             disabled={readOnly}
             onChange={(e) => toggleLanding(l.dataSourceId, l.entityName, e.target.checked)}
           />
-          <Tag className="ae-landing-src">{l.sourceName || l.dataSourceId}</Tag>
+          <Tag
+            className="ae-landing-src"
+            style={color
+              ? { color, borderColor: `${color}66`, background: `${color}12` }
+              : undefined}
+          >
+            {l.sourceName || l.dataSourceId}
+          </Tag>
+          {originShort ? (
+            <Tag
+              color={origin === 'user_added' ? undefined : 'blue'}
+              title={dataSourceOriginLabel(origin, t)}
+            >
+              {originShort}
+            </Tag>
+          ) : null}
           <code>{l.entityName}</code>
           {renderConfidence(l)}
           {l.stale ? (
@@ -297,7 +342,8 @@ export function LandingSection({ kbId, entity, entityNames, execute, readOnly }:
             {t('abstractEditor.excludeLanding')}
           </Button>
         </div>
-      ))}
+        );
+      })}
 
       <Modal
         open={pickerOpen}
@@ -311,7 +357,10 @@ export function LandingSection({ kbId, entity, entityNames, execute, readOnly }:
           placeholder={t('abstractEditor.pickSource')}
           value={pickedSource}
           onChange={(v) => void onPickSource(v)}
-          options={sources.map((s) => ({ value: s.id, label: s.name }))}
+          options={sources.map((s) => {
+            const origin = dataSourceOriginLabel(s.sourceOrigin, t);
+            return { value: s.id, label: origin ? `${s.name} · ${origin}` : s.name };
+          })}
         />
         {pickedSource ? (
           <div className="ae-picker-list">

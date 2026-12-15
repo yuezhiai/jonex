@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect, useCallback } from 'react';
+import { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import type { CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Alert, Button, Result, Tabs, Space, Skeleton } from 'antd';
@@ -23,6 +23,7 @@ import ColumnBrowseTab from './ColumnBrowseTab';
 import WikiPageBrowser from './WikiPageBrowser';
 import WikiGraphTab from './WikiGraphTab';
 import WikiReaderShell from './wiki/WikiReaderShell';
+import type { WikiNavigationGuard } from './wiki/useWikiEditing';
 import WikiColumnBoard from './wiki/WikiColumnBoard';
 import LikeTab from './LikeTab';
 import DislikeTab from './DislikeTab';
@@ -90,6 +91,13 @@ const EMPTY_WIKI_STATS: WikiStats = { summaries: 0, concepts: 0, entities: 0 };
 export default function CompileAssetsPanel({ kbId, kbType = 'lightrag', wikiStats = null }: CompileAssetsPanelProps) {
   const { t } = useTranslation();
   const [activeTab, setActiveTab] = useState('ontology');
+  const navigationGuard = useRef<WikiNavigationGuard | null>(null);
+  const registerNavigationGuard = useCallback((guard: WikiNavigationGuard | null) => { navigationGuard.current = guard; }, []);
+  const changeTab = useCallback((key: string) => {
+    const proceed = () => setActiveTab(key);
+    if (navigationGuard.current) navigationGuard.current(proceed);
+    else proceed();
+  }, []);
   const [statsData, setStatsData] = useState<OntologyStatistics | null>(null);
   const [statsLoading, setStatsLoading] = useState(true);
   // 决定性请求（statistics）失败：lightrag 的 tab 全靠它的计数构建，必须整页报错而不是留空
@@ -215,7 +223,7 @@ export default function CompileAssetsPanel({ kbId, kbType = 'lightrag', wikiStat
     if (isJonexWiki) {
       switch (activeTab) {
         case 'wikiPages':
-          return <WikiReaderShell kbId={kbId} documentId="" />;
+          return <WikiReaderShell kbId={kbId} documentId="" registerNavigationGuard={registerNavigationGuard} />;
         case 'wikiColumns':
           return <WikiColumnBoard kbId={kbId} documentId="" height="100%" />;
         default:
@@ -251,7 +259,7 @@ export default function CompileAssetsPanel({ kbId, kbType = 'lightrag', wikiStat
       default:
         return null;
     }
-  }, [activeTab, kbId, entityTypes, relationTypes, isOpenKB, isJonexWiki]);
+  }, [activeTab, kbId, entityTypes, relationTypes, isOpenKB, isJonexWiki, registerNavigationGuard]);
 
   return (
     <div style={PANEL_FILL_STYLE}>
@@ -310,7 +318,7 @@ export default function CompileAssetsPanel({ kbId, kbType = 'lightrag', wikiStat
             <Tabs
               className="kb-compile-assets-tabs"
               activeKey={activeTab}
-              onChange={setActiveTab}
+              onChange={changeTab}
               items={tabs.map((t) => ({
                 key: t.key,
                 label: renderTabLabel(t, statsDegraded),

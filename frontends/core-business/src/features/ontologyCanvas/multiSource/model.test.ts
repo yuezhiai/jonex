@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 
-import { buildMultiSourceModel, entityNodeId, type ConceptInput, type SourceInput } from './model.js';
+import {
+  buildMultiSourceModel,
+  entityNodeId,
+  type ConceptInput,
+  type ManagedTableInfo,
+  type SourceInput,
+} from './model.js';
 
 const srcA: SourceInput = {
   id: 'ds-a',
@@ -27,6 +33,42 @@ const srcB: SourceInput = {
 };
 
 describe('buildMultiSourceModel', () => {
+  it('受管表从语义发布库拆成独立分区，并标明来源数据源', () => {
+    const semanticStore: SourceInput = {
+      id: 'kb-sem',
+      name: '语义发布库',
+      sourceOrigin: 'semantic_publish',
+      schema: {
+        entity_types: [
+          { name: 'FileTable' },
+          {
+            name: 'ManagedOrders',
+            source_object_id: 'kb_sem_1.t_db_1',
+          },
+        ],
+        relation_types: [],
+      },
+    };
+    const managed: Record<string, ManagedTableInfo> = {
+      'kb_sem_1.t_db_1': {
+        semanticSchema: 'kb_sem_1',
+        tableName: 't_db_1',
+        dataSourceId: 'ds-ext',
+        dataSourceName: '外部订单库',
+        sourceSchema: 'src',
+        sourceTable: 'orders',
+      },
+    };
+    const model = buildMultiSourceModel([semanticStore], [], managed);
+    const names = model.sources.map((source) => source.name);
+    expect(names).toContain('语义发布库');
+    expect(names).toContain('语义发布库 · 受管入湖 · 外部订单库');
+    const managedEntity = model.entities.find((entity) => entity.name === 'ManagedOrders');
+    expect(managedEntity?.managed?.sourceTable).toBe('orders');
+    expect(managedEntity?.sourceName).toBe('语义发布库 · 受管入湖 · 外部订单库');
+    expect(model.sources.find((source) => source.isManagedGroup)?.managedCount).toBe(1);
+  });
+
   it('不同源同名实体不并——各自命名空间出节点', () => {
     const model = buildMultiSourceModel([srcA, srcB], []);
     const users = model.entities.filter((entity) => entity.name === 'User');

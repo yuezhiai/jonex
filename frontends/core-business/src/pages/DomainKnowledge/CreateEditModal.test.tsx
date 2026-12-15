@@ -33,9 +33,17 @@ const baseProps = {
   onCancel: () => {},
 };
 
-/** 开关在 antd 里是 `<button role="switch">`，选中态看 aria-checked（未装 jest-dom，手读属性）。 */
+/**
+ * 开关在 antd 里是 `<button role="switch">`，选中态看 aria-checked
+ * （未装 jest-dom，手读属性）。弹窗有两个开关：结构化（第 1 个）与
+ * 自动发布（第 2 个，仅结构化开启后展示）。
+ */
 function switchEl(): HTMLElement {
-  return screen.getByRole('switch');
+  return screen.getAllByRole('switch')[0];
+}
+
+function autoSwitchEl(): HTMLElement {
+  return screen.getAllByRole('switch')[1];
 }
 
 function isSwitchChecked(): boolean {
@@ -56,6 +64,9 @@ describe('CreateEditModal structured toggle', () => {
 
     await waitFor(() => expect(onOk).toHaveBeenCalledTimes(1));
     expect(onOk.mock.calls[0][0].structured_enabled).toBe(false);
+    // 自动发布默认开（与后端列默认一致），但结构化关闭时不展示开关
+    expect(onOk.mock.calls[0][0].auto_publish_verified_tables).toBe(true);
+    expect(screen.queryAllByRole('switch')).toHaveLength(1);
   });
 
   it('submits true when the switch is turned on', async () => {
@@ -67,14 +78,16 @@ describe('CreateEditModal structured toggle', () => {
     });
     fireEvent.click(switchEl());
     expect(isSwitchChecked()).toBe(true);
+    await waitFor(() => expect(screen.getAllByRole('switch')).toHaveLength(2));
 
     fireEvent.click(screen.getByText('common.create'));
 
     await waitFor(() => expect(onOk).toHaveBeenCalledTimes(1));
     expect(onOk.mock.calls[0][0].structured_enabled).toBe(true);
+    expect(onOk.mock.calls[0][0].auto_publish_verified_tables).toBe(true);
   });
 
-  it('backfills true for an enabled kb', () => {
+  it('backfills true for an enabled kb', async () => {
     render(
       <CreateEditModal
         {...baseProps}
@@ -84,5 +97,7 @@ describe('CreateEditModal structured toggle', () => {
     );
 
     expect(isSwitchChecked()).toBe(true);
+    await waitFor(() => expect(screen.getAllByRole('switch')).toHaveLength(2));
+    expect(autoSwitchEl().getAttribute('aria-checked')).toBe('true');
   });
 });

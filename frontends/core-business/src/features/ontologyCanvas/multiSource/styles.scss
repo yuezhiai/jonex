@@ -38,10 +38,21 @@
 .ms-source-row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   padding: 3px 0;
   font-size: 12px;
   cursor: pointer;
+}
+
+/* 标签单独换行，避免来源名被多个 Tag 挤成省略号。 */
+.ms-source-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  flex-basis: 100%;
+  min-width: 0;
+  padding-left: 14px;
 }
 
 .ms-source-dot {
@@ -150,6 +161,14 @@
   font-weight: 600;
 }
 
+.ms-region-nested {
+  border-style: solid;
+  border-width: 1px;
+  border-radius: 10px;
+  background: rgba(236, 254, 255, 0.32);
+  z-index: -1;
+}
+
 /* ── 节点（只读）── */
 .ms-node {
   width: 220px;
@@ -189,6 +208,18 @@
   white-space: nowrap;
 }
 
+.ms-node-managed {
+  flex: none;
+  color: #0e7490;
+  border: 1px solid #a5f3fc;
+  background: #ecfeff;
+  font-size: 10px;
+  line-height: 16px;
+  border-radius: 4px;
+  padding: 0 5px;
+  white-space: nowrap;
+}
+
 .ms-node-code {
   display: block;
   padding: 4px 10px 0;
@@ -216,6 +247,14 @@
   padding: 0 10px 6px;
   font-size: 11px;
   color: var(--yx-text-muted);
+  background: none;
+  border: 0;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ms-node-more:hover {
+  color: var(--yx-accent);
 }
 
 .ms-node-concepts {

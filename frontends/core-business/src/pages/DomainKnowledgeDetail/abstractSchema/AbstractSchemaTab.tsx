@@ -14,7 +14,7 @@
  * 五种状态按 CLAUDE.md 的要求都覆盖：loading / empty / error / success / refresh。
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Alert, Button, Empty, Space, Spin, Tag, Typography, message } from 'antd';
+import { Alert, Button, Empty, Modal, Space, Spin, Tag, Typography, message } from 'antd';
 import { useTranslation } from 'react-i18next';
 import {
   generateAbstractSchema,
@@ -25,6 +25,7 @@ import {
   type AbstractLanding,
   type AbstractSchema,
   type FocusSeedInput,
+  type SchemaDiff,
 } from '@/api/abstractSchema';
 import ConceptCard from './ConceptCard';
 import DataAlignmentSection from './DataAlignmentSection';
@@ -78,8 +79,19 @@ export default function AbstractSchemaTab({ kbId, canWrite }: Props) {
   const [generating, setGenerating] = useState(false);
   const [saving, setSaving] = useState(false);
   const [focusOpen, setFocusOpen] = useState(false);
+  /** 上一次生成的差异摘要（本次会话内展示；刷新/重新生成时换掉）。 */
+  const [lastDiff, setLastDiff] = useState<SchemaDiff | null>(null);
 
   const readOnly = !canWrite || schema?.status === 'active';
+  /**
+   * 无有效落点的概念（孤儿）：后端读时给出 `orphan`；本地刚删光落点但还没刷新的
+   * 条目按 `sources.length === 0` 兜底。**不自动删除** —— 这里只负责展示与
+   * 「人工确认后从草稿移除」，真正落库仍要人点保存。
+   */
+  const orphanEntities = useMemo(
+    () => entities.filter((e) => e.orphan || e.sources.length === 0),
+    [entities],
+  );
   const dirty = useMemo(
     // 比对的是**剥掉 uid 之后**的业务形状：uid 每轮重新生成，直接 stringify
     // `entities` 会永远跟服务端形状的 `schema.entities` 对不上 —— 页面一进来
@@ -97,6 +109,8 @@ export default function AbstractSchemaTab({ kbId, canWrite }: Props) {
       // 整表替换 = 重新下发一轮 uid（与选择集一起换，不会新旧混用）
       setEntities(withUid(data?.schema.entities ?? []));
       setSelected([]);
+      // 差异摘要描述的是「上一次生成」；手动刷新后不再展示，避免看过期数字。
+      setLastDiff(null);
     } catch (e: any) {
       setError(e?.message || t('abstractSchema.loadFailed'));
     } finally {
@@ -149,6 +163,7 @@ export default function AbstractSchemaTab({ kbId, canWrite }: Props) {
       setSchema(next);
       setEntities(withUid(next.schema.entities));
       setSelected([]);
+      setLastDiff(data.diff ?? null);
       message.success(t('abstractSchema.generated', { count: next.schema.entities.length }));
       if (data.focus) {
         message.info(
@@ -291,6 +306,34 @@ export default function AbstractSchemaTab({ kbId, canWrite }: Props) {
     setSelected([]);
   };
 
+  /**
+   * 人工确认后从**当前草稿**移除孤儿概念（源消失后保留下来的概念）。
+   *
+   * 必须走 `Modal.confirm`：这是删除概念的唯一入口，且只改本地 state ——
+   * 用户还要再点「保存草稿」才落库，误点一次仍可刷新丢弃。
+   */
+  const cleanupOrphans = () => {
+    const ids = new Set(orphanEntities.map((e) => e.uid));
+    const names = orphanEntities
+      .map((e) => e.displayName || e.name)
+      .join('、');
+    Modal.confirm({
+      title: t('abstractSchema.orphanCleanupTitle'),
+      content: t('abstractSchema.orphanCleanupConfirm', {
+        count: ids.size,
+        names,
+      }),
+      okText: t('common.delete'),
+      okButtonProps: { danger: true },
+      cancelText: t('common.cancel'),
+      onOk: () => {
+        setEntities((prev) => prev.filter((e) => !ids.has(e.uid)));
+        setSelected((prev) => prev.filter((u) => !ids.has(u)));
+        message.success(t('abstractSchema.orphanCleanupDone', { count: ids.size }));
+      },
+    });
+  };
+
   // 「数据资产对齐」区同样挂在**两个 return 分支**里：即使抽象 schema 还没生成，
   // 已有的对齐行也要能看/能审。**审批只受写权限约束**（`!canWrite`）—— 这里的
   // `readOnly` 还包含「schema 已确认」的锁定，若复用它做审批门控，确认后审批区就
@@ -356,8 +399,48 @@ export default function AbstractSchemaTab({ kbId, canWrite }: Props) {
         {schema.staleCount > 0 && (
           <Tag color="warning">{t('abstractSchema.staleCount', { count: schema.staleCount })}</Tag>
         )}
+        {schema.sourceChanged && (
+          <Tag color="volcano">{t('abstractSchema.sourceChangedTag')}</Tag>
+        )}
+        {orphanEntities.length > 0 && (
+          <Tag color="warning">
+            {t('abstractSchema.orphanCount', { count: orphanEntities.length })}
+          </Tag>
+        )}
         {dirty && <Tag color="blue">{t('abstractSchema.unsaved')}</Tag>}
       </Space>
+
+      {schema.sourceChanged && (
+        <Alert
+          type="warning"
+          showIcon
+          message={t('abstractSchema.sourceChangedNotice')}
+          description={t('abstractSchema.sourceChangedNoticeBody')}
+        />
+      )}
+
+      {orphanEntities.length > 0 && (
+        <Alert
+          type="warning"
+          showIcon
+          message={t('abstractSchema.orphanNotice', { count: orphanEntities.length })}
+        />
+      )}
+
+      {lastDiff && (
+        <Alert
+          type="info"
+          showIcon
+          message={t('abstractSchema.diffSummaryTitle')}
+          description={t('abstractSchema.diffSummary', {
+            kept: lastDiff.keptConcepts,
+            added: lastDiff.addedConcepts,
+            merged: lastDiff.mergedConcepts,
+            cleared: lastDiff.landingsCleared,
+            orphans: lastDiff.orphanConcepts.length,
+          })}
+        />
+      )}
 
       {schema.status === 'active' ? (
         <Alert
@@ -387,6 +470,15 @@ export default function AbstractSchemaTab({ kbId, canWrite }: Props) {
         >
           {t('abstractSchema.mergeSelected', { count: selected.length })}
         </Button>
+        {orphanEntities.length > 0 && (
+          <Button
+            danger
+            disabled={!canWrite || readOnly || generating}
+            onClick={cleanupOrphans}
+          >
+            {t('abstractSchema.orphanCleanup', { count: orphanEntities.length })}
+          </Button>
+        )}
         <Button
           loading={saving}
           disabled={!canWrite || !dirty || generating}
@@ -434,6 +526,12 @@ export default function AbstractSchemaTab({ kbId, canWrite }: Props) {
                   prev.map((x) => (x.uid === e.uid ? { ...next, uid: x.uid } : x)),
                 )
               }
+              onDelete={() => {
+                // 人工确认删除整条概念（不是删源）：按 uid 移除，并清掉选择集里的
+                // 死条目；落库仍需再点「保存草稿」。
+                setEntities((prev) => prev.filter((x) => x.uid !== e.uid));
+                setSelected((prev) => prev.filter((u) => u !== e.uid));
+              }}
             />
           ))}
         </Space>

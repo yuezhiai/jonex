@@ -188,6 +188,11 @@ export default function FocusGenerateModal({
               ]}
               disabled={busy}
             />
+            <Text type="secondary">
+              {t(mode === 'replace'
+                ? 'abstractSchema.focus.modeReplaceHint'
+                : 'abstractSchema.focus.modeAppendHint')}
+            </Text>
             <Checkbox
               checked={reuseDocument}
               disabled={busy}
@@ -231,8 +236,11 @@ export default function FocusGenerateModal({
                       ? t('abstractSchema.focus.seedPartnerTag')
                       : t('abstractSchema.focus.seedFocusTag')}
                   </Tag>
-                  <Text strong>{s.entityName}</Text>
-                  <Text type="secondary">{s.sourceName || s.dataSourceId}</Text>
+                  <Text strong>{s.displayName || s.entityName}</Text>
+                  <Text type="secondary">
+                    {s.sourceName || s.dataSourceId}
+                    {s.sourceTable ? ` · ${s.sourceTable}` : ''}
+                  </Text>
                   {s.description && <Text type="secondary">· {s.description}</Text>}
                   <Button
                     type="text"
@@ -266,7 +274,8 @@ export default function FocusGenerateModal({
                     <Space wrap>
                       {g.items.map((it) => (
                         <Tag key={`${it.dataSourceId}/${it.entityName}`}>
-                          {it.entityName}（{it.sourceName || it.dataSourceId}）
+                          {it.displayName || it.entityName}
+                          （{it.sourceName || it.dataSourceId}）
                         </Tag>
                       ))}
                     </Space>

@@ -20,6 +20,7 @@ import {
   generateAbstractSchema,
   getAbstractSchema,
   previewFocusAbstractSchema,
+  saveAbstractSchema,
 } from '@/api/abstractSchema';
 import { getDomainKnowledgeDataSources } from '@/api/domainKnowledge';
 import { listAlignments } from '@/api/ontologyAlignment';
@@ -28,6 +29,7 @@ import type {
   AbstractSchema,
   FocusSummary,
   GenerateResult,
+  SchemaDiff,
 } from '@/api/abstractSchema';
 import type { OntologyDataAlignment } from '@/api/ontologyAlignment';
 
@@ -64,6 +66,7 @@ vi.mock('@/api/domainKnowledge', () => ({
 
 const getMock = vi.mocked(getAbstractSchema);
 const genMock = vi.mocked(generateAbstractSchema);
+const saveMock = vi.mocked(saveAbstractSchema);
 const previewMock = vi.mocked(previewFocusAbstractSchema);
 const listAlignmentsMock = vi.mocked(listAlignments);
 const getSourcesMock = vi.mocked(getDomainKnowledgeDataSources);
@@ -81,6 +84,7 @@ const ent = (name: string, dataSourceId = 'ds_a'): AbstractEntity => ({
 const schemaOf = (
   entities: AbstractEntity[],
   status: 'proposed' | 'active' = 'proposed',
+  orphanCount = 0,
 ): AbstractSchema => ({
   id: 'as_1',
   knowledgeBaseId: 'kb_1',
@@ -88,6 +92,7 @@ const schemaOf = (
   status,
   schema: { entities, relations: [] },
   staleCount: 0,
+  orphanCount,
 });
 
 const alignmentOf = (
@@ -108,12 +113,14 @@ const genOf = (
     droppedSources?: number;
     focus?: FocusSummary;
     landings?: GenerateResult['landings'];
+    diff?: SchemaDiff;
   } = {},
 ): GenerateResult => ({
   ...schemaOf(entities),
   droppedSources: opts.droppedSources ?? 0,
   landings: opts.landings ?? { entities: 0, attributes: 0, error: null },
   focus: opts.focus,
+  diff: opts.diff,
 });
 
 const focusOf = (droppedSeeds: number): FocusSummary => ({
@@ -331,5 +338,65 @@ describe('AbstractSchemaTab', () => {
     expect((activate as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByText('domainKnowledge.dataAlignment.readOnlyHint')).toBeTruthy();
     expect(screen.queryByText('domainKnowledge.dataAlignment.suggestNeedsActive')).toBeNull();
+  });
+
+  it('O1：孤儿概念显示计数与清理入口；人工确认后只从草稿移除（不自动删）', async () => {
+    const orphan: AbstractEntity = { ...ent('Orphan'), sources: [], orphan: true };
+    getMock.mockResolvedValue(schemaOf([ent('Alpha'), orphan], 'proposed', 1));
+
+    render(<AbstractSchemaTab kbId="kb_1" canWrite />);
+    await screen.findByDisplayValue('Alpha');
+
+    expect(screen.getByText('abstractSchema.orphanCount({"count":1})')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', {
+      name: 'abstractSchema.orphanCleanup({"count":1})',
+    }));
+
+    await screen.findByText('abstractSchema.orphanCleanupTitle');
+    fireEvent.click(screen.getByRole('button', { name: 'common.delete' }));
+
+    await waitFor(() => expect(screen.queryByDisplayValue('Orphan')).toBeNull());
+    expect(screen.getByDisplayValue('Alpha')).toBeTruthy();
+    expect(
+      await screen.findByText('abstractSchema.orphanCleanupDone({"count":1})'),
+    ).toBeTruthy();
+    // 只改本地草稿：没有替用户保存
+    expect(saveMock).not.toHaveBeenCalled();
+  });
+
+  it('O2：概念卡片的删除按钮真正移除整条概念（人工确认，不是只清落点）', async () => {
+    getMock.mockResolvedValue(schemaOf([ent('Alpha'), ent('Beta')]));
+
+    render(<AbstractSchemaTab kbId="kb_1" canWrite />);
+    await screen.findByDisplayValue('Alpha');
+
+    fireEvent.click(screen.getByRole('button', {
+      name: 'abstractSchema.deleteConceptConfirm({"name":"Alpha"})',
+    }));
+    await screen.findByText('abstractSchema.deleteConceptConfirm({"name":"Alpha"})');
+    fireEvent.click(screen.getByRole('button', { name: 'common.delete' }));
+
+    await waitFor(() => expect(screen.queryByDisplayValue('Alpha')).toBeNull());
+    expect(screen.getByDisplayValue('Beta')).toBeTruthy();
+    expect(saveMock).not.toHaveBeenCalled();
+  });
+
+  it('D1：生成回包带 diff → 顶部展示保留/新增/合并/清理/孤儿摘要', async () => {
+    const diff: SchemaDiff = {
+      keptConcepts: 2, addedConcepts: 1, mergedConcepts: 0,
+      landingsCleared: 3, landingsKept: 4, landingsAdded: 1,
+      orphanConcepts: [{ name: 'Old', wasExisting: true }],
+    };
+    getMock.mockResolvedValue(schemaOf([ent('Alpha')]));
+    genMock.mockResolvedValueOnce(genOf([ent('Alpha'), ent('Beta')], { diff }));
+
+    await renderTab();
+    await openFocusModal();
+    fireEvent.click(screen.getByRole('button', { name: 'abstractSchema.focus.skipToFull' }));
+
+    expect(await screen.findByText('abstractSchema.diffSummaryTitle')).toBeTruthy();
+    expect(screen.getByText(
+      'abstractSchema.diffSummary({"kept":2,"added":1,"merged":0,"cleared":3,"orphans":1})',
+    )).toBeTruthy();
   });
 });

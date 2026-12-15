@@ -10,14 +10,10 @@ import type { DomainServiceItem } from '../../types/domainService';
 import {
   getAuthorizedKeySummary,
   getMcpServiceDetail,
+  type ApiEndpointInfo,
   type AuthorizedKeySummary,
   type McpServiceDetail,
 } from '../../api/mcpService';
-import {
-  OPEN_API_ENDPOINTS,
-  buildOpenApiUrl,
-  type OpenApiEndpointContract,
-} from '../../api/openApiContract';
 import McpKeyTab from './McpKeyTab';
 import './ServiceConfigModal.css';
 
@@ -42,6 +38,13 @@ const statusTone = (status?: string): 'is-active' | 'is-testing' | 'is-idle' => 
 /** 兜底错误文案：接口只透出后端 message，其余情况用通用文案 */
 const toErrorMessage = (err: unknown, fallback: string): string =>
   err instanceof Error && err.message ? err.message : fallback;
+
+/** 对外基址缺失时保留相对路径，不拼页面 origin */
+const joinEndpoint = (baseUrl: string | null | undefined, path: string): string => {
+  if (/^https?:\/\//i.test(path) || !baseUrl) return path;
+  const origin = baseUrl.replace(/\/+$/, '');
+  return `${origin}${path.startsWith('/') ? '' : '/'}${path}`;
+};
 
 export default function ServiceConfigModal({
   open,
@@ -90,7 +93,7 @@ export default function ServiceConfigModal({
     setDetail(null);
     setDetailError(null);
     setDetailLoading(true);
-    getMcpServiceDetail(serviceId)
+    getMcpServiceDetail(serviceId, srvConfigTarget?.space_id ?? '')
       .then((data) => {
         if (!cancelled) setDetail(data);
       })
@@ -157,13 +160,15 @@ export default function ServiceConfigModal({
     else message.error(t('common.copyFailed'));
   };
 
-  const openApiEndpointColumns: ColumnsType<OpenApiEndpointContract> = [
+  const openApiEndpointColumns: ColumnsType<ApiEndpointInfo> = [
     {
       title: t('domainManagement.openApiColumnName'),
       dataIndex: 'key',
       key: 'name',
       width: 132,
-      render: (v: string) => <span>{t(`domainManagement.openApiEndpoint.${v}`)}</span>,
+      render: (_: string, record) => (
+        <span>{record.title || record.summary || record.key}</span>
+      ),
     },
     {
       title: t('domainManagement.apiMethod'),
@@ -182,7 +187,7 @@ export default function ServiceConfigModal({
       key: 'address',
       ellipsis: { showTitle: false },
       render: (v: string, record) => {
-        const url = buildOpenApiUrl(v, serviceId);
+        const url = joinEndpoint(api?.base_url, v);
         // 运行期产生的 operation_id 无法预填，悬浮提示说明来源
         const tip = record.path.includes('{operation_id}')
           ? t('domainManagement.openApiOperationIdHint')
@@ -208,7 +213,7 @@ export default function ServiceConfigModal({
           className="scm-copy-btn"
           icon={<CopyOutlined />}
           aria-label={t('common.copy')}
-          onClick={() => copyText(buildOpenApiUrl(record.path, serviceId))}
+          onClick={() => copyText(joinEndpoint(api?.base_url, record.path))}
         />
       ),
     },
@@ -217,7 +222,7 @@ export default function ServiceConfigModal({
   /** 调用示例：地址取后端下发的 endpoint，认证头取后端常量，不自行拼路径 */
   const curlExample = api
     ? [
-        `curl -X ${api.method} '${window.location.origin}${api.endpoint}' \\`,
+        `curl -X ${api.method} '${joinEndpoint(api.base_url, api.endpoint)}' \\`,
         `  -H '${api.auth_header || 'Authorization: Bearer yxa_...'}' \\`,
         "  -H 'Content-Type: application/json' \\",
         `  -d '${JSON.stringify(api.sample_payload ?? {})}'`,
@@ -304,10 +309,10 @@ export default function ServiceConfigModal({
                 ) : (
                   <>
                     <h4 className="scm-sub-title">{t('domainManagement.openApiEndpointsTitle')}</h4>
-                    <Table<OpenApiEndpointContract>
+                    <Table<ApiEndpointInfo>
                       className="scm-table"
                       columns={openApiEndpointColumns}
-                      dataSource={OPEN_API_ENDPOINTS}
+                      dataSource={api.endpoints ?? []}
                       rowKey="key"
                       pagination={false}
                       size="small"

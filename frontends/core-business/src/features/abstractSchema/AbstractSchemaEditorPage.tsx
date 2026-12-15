@@ -7,15 +7,17 @@
  * ——按钮 tooltip 里说清（设计决策）。
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Alert, Button, Checkbox, Drawer, Empty, Input, Modal, Progress, Space, Spin, Table, Tag, Tooltip, Typography, message } from 'antd';
+import { Alert, Button, Checkbox, Drawer, Empty, Input, Modal, Progress, Space, Spin, Switch, Table, Tag, Tooltip, Typography, message } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { PartitionOutlined, ReloadOutlined, SaveOutlined, CheckCircleOutlined, EditOutlined, UploadOutlined, ThunderboltOutlined, HistoryOutlined, LeftOutlined, RightOutlined } from '@ant-design/icons';
+import { PartitionOutlined, ReloadOutlined, SaveOutlined, CheckCircleOutlined, EditOutlined, UploadOutlined, DownloadOutlined, ThunderboltOutlined, HistoryOutlined, LeftOutlined, RightOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 
 import {
+  exportAbstractSchemaBundle,
   generateAbstractSchema,
   getAbstractSchema,
   getAbstractSchemaHistoryDetail,
+  importAbstractSchemaJson,
   listAbstractSchemaHistory,
   restoreAbstractSchemaHistory,
   saveAbstractSchema,
@@ -29,6 +31,10 @@ import {
   startLandingRun,
   type LandingRunMode,
 } from '@/api/landingAgent';
+import {
+  getDomainKnowledgeDetail,
+  updateKnowledgeInfo,
+} from '@/api/domainKnowledge';
 import type { AttributeType } from '../ontologyCanvas/domain/index.js';
 import { ModelCanvas } from '../ontologyCanvas/components/ModelCanvas.js';
 import { PropertiesPanel } from '../ontologyCanvas/components/PropertiesPanel.js';
@@ -82,6 +88,8 @@ export function AbstractSchemaEditorPage({ kbId, canWrite }: Props): ReactNode {
   const [error, setError] = useState<string>();
   const [saving, setSaving] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  /** 抽象 schema JSON 导入（含参考落点）的文件选择句柄。 */
+  const jsonFileInputRef = useRef<HTMLInputElement | null>(null);
   const [schema, setSchema] = useState<AbstractSchema | null>(null);
   const [relayoutTick, setRelayoutTick] = useState(0);
   // 指标独立于画布文档：编辑面在 Drawer 里（MetricsPanel），随页面保存一并提交。
@@ -97,8 +105,24 @@ export function AbstractSchemaEditorPage({ kbId, canWrite }: Props): ReactNode {
   /** 正在拉详情的快照 id（`previewDetail` 只在返回后才有，不能拿它判断行内 loading）。 */
   const [previewingId, setPreviewingId] = useState<string | null>(null);
   const [restoring, setRestoring] = useState(false);
+  /** KB 级：数据源 Schema 变化后自动增量更新概念候选并直接 active。 */
+  const [autoIncremental, setAutoIncremental] = useState(false);
+  const [autoIncrementalSaving, setAutoIncrementalSaving] = useState(false);
 
   const store = useEditorStore();
+
+  // KB 级自动增量开关（设置存在 knowledge_info，和 abstract schema 本体分开拉）。
+  useEffect(() => {
+    let cancelled = false;
+    getDomainKnowledgeDetail(kbId)
+      .then((detail) => {
+        if (!cancelled) {
+          setAutoIncremental(detail.abstractAutoIncremental === true);
+        }
+      })
+      .catch(() => { /* 读取失败按关闭展示，保存动作仍可写 */ });
+    return () => { cancelled = true; };
+  }, [kbId]);
 
   // 左右两栏的展开/收起：
   // - 左栏（实体列表）由人手动控制，默认展开；
@@ -139,6 +163,104 @@ export function AbstractSchemaEditorPage({ kbId, canWrite }: Props): ReactNode {
   }, [kbId]);
 
   useEffect(() => { void load(); }, [load]);
+
+  // ── 抽象 schema JSON 导出/导入（跨系统参考落点）─────────────────────
+  const handleExportJson = useCallback(async () => {
+    if (!schema || (schema.schema.entities?.length ?? 0) === 0) {
+      message.warning(t('abstractEditor.exportJsonEmpty'));
+      return;
+    }
+    try {
+      const bundle = await exportAbstractSchemaBundle(kbId);
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], {
+        type: 'application/json',
+      });
+      const url = URL.createObjectURL(blob);
+      // ⚠️ 不能用裸 `document`：本组件第 135 行把 store.workingDocument
+      // 解构成了局部变量 `document`，会遮蔽全局 document，导致
+      // `document.createElement is not a function`（导出 JSON 一直报错）。
+      const link = window.document.createElement('a');
+      link.href = url;
+      link.download = `${kbId}.abstract-schema.json`;
+      link.click();
+      URL.revokeObjectURL(url);
+      message.success(t('abstractEditor.exportJsonSuccess'));
+    } catch (e) {
+      const text = e instanceof Error ? e.message : '';
+      // 后端在“还没有保存过抽象 Schema”时返回 404/1002：编辑器里有内容但
+      // 还没保存时，导出应该先保存，而不是把后端错误原样弹给用户。
+      if (text.includes('还没有抽象 schema')) {
+        message.warning(t('abstractEditor.exportJsonEmpty'));
+        return;
+      }
+      message.error(text || t('abstractEditor.exportJsonFailed'));
+    }
+  }, [kbId, schema, t]);
+
+  const handleImportJsonFile = useCallback(async (file: File) => {
+    try {
+      const parsed = JSON.parse(await file.text()) as Record<string, unknown>;
+      const rawSchema = (parsed.schema ?? parsed) as Record<string, unknown>;
+      const entities = Array.isArray(rawSchema.entities)
+        ? rawSchema.entities : [];
+      if (!entities.length) {
+        message.error(t('abstractEditor.importJsonInvalid'));
+        return;
+      }
+      Modal.confirm({
+        title: t('abstractEditor.importJsonConfirmTitle'),
+        content: t('abstractEditor.importJsonConfirmBody', {
+          entities: entities.length,
+        }),
+        onOk: async () => {
+          const result = await importAbstractSchemaJson(
+            kbId, rawSchema, schema?.schemaVersion ?? 0, 'proposed',
+          );
+          const reconcile = (result?.landing_reconcile ?? {}) as {
+            reconciled?: number;
+            unmatched?: Array<{
+              entity?: string; attribute?: string; reference?: string;
+            }>;
+          };
+          const unmatched = reconcile.unmatched ?? [];
+          message.success(t('abstractEditor.importJsonSuccess', {
+            reconciled: reconcile.reconciled ?? 0,
+            unmatched: unmatched.length,
+          }));
+          if (unmatched.length) {
+            Modal.info({
+              title: t('abstractEditor.importJsonUnmatchedTitle'),
+              width: 560,
+              content: (
+                <div style={{ maxHeight: 320, overflow: 'auto' }}>
+                  {unmatched.slice(0, 30).map((item, index) => (
+                    <div key={index}>
+                      {(item.entity || '-')}.{(item.attribute || '-')}
+                      {' ← '}
+                      {item.reference || '-'}
+                    </div>
+                  ))}
+                </div>
+              ),
+            });
+          }
+          await load();
+        },
+      });
+    } catch (e) {
+      message.error(
+        e instanceof SyntaxError
+          ? t('abstractEditor.importJsonInvalid')
+          : (e instanceof Error ? e.message : t('abstractEditor.importJsonFailed')),
+      );
+    } finally {
+      if (jsonFileInputRef.current) jsonFileInputRef.current.value = '';
+    }
+  }, [kbId, load, schema, t]);
+
+  const openJsonPicker = useCallback(() => {
+    jsonFileInputRef.current?.click();
+  }, []);
 
   // ── 保存历史（2026-10-27）：列表 / 预览 / 一键还原 ─────────────────────
 
@@ -279,9 +401,17 @@ export function AbstractSchemaEditorPage({ kbId, canWrite }: Props): ReactNode {
     {
       title: t('abstractEditor.history.source'),
       dataIndex: 'source',
-      width: 68,
+      width: 88,
       render: (value: AbstractSchemaHistoryItem['source']) => (
-        <Tag>{value === 'restore' ? t('abstractEditor.history.sourceRestore') : t('abstractEditor.history.sourceManual')}</Tag>
+        <Tag color={value === 'auto' ? 'purple' : value === 'agent' ? 'geekblue' : undefined}>
+          {value === 'restore'
+            ? t('abstractEditor.history.sourceRestore')
+            : value === 'auto'
+              ? t('abstractEditor.history.sourceAuto')
+              : value === 'agent'
+                ? t('abstractEditor.history.sourceAgent')
+                : t('abstractEditor.history.sourceManual')}
+        </Tag>
       ),
     },
     {
@@ -316,6 +446,25 @@ export function AbstractSchemaEditorPage({ kbId, canWrite }: Props): ReactNode {
 
   const issues = useMemo(() => (document ? checkForExport(document) : []), [document]);
   const mustFix = issues.filter((item) => item.level === 'mustFix');
+
+  /** KB 级开关：源 Schema 变化后自动增量更新概念候选并直接 active（只增不删）。 */
+  const toggleAutoIncremental = useCallback(async (checked: boolean) => {
+    setAutoIncremental(checked);
+    setAutoIncrementalSaving(true);
+    try {
+      await updateKnowledgeInfo(kbId, { abstract_auto_incremental: checked });
+      message.success(t(
+        checked
+          ? 'abstractEditor.autoIncrementalOn'
+          : 'abstractEditor.autoIncrementalOff',
+      ));
+    } catch (e) {
+      setAutoIncremental(!checked);
+      message.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      setAutoIncrementalSaving(false);
+    }
+  }, [kbId, t]);
 
   const save = useCallback(async (status: 'proposed' | 'active') => {
     if (!document || !schema) return;
@@ -668,6 +817,25 @@ export function AbstractSchemaEditorPage({ kbId, canWrite }: Props): ReactNode {
               onClick={() => setImportOpen(true)}>
               {t('abstractEditor.importTbox')}
             </Button>
+            <Button icon={<DownloadOutlined />} disabled={!schema}
+              title={!schema ? t('abstractEditor.exportJsonEmpty') : undefined}
+              onClick={() => void handleExportJson()}>
+              {t('abstractEditor.exportJson')}
+            </Button>
+            <Button icon={<UploadOutlined />} disabled={!canWrite}
+              onClick={openJsonPicker}>
+              {t('abstractEditor.importJson')}
+            </Button>
+            <input
+              ref={jsonFileInputRef}
+              type="file"
+              accept=".json,application/json"
+              style={{ display: 'none' }}
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                if (file) void handleImportJsonFile(file);
+              }}
+            />
             {runProgressNode}
           </Space>
         </Empty>
@@ -699,9 +867,22 @@ export function AbstractSchemaEditorPage({ kbId, canWrite }: Props): ReactNode {
           </Tag>
           <Text type="secondary">{t('abstractSchema.versionTag', { v: schema.schemaVersion })}</Text>
           {schema.staleCount > 0 ? <Tag color="warning">{t('abstractSchema.staleCount', { count: schema.staleCount })}</Tag> : null}
+          {schema.sourceChanged ? <Tag color="volcano">{t('abstractSchema.sourceChangedTag')}</Tag> : null}
           {store.dirty || metricsDirty ? <Tag color="blue">{t('abstractSchema.unsaved')}</Tag> : null}
         </Space>
         <Space>
+          <Tooltip title={t('abstractEditor.autoIncrementalHint')}>
+            <Space size={6} style={{ marginInlineEnd: 8 }}>
+              <Switch
+                size="small"
+                checked={autoIncremental}
+                loading={autoIncrementalSaving}
+                disabled={!canWrite}
+                onChange={(checked) => void toggleAutoIncremental(checked)}
+              />
+              <Text type="secondary">{t('abstractEditor.autoIncremental')}</Text>
+            </Space>
+          </Tooltip>
           {/* 只读（active）下禁用：landings-only 不能改已确认基线，full 也不该
               在无提示下覆盖 —— 与 save/确认按钮同一道 readOnly 闸。 */}
           <Button icon={<ThunderboltOutlined />} loading={generating} disabled={readOnly}
@@ -715,6 +896,13 @@ export function AbstractSchemaEditorPage({ kbId, canWrite }: Props): ReactNode {
           <Button icon={<UploadOutlined />} disabled={!canWrite}
             onClick={() => setImportOpen(true)}>
             {t('abstractEditor.importTbox')}
+          </Button>
+          <Button icon={<DownloadOutlined />} onClick={() => void handleExportJson()}>
+            {t('abstractEditor.exportJson')}
+          </Button>
+          <Button icon={<UploadOutlined />} disabled={!canWrite}
+            onClick={openJsonPicker}>
+            {t('abstractEditor.importJson')}
           </Button>
           {/* 打开面板在只读（active）下照常可用：只闸编辑，不闸查看（面板内字段随 readOnly 禁用）。 */}
           <Button onClick={() => setMetricsOpen(true)}>
@@ -937,6 +1125,16 @@ export function AbstractSchemaEditorPage({ kbId, canWrite }: Props): ReactNode {
         ) : null}
       </Modal>
 
+      <input
+        ref={jsonFileInputRef}
+        type="file"
+        accept=".json,application/json"
+        style={{ display: 'none' }}
+        onChange={(event) => {
+          const file = event.target.files?.[0];
+          if (file) void handleImportJsonFile(file);
+        }}
+      />
       <ImportTboxModal
         kbId={kbId}
         expectedSchemaVersion={schema.schemaVersion}

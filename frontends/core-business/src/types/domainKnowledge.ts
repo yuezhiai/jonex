@@ -37,10 +37,14 @@ export interface DomainKnowledgeItem {
   /** 结构化开关（创建时选定）：关闭时隐藏 schema / 血缘 / ETL / 治理等页签；
       「数据源」页签不受它控制，恒展示（接数据是基础知识库能力） */
   structuredEnabled?: boolean;
+  /** 解析完成后自动发布 verified 简单单表（缺省 true）。 */
+  autoPublishVerifiedTables?: boolean;
   /** KB 级相似检测开关（缺省 false）。 */
   similarityCheckEnabled: boolean;
   /** KB 级相似阈值（0.5~0.999）；null = 继承全局默认。 */
   similarityCheckThreshold: number | null;
+  /** 抽象 Schema 自动增量开关。 */
+  abstractAutoIncremental?: boolean;
 }
 
 export interface DomainKnowledgeListParams {
@@ -144,6 +148,9 @@ export interface DomainKnowledgeDetail {
   /** 结构化开关：false 时详情页隐藏 schema / 血缘 / ETL / 治理等页签并回退 activeTab
       （「数据源」页签恒展示，不参与隐藏） */
   structuredEnabled: boolean;
+  /** 解析完成后自动发布 verified 简单单表（缺省 true）。 */
+  wikiGenerationPending?: boolean;
+  autoPublishVerifiedTables?: boolean;
   /** KB 级相似检测开关（缺省 false）。 */
   similarityCheckEnabled: boolean;
   /** KB 级相似阈值（0.5~0.999）；null = 继承全局默认。 */
@@ -156,6 +163,8 @@ export interface DomainKnowledgeDetail {
   extractToolCalls?: boolean;
   /** 抽取期工具进程级总闸是否打开；关着时库级开关能存但不生效。 */
   extractToolCallsAvailable?: boolean;
+  /** 抽象 Schema 自动增量：源 Schema 变化后自动更新概念候选并直接 active（只增不删）。 */
+  abstractAutoIncremental?: boolean;
 }
 
 /** 文档列表相似提示（后端 similarity_hint，解析完成后写入）。 */
@@ -181,9 +190,15 @@ export interface SimilaritySuggestion {
 export interface DataSourceConfig {
   id: string;
   name: string;
+  /** 来源：系统自动创建（上传默认源 / 语义发布）或用户手动接入 */
+  sourceOrigin?: 'system_upload' | 'semantic_publish' | 'user_added';
   type: string;
   accessType: string;
   configJson: Record<string, any>;
+  /** 是否已有编译 Schema（有则不再显示「生成 Schema」）。 */
+  hasSchema?: boolean;
+  /** 是否存在 active 虚拟语义发布。 */
+  virtualActive?: boolean;
   docs: number;
   status: string;
   desc: string;
@@ -714,6 +729,8 @@ export interface ManualDocItem {
   llmWikiCompileStatus?: string;
   /** [jonex] LLM-Wiki 编译失败原因（顶层字段 llm_wiki_compile_error）。 */
   llmWikiCompileError?: string;
+  /** Parsed or unparsed input retained from a confirmed Wiki replacement. */
+  stagedWikiReplacement?: boolean;
   /** [jonex] 文档粘性入库后端（后端 extra_metadata.ingest_backend；缺省=老文档按 rag）。
       详情页用它决定是否显示独立的「质量报告」Tab（仅 jonex_anything 有质量观测）。 */
   ingestBackend?: string;
@@ -1343,6 +1360,9 @@ export interface WikiSourceImage {
   placement?: 'inline' | 'gallery';
   association_method?: string;
   source_locator?: { page_number?: number; source_position?: number; kind?: string; [key: string]: unknown };
+  context_evidence?: {
+    path: string; text: string; start_char: number; end_char: number; page_number?: number | null;
+  }[];
   usage?: 'illustration' | 'visual_evidence';
   visual_read_id?: string;
 }
@@ -1441,7 +1461,15 @@ export interface WikiStats {
 // References 直接指向源文档（claims.jsonl 的 document_id）。
 
 /** 阅读侧页面条目（后端 pages[] 每项） */
+export interface WikiArticleReading {
+  title: string;
+  heading?: string;
+  topics?: { key: string; title: string }[];
+  source?: string;
+}
+
 export interface WikiReaderPage {
+  reading?: WikiArticleReading;
   /** canonical 引擎路径：页面身份（目录 / 链接 / 阅读都用它） */
   path: string;
   title: string;
@@ -1506,6 +1534,7 @@ export interface WikiOutlineView {
   compileUsage?: WikiCompileUsage;
   knowledgeBaseId: string;
   bundleSha?: string | null;
+  previousRevision?: string | null;
   pageCount: number;
   pages: WikiReaderPage[];
   /** 未生成过目录时为 null（前端引导「生成目录」） */
@@ -1571,6 +1600,7 @@ export interface WikiPageReference {
   /** 平台库里的源文档名（引擎只有 document_id） */
   fileName: string;
   mimeType: string;
+  originalUrl?: string;
   excerpts: string[];
   claimCount: number;
   startChar: number | null;
@@ -1593,6 +1623,13 @@ export interface LlmWikiEntityTypeItem {
 }
 
 /** active LLM-Wiki Schema（后端 get_schema 返回） */
+export interface WikiContentComposition {
+  directory: 'auto' | 'topic' | 'workflow' | 'custom';
+  articles: 'auto' | 'item' | 'topic';
+  columns: string[];
+  reader: string;
+}
+
 export interface LlmWikiSchema {
   id: number;
   knowledge_base_id: string;
@@ -1607,6 +1644,8 @@ export interface LlmWikiSchema {
   /** 用户自定义追加块（多行 markdown，渲染时原样拼到 AGENTS.md 末尾） */
   agents_md_extra: string;
   agents_md: string;
+  composition?: WikiContentComposition | null;
+  compile_task_id?: string | null;
   edited_by?: string;
   edited_at?: string;
   applied_at?: string;
@@ -1626,6 +1665,8 @@ export interface SaveLlmWikiSchemaPayload {
   concept_types: LlmWikiConceptTypeItem[];
   /** 用户自定义追加块（多行 markdown，渲染时原样拼到 AGENTS.md 末尾） */
   agents_md_extra: string;
+  composition?: WikiContentComposition;
+  generate?: boolean;
 }
 
 export interface ImportLlmWikiSchemaPayload {
@@ -1767,6 +1808,7 @@ export interface WikiTableModel {
   dimensions: { key: string; label: string; values: string[] }[];
   has_dates: boolean; date_inferred: boolean; complete: boolean; shown_row_end: number;
   context?: string[];
+  nearby_note_evidence?: { text: string; page_number: number; bbox?: number[] | null }[];
 }
 export interface WikiTableData {
   schema_version: number; revision: string; document_id: string; source_id: string;

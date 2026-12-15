@@ -20,6 +20,14 @@ export interface VerifiedQueryParam {
   enum?: string[];
 }
 
+export interface VerifiedExpectedSummary {
+  columns?: unknown[];
+  row_count?: number;
+  first_row?: unknown[];
+  totals?: Record<string, unknown>;
+  hash?: string;
+}
+
 export interface VerifiedQuery {
   id: string;
   knowledge_base_id: string;
@@ -29,6 +37,7 @@ export interface VerifiedQuery {
   questions: string[];
   sql_template: string;
   params: VerifiedQueryParam[];
+  expected_summary?: VerifiedExpectedSummary;
   status: VerifiedQueryStatus;
   version: number;
   created_by?: string | null;
@@ -47,6 +56,7 @@ export interface VerifiedQuerySavePayload {
   questions: string[];
   sql_template: string;
   params: VerifiedQueryParam[];
+  expected_summary?: VerifiedExpectedSummary;
   verified_query_id?: string;
   expected_version?: number;
 }
@@ -123,6 +133,26 @@ export async function deleteVerifiedQuery(
     }),
   );
   return res?.deleted === true;
+}
+
+export interface VerifiedSummaryCapture {
+  verified_query_id: string;
+  name: string;
+  question: string;
+  params: Record<string, string>;
+  sql: string;
+  summary: VerifiedExpectedSummary;
+}
+
+export async function captureVerifiedSummary(
+  kbId: string,
+  id: string,
+  question = '',
+): Promise<VerifiedSummaryCapture> {
+  return postData<VerifiedSummaryCapture>(
+    `/knowledge-base/verified-queries/${id}/capture-summary`,
+    { knowledge_base_id: kbId, question },
+  );
 }
 
 export async function previewVerifiedMatch(

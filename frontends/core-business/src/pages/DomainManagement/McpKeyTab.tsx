@@ -101,7 +101,9 @@ export default function McpKeyTab({ service, visible }: McpKeyTabProps) {
         if (!cancelled) setKeysLoading(false);
       });
     // MCP 服务详情：发布状态 + 已保存的 Tool 配置（有值则回填表单，并记录比对基准）
-    getData<McpServiceDetail>(request.get(`/platform/mcp-services/${service.id}`))
+    getData<McpServiceDetail>(
+      request.get(`/platform/mcp-services/${service.id}`, { params: { space_id: service.space_id } }),
+    )
       .then((data) => {
         if (cancelled) return;
         setPublished(data?.is_published === true);

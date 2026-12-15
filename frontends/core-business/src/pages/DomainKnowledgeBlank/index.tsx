@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { Button, Result, Skeleton, Space, Tabs } from 'antd';
+import { Button, Result, Skeleton, Space, Tabs, message } from 'antd';
 import {
   FileTextOutlined,
   DatabaseOutlined,
@@ -15,7 +15,12 @@ import {
 } from '@ant-design/icons';
 import { PageContent, PageHeader, getErrorMessage } from '@jonex/shared-lib';
 import type { DomainKnowledgeDetail, DocumentStatsResult, WikiStats } from '@/types/domainKnowledge';
-import { getDomainKnowledgeDetail, getDocumentStats, getWikiContents } from '@/api/domainKnowledge';
+import {
+  getDomainKnowledgeDetail,
+  getDocumentStats,
+  getWikiContents,
+  updateKnowledgeInfo,
+} from '@/api/domainKnowledge';
 import { listDataSources } from '@/api/dataSource';
 import { dataSourceInstanceDisplayName } from '@/utils/dataSourceDisplay';
 import { isLlmWikiType } from '@/utils/kbType';
@@ -23,15 +28,17 @@ import { useQuota } from '@/hooks/useQuota';
 import AssetStatTag, { buildAssetTags } from '@/components/AssetStatTag';
 import CompileAssetsPanel from '@/pages/DomainKnowledgeCompileResults/CompileAssetsPanel';
 import KnowledgeTracking from '@/pages/KnowledgeTracking';
+import DataAssetsTab from '@/pages/DomainKnowledgeDetail/dataAssets/DataAssetsTab';
 import DocumentLibrary from './DocumentLibrary';
 import './index.scss';
 
 // tab key 同时是 URL 上的 ?tab= 取值；documents 是默认值，不写进地址栏
 const TAB_DOCUMENTS = 'documents';
+const TAB_DATA_ASSETS = 'dataAssets';
 const TAB_ASSETS = 'assets';
 const TAB_TRACKING = 'tracking';
-// 白名单：?tab= 只认这三个值，其余（含被篡改的）一律落回默认页
-const TAB_KEYS: string[] = [TAB_DOCUMENTS, TAB_ASSETS, TAB_TRACKING];
+// 白名单：?tab= 只认这几个值，其余（含被篡改的）一律落回默认页
+const TAB_KEYS: string[] = [TAB_DOCUMENTS, TAB_DATA_ASSETS, TAB_ASSETS, TAB_TRACKING];
 
 export default function DomainKnowledgeBlank() {
   const { t } = useTranslation();
@@ -61,10 +68,16 @@ export default function DomainKnowledgeBlank() {
   // tab 选中态与 ?tab= 同步：白名单式取值（非法值落回默认），默认值不写进 URL。
   // 放 URL 而非本地 state，是为了刷新页面、复制链接后仍停在同一 tab。
   const tabParam = searchParams.get('tab') ?? '';
-  const activeTab = TAB_KEYS.includes(tabParam) ? tabParam : TAB_DOCUMENTS;
+  const structuredEnabled = detail?.structuredEnabled === true;
+  // 「数据资产」只在开启结构化数据支持时可见；URL 指向它但开关关闭时落回文档列表。
+  const activeTab = (
+    TAB_KEYS.includes(tabParam)
+    && (tabParam !== TAB_DATA_ASSETS || structuredEnabled)
+  ) ? tabParam : TAB_DOCUMENTS;
 
   const handleTabChange = useCallback(
     (key: string) => {
+      if (key === TAB_DATA_ASSETS && !structuredEnabled) return;
       if (key === TAB_ASSETS) setAssetsMountKey((n) => n + 1);
       setSearchParams(
         (prev) => {
@@ -77,7 +90,7 @@ export default function DomainKnowledgeBlank() {
         { replace: true },
       );
     },
-    [setSearchParams],
+    [setSearchParams, structuredEnabled],
   );
 
   // 带上来源：设置页据此把「返回」指回本页，而不是知识库列表
@@ -86,6 +99,22 @@ export default function DomainKnowledgeBlank() {
       state: { backTo: `/domain-knowledge/${id}` },
     });
   }, [navigate, id]);
+
+  /** 数据资产页签里的「自动发布」开关：写 KB 设置并同步本地详情。 */
+  const onDataAssetAutoPublishChange = useCallback(async (value: boolean) => {
+    if (!id) return;
+    try {
+      await updateKnowledgeInfo(id, { auto_publish_verified_tables: value });
+      setDetail((previous) => (
+        previous ? { ...previous, autoPublishVerifiedTables: value } : previous
+      ));
+      message.success(t('domainKnowledge.autoPublishSaved'));
+    } catch (e) {
+      message.error(
+        e instanceof Error ? e.message : t('domainKnowledge.autoPublishSaveFailed'),
+      );
+    }
+  }, [id, t]);
 
   // 顶部统计栏 + 页头三个标签：抽成可复用回调，DocumentLibrary 增删文档或点「刷新」后经
   // onRefreshStats 触发，否则两者只在 id 变化时加载一次，会与列表脱节。
@@ -232,9 +261,19 @@ export default function DomainKnowledgeBlank() {
           onChange={handleTabChange}
           tabBarExtraContent={{
             right: (
-              <Button icon={<SettingOutlined />} onClick={openKbSettings}>
-                {t('domainKnowledge.knowledgeBaseSettings')}
-              </Button>
+              <Space wrap>
+                {detail?.kbType === 'jonex_wiki' && detail.can_write && (
+                  <Button type={detail.wikiGenerationPending ? 'primary' : 'default'}
+                    onClick={() => navigate(`/domain-knowledge/${id}/detail?tab=compile`, {
+                      state: { backTo: `/domain-knowledge/${id}` },
+                    })}>
+                    {t(detail.wikiGenerationPending ? 'jonexWikiPrompt.generate' : 'jonexWikiPrompt.title')}
+                  </Button>
+                )}
+                <Button icon={<SettingOutlined />} onClick={openKbSettings}>
+                  {t('domainKnowledge.knowledgeBaseSettings')}
+                </Button>
+              </Space>
             ),
           }}
           items={[
@@ -283,6 +322,21 @@ export default function DomainKnowledgeBlank() {
                 </div>
               ),
             },
+            // 「数据资产」紧挨文档列表；只在开启结构化数据支持时出现。
+            ...(structuredEnabled ? [{
+              key: TAB_DATA_ASSETS,
+              label: t('domainKnowledge.tab.dataAssets'),
+              children: (
+                <div className="kb-assets-tab-pane">
+                  <DataAssetsTab
+                    kbId={id}
+                    canWrite={detail?.can_write ?? false}
+                    autoPublish={detail?.autoPublishVerifiedTables !== false}
+                    onAutoPublishChange={onDataAssetAutoPublishChange}
+                  />
+                </div>
+              ),
+            }] : []),
             {
               key: TAB_ASSETS,
               label: t('domainKnowledge.compileAssets'),
