@@ -122,6 +122,11 @@ export function defineAppConfig({ appId, scope, port }: DefineAppConfigOptions) 
         include: ['@xyflow/react', 'immer'],
       },
       resolve: {
+        // React / Router 必须单实例：pnpm 按 ^ 范围自动装到 6.30.6 时，Rollup 会把
+        // react-router-dom 拆成与 6.30.3 不同的图，Router context 与 useContext 分属
+        // 两个实例（useNavigate 报 no Router context）。用 lockfile 锁定版本即可，
+        // 不要在这里 dedupe react-router（它不是本应用的直接依赖，会解析失败）。
+        dedupe: ['react', 'react-dom'],
         alias: {
           '@': `${pathSrc}`,
           '@jonex/shell-sdk': path.resolve(__dirname, 'shared/shell-sdk/src/index.ts'),

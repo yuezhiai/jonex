@@ -108,6 +108,15 @@ const SpaceSwitcher: React.FC<SpaceSwitcherProps> = ({ collapsed }) => {
     }
   }, []);
 
+  // 顶栏已确定当前空间时，必须同步写入全局上下文：首次进入回落到首个可用空间、
+  // 或持久化空间失效回落时，只改本地 state 会让「顶栏显示 A、子应用读到空/旧空间」。
+  // handleSelect 已主动广播，这里只补 state 与持久化不一致的缺口（幂等）。
+  useEffect(() => {
+    if (currentId && readPersistedSpaceId() !== currentId) {
+      broadcastSpaceChange(currentId);
+    }
+  }, [currentId]);
+
   useEffect(() => {
     reloadSpaces();
 
