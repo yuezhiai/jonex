@@ -4,6 +4,27 @@ All notable changes to Jonex Platform will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project intends to follow [Semantic Versioning](https://semver.org/). Release sections are dated by public release; version tags have not yet been adopted.
 
+## [2026-12-16]
+
+### Added
+
+- Open API extension: catalog and docs endpoints, permission catalogs, key resource permissions and bindings, compile jobs, open tasks and shared runtime/contract modules.
+- Jonex Wiki: authored edits, source change tracking, native input and generation updates, compile history and agent adapters.
+- Structured data: structured data assets, virtual semantic publications, semantic table reader, table query/publish transforms and NL2SQL semantic helpers.
+- Task center: concurrency scopes, attempt retry nodes, unified step timeout and open task APIs.
+- MCP server: tool manifest, registry, auth gate/key middleware, tool projection and contract check script.
+- Console: Open API key management, MCP service directory updates and knowledge/ontology UI updates.
+- Rag-anything table fidelity emission and JonexAnything text sanitization.
+
+### Changed
+
+- Knowledge-base document, archive and service updates; platform administration and audit updates.
+- PostgreSQL migrations, deployment wiring and environment templates refreshed.
+
+### Fixed
+
+- Core configuration, environment parsing, service availability and runtime hardening.
+
 ## [2026-12-04]
 
 ### Added
