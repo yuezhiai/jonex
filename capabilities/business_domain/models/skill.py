@@ -6,7 +6,7 @@
 """
 import uuid
 
-from sqlalchemy import BigInteger, Column, String, Text
+from sqlalchemy import BigInteger, Boolean, Column, DateTime, Integer, String, Text
 from sqlalchemy.dialects.postgresql import JSONB
 
 from jonex_core.common.database import Base
@@ -26,7 +26,9 @@ class SkillCatalog(TimestampMixin, SoftDeleteMixin, Base):
     icon = Column(String(64))
     status = Column(String(32), nullable=False, default="published")
 
-    tool_name = Column(String(128), nullable=False, unique=True)
+    # 阶段 A：全局唯一约束仍在库里（skill_catalog_tool_name_key），唯一性校验在服务层；
+    # 阶段 C 才会 DROP 它并换成 (scope, owner_id, tool_name) 部分唯一索引
+    tool_name = Column(String(128), nullable=False)
     instruction = Column(Text, nullable=False)
     input_schema_json = Column(JSONB, nullable=False, default=dict)
     output_schema_json = Column(JSONB, nullable=False, default=dict)
@@ -39,6 +41,18 @@ class SkillCatalog(TimestampMixin, SoftDeleteMixin, Base):
 
     tags_json = Column(JSONB, nullable=False, default=list)
     capability_json = Column(JSONB, nullable=False, default=dict)
+
+    # ── 统一工具注册表（阶段 A 加列，见 docs/ontology/unified-tool-registry-design.md）──
+    scope = Column(String(16), nullable=False, default="platform")      # platform | tenant（kb 只存在于逻辑视图）
+    owner_id = Column(String(128), nullable=False, default="")          # platform → ''；tenant → tenant_id
+    kind = Column(String(16), nullable=False, default="skill")          # skill | http | echo | vision | ocr | model
+    builtin = Column(Boolean, nullable=False, default=False)
+    config_shape_hash = Column(String(64), nullable=False, default="")
+    last_test_at = Column(DateTime, nullable=True)
+    last_test_status = Column(String(32), nullable=False, default="")
+    last_test_error_code = Column(String(64), nullable=False, default="")
+    last_test_duration_ms = Column(Integer, nullable=True)
+    last_test_config_shape_hash = Column(String(64), nullable=False, default="")
 
     def to_skill_item(self, tenant_status: str | None = None) -> dict:
         enabled = tenant_status == "enabled"

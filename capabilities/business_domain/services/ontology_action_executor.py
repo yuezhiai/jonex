@@ -54,6 +54,10 @@ from jonex_core.common.i18n import translate
 from jonex_core.common.tenant import require_tenant
 from jonex_core.security.permission import get_impersonation_context
 from jonex_core.common.tool_invocation import STATUS_TOOL_UNAVAILABLE, invoke_tool
+from jonex_core.common.tool_resolve import ToolResolveError
+
+from capabilities.business_domain.services.catalog_tool_resolver import resolve_catalog_tool
+from capabilities.business_domain.services.catalog_tool_runner import run_catalog_tool
 from jonex_core.common.tool_runtime import (
     RUNTIME_API,
     RUNTIME_ECHO,
@@ -210,14 +214,14 @@ class OntologyActionExecutor:
             )
 
     async def _run_kb_tool(
-        self, tenant_id: str, kb_id: str, tool_name: str, arguments: dict, context: dict,
+        self, tenant_id: str, kb_id: str, tool_id: str, arguments: dict, context: dict,
     ) -> dict:
-        """经 knowledge_base 内部 action 调用本库工具（凭据不离开 knowledge_base）。"""
+        """经 knowledge_base 内部 action 调用本库工具（凭据不离开 knowledge_base）。阶段 D：按 id。"""
         try:
             return await self._kb().invoke(
                 "run_kb_tool",
                 {
-                    "knowledge_base_id": kb_id, "tool_name": tool_name, "arguments": arguments,
+                    "knowledge_base_id": kb_id, "tool_id": tool_id, "arguments": arguments,
                     "action_name": context.get("action_name"), "request_id": context.get("request_id"),
                 },
                 tenant_id,
@@ -229,17 +233,6 @@ class OntologyActionExecutor:
                 message="知识库工具调用失败",
                 details={"action": "run_kb_tool", "error": type(exc).__name__},
             )
-
-    async def _tool(self, tenant_id: str, tool_name: str):
-        """已发布且本租户已启用的工具；否则 None（知识库侧已校验过，这里再查一次防竞态）。"""
-        async with get_db_session() as session:
-            skill = await SkillCatalogRepository(session).get_published_by_tool_name(tool_name)
-            if skill is None:
-                return None
-            ts = await TenantSkillRepository(session).get_by_skill_id(tenant_id, skill.id)
-            if ts is None or ts.status != "enabled":
-                return None
-            return skill
 
     async def execute(
         self,
@@ -317,19 +310,27 @@ class OntologyActionExecutor:
             return _finish(STATUS_NEEDS_CONFIRMATION, pending_confirmations=pending)
 
         tool_name = binding.get("tool_name") or ""
-        source = binding.get("tool_source") or TOOL_SOURCE_PLATFORM
-        result["tool_source"] = source
-        skill = None
-        if source == TOOL_SOURCE_KB:
-            # 本库工具的可用性由知识库在解析时给出；真正调用时 run_kb_tool 会再查一次
+        # 阶段 D：按不可变身份分派（provider + tool_id），不再按 tool_source / tool_name 解析
+        provider = binding.get("tool_provider") or ""
+        tool_id = binding.get("tool_id") or ""
+        result["tool_provider"] = provider
+        result["tool_id"] = tool_id or None
+        if not tool_id:
+            return _finish(STATUS_BLOCKED, error="tool_target_missing")
+        if provider == "knowledge_base":
+            # 本库工具的可用性由知识库在解析时给出；真正调用时 run_kb_tool 会按 id 再查一次
             if not binding.get("tool_available"):
                 return _finish(STATUS_BLOCKED, error="tool_unavailable")
             input_schema = binding.get("input_schema") or {}
+        elif provider == "business_domain":
+            # 执行前重新解析（含 tenant grant 校验，设计 §5.3）
+            try:
+                resolved = await resolve_catalog_tool(tenant_id, tool_id)
+            except ToolResolveError as exc:
+                return _finish(STATUS_BLOCKED, error=str(exc.details.get("reason") or "tool_unavailable"))
+            input_schema = resolved.get("input_schema") or {}
         else:
-            skill = await self._tool(tenant_id, tool_name)
-            if skill is None:
-                return _finish(STATUS_BLOCKED, error="tool_unavailable")
-            input_schema = skill.input_schema_json or {}
+            return _finish(STATUS_BLOCKED, error="tool_target_missing")
 
         arguments, missing = build_arguments(plan.get("parameters") or {}, inputs, input_schema)
         result["arguments_keys"] = sorted(arguments.keys())
@@ -355,31 +356,26 @@ class OntologyActionExecutor:
 
         context = {
             "tenant_id": tenant_id, "knowledge_base_id": kb_id, "action_name": action_name,
-            "tool_name": tool_name, "tool_source": source, "request_id": request_id,
+            "tool_name": tool_name, "tool_provider": provider, "tool_id": tool_id,
+            "request_id": request_id,
         }
         try:
-            if source == TOOL_SOURCE_KB:
-                outcome = await self._run_kb_tool(tenant_id, kb_id, tool_name, arguments, context)
+            if provider == "knowledge_base":
+                outcome = await self._run_kb_tool(tenant_id, kb_id, tool_id, arguments, context)
                 if outcome.get("status") == STATUS_TOOL_UNAVAILABLE:
                     final = _finish(STATUS_BLOCKED, error=STATUS_TOOL_UNAVAILABLE)
                     await self._record_qa_result(tenant_id, qa_pending_id, final)
                     return final
             else:
-                cap = skill.capability_json or {}
-                runtime = cap.get("runtime") or {}
-                runner = self._runners.get(str(runtime.get("type") or ""))
-                # 入参必填已由 build_arguments 校验，这里不再按 schema 复查
-                outcome = await invoke_tool(
-                    runtime if runner is not None else None,
-                    cap.get("runtime_secret"),
-                    None,
-                    arguments,
-                    context,
-                    runner=(
-                        (lambda rt, a, s, c: runner(rt, a, {**c, "secret": s}))
-                        if runner is not None else None
-                    ),
-                )
+                # 统一执行入口：解析 + 取本服务凭据 + 调用（run_catalog_tool 内部会再 resolve 一次）
+                try:
+                    outcome = await run_catalog_tool(tenant_id, tool_id, arguments, context)
+                except ToolResolveError as exc:
+                    outcome = {
+                        "status": STATUS_TOOL_UNAVAILABLE,
+                        "ok": False,
+                        "error": str(exc.details.get("reason") or "tool_unavailable"),
+                    }
         except Exception as exc:
             if not qa_pending_id:
                 raise

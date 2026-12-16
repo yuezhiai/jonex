@@ -21,11 +21,28 @@ class SkillCatalogRepository(BaseRepository[SkillCatalog]):
         limit: int,
         category: str | None = None,
         keyword: str | None = None,
+        scope: str | None = None,
+        owner_id: str | None = None,
+        visible_to_tenant: str | None = None,
+        kind: str | None = None,
     ) -> list[SkillCatalog]:
         filters = [
             SkillCatalog.is_deleted == 0,
             SkillCatalog.status == "published",
         ]
+        # 统一工具注册表：scope/owner 过滤是可选的，不传保持旧行为（阶段 A）
+        if scope is not None:
+            filters.append(SkillCatalog.scope == scope)
+        if owner_id is not None:
+            filters.append(SkillCatalog.owner_id == owner_id)
+        if visible_to_tenant is not None:
+            # 租户可见性（统一工具注册表）：platform 全体可见 + tenant 仅 owner 可见
+            filters.append(or_(
+                SkillCatalog.scope == "platform",
+                and_(SkillCatalog.scope == "tenant", SkillCatalog.owner_id == visible_to_tenant),
+            ))
+        if kind:
+            filters.append(SkillCatalog.kind == kind)
         if category:
             filters.append(SkillCatalog.category == category)
         if keyword:
@@ -48,11 +65,15 @@ class SkillCatalogRepository(BaseRepository[SkillCatalog]):
         self,
         category: str | None = None,
         keyword: str | None = None,
+        visible_to_tenant: str | None = None,
+        kind: str | None = None,
     ) -> int:
         filters = [
             SkillCatalog.is_deleted == 0,
             SkillCatalog.status == "published",
         ]
+        if kind:
+            filters.append(SkillCatalog.kind == kind)
         if category:
             filters.append(SkillCatalog.category == category)
         if keyword:
@@ -60,6 +81,11 @@ class SkillCatalogRepository(BaseRepository[SkillCatalog]):
             filters.append(or_(
                 SkillCatalog.name.ilike(pattern),
                 SkillCatalog.description.ilike(pattern),
+            ))
+        if visible_to_tenant is not None:
+            filters.append(or_(
+                SkillCatalog.scope == "platform",
+                and_(SkillCatalog.scope == "tenant", SkillCatalog.owner_id == visible_to_tenant),
             ))
 
         result = await self.session.execute(
@@ -70,6 +96,20 @@ class SkillCatalogRepository(BaseRepository[SkillCatalog]):
     async def get_published_required(self, skill_id: str) -> SkillCatalog:
         """获取已发布 Skill，不存在则抛异常"""
         return await self.get_required_shared(skill_id)
+
+    async def get_by_scope_owner_name(
+        self, scope: str, owner_id: str, tool_name: str,
+    ) -> SkillCatalog | None:
+        """按统一工具身份查一条未删除的目录行（阶段 A 用于写入侧查重）。"""
+        result = await self.session.execute(
+            select(SkillCatalog).where(
+                SkillCatalog.scope == scope,
+                SkillCatalog.owner_id == owner_id,
+                SkillCatalog.tool_name == tool_name,
+                SkillCatalog.is_deleted == 0,
+            )
+        )
+        return result.scalars().first()
 
 
 class TenantSkillRepository(BaseRepository[TenantSkill]):

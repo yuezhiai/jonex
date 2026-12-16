@@ -24,6 +24,7 @@ from capabilities.business_domain.services import (
     EngineService,
     AdapterService, SkillService, TemplateService,
 )
+from capabilities.business_domain.services import catalog_tool_resolver, catalog_tool_runner
 from capabilities.business_domain.services.prompt_template_service import PromptTemplateService
 from capabilities.business_domain.services.template_publish_service import TemplatePublishService
 from capabilities.business_domain.services.template_approval_service import TemplateApprovalService
@@ -172,6 +173,43 @@ async def _require_tenant_admin_for_publish(request) -> None:
         )
 
 
+async def _require_internal_only(request) -> None:
+    """统一工具解析只给平台内部（Sidecar 无用户身份）调用。
+
+    带用户身份的请求说明来自用户侧链路，一律拒绝 —— 否则用户可以绕过权限直接解析工具。
+    """
+    actor = getattr(request, "user_id", None)
+    if actor and actor != "anonymous":
+        raise PermissionDeniedError(message=translate(
+            "err.tool_resolve.internal_only",
+            fallback="该操作只供平台内部调用",
+        ))
+
+
+async def _is_tenant_admin(request) -> bool:
+    """本租户管理员（tenant:admin 或 platform:admin）。工具目录的 tenant 作用域按此判权。"""
+    if not request.user_id:
+        return False
+    try:
+        uid = int(request.user_id)
+    except (TypeError, ValueError):
+        return False
+    from jonex_core.security.permission import has_permission
+
+    return bool(
+        await has_permission(request.tenant_id, uid, "tenant:admin")
+        or await has_permission(request.tenant_id, uid, "platform:admin")
+    )
+
+
+async def _require_tenant_admin(request) -> None:
+    if not await _is_tenant_admin(request):
+        raise PermissionDeniedError(message=translate(
+            "err.skill_catalog.tenant_admin_required",
+            fallback="本租户的工具登记需要租户管理员",
+        ))
+
+
 async def _require_platform_admin(request) -> None:
     """平台共享实体（工具目录）的读写只允许平台管理员。
 
@@ -271,6 +309,53 @@ class BusinessDomainCapability(BaseCapability):
                 return await fn(r, d)
             return _wrapped
 
+        def _catalog_create(fn):
+            """新建目录工具：platform → 平台管理员；tenant → 租户管理员（owner 强制为本租户）。"""
+            async def _wrapped(r, d):
+                scope = str((d or {}).get("scope") or "platform")
+                if scope == "tenant":
+                    await _require_tenant_admin(r)
+                    d = {**(d or {}), "owner_id": r.tenant_id}
+                else:
+                    await _require_platform_admin(r)
+                return await fn(r, d)
+            return _wrapped
+
+        def _catalog_manage(fn):
+            """改/读目录工具：平台管理员，或本租户自己的 tenant 工具（租户管理员）。"""
+            async def _wrapped(r, d):
+                try:
+                    await _require_platform_admin(r)
+                    return await fn(r, d)
+                except PermissionDeniedError:
+                    await _require_tenant_admin(r)
+                current = await cat.get(d["skill_id"])
+                if current.get("scope") != "tenant" or current.get("owner_id") != r.tenant_id:
+                    raise PermissionDeniedError(message=translate(
+                        "err.skill_catalog.scope_forbidden",
+                        fallback="只能管理本租户自己的工具",
+                    ))
+                return await fn(r, d)
+            return _wrapped
+
+        def _catalog_list(fn):
+            """列目录：平台管理员看全部；租户管理员只看 platform + 自己的 tenant 工具。"""
+            async def _wrapped(r, d):
+                try:
+                    await _require_platform_admin(r)
+                    return await fn(r, d)
+                except PermissionDeniedError:
+                    await _require_tenant_admin(r)
+                return await fn(r, {**(d or {}), "visible_to_tenant": r.tenant_id})
+            return _wrapped
+
+        def _internal(fn):
+            """包装 handler：只允许无用户身份的内部调用（统一工具解析专用）。"""
+            async def _wrapped(r, d):
+                await _require_internal_only(r)
+                return await fn(r, d)
+            return _wrapped
+
         async def _rollback_as_admin(r, rollback, scenario_id, version):
             await _require_tenant_admin_for_publish(r)
             return await rollback.rollback(
@@ -297,18 +382,34 @@ class BusinessDomainCapability(BaseCapability):
             "connect_adapter":        lambda r, d: a.connect(d["adapter_id"], r.tenant_id),
             "disconnect_adapter":     lambda r, d: a.disconnect(d["adapter_id"], r.tenant_id),
             # ── 技能管理 ──
-            "list_skills":            lambda r, d: sk.list(r.tenant_id, d.get("offset", 0), d.get("limit", 20), d.get("category"), d.get("keyword")),
+            "list_skills":            lambda r, d: sk.list(r.tenant_id, d.get("offset", 0), d.get("limit", 20), d.get("category"), d.get("keyword"), d.get("kind")),
             "get_skill":              lambda r, d: sk.get(r.tenant_id, d["skill_id"]),
             "enable_skill":           lambda r, d: sk.enable(r.tenant_id, d["skill_id"]),
             "disable_skill":          lambda r, d: sk.disable(r.tenant_id, d["skill_id"]),
             "list_enabled_mcp_tools": lambda r, d: sk.list_enabled_mcp_tools(r.tenant_id),
             # ── 工具目录管理（平台共享，仅平台管理员；上下架走 update 的 status）──
-            "list_skill_catalog": _platform_admin(lambda r, d: cat.list(
+            "list_skill_catalog": _catalog_list(lambda r, d: cat.list(
                 d.get("offset", 0), d.get("limit", 20), d.get("status"), d.get("keyword"),
+                visible_to_tenant=d.get("visible_to_tenant"), kind=d.get("kind"),
             )),
-            "get_skill_catalog": _platform_admin(lambda r, d: cat.get(d["skill_id"])),
-            "create_skill_catalog": _platform_admin(lambda r, d: cat.create(d)),
-            "update_skill_catalog": _platform_admin(lambda r, d: cat.update(d["skill_id"], d)),
+            "get_skill_catalog": _catalog_manage(lambda r, d: cat.get(d["skill_id"])),
+            "create_skill_catalog": _catalog_create(lambda r, d: cat.create(d)),
+            "update_skill_catalog": _catalog_manage(lambda r, d: cat.update(d["skill_id"], d)),
+            "test_skill_catalog": _catalog_manage(lambda r, d: cat.test(
+                d["skill_id"], d, user_id=r.user_id, username=r.username, request_id=r.request_id,
+            )),
+            # ── 统一工具注册表：rescatalog 解析（内部；knowledge_base 经 Sidecar 调用）──
+            "resolve_catalog_tool": _internal(lambda r, d: catalog_tool_resolver.resolve_catalog_tool(
+                r.tenant_id, d["tool_id"],
+            )),
+            "list_grantable_catalog_tools": _internal(lambda r, d: catalog_tool_resolver.list_grantable_catalog_tools(
+                r.tenant_id,
+            )),
+            # 执行一个目录工具（凭据不出本服务；knowledge_base 侧经 Sidecar 调用）
+            "run_catalog_tool": _internal(lambda r, d: catalog_tool_runner.run_catalog_tool(
+                r.tenant_id, d["tool_id"], d.get("arguments") or {},
+                {**((d.get("context") or {})), "request_id": d.get("request_id") or r.request_id},
+            )),
             # ── 本体动作执行（最小执行器：解析 → 判定 → 确认 → 调工具 → 审计）──
             "execute_ontology_action": lambda r, d: ex.execute(
                 r.tenant_id, d, user_id=r.user_id, username=r.username, request_id=r.request_id,

@@ -22,14 +22,20 @@ class SkillService:
         limit: int = 20,
         category: str | None = None,
         keyword: str | None = None,
+        kind: str | None = None,
     ) -> dict:
         tenant_id = require_tenant(tenant_id)
         async with get_db_session() as session:
             catalog_repo = SkillCatalogRepository(session)
             tenant_repo = TenantSkillRepository(session)
 
-            catalogs = await catalog_repo.list_published(offset, limit, category, keyword)
-            total = await catalog_repo.count_published(category, keyword)
+            # 统一工具注册表：租户只看到 platform + 自己拥有的 tenant 工具
+            catalogs = await catalog_repo.list_published(
+                offset, limit, category, keyword, visible_to_tenant=tenant_id, kind=kind,
+            )
+            total = await catalog_repo.count_published(
+                category, keyword, visible_to_tenant=tenant_id, kind=kind,
+            )
             tenant_rows = await tenant_repo.list_by_skill_ids(
                 tenant_id, [item.id for item in catalogs],
             )

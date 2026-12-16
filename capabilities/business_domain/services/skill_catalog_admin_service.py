@@ -22,11 +22,14 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import re
 import uuid
+from datetime import datetime, timezone
 from typing import Any, Optional
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 
 from jonex_core.common import get_db_session
 from jonex_core.common.crypto import encrypt_secret
@@ -42,6 +45,9 @@ from jonex_core.common.tool_runtime import (
     validate_tool_schema,
 )
 
+from jonex_core.common.model_runtime import validate_tool_capability
+from jonex_core.common.tool_ref import canonical_shape_hash
+
 from capabilities.business_domain.models.skill import SkillCatalog
 from capabilities.business_domain.repository.skill_repository import SkillCatalogRepository
 
@@ -55,6 +61,18 @@ READ_ONLY_KEY = "read_only"
 _TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,127}$")
 _MAX_TAGS = 20
 _MAX_SECRET_LEN = 4096
+# 统一工具注册表（阶段 A）：作用域与类型。scope=kb 只存在于逻辑视图，不落本表
+SCOPES = ("platform", "tenant")
+KINDS = ("skill", "http", "echo", "vision", "ocr", "model", "code")
+
+
+def compute_config_shape_hash(kind: str, capability: dict, input_schema: dict) -> str:
+    """非密钥配置投影的 sha256（与 KB 侧同口径，凭据永不进哈希）。
+
+    设计见 docs/ontology/unified-tool-registry-design.md §4.3 / §5.4。
+    """
+    # 统一口径：与 KB 侧共用内核实现（jonex_core/common/tool_ref.canonical_shape_hash）
+    return canonical_shape_hash(kind or "skill", capability or {}, input_schema or {})
 
 
 def _bad(key: str, fallback: str, **params) -> InvalidParameterError:
@@ -89,6 +107,15 @@ def clean_read_only(value: Any) -> bool:
     if not isinstance(value, bool):
         raise _field_err("read_only", "必须是布尔值")
     return value
+
+
+def _clean_capability_input(value: Any) -> dict:
+    # 外部（表单）传来的非密钥 capability：只取非托管键（runtime/secret/read_only 有专门入口）
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise _field_err("capability", "capability 必须是对象")
+    return {k: v for k, v in value.items() if k not in (RUNTIME_KEY, SECRET_KEY, READ_ONLY_KEY)}
 
 
 def _merge_capability(
@@ -133,6 +160,38 @@ def _clean_tags(tags: Any) -> list:
     return out[:_MAX_TAGS]
 
 
+def _run_state_of(obj: SkillCatalog, cap: dict) -> dict:
+    from jonex_core.common.tool_view import build_run_state, compute_configured  # noqa: PLC0415
+
+    kind = getattr(obj, "kind", "skill") or "skill"
+    configured = compute_configured(
+        kind, {k: v for k, v in cap.items() if k not in (RUNTIME_KEY, SECRET_KEY, READ_ONLY_KEY)},
+        cap.get(RUNTIME_KEY), bool(cap.get(SECRET_KEY)),
+    )
+    return build_run_state(
+        kind, configured=configured, enabled=(obj.status == "published"), resolved_for_kb=None,
+        last_test_status=getattr(obj, "last_test_status", "") or "",
+        last_test_config_shape_hash=getattr(obj, "last_test_config_shape_hash", "") or "",
+        config_shape_hash=getattr(obj, "config_shape_hash", "") or "",
+    )
+
+
+def _test_state_of(obj: SkillCatalog) -> str:
+    from jonex_core.common.tool_view import test_state  # noqa: PLC0415
+
+    return test_state(
+        last_test_status=getattr(obj, "last_test_status", "") or "",
+        last_test_config_shape_hash=getattr(obj, "last_test_config_shape_hash", "") or "",
+        config_shape_hash=getattr(obj, "config_shape_hash", "") or "",
+    )
+
+
+def ensure_scope_capability(kind: str, capability: dict) -> None:
+    """方案 A（v2.13）：platform/tenant 的 vision/ocr 只能用 vision_profile（model_ref 属 KB 自有）。"""
+    if kind in ("vision", "ocr") and (capability or {}).get("model_ref"):
+        raise _field_err("model_ref", "platform/tenant 的 vision/ocr 只能使用 vision_profile")
+
+
 def to_admin_item(obj: SkillCatalog) -> dict:
     """管理端视图：带状态与运行时（租户视图 to_skill_item 不暴露运行时地址）。"""
     cap = obj.capability_json or {}
@@ -154,6 +213,19 @@ def to_admin_item(obj: SkillCatalog) -> dict:
         "capability": {k: v for k, v in cap.items()
                        if k not in (RUNTIME_KEY, SECRET_KEY, READ_ONLY_KEY)},
         "has_artifact": bool(obj.artifact_object_key),
+        # 统一工具注册表（阶段 A）：身份与形状指纹；可达性看 last_test_*
+        "scope": getattr(obj, "scope", "platform") or "platform",
+        "owner_id": getattr(obj, "owner_id", "") or "",
+        "kind": getattr(obj, "kind", "skill") or "skill",
+        "builtin": bool(getattr(obj, "builtin", False)),
+        "config_shape_hash": getattr(obj, "config_shape_hash", "") or "",
+        "last_test_at": obj.last_test_at.isoformat() if getattr(obj, "last_test_at", None) else None,
+        "last_test_status": getattr(obj, "last_test_status", "") or "",
+        "last_test_error_code": getattr(obj, "last_test_error_code", "") or "",
+        "last_test_duration_ms": getattr(obj, "last_test_duration_ms", None),
+        "last_test_config_shape_hash": getattr(obj, "last_test_config_shape_hash", "") or "",
+        "run_state": _run_state_of(obj, cap),
+        "test_state": _test_state_of(obj),
         "created_at": obj.created_at.isoformat() if getattr(obj, "created_at", None) else None,
         "updated_at": obj.updated_at.isoformat() if getattr(obj, "updated_at", None) else None,
     }
@@ -168,6 +240,8 @@ class SkillCatalogAdminService:
     async def list(
         self, offset: int = 0, limit: int = 20,
         status: Optional[str] = None, keyword: Optional[str] = None,
+        visible_to_tenant: Optional[str] = None,
+        kind: Optional[str] = None,
     ) -> dict:
         offset = max(0, int(offset or 0))
         limit = max(1, min(200, int(limit or 20)))
@@ -176,12 +250,23 @@ class SkillCatalogAdminService:
             if status not in STATUSES:
                 raise _field_err("status", "只能是 published 或 disabled")
             filters.append(SkillCatalog.status == status)
+        if kind:
+            kind = kind.strip().lower()
+            if kind not in KINDS:
+                raise _field_err("kind", f"只能是 {'/'.join(KINDS)}")
+            filters.append(SkillCatalog.kind == kind)
         if keyword:
             pattern = f"%{keyword.strip()}%"
             filters.append(or_(
                 SkillCatalog.name.ilike(pattern),
                 SkillCatalog.tool_name.ilike(pattern),
                 SkillCatalog.description.ilike(pattern),
+            ))
+        if visible_to_tenant is not None:
+            # 租户管理员视图：platform + 自己拥有的 tenant 工具
+            filters.append(or_(
+                SkillCatalog.scope == "platform",
+                and_(SkillCatalog.scope == "tenant", SkillCatalog.owner_id == visible_to_tenant),
             ))
         async with get_db_session() as session:
             rows = (await session.execute(
@@ -221,11 +306,35 @@ class SkillCatalogAdminService:
         secret = clean_secret(data.get("secret"))
         tags = _clean_tags(data.get("tags"))
         read_only = clean_read_only(data.get("read_only", False))
+        # 统一工具注册表（阶段 A）：作用域与类型。缺省 platform/skill，保持既有语义
+        scope = str(data.get("scope") or "platform").strip()
+        if scope not in SCOPES:
+            raise _field_err("scope", f"只能是 {'/'.join(SCOPES)}（kb 作用域的 KB 自有工具走 knowledge_base）")
+        owner_id = str(data.get("owner_id") or "").strip()
+        if scope == "platform" and owner_id:
+            raise _field_err("owner_id", "platform 作用域的工具不能有 owner_id")
+        if scope == "tenant" and not owner_id:
+            raise _field_err("owner_id", "tenant 作用域的工具必须指定 owner_id")
+        kind = str(data.get("kind") or "skill").strip()
+        if kind not in KINDS:
+            raise _field_err("kind", f"只能是 {'/'.join(KINDS)}")
+        capability = _merge_capability(
+            _clean_capability_input(data.get("capability")), runtime,
+            secret=secret, read_only=read_only,
+        )
+        capability = validate_tool_capability(kind, capability)
+        ensure_scope_capability(kind, capability)
+        shape_hash = compute_config_shape_hash(kind, capability, input_schema)
 
         async with get_db_session() as session:
-            # tool_name 是整表唯一（软删的行也占名字），先查一次给出可读错误
+            # 阶段 C 起全局唯一约束已删：查重改为 (scope, owner_id, tool_name)（与部分唯一索引一致）
             taken = (await session.execute(
-                select(SkillCatalog.id).where(SkillCatalog.tool_name == tool_name)
+                select(SkillCatalog.id).where(
+                    SkillCatalog.tool_name == tool_name,
+                    SkillCatalog.scope == scope,
+                    SkillCatalog.owner_id == owner_id,
+                    SkillCatalog.is_deleted == 0,
+                )
             )).first()
             if taken:
                 raise ResourceAlreadyExistsError(message=translate(
@@ -247,10 +356,70 @@ class SkillCatalogAdminService:
                 artifact_bucket="",
                 artifact_object_key="",
                 tags_json=tags,
-                capability_json=_merge_capability({}, runtime, secret=secret, read_only=read_only),
+                capability_json=capability,
+                scope=scope,
+                owner_id=owner_id,
+                kind=kind,
+                config_shape_hash=shape_hash,
             )
             await session.commit()
             return to_admin_item(obj)
+
+    async def test(
+        self, skill_id: str, data: dict, *, user_id: Optional[str] = None,
+        username: Optional[str] = None, request_id: Optional[str] = None,
+    ) -> dict:
+        """连通性测试：按 kind 分发调一次；写 last_test_*；落审计。停用的工具也能测。"""
+        from jonex_core.common.tool_kinds import run_tool_by_kind  # noqa: PLC0415
+
+        arguments = (data or {}).get("arguments") or {}
+        if not isinstance(arguments, dict):
+            raise _field_err("arguments", "必须是对象")
+        async with get_db_session() as session:
+            repo = SkillCatalogRepository(session)
+            obj = await repo.get_required_shared(skill_id)
+            kind = obj.kind or "skill"
+            capability = dict(obj.capability_json or {})
+            runtime = capability.get("runtime") or {}
+            secret = capability.get(SECRET_KEY)
+            schema = obj.input_schema_json or {}
+            tool_name = obj.tool_name
+            if kind == "model" and not arguments:
+                arguments = {"prompt": "ping"}
+            if kind in ("vision", "ocr") and not arguments.get("images"):
+                from jonex_core.common.vision_runtime import make_ping_png  # noqa: PLC0415
+
+                arguments = {**arguments, "images": [{"bytes": make_ping_png(), "mime_type": "image/png"}]}
+            result = await run_tool_by_kind(
+                kind, capability, runtime, secret, schema, arguments, {
+                    "tenant_id": "platform", "tool_name": tool_name,
+                    "tool_source": "platform", "request_id": request_id,
+                },
+            )
+            obj.last_test_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            obj.last_test_status = str(result.get("status") or "")
+            obj.last_test_error_code = str(result.get("error") or "")[:64]
+            obj.last_test_duration_ms = int(result.get("duration_ms") or 0)
+            obj.last_test_config_shape_hash = obj.config_shape_hash or ""
+            await session.commit()
+        try:
+            from jonex_core.common.audit import schedule_emit  # noqa: PLC0415
+            from jonex_core.common.tool_invocation import tool_audit_entry  # noqa: PLC0415
+            from jonex_core.common.tool_view import audit_fields  # noqa: PLC0415
+
+            schedule_emit(tool_audit_entry(
+                tenant_id="platform", action="test_skill_catalog", service_name="business_domain",
+                status=str(result.get("status") or ""), tool_name=tool_name, tool_source="platform",
+                user_id=user_id, username=username, request_id=request_id,
+                duration_ms=result.get("duration_ms"), resource="skill",
+                request_params={"skill_id": skill_id, "kind": kind,
+                                "input_keys": sorted(arguments.keys()),
+                                **audit_fields(result)},
+                response_body={"error": result.get("error")},
+            ))
+        except Exception:  # noqa: BLE001 — 审计失败不影响测试结果
+            pass
+        return result
 
     async def update(self, skill_id: str, data: dict) -> dict:
         if "tool_name" in data:
@@ -290,6 +459,14 @@ class SkillCatalogAdminService:
             values["output_schema_json"] = validate_object_schema(data.get("output_schema"), "output_schema")
         if "tags" in data:
             values["tags_json"] = _clean_tags(data.get("tags"))
+        if "kind" in data:
+            kind_in = str(data.get("kind") or "").strip()
+            if kind_in not in KINDS:
+                raise _field_err("kind", f"只能是 {'/'.join(KINDS)}")
+            values["kind"] = kind_in
+        incoming_capability = (
+            _clean_capability_input(data.get("capability")) if "capability" in data else _KEEP
+        )
         runtime = validate_runtime(data.get("runtime")) if "runtime" in data else _KEEP
         secret = clean_secret(data.get("secret"))
         clear_secret = bool(data.get("clear_secret"))
@@ -298,14 +475,30 @@ class SkillCatalogAdminService:
         async with get_db_session() as session:
             repo = SkillCatalogRepository(session)
             obj = await repo.get_required_shared(skill_id)
+            if incoming_capability is not _KEEP:
+                # 表单给出 capability：非托管键以 incoming 为准（允许切换 kind 时清掉旧配置），
+                # runtime/secret/read_only 仍走各自的合并逻辑
+                base = {
+                    k: v for k, v in (obj.capability_json or {}).items()
+                    if k in (RUNTIME_KEY, SECRET_KEY, READ_ONLY_KEY)
+                }
+                base.update(incoming_capability)
+                values["capability_json"] = base
             if runtime is not _KEEP or secret or clear_secret or read_only is not _KEEP:
                 # JSONB 原地改不会被检测到，整体赋新 dict
                 values["capability_json"] = _merge_capability(
-                    obj.capability_json, runtime, secret=secret, clear_secret=clear_secret,
-                    read_only=read_only,
+                    values.get("capability_json", obj.capability_json), runtime,
+                    secret=secret, clear_secret=clear_secret, read_only=read_only,
                 )
             for key, value in values.items():
                 setattr(obj, key, value)
+            # 保存期校验（ModelConfig v1 / vision_profile 二选一 / model_ref 形状）
+            obj.capability_json = validate_tool_capability(obj.kind, obj.capability_json or {})
+            ensure_scope_capability(obj.kind, obj.capability_json or {})
+            # 阶段 A：非密钥配置变了就重算 shape hash（审计用，不影响执行）
+            obj.config_shape_hash = compute_config_shape_hash(
+                obj.kind, obj.capability_json or {}, obj.input_schema_json or {},
+            )
             await session.flush()
             await session.commit()
             return to_admin_item(obj)
