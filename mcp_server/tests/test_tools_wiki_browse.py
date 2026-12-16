@@ -30,7 +30,14 @@ from mcp_server.tests.test_tools_ontology_multi_kb import (  # noqa: E402
 _JWT_SECRET_ADDED = not os.environ.get("JWT_SECRET")
 if _JWT_SECRET_ADDED:
     os.environ["JWT_SECRET"] = "wiki_browse_schema_secret_9d3f"
+# 启动配置守卫（INTERNAL_API_KEY / MCP_KEY_SECRET 非空）与本文件无关，
+# 导入期用逃生阀跳过；仅临时设置，import 完立即还原。
+_STARTUP_GUARD_ADDED = not os.environ.get("ALLOW_INSECURE_MCP_CONFIG")
+if _STARTUP_GUARD_ADDED:
+    os.environ["ALLOW_INSECURE_MCP_CONFIG"] = "1"
 import app as _mcp_app  # noqa: E402
+if _STARTUP_GUARD_ADDED:
+    os.environ.pop("ALLOW_INSECURE_MCP_CONFIG", None)
 if _JWT_SECRET_ADDED:
     os.environ.pop("JWT_SECRET", None)
 
@@ -874,50 +881,26 @@ _WIKI_TOOL_NAMES = (
 )
 
 
-def _ast_signature(fn):
-    positional = fn.args.args
-    defaults = fn.args.defaults
-    import ast
-
-    mapping = {}
-    for arg, default in zip(positional[-len(defaults):], defaults):
-        mapping[arg.arg] = ast.literal_eval(default)
-    return [arg.arg for arg in positional], mapping
-
-
-def test_wiki_app_and_tools_signatures_match():
-    import ast
-    from pathlib import Path
-
-    app_path = Path(__file__).resolve().parents[2] / "mcp_server" / "app.py"
-    tree = ast.parse(app_path.read_text(encoding="utf-8"))
-    app_functions = {
-        node.name: node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.AsyncFunctionDef)
-    }
+def test_wiki_tools_are_single_source_registered():
+    """单层注册：Wiki 工具的 handler 即注册对象，工具名标记与注册名一致。"""
+    import inspect
 
     import mcp_server.tools as tools
+    from registry import mcp
 
     for name in _WIKI_TOOL_NAMES:
-        app_args, app_defaults = _ast_signature(app_functions[name])
-        signature = inspect.signature(getattr(tools, name))
-        tools_args = list(signature.parameters)
-        tools_defaults = {
-            param_name: param.default
-            for param_name, param in signature.parameters.items()
-            if param.default is not inspect.Parameter.empty
-        }
-        assert app_args == tools_args, name
-        assert app_defaults == tools_defaults, name
-        # 装饰器注入的工具名必须与 app.py 注册名一致。
-        assert getattr(tools, name).__mcp_tool_name__ == name
+        handler = getattr(tools, name)
+        assert handler.__mcp_tool_name__ == name
+        assert mcp._tool_manager.get_tool(name).fn is handler
+        assert "knowledge_base_ids" in inspect.signature(handler).parameters
 
 
 def test_wiki_depth_schema_stays_integer_and_keeps_raw_value():
     from mcp.server.fastmcp.utilities.func_metadata import func_metadata
 
-    meta = func_metadata(_mcp_app.expand_wiki_links)
+    from mcp_server.tools import expand_wiki_links
+
+    meta = func_metadata(expand_wiki_links)
     schema = meta.arg_model.model_json_schema()["properties"]
     assert schema["depth"]["type"] == "integer"
     assert schema["limit"]["type"] == "integer"

@@ -43,6 +43,23 @@ def _get(value,key,default=None):
 def _key(*parts):
     return hashlib.sha256('\0'.join(map(str,parts)).encode()).hexdigest()[:24]
 
+def _store_source_proposal(relations, proposal):
+    """Retain each extraction while keeping the original occurrence ID."""
+    occurrence_id = proposal['relation_id']
+    previous = relations.get(occurrence_id)
+    if previous is None:
+        relations[occurrence_id] = proposal
+        return
+    if previous['record_id'] == proposal['record_id']:
+        return
+    # Multiple records can use the same literal endpoints and predicate. The
+    # occurrence ID stays with one deterministic record; every other record
+    # keeps its own qualifiers and support alternatives.
+    if str(proposal['record_id']) < str(previous['record_id']):
+        relations[occurrence_id], proposal = proposal, previous
+    extraction_id = 'relation_' + _key(occurrence_id, proposal['record_id'], 'source_proposal_record')
+    relations.setdefault(extraction_id, {**proposal, 'relation_id': extraction_id})
+
 def literal_occurrences(statement,names,*,allow_generic=False):
     """Located names are navigable even when no predicate can be established."""
     names=sorted({str(n).strip() for n in names if 2<=len(str(n).strip())<=160 and (allow_generic or str(n).casefold().strip() not in _GENERIC)},key=lambda n:(-len(n),n))
@@ -102,7 +119,9 @@ def build_source_relations(contributions, archive, snapshots, page_index, *, art
             if not article or not passage or _get(passage,'source_id',sid)!=sid:continue
             passage_text=_get(passage,'text','');passage_key=(sid,_get(span,'passage_id'))
             if passage_key not in passage_offsets:
-                passage_offsets[passage_key]=passage_offset(article,passage_text,_get(passage,'source_metadata',{}) or {})
+                passage_offsets[passage_key] = passage_offset(
+                    article, passage_text, _get(passage, 'source_metadata', {}) or {},
+                    snapshot.get('passage_starts', {}).get(passage_key[1]))
             base=passage_offsets[passage_key]
             a,b=_get(span,'start_char',0),_get(span,'end_char',0)
             if (base is None or type(a) is not int or type(b) is not int
@@ -157,7 +176,7 @@ def build_source_relations(contributions, archive, snapshots, page_index, *, art
                     endpoints.append(oid)
                 if len(endpoints)!=2 or endpoints[0]==endpoints[1]:continue
                 rid='relation_'+_key(*endpoints,predicate,start,end,'source_proposal')
-                relations[rid]={'relation_id':rid,'source':endpoints[0],'target':endpoints[1],'predicate':predicate,
+                _store_source_proposal(relations, {'relation_id':rid,'source':endpoints[0],'target':endpoints[1],'predicate':predicate,
                     'support_status':'LOCATED_PROPOSAL','semantic_verification':'not_assessed',
                     'identity_status':'source_occurrences_not_global_identity','record_id':_get(record,'record_id'),
                     'source_id':sid,'source_ids':sorted({_get(s,'source_id') for s in _get(record,'source_spans',[])}),
@@ -166,7 +185,7 @@ def build_source_relations(contributions, archive, snapshots, page_index, *, art
                         'excerpt':text,'body_sha256':article_hashes[sid]},
                     'qualifiers':{'source_statement':text,'record_qualifiers':_get(record,'qualifiers',[]),
                         'support_alternatives':_get(record,'support_alternatives'),
-                        'meaning':'Located source-understanding proposal; open its full record support and original context before asserting the relation.'}}
+                        'meaning':'Located source-understanding proposal; open its full record support and original context before asserting the relation.'}})
     catalog = {'schema_version':1,'rule':RULE,'entities':sorted(entities.values(),key=lambda x:x['entity_id']),
             'relations':sorted(relations.values(),key=lambda x:(x['source_id'],x['evidence']['start_char'],x['relation_id'])),
             'unbound_span_count':unbound,'identity_policy':'No global same-name merges; pronouns and unstated relations are not inferred.'}

@@ -17,6 +17,7 @@ from jonex_wiki.adapters.manifest import ManifestBuilder
 from jonex_wiki.adapters.model_port import ModelPortAdapter
 from jonex_wiki.adapters.progress import ProgressSinkAdapter
 from jonex_wiki.adapters.source_port import SourceArtifactPortAdapter
+from jonex_wiki.domain.engine.compile.article_composition import ArticleComposition, INDEX_MARKER, INDEX_PATH, resolve_composition
 from jonex_wiki.domain.engine.compile.engine import LLMWikiV1Engine
 from jonex_wiki.domain.prompts import COMPILE_MAIN_SKELETON, resolve_prompt
 from jonex_wiki.kernel.errors import ConflictError, ValidationError
@@ -53,28 +54,44 @@ async def _wait_for_parses(session_factory, tenant_id: str, kb_id: str) -> None:
         await asyncio.sleep(0.2)
 
 
-def _published_page_count(layout: Layout, tenant_id: str, kb_id: str) -> int:
-    """上一版已发布 bundle 的 page_count（从 revision.json 读，不建 revisions 表）。"""
-    prev_dir = layout.resolve_published(tenant_id, kb_id)
-    if prev_dir is None or not (prev_dir / "revision.json").is_file():
-        return 0
-    try:
-        rev = json.loads((prev_dir / "revision.json").read_text(encoding="utf-8"))
-        return int(rev.get("page_count") or 0)
-    except (OSError, ValueError, json.JSONDecodeError):
-        return 0
+def _published_revision(previous):
+    if previous is not None:
+        try:
+            return json.loads((previous / "revision.json").read_bytes())
+        except (OSError, ValueError):
+            pass
+    return {}
 
 
 def _published_source_count(layout: Layout, tenant_id: str, kb_id: str) -> int:
-    """上一版已发布 bundle 的 source_count（从 revision.json 读，删除豁免用）。"""
-    prev_dir = layout.resolve_published(tenant_id, kb_id)
-    if prev_dir is None or not (prev_dir / "revision.json").is_file():
-        return 0
+    return int(_published_revision(layout.resolve_published(tenant_id, kb_id)).get("source_count") or 0)
+
+
+def _check_page_drop(previous, candidate, docs, page_count, threshold):
+    """A new grouping can consolidate pages without losing any original."""
+    old = _published_revision(previous)
+    pages, sources = int(old.get("page_count") or 0), int(old.get("source_count") or 0)
+    # Removals and same-source recompiles retain their existing policy.
+    if not (0 < sources < len(docs) and page_count < pages * (1.0 - threshold)):
+        return
+    before = old.get("source_digests") or {}
+    expected = {doc.document_id: doc.source_sha256 for doc in docs}
     try:
-        rev = json.loads((prev_dir / "revision.json").read_text(encoding="utf-8"))
-        return int(rev.get("source_count") or 0)
-    except (OSError, ValueError, json.JSONDecodeError):
-        return 0
+        new = json.loads((candidate / "revision.json").read_bytes())
+        coverage = json.loads((candidate / "coverage.json").read_bytes())
+        audit = json.loads((candidate / "claim_audit.json").read_bytes())
+        if (len(before) == sources and before.items() <= expected.items()
+                and new["source_digests"] == expected
+                and coverage["sources"]["available_with_entry"] == len(docs)
+                and set(coverage["record_locations"]) == {"located"}
+                and coverage["record_locations"]["located"] >= coverage["records"] > 0
+                and audit["summary"]["failed_passage_count"] == 0):
+            return
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    raise ValidationError(
+        f"页面数骤降 {pages} → {page_count}，超阈值 {threshold:.0%} 且无法确认原件与证据覆盖；"
+        "拒绝发布（保留上一版）")
 
 
 def _query_page_count(revision_dir) -> int:
@@ -125,10 +142,18 @@ def create_compile_runner(session_factory, settings, layout: Layout, gw, executo
             )
             task = await s.get(TaskRow, row.task_id)
             saved = (task.summary or {}) if task is not None else {}
+            mixed = saved.get("mixed_change")
+            if mixed is not None:
+                parent = layout.resolve_published(tenant_id, kb_id)
+                if parent is None or parent.name != mixed["parent"]:
+                    raise ConflictError("WIKI_MIXED_PARENT_CHANGED")
+                if not SourceArtifactPortAdapter.dependencies_current(mixed["snapshot"], docs):
+                    raise ConflictError("WIKI_MIXED_TARGET_CHANGED")
             # A queued task can carry bounded editorial context, independent of
             # the prompts and cache identity used to understand source passages.
             article_guidance = str(saved.get('article_guidance') or '')
-            article_preference = '\n\n'.join(part for part in (suffix, article_guidance) if part)
+            composition, legacy_preference = resolve_composition(suffix)
+            article_preference = '\n\n'.join(part for part in (legacy_preference, article_guidance) if part)
             snapshot = saved.get("source_snapshot")
             if (input_restart_count == 0 and snapshot is not None
                     and saved.get("compile_manifest") == manifest
@@ -150,11 +175,14 @@ def create_compile_runner(session_factory, settings, layout: Layout, gw, executo
             if executor is not None:
                 await executor.wait_compile_resume(row.task_id, tenant_id, kb_id)
         model = ModelPortAdapter(gw, scene=None, tenant_id=tenant_id, kb_id=kb_id,
-                                 before_call=wait_resume, model_slots=model_slots)
+                                 before_call=wait_resume, model_slots=model_slots,
+                                 default_max_attempts=settings.llm_max_attempts)
         store = ArtifactStoreAdapter(layout, tenant_id=tenant_id, kb_id=kb_id)
         progress = ProgressSinkAdapter(executor, row.task_id) if executor else None
         prev_dir = layout.resolve_published(tenant_id, kb_id)
         prev_ref = prev_dir.name if prev_dir is not None and prev_dir.is_dir() else None
+        if mixed is not None and prev_ref != mixed["parent"]:
+            raise ConflictError("WIKI_MIXED_PARENT_CHANGED")
         publication_parent = await store.published_revision_id(tenant_id, kb_id)
         recorder = RuntimeTelemetryRecorder()
 
@@ -170,7 +198,9 @@ def create_compile_runner(session_factory, settings, layout: Layout, gw, executo
                 artifact_attempt_id=row.task_id, cancel=cancel,
                 compile_main_prompt=COMPILE_MAIN_SKELETON,
                 article_preference=article_preference,
+                article_composition=composition if composition != ArticleComposition() else None,
                 previous_bundle=previous_candidate or prev_ref,
+                published_parent_bundle=prev_ref if previous_candidate else None,
                 publication_parent_revision=publication_parent,
                 telemetry=recorder,
                 agent_compiler=agent_compiler,
@@ -180,28 +210,17 @@ def create_compile_runner(session_factory, settings, layout: Layout, gw, executo
         # evidence. The engine already validated their query projection; only an
         # actually empty projection is an empty output, not a zero claim/page count.
         reused_unchanged = prev_ref is not None and staging_key == prev_ref
+        candidate = (layout.versions_dir(tenant_id, kb_id, staging_key) if reused_unchanged
+                     else layout.staging_dir(tenant_id, kb_id, staging_key))
         query_pages = artifacts.page_count
         if has_sources and query_pages == 0:
-            candidate = (layout.versions_dir(tenant_id, kb_id, staging_key) if reused_unchanged
-                         else layout.staging_dir(tenant_id, kb_id, staging_key))
             query_pages = await asyncio.to_thread(_query_page_count, candidate)
         if has_sources and query_pages == 0:
             raise ValidationError(
                 f"编译产出 0 个可检索页面（知识页和原文/原表均为空），但仍有 {len(docs)} 个已解析文档；"
                 "拒绝发布空 bundle（保留上一版）")
-        prev_pages = _published_page_count(layout, tenant_id, kb_id)
-        threshold = float(getattr(settings, "compile_page_drop_threshold", 0.5))
-        if prev_pages and artifacts.page_count < prev_pages * (1.0 - threshold):
-            # 页面骤降闸门只防「源数增加却页面骤降」的质量事故。两类页面骤降是预期/正常，
-            # 不应拦：
-            # - 源数下降 = 删除文档，页面随之下降（§6.5 删除豁免）。
-            # - 源数不变 = 纯重编译/reparse，页面波动来自 LLM 非确定性与解析粒度差异，
-            #   非「源丢失」（本次 5 → 2 即属此类）。
-            prev_sources = _published_source_count(layout, tenant_id, kb_id)
-            if prev_sources and len(docs) > prev_sources:
-                raise ValidationError(
-                    f"页面数骤降 {prev_pages} → {artifacts.page_count}，"
-                    f"超阈值 {threshold:.0%}；拒绝发布（保留上一版）")
+        await asyncio.to_thread(_check_page_drop, prev_dir, candidate, docs, artifacts.page_count,
+                                float(getattr(settings, "compile_page_drop_threshold", 0.5)))
 
         # 5) 发布（Layout 原子目录发布 + symlink 切换）
         async with layout.publication_lock(tenant_id, kb_id, wait_resume):
@@ -216,11 +235,15 @@ def create_compile_runner(session_factory, settings, layout: Layout, gw, executo
             if (not SourceArtifactPortAdapter.dependencies_current(sources.source_snapshot, latest_docs)
                     or latest_manifest != manifest
                     or latest_effective_prompt != compile_main_prompt):
+                if mixed is not None:
+                    raise ConflictError("WIKI_MIXED_TARGET_CHANGED")
                 raise _StaleCompileInput(
                     "编译输入在运行期间变化；拒绝发布旧快照，请等待后续编译或重试",
                     staging_key)
             current = layout.resolve_published(tenant_id, kb_id)
             current_ref = current.name if current is not None and current.is_dir() else None
+            if mixed is not None and current_ref != mixed["parent"]:
+                raise ConflictError("WIKI_MIXED_PARENT_CHANGED")
             if current_ref != prev_ref:
                 raise ConflictError("已发布版本在编译期间变化；拒绝覆盖，请重新编译")
             if reused_unchanged:
@@ -249,7 +272,12 @@ def create_compile_runner(session_factory, settings, layout: Layout, gw, executo
 
         # 5.5) 发布后投递独立 outline task（§6）：目录起草 LLM 可达几十秒，同步等会
         # 占编译并发槽 + 拖长编译时长；独立 task 让编译时长不变、失败可单独重试。
-        if executor is not None and not reused_unchanged and has_sources:
+        published_index = layout.versions_dir(tenant_id, kb_id, sha) / INDEX_PATH
+        has_compiled_outline = False
+        if published_index.is_file():
+            with published_index.open("rb") as stream:
+                has_compiled_outline = INDEX_MARKER.encode() in stream.read(128)
+        if executor is not None and not reused_unchanged and has_sources and not has_compiled_outline:
             try:
                 async with session_factory() as s:
                     outline_task = await TaskRepo().create(

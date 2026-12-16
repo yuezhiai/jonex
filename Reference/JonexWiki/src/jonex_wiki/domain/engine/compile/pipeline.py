@@ -318,6 +318,25 @@ def derive_passage_id(artifact: SourceArtifact) -> str:
     return "passage_" + sha256_hex(payload.encode("utf-8"))[:32]
 
 
+def passage_context(text: str, contextual_text: Any) -> str | None:
+    """Bound the prompt context while retaining the beginning of the heading trail."""
+    if not isinstance(contextual_text, str) or not contextual_text or contextual_text == text:
+        return None
+    from jonex_wiki.domain.engine.compile.source_prep.chunking import PackingOptions, estimate_tokens
+
+    budget = PackingOptions.from_env().context_tokens
+    # Each estimated token covers at most four characters. The estimated token
+    # count is nondecreasing as a prefix grows, including mixed scripts.
+    lower, upper = 0, min(len(contextual_text), budget * 4)
+    while lower < upper:
+        middle = (lower + upper + 1) // 2
+        if estimate_tokens(contextual_text[:middle]) <= budget:
+            lower = middle
+        else:
+            upper = middle - 1
+    return contextual_text[:lower] or None
+
+
 def artifact_to_passage(artifact: SourceArtifact) -> ArchivedPassage:
     """Convert one ``SourceArtifact`` into an ``ArchivedPassage`` without loss.
 
@@ -342,14 +361,7 @@ def artifact_to_passage(artifact: SourceArtifact) -> ArchivedPassage:
     metadata.setdefault("position", artifact.position)
     metadata.setdefault("parser_id", artifact.parser_id)
     metadata.setdefault("content_generation", artifact.content_generation)
-    context_text = metadata.get("contextual_text")
-    if not isinstance(context_text, str) or context_text == artifact.text:
-        context_text = None
-    else:
-        from jonex_wiki.domain.engine.compile.source_prep.chunking import estimate_tokens, PackingOptions
-        budget = PackingOptions.from_env().context_tokens
-        while context_text and estimate_tokens(context_text) > budget:
-            context_text = context_text[:-1]
+    context_text = passage_context(artifact.text, metadata.get("contextual_text"))
     return ArchivedPassage(
         passage_id=pid,
         source_id=artifact.source_id,

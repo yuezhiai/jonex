@@ -15,16 +15,172 @@
 
 .prose {
   --wiki-prose-size: 16px;
-  --wiki-h2-size: 21px;
+  --wiki-h2-size: 22px;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  line-height: 1.85;
+  text-wrap: pretty;
   --wiki-h3-size: 18px;
+  --reading-ink: #293842;
+  --reading-link: #355861;
+  --reading-edge: #dbe4e7;
+  --reading-surface: #f4f7f8;
   max-inline-size: 46rem;
   margin-inline: auto;
+  color: var(--reading-ink);
+  overflow-wrap: anywhere;
+
+  :global(.wiki-reader-citation) {
+    display: inline-block;
+    max-inline-size: 100%;
+    border-radius: 4px;
+    padding: 0 5px;
+    background: var(--reading-surface);
+    color: var(--reading-link);
+    font-size: .8em;
+    text-decoration: none;
+    vertical-align: baseline;
+  }
+
+  :global(.wiki-reader-citation[href*="#evidence="]) {
+    min-inline-size: 19px;
+    margin-inline: .18em;
+    padding-inline: 4px;
+    background: #eaf2fc;
+    color: #195aab;
+    font: 600 11px/18px ui-monospace, monospace;
+    text-align: center;
+    vertical-align: .22em;
+    cursor: pointer;
+    &:is(:hover, :focus-visible) {
+      background: #d1e6ff;
+      outline: 1px solid #72a5e2;
+      text-decoration: none;
+    }
+  }
+
+  :global(.wiki-reader-link) {
+    color: var(--reading-link);
+    text-decoration: underline;
+    text-underline-offset: .18em;
+    text-decoration-color: #a5b5ba;
+  }
+
+  :global(.wiki-reader-citation):hover,
+  :global(.wiki-reader-link):hover {
+    text-decoration: underline;
+    text-underline-offset: .18em;
+  }
+
+  :global([data-wiki-image]) {
+    border-radius: 6px;
+    text-align: center;
+    overflow-wrap: anywhere;
+    background: var(--reading-surface);
+    padding: 12px 14px;
+  }
+
+  :global([data-wiki-image] .ant-image) {
+    display: block;
+    inline-size: fit-content;
+    margin-inline: auto;
+    max-inline-size: 100%;
+  }
+
+  :global([data-wiki-image] a) {
+    color: var(--reading-link);
+    text-decoration: underline;
+    text-underline-offset: .18em;
+  }
+
+  :global([data-wiki-image] .wiki-image-caption) {
+    display: block;
+    margin-block-end: 3px;
+    color: var(--reading-ink);
+    font-weight: 600;
+    font-size: 14px;
+  }
+
+  :global(.wiki-image-caption-divider) {
+    display: none;
+  }
+
+  table th {
+    border-block-end: 1px solid #b8c9ce;
+    background: var(--reading-surface);
+  }
+
+  :is(th, td)[data-wiki-numeric='true'] {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
 
   :global(.katex-display) {
     overflow: auto hidden;
     padding-block: 3px;
   }
 
+}
+
+
+.articleHeader {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding-block: 6px 15px;
+  border-block-end: 1px solid var(--reading-edge, var(--yx-border-light));
+
+  h1 {
+    inline-size: 100%;
+    margin: 0;
+    font-size: clamp(1.55rem, 1.3rem + .9vw, 2rem);
+    line-height: 1.3;
+    font-weight: 650;
+    letter-spacing: -.02em;
+    text-wrap: balance;
+    color: var(--reading-ink, var(--yx-brand-dark));
+  }
+}
+
+.gallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+  gap: 0 16px;
+  align-items: start;
+}
+
+.excerpt {
+  color: #576a80;
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  & + & {
+    margin-top: 20px;
+    border-top: 1px solid #e2e8ef;
+    padding-top: 20px;
+  }
+  strong { color: #22334b; font-size: 14px; }
+  blockquote {
+    margin: 12px 0;
+    font-size: 15px;
+    line-height: 1.8;
+    white-space: normal;
+  }
+  mark { background: #fff1bf; color: #262c36; }
+}
+
+.articleSources {
+  margin-block-start: 1.6rem;
+  border-block-start: 1px solid var(--reading-edge, var(--yx-border-light));
+  color: var(--reading-link, var(--yx-text-secondary));
+
+  > summary {
+    padding-block: 10px;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+  }
 }
 
 .rail {
@@ -35,7 +191,15 @@
   gap: 12px;
 }
 
-.details { display: grid; gap: 12px; }
+.details {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-inline-size: 0;
+  gap: 12px;
+  overflow-wrap: anywhere;
+
+  > * { min-inline-size: 0; }
+}
 
 .toc {
   position: sticky;
@@ -170,4 +334,9 @@
     order: -1;
     position: static;
   }
+}
+.article [data-wiki-citation-hit='true'] {
+  background: var(--yx-info-bg);
+  outline: 1px solid var(--yx-accent);
+  outline-offset: 3px;
 }

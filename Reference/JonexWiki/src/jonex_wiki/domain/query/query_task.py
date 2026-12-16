@@ -4,6 +4,8 @@
 resolve_published 锁 bundle_sha → ArtifactStoreAdapter.open_revision →
 LLMWikiV1Engine.query → query_tasks.result。
 """
+from contextlib import nullcontext
+import json
 import logging
 import time
 from typing import Any
@@ -13,12 +15,31 @@ from jonex_wiki.adapters.bundle_view import read_revision_header
 from jonex_wiki.adapters.cancel import CancelPortAdapter
 from jonex_wiki.adapters.model_port import ModelPortAdapter
 from jonex_wiki.domain.engine.compile.engine import LLMWikiV1Engine
-from jonex_wiki.kernel.errors import NotFoundError
+from jonex_wiki.kernel.errors import NotFoundError, QueryFollowupError
 from jonex_wiki.kernel.runtime_env import runtime_environment
 from jonex_wiki.storage.layout import Layout
 from jonex_wiki.storage.models import QueryTaskRow
+from jonex_wiki.storage.repos import QueryTaskRepo
 
 log = logging.getLogger(__name__)
+_MAX_PREVIOUS_QUESTION_CHARS = 512
+
+
+async def resolve_previous_question(session, *, tenant_id: str, kb_id: str,
+                                    query_id: str, bundle_sha: str | None) -> str:
+    """Read only the previous question and version, never its result."""
+    if not isinstance(query_id, str) or not query_id.startswith("qry-") or len(query_id) > 64:
+        raise QueryFollowupError()
+    row = await QueryTaskRepo().completed_question(
+        session, tenant_id=tenant_id, kb_id=kb_id, query_id=query_id,
+        max_chars=_MAX_PREVIOUS_QUESTION_CHARS,
+    )
+    if row is None or not row[0].strip() or not row[1]:
+        raise QueryFollowupError()
+    question, previous_bundle = row
+    if previous_bundle != bundle_sha:
+        raise QueryFollowupError(publication_changed=True)
+    return question.strip()
 
 
 def _dump_citations(citations) -> list:
@@ -44,8 +65,18 @@ _PUBLIC_TRACE_FIELDS = {
         "natural_language_coverage", "mentioned_document_ids"),
     'query_images_used': ('count',),
     "image_tool_result": ("tool", "status", "total", "query", "asset_id", "read_id", "delivered_sha256", "actual_image_delivered"),
-    "retrieval_policy": ("strategy",),
+    "retrieval_policy": ("strategy", "retrieval_ms"),
+    "visual_evidence": ("filename", "resource_kind", "document_id", "resource_id",
+        "requested_seconds", "sampled", "reference_url", "located", "bytes_read", "bytes",
+        "image_request_attempted", "model_request_contains_image", "model_response_received",
+        "answer_cited_resource",
+        "delivered_sha256", "error"),
+    "evidence_checklist": ("items", "source"),
+    "adaptive_reasoning": ("reason", "requested_effort", "status", "reasoning_tokens"),
     "search_progress": ("replans", "stopped_after_repeat"),
+    "query_read_reuse": ("progress_source_reads_reused", "native_table_verifications_reused",
+                         "agent_reads_skipped", "composition_calls"),
+    "indexed_evidence_preflight": ("passages",),
     "retrieval_entry": ("strategy", "paths", "navigation_paths", "semantic", "graph_used",
         "named_document_ids", "named_source_paths", "semantic_applied_paths"),
     "source_read_alias": ("requested_path", "resolved_path", "basis", "support"),
@@ -104,6 +135,11 @@ def _dump_public_trace(trace) -> list:
         detail = getattr(entry, "detail", None)
         if not isinstance(detail, dict):
             detail = {}
+        if event == "query_read_reuse":
+            detail = {key: value for key in allowed
+                      if type(value := detail.get(key)) is int and value >= 0}
+            if not detail:
+                continue
         out.append({
             "event": event,
             "detail": {key: _public_trace_value(detail[key])
@@ -138,14 +174,28 @@ def create_query_runner(session_factory, settings, layout: Layout, gw, executor=
         tenant_id, kb_id = row.tenant_id, row.kb_id
         cancel = CancelPortAdapter(executor, row.query_id) if executor else None
 
-        # 1) 锁 bundle_sha（resolve_published 返回已发布版本目录 realpath）
-        published = (layout.versions_dir(tenant_id, kb_id, row.bundle_sha)
-                     if row.bundle_sha else layout.resolve_published(tenant_id, kb_id))
-        if published is None or not published.is_dir():
-            raise NotFoundError(f"知识库 {kb_id} 无已发布 bundle")
-        bundle_sha = published.name
+        # The options contain only the server-bound prior task ID. Revalidate
+        # the reference before executing a queued task against its pinned Bundle.
+        options_path = layout.kb_dir(tenant_id, kb_id) / "query-options" / (row.query_id + ".json")
+        query_options = json.loads(options_path.read_text()) if options_path.is_file() else {}
+        previous_query_id = query_options.get("previous_query_id")
+        previous_question = None
+        version_guard = layout.version_lock(tenant_id, kb_id) if previous_query_id is not None else nullcontext()
         from jonex_wiki.domain.source_visibility import bundle_document_ids, ensure_sources_visible
-        async with session_factory() as session:
+        async with version_guard, session_factory() as session:
+            published = (layout.versions_dir(tenant_id, kb_id, row.bundle_sha)
+                         if row.bundle_sha else layout.resolve_published(tenant_id, kb_id))
+            if previous_query_id is not None:
+                active = layout.resolve_published(tenant_id, kb_id)
+                if not row.bundle_sha or not active or active.name != row.bundle_sha or not active.is_dir():
+                    raise QueryFollowupError(publication_changed=True)
+                previous_question = await resolve_previous_question(
+                    session, tenant_id=tenant_id, kb_id=kb_id,
+                    query_id=previous_query_id, bundle_sha=row.bundle_sha,
+                )
+            if published is None or not published.is_dir():
+                raise NotFoundError(f"知识库 {kb_id} 无已发布 bundle")
+            bundle_sha = published.name
             await ensure_sources_visible(session, tenant_id, kb_id, published)
 
         # 2) ports
@@ -172,27 +222,24 @@ def create_query_runner(session_factory, settings, layout: Layout, gw, executor=
 
         # 4) Agent reads the pinned publication directly.
         environment = settings.runtime_env()
-        options_path = layout.kb_dir(tenant_id,kb_id) / "query-options" / (row.query_id+".json")
-        if options_path.is_file():
-            import json
-            query_options = json.loads(options_path.read_text())
-            if query_options.get('query_context'):
-                request['query_context'] = query_options['query_context']
+        if query_options.get("query_context"):
+            request["query_context"] = query_options["query_context"]
         from jonex_wiki.adapters.query_progress import QueryProgressAdapter
         from jonex_wiki.kernel.query_progress import query_progress
         ports = {"store": store, "model": model}
-        from jonex_wiki.adapters.agent_direct import AgentDirectExecutor
+        from jonex_wiki.adapters.claims_query import ClaimsQueryExecutor
         request['run_id'] = row.query_id
-        # Older clients may still send thinking_mode.  It is accepted for
-        # compatibility but cannot override the deployment's single policy.
-        ports['agent_direct'] = AgentDirectExecutor(gw, settings)
+        from jonex_wiki.domain.query.thinking import agent_effort
+        mode = thinking_mode or query_options.get("thinking_mode")
+        ports['agent_direct'] = ClaimsQueryExecutor(gw, settings, effort=agent_effort(mode) if mode else None)
         async with QueryProgressAdapter(session_factory, tenant_id, row.query_id) as progress:
             with runtime_environment(environment), query_progress(progress.record):
                 result = await engine.query(
                     request, revision, ports, cancel=cancel,
-                    **({"trace_id": trace_id} if trace_id else {})
+                    **({"trace_id": trace_id} if trace_id else {}),
+                    **({"previous_question": previous_question} if previous_question is not None else {}),
                 )
-        result.config["retrieval_strategy"] = 'agent_direct'
+        result.config["retrieval_strategy"] = result.config.get("query_backend", "claims_evidence")
 
         from jonex_wiki.adapters.bundle_view import DirectoryBundleView
         from jonex_wiki.domain.engine.query.media import attach_media, present_selected_images

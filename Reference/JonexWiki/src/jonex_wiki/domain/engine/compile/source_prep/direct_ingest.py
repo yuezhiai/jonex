@@ -7,13 +7,14 @@ raw-only parse 只落盘原文;这里按后缀做结构打包(pack_text),产出 
 from __future__ import annotations
 
 import csv
+from dataclasses import replace
 import io
 import json
 from pathlib import Path
 from typing import Any, Optional
 
-from jonex_wiki.domain.engine.compile.source_prep.blocks import InputRoute, ParseResult
-from jonex_wiki.domain.engine.compile.source_prep.chunking import PackingOptions, Unit, pack_text
+from jonex_wiki.domain.engine.compile.source_prep.blocks import InputRoute, ParseBlock, ParseResult
+from jonex_wiki.domain.engine.compile.source_prep.chunking import PackingOptions, Unit, identify_units, pack_text
 from jonex_wiki.domain.engine.compile.source_prep.classify import STRUCTURED_EXTENSIONS, TEXT_EXTENSIONS
 
 
@@ -119,8 +120,13 @@ def blocks_from_direct_text(
                            inspection=inspection, report=report)
         return _result(source_name, source_id, document_id, source_sha256,
                        parser_id, parser_version, extension, raw, blocks, report=report)
-    blocks = pack_text(raw, prefix=Path(source_name).stem, options=packing, units=units,
-                       inspection=inspection, report=report)
+    markdown_units = identify_units(raw) if extension in {".md", ".markdown"} else []
+    if any(unit.kind in {"table", "html_table"} for unit in markdown_units):
+        blocks = _markdown_blocks(raw, markdown_units, source_name=source_name, parser_id=parser_id,
+                                  packing=packing, inspection=inspection, report=report)
+    else:
+        blocks = pack_text(raw, prefix=Path(source_name).stem, options=packing, units=units,
+                           inspection=inspection, report=report)
     for block in blocks:
         block.metadata.update(format=extension[1:])
         if "records" in extra:
@@ -131,6 +137,79 @@ def blocks_from_direct_text(
             block.metadata.update(extra)
     return _result(source_name, source_id, document_id, source_sha256,
                    parser_id, parser_version, extension, raw, blocks, report=report)
+
+
+def _markdown_blocks(raw, units, *, source_name, parser_id, packing, inspection, report):
+    """Keep each original Markdown table as one observation and source span."""
+    from jonex_wiki.domain.engine.compile.source_prep.reading_materials import _heading_scan
+
+    prefix = Path(source_name).stem
+    blocks = []
+    headings = _heading_scan(raw)
+    if report is not None and inspection is not None and inspection.enabled and not report.total_chars:
+        report.total_chars = len(raw)
+    if inspection is not None and inspection.enabled:
+        from jonex_wiki.domain.engine.compile.source_prep.screening import screen_units
+        units = screen_units(raw, units, packing or PackingOptions.from_env(), inspection, report)
+
+    def prose(start, end):
+        if start == end:
+            return
+        previous = len(report.defects) if report is not None else 0
+        packed = pack_text(raw[start:end], prefix=prefix, options=packing,
+                           inspection=inspection, report=report)
+        if report is not None and start:
+            for index in range(previous, len(report.defects)):
+                defect = report.defects[index]
+                report.defects[index] = replace(defect, char_start=defect.char_start + start,
+                                                char_end=defect.char_end + start)
+        for block in packed:
+            block.metadata["char_start"] += start
+            block.metadata["char_end"] += start
+        blocks.extend(packed)
+
+    start = end = None
+    for unit in units:
+        if unit.kind not in {"table", "html_table"}:
+            if start is not None and end != unit.start:
+                prose(start, end)
+                start = None
+            if start is None:
+                start = unit.start
+            end = unit.end
+            continue
+        if start is not None:
+            prose(start, end)
+            start = end = None
+        heading = next((item["title"] for item in reversed(headings) if item["start"] < unit.start), None)
+        text = raw[unit.start:unit.end]
+        table_text = text
+        raw_item = None
+        if unit.kind == "html_table":
+            from jonex_wiki.domain.engine.compile.source_prep.chunking import PackingError
+            from jonex_wiki.domain.engine.compile.source_prep.tables import html_table_to_markdown
+            raw_item = {"table_body": text}
+            try:
+                table_text = html_table_to_markdown(text)
+            except PackingError:
+                # Keep the original observation even if the grid is ambiguous.
+                pass
+        blocks.append(ParseBlock(
+            block_id=f"{prefix}:table:{unit.start}", position=len(blocks), text=table_text,
+            block_type="table_observation", metadata={
+                "source_name": source_name, "parser_id": parser_id,
+                "char_start": unit.start, "char_end": unit.end, "snapshot_text": text,
+                "caption": heading,
+                "raw_item": raw_item,
+                "evidence_kind": "markdown_table_observation", "compile_table_values": False,
+            }))
+    if start is not None:
+        prose(start, end)
+    for position, block in enumerate(blocks):
+        block.position = position
+        if block.block_type != "table_observation":
+            block.block_id = f"{prefix}:block:{position:08d}"
+    return blocks
 
 
 def _result(source_name, source_id, document_id, source_sha256,

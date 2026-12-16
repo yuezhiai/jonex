@@ -102,6 +102,7 @@ class ModelPort(ABC):
         reasoning_effort: str | None = None,
         scene: str | None = None,
         doc_id: str = "",
+        max_attempts: int | None = None,
     ) -> Dict[str, Any]:
         """Return a JSON object that conforms to *schema* (JSON Schema).
 

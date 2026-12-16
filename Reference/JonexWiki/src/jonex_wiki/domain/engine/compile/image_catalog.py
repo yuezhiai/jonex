@@ -6,8 +6,11 @@ import os
 import shutil
 from pathlib import Path
 
+from jonex_wiki.domain.engine.compile.resource_context import figure_context, numbered_figure_caption
 from jonex_wiki.domain.engine.json_artifacts import load_json_artifact
-from jonex_wiki.domain.image_identity import image_anchor, plain
+from jonex_wiki.domain.image_identity import (
+    PERSISTED_SPAN_PROCESSOR, image_anchor, plain, source_image_caption,
+)
 from jonex_wiki.domain.image_identity import identity as _id
 
 PATH = "query/media_catalog.json"
@@ -35,17 +38,32 @@ def raw_items(metadata):
     return [{**item, "position": p} for p, item in sorted(items.items())]
 
 
-def source_image_caption(item):
-    """Read an original caption from parser fields or the persisted image span."""
-    if item.get("evidence_kind") == "native_image_unread":
-        return plain(item.get("source_caption"))
-    caption = plain(item.get("source_caption") or item.get("image_caption") or item.get("img_caption")
-                    or item.get("chart_caption") or item.get("caption"))
-    if not caption and item.get("processor") == "jonex_anything.persisted_span":
-        # Delivery puts the image span's observed caption and footnote in text.
-        # description contains the separately generated image description.
-        return plain(item.get("text"))
-    return caption
+def _recover_pdf_captions(assets, native_text, original_sha):
+    """Corroborate a unique recorded caption against immutable native page text."""
+    candidates = {}
+    for asset in assets:
+        value = (asset["caption"] or asset["ocr_text"]).strip()
+        label = numbered_figure_caption(value)
+        if asset["pdf_page"] and "\n" not in value and label:
+            candidates.setdefault((asset["pdf_page"], label), []).append((asset, value))
+    if not native_text or not any(len(v) == 1 and not v[0][0]["caption"] for v in candidates.values()):
+        return
+    try:
+        if native_text.stat().st_size > 20 * 1024 * 1024:
+            return
+        report = json.loads(native_text.read_text("utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return
+    if not original_sha or report.get("original_sha256") != original_sha:
+        return
+    pages = {p["page_number"]: p["text"].splitlines() for p in report.get("pages", [])
+             if isinstance(p.get("page_number"), int) and isinstance(p.get("text"), str)}
+    for (page, _label), entries in candidates.items():
+        if len(entries) != 1:
+            continue
+        asset, value = entries[0]
+        if not asset["caption"] and sum(line.strip() == value for line in pages.get(page, [])) == 1:
+            asset.update(caption=value, label=value, caption_source="verified_pdf_page_text")
 
 
 def _image_info(path):
@@ -106,6 +124,7 @@ def build_catalog(pub: Path, resolve_asset, reuse_assets=None):
         )
         body_sha = hashlib.sha256(body.encode()).hexdigest()
         items = raw_items(metadata)
+        first_asset = len(catalog["assets"])
         neighbors = {
             item["position"]: items[max(0, n - 2) : n + 3]
             for n, item in enumerate(items)
@@ -157,6 +176,9 @@ def build_catalog(pub: Path, resolve_asset, reuse_assets=None):
                     else:
                         shutil.copyfile(original, destination)
                 caption = source_image_caption(item)
+                observed_ocr = item.get("ocr_text") or item.get("text_content")
+                if not observed_ocr and item.get("processor") != PERSISTED_SPAN_PROCESSOR:
+                    observed_ocr = item.get("text")
                 marker = image_anchor(source_name, position, relative)
                 context_parts = [
                     plain(near.get("text"), 300)
@@ -210,12 +232,7 @@ def build_catalog(pub: Path, resolve_asset, reuse_assets=None):
                         else None,
                         "source_body_sha256": body_sha,
                         "caption": caption,
-                        "ocr_text": plain(
-                            item.get("ocr_text")
-                            or item.get("text_content")
-                            or item.get("text"),
-                            4000,
-                        ),
+                        "ocr_text": plain(observed_ocr, 4000),
                         "description": plain(item.get("description"), 4000),
                         "context": "\n".join(context_parts)[:600],
                         "context_status": "nearby_candidate",
@@ -234,6 +251,11 @@ def build_catalog(pub: Path, resolve_asset, reuse_assets=None):
                 catalog["unresolved"].append(
                     {"document_id": doc, "position": position, "reason": str(exc)[:200]}
                 )
+        source_assets = catalog["assets"][first_asset:]
+        if source_assets and source_name.lower().endswith(".pdf"):
+            _recover_pdf_captions(source_assets, resolve_asset(doc, generation, "pdf-text-layer.json"),
+                                  digest.get("content_sha256"))
+        figure_context(items, source_assets, body)
     catalog["assets"].sort(
         key=lambda a: (a["document_id"], a["image_idx"], a["asset_id"])
     )

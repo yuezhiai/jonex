@@ -71,6 +71,7 @@ class LlmWikiSchema(TenantMixin, TimestampMixin, Base):
             "concept_types": self.concept_types or [],
             "agents_md_extra": self.agents_md_extra or "",
             "agents_md": self.agents_md,
+            "composition": (self.config_snapshot or {}).get("composition"),
             "edited_by": self.edited_by,
             "edited_at": _iso(self.edited_at),
             "applied_at": _iso(self.applied_at),

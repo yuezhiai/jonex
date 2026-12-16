@@ -136,6 +136,11 @@ def _read(base, citation):
     ref = citation.get("evidence_ref") or {}
     if ref.get("kind") in ("table_cell", "table_range", "table_note"):
         return _table(base, citation, ref)
+    if ref.get("kind") in ("rendered_pdf_page", "time_evidence"):
+        return {"kind": ref["kind"], "exact_location": True,
+                "page_number": ref.get("page_number"), "time_start": ref.get("time_start"),
+                "time_end": ref.get("time_end"),
+                "segments": [{"text": citation["excerpt"], "highlight": True}]}
     if ref.get("kind") in ("source_span", "compiled_passage"):
         text = _path(base, ref["path"]).read_text("utf-8")
         spans = ref.get("spans") or []
@@ -144,7 +149,7 @@ def _read(base, citation):
         if ref.get("body_sha256") and hashlib.sha256(body.encode()).hexdigest() != ref["body_sha256"]:
             raise ConflictError("引用的原文校验失败")
         return {"kind": ref.get("kind"), "exact_location": True, "segments": segments,
-                "spans": spans, "truncated": truncated}
+                "spans": spans, "truncated": truncated, "page_number": ref.get("page_number")}
     snapshot = _legacy_snapshot(base, citation)
     if snapshot:
         return snapshot
@@ -188,6 +193,19 @@ async def _resolve_evidence(app, tenant_id, kb_id, query_id, handle):
         if not base.is_dir():
             raise NotFoundError("引用的历史版本已清理；请重新检索")
         bundle_sha = row.bundle_sha
-    view = await asyncio.to_thread(_read, base, citation)
+    ref = citation.get("evidence_ref") or {}
+    if ref.get("kind") == "visual_resource":
+        from jonex_wiki.adapters.bundle_view import DirectoryBundleView
+        from jonex_wiki.domain.reading.named_visual import reopen_visual_reference
+
+        publication = DirectoryBundleView(tenant_id=tenant_id, context_id=kb_id, revision_dir=base)
+        if publication.manifest_hash != bundle_sha:
+            raise ConflictError("视觉引用的发布版本不一致")
+        media = await asyncio.to_thread(reopen_visual_reference, publication, app.layout,
+                                        tenant_id, kb_id, citation["document_id"], ref)
+        view = {"kind": "visual_resource", "exact_location": True, "media": media,
+                "segments": [{"text": citation["excerpt"], "highlight": True}]}
+    else:
+        view = await asyncio.to_thread(_read, base, citation)
     return dict(view, document_id=citation["document_id"], handle=handle,
                 query_id=query_id, bundle_sha=bundle_sha)

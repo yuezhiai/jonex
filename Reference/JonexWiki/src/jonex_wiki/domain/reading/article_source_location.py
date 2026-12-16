@@ -5,7 +5,7 @@ import math
 import re
 from urllib.parse import parse_qs, urlsplit
 
-from jonex_wiki.domain.engine.compile.source_prep.blocks import _item_text
+from jonex_wiki.domain.engine.compile.source_prep.blocks import locate_parser_items, unique_source_start
 from jonex_wiki.domain.reading.direct_file_evidence import _metadata
 
 
@@ -13,11 +13,6 @@ _QUOTE = re.compile(r"[“「『]([^”」』\n]{10,160})[”」』]")
 _PAGE = re.compile(r"第\s*([0-9]{1,7})\s*页")
 _PRINTED_PAGE = re.compile(r"^[#\s]*(?:原件|教材|印刷)?\s*第\s*([0-9]{1,7})\s*页[：:\s]*$")
 _TIME = re.compile(r"(?<![0-9:])(?:[0-9]{1,2}:)?[0-9]{1,2}:[0-5][0-9](?![0-9:])")
-
-
-def _unique_start(body, text, start, end):
-    offset = body.find(text, start, end)
-    return offset if offset >= 0 and body.find(text, offset + 1, end) < 0 else None
 
 
 def _number(value):
@@ -37,29 +32,13 @@ def _source_items(access, source_id):
     if digest.get("source_id") != source_id:
         return body, []
     rows = {}
-    for chunk in digest.get("source_metadata", {}).get("chunks", []):
-        meta = chunk.get("metadata") or {}
-        start, end = meta.get("char_start"), meta.get("char_end")
-        snapshot = meta.get("snapshot_text")
-        if not (isinstance(snapshot, str) and type(start) is int and type(end) is int
-                and 0 <= start < end <= len(body) and body[start:end] == snapshot):
-            start, end = 0, len(body)
-        for span in meta.get("source_locations") or [meta]:
-            page, time = span.get("page_number"), span.get("time_start")
-            page = page if type(page) is int and page > 0 else None
-            time = time if _number(time) and time >= 0 else None
-            raw = span.get("raw_item") or meta.get("raw_item")
-            if (page is None and time is None) or not isinstance(raw, dict):
-                continue
-            text = _item_text(dict(raw)).strip()
-            if not text:
-                continue
-            offset = _unique_start(body, text, start, end)
-            if offset is None and (start or end < len(body)):
-                # A parser block may cross two packed chunk boundaries.
-                offset = _unique_start(body, text, 0, len(body))
-            if offset is not None:
-                rows[(offset, offset + len(text), page, time)] = span
+    chunks = digest.get("source_metadata", {}).get("chunks", [])
+    for start, end, span in locate_parser_items(body, chunks):
+        page, time = span.get("page_number"), span.get("time_start")
+        page = page if type(page) is int and page > 0 else None
+        time = time if _number(time) and time >= 0 else None
+        if page is not None or time is not None:
+            rows[(start, end, page, time)] = span
     return body, sorted(rows.items(), key=lambda item: item[0][0])
 
 
@@ -67,8 +46,6 @@ def locate_article_source(access, source_id, target, href, label, cache):
     if source_id not in cache:
         cache[source_id] = _source_items(access, source_id)
     body, rows = cache[source_id]
-    if not rows:
-        return {}
     start, end = 0, len(body)
     is_section = target.startswith("wiki/source-articles/")
     if is_section:
@@ -79,6 +56,19 @@ def locate_article_source(access, source_id, target, href, label, cache):
             return {}
     candidates = [(bounds, span) for bounds, span in rows if bounds[0] < end and bounds[1] > start]
     fragment = parse_qs(urlsplit(href).fragment)
+    # New articles point into the registered original. Page/time are derived from its parser
+    # ranges, never from arbitrary text or a model-provided page number.
+    if "span" in fragment:
+        match = re.fullmatch(r"(\d{1,10})-(\d{1,10})", fragment["span"][0])
+        if not match or len(fragment["span"]) != 1:
+            return {}
+        a, b = map(int, match.groups())
+        if not start <= a < b <= end:
+            return {}
+        containing = next((entry for entry in candidates if entry[0][0] <= a < entry[0][1]), None)
+        (_, _, page, time), span = containing or ((a, b, None, None), {})
+        b = min(b, a + 2400)
+        return _context(body, a, b, page, time, span, True, max(start, a - 160), min(end, b + 160))
     pages, times = fragment.get("page", []), fragment.get("t", [])
     seconds_hint = float(times[0]) if len(times) == 1 and re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,6})?", times[0]) else None
     seconds = None
@@ -115,7 +105,7 @@ def locate_article_source(access, source_id, target, href, label, cache):
         return {}
     (a, b, page, time), span = candidates[0]
     if quote is not None:
-        hit = _unique_start(body, quote, max(a, start), min(b, end))
+        hit = unique_source_start(body, quote, max(a, start), min(b, end))
         if hit is None:
             return {}
         a, b = hit, hit + len(quote)
@@ -124,6 +114,10 @@ def locate_article_source(access, source_id, target, href, label, cache):
     neighbors = [bounds for bounds, _ in rows if bounds[2:] == (page, time)]
     left = max(a - 450, min(bounds[0] for bounds in neighbors))
     right = min(b + 450, max(bounds[1] for bounds in neighbors))
+    return _context(body, a, b, page, time, span, highlight_block, left, right, seconds)
+
+
+def _context(body, a, b, page, time, span, highlight_block, left, right, seconds=None):
     location = {
         "context_segments": [
             {"text": body[x:y], "highlight": mark}

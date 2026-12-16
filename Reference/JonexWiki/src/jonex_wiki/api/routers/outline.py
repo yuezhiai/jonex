@@ -26,10 +26,10 @@ class AdjustOutlineBody(BaseModel):
 
 
 @router.get("/outline")
-async def get_outline(kb_id: str, request: Request, document_id: str = "",
+async def get_outline(kb_id: str, request: Request, document_id: str = "", bundle_sha: str = "",
                       tenant_id: str = Depends(require_tenant)):
     """读目录 + 页面清单（阅读页首屏一次拿全；document_id 非空 = 文档级投影）。"""
-    return await request.app.state.app.get_outline(tenant_id, kb_id, document_id)
+    return await request.app.state.app.get_outline(tenant_id, kb_id, document_id, bundle_sha)
 
 
 @router.post("/outline/draft")

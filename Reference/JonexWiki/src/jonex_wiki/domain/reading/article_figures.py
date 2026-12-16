@@ -5,7 +5,8 @@ import re
 import unicodedata
 from functools import lru_cache
 
-from jonex_wiki.domain.engine.compile.image_catalog import raw_items, source_image_caption
+from jonex_wiki.domain.engine.compile.image_catalog import raw_items
+from jonex_wiki.domain.image_identity import source_image_caption
 from jonex_wiki.domain.engine.json_artifacts import load_json_artifact
 from jonex_wiki.domain.reading.article_links import MARKDOWN_LINK
 from jonex_wiki.domain.reading.image_service import ASSET_ID

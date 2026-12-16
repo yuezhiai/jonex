@@ -1,6 +1,7 @@
 """Versioned Wiki consumer bundles. The upstream parser and its files stay untouched."""
 from __future__ import annotations
 
+from errno import EXDEV
 import hashlib
 import io
 import json
@@ -93,15 +94,35 @@ def _media_items(snapshot: dict, suffix: str) -> list[dict]:
     return items
 
 
+def native_input_path(root, tenant_id, kb_id, document_id, generation, marker):
+    """Resolve only the immutable input verified during this parse, scoped to the current version."""
+    if not isinstance(marker, dict) or marker.get("generation") != generation:
+        return None
+    digest = marker.get("receipt")
+    if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise ValueError("WIKI_INPUT_INVALID_RECEIPT")
+    folder = _input_folder(root, tenant_id, kb_id, document_id, generation) / digest
+    encoded = (folder / "wiki-input.json").read_bytes()
+    if sha(encoded) != digest:
+        raise ValueError("WIKI_INPUT_RECEIPT_CHANGED")
+    return (folder / json.loads(encoded)["input_path"]).relative_to(root).as_posix()
+
+
+def _input_folder(root, tenant_id, kb_id, document_id, generation):
+    return root / "parsed" / "wiki" / _segment(tenant_id) / _segment(kb_id) / _segment(document_id) / f"gen-{generation}"
+
+
 def publish_input_bundle(*, root: Path, tenant_id: str, kb_id: str, document_id: str,
                          generation: int, file_name: str, original: bytes | Path,
                          snapshot: dict | None, raw: bytes | None,
                          legacy_dir: Path | None = None, asset_bytes: dict[str, bytes] | None = None,
-                         source_context: dict | None = None) -> str:
+                         source_context: dict | None = None, take_captured_original: bool = False,
+                         use_original: bool = False) -> str:
     """Validate first, then atomically publish an immutable, scope-bound input directory.
 
     The returned path is the only ingest pointer. Legacy sources are explicit and never
     receive a fabricated parser generation. A new JXA task must have a matching generation.
+    The staging service can transfer its private download within the inputs volume.
     """
     if not tenant_id or not kb_id or not document_id or generation < 0:
         raise ValueError("WIKI_INPUT_SCOPE_REQUIRED")
@@ -142,7 +163,13 @@ def publish_input_bundle(*, root: Path, tenant_id: str, kb_id: str, document_id:
         chunks = snapshot.get("chunks") or []
         if len(chunks) != (snapshot.get("counts") or {}).get("chunks", len(chunks)):
             raise ValueError("WIKI_INPUT_TRUNCATED_SNAPSHOT")
-    if suffix in MEDIA_SUFFIXES:
+    if use_original and (snapshot is not None or raw is not None or declared_suffix != suffix):
+        raise ValueError("WIKI_INPUT_CONFLICTING_DELIVERY")
+    if use_original and suffix not in {".xlsx", ".xlsm"}:
+        from .wiki_native_input import read_original
+        items, asset_bytes, limitations = read_original(original, suffix)
+        gaps.extend(limitations)
+    elif suffix in MEDIA_SUFFIXES:
         if snapshot is None:
             raise ValueError("WIKI_INPUT_MEDIA_DELIVERY_REQUIRED")
         items = _media_items(snapshot, suffix)
@@ -162,21 +189,44 @@ def publish_input_bundle(*, root: Path, tenant_id: str, kb_id: str, document_id:
         if not isinstance(items, list):
             raise ValueError("WIKI_INPUT_CONTENT_LIST_NOT_ARRAY")
     native = suffix in {".xlsx", ".xlsm"}
-    if not native and not items:
+    if native and use_original:
+        if detected_format != "ooxml_xlsx":
+            raise ValueError("WIKI_INPUT_INVALID_WORKBOOK")
+        # Read the workbook directory and a real row without materializing the
+        # large grids a second time. The Wiki engine reads the original cells.
+        from openpyxl import load_workbook
+        with (original.open("rb") if isinstance(original, Path) else io.BytesIO(original)) as stream:
+            workbook = load_workbook(stream, read_only=True, keep_links=False)
+            try:
+                if not any(next(sheet.values, None) for sheet in workbook.worksheets):
+                    raise ValueError("WIKI_INPUT_EMPTY_WORKBOOK")
+            finally:
+                workbook.close()
+        gaps.append("native_workbook_without_rendered_preview")
+    if not native and not items and not (use_original and suffix == ".docx"):
         raise ValueError("WIKI_INPUT_EMPTY_DELIVERY")
     parsed = _json(items)
-    if isinstance(original, Path):
+    if take_captured_original and (not isinstance(original, Path) or original.is_symlink()
+                                   or original.parent.parent != root
+                                   or not original.parent.name.startswith(".wiki-original-")):
+        raise ValueError("WIKI_INPUT_ORIGINAL_NOT_PRIVATE_CAPTURE")
+    if take_captured_original:
+        original_sha = None
+    elif isinstance(original, Path):
         with original.open("rb") as stream:
             original_sha = hashlib.file_digest(stream, "sha256").hexdigest()
     else:
         original_sha = sha(original)
+    kind = "jxa" if snapshot is not None else "legacy_shared_artifact"
+    if use_original:
+        kind = "native_workbook" if native else "native_" + suffix[1:]
     receipt = {"schema": SCHEMA, "adapter_version": ADAPTER_VERSION,
         "tenant_id": tenant_id, "kb_id": kb_id, "document_id": document_id,
         "content_generation": generation, "source_name": file_name,
         "declared_suffix": declared_suffix, "detected_format": detected_format,
-        "original_path": "original" + suffix, "original_sha256": original_sha,
+        "original_path": "original" + suffix,
         "parsed_sha256": sha(parsed), "input_path": "original" + suffix if native else "content_list.json",
-        "parser_delivery": {"kind": "jxa" if snapshot is not None else "legacy_shared_artifact",
+        "parser_delivery": {"kind": kind,
             "task": (snapshot or {}).get("task"), "version": (snapshot or {}).get("version")},
         "counts": {"items": len(items), "chunks": len((snapshot or {}).get("chunks") or [])},
         "source_context": {k: v for k, v in (source_context or {}).items() if k in {
@@ -184,17 +234,32 @@ def publish_input_bundle(*, root: Path, tenant_id: str, kb_id: str, document_id:
             "origin_uri", "parent_source_sha256", "processor_id"}
             and isinstance(v, (str, int, float, bool))},
         "quality": {"publishable": True, "missing_assets": [], "gaps": gaps}, "assets": {}}
-    parent = root / "parsed" / "wiki" / _segment(tenant_id) / _segment(kb_id) / _segment(document_id) / f"gen-{generation}"
+    upload_seq = (source_context or {}).get("upload_seq")
+    if type(upload_seq) is int:
+        receipt["source_context"]["upload_seq"] = upload_seq
+    parent = _input_folder(root, tenant_id, kb_id, document_id, generation)
     parent.mkdir(parents=True, exist_ok=True)
     temp = Path(tempfile.mkdtemp(prefix=".prepare-", dir=parent))
     try:
+        target = temp / ("original" + suffix)
         if isinstance(original, Path):
-            shutil.copyfile(original, temp / ("original" + suffix))
-            with (temp / ("original" + suffix)).open("rb") as stream:
-                if hashlib.file_digest(stream, "sha256").hexdigest() != original_sha:
-                    raise ValueError("WIKI_INPUT_ORIGINAL_CHANGED_DURING_COPY")
+            if take_captured_original:
+                try:
+                    original.rename(target)
+                except OSError as exc:
+                    if exc.errno != EXDEV:
+                        raise
+                    shutil.copyfile(original, target)
+            else:
+                shutil.copyfile(original, target)
+            with target.open("rb") as stream:
+                captured_sha = hashlib.file_digest(stream, "sha256").hexdigest()
+            if original_sha is not None and original_sha != captured_sha:
+                raise ValueError("WIKI_INPUT_ORIGINAL_CHANGED_DURING_COPY")
+            original_sha = captured_sha
         else:
-            (temp / ("original" + suffix)).write_bytes(original)
+            target.write_bytes(original)
+        receipt["original_sha256"] = original_sha
         (temp / "content_list.json").write_bytes(parsed)
         # Copy only assets referenced by this delivery, with traversal protection.
         refs = set()

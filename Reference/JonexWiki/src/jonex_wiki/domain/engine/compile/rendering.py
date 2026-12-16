@@ -20,6 +20,7 @@ and in-memory byte mapping are Jonex engineering adaptations.
 from __future__ import annotations
 
 import json
+from collections import defaultdict
 import hashlib
 import re
 from typing import Dict, List, Mapping, Optional
@@ -100,30 +101,28 @@ def stabilize_directory_shards(
     for directory in ("sources", "tables", "table-views", "raw-tables", "pages", "source-evidence", "articles"):
         pages = sorted(render_index.direct_pages(directory))
         leaves = set(shards.get(directory, ()))
-        if not leaves and len(pages) > _DIRECTORY_PAGE_LIMIT:
-            leaves = {_page_hash(path)[:1] for path in pages}
-        elif leaves:
-            # A new hash may belong to a top-level branch that did not exist
-            # at the time of the original split.
-            for path in pages:
-                digest = _page_hash(path)
-                if not any(digest.startswith(prefix) for prefix in leaves):
-                    leaves.add(digest[:1])
-
-        while leaves:
-            overloaded = next((
-                prefix for prefix in sorted(leaves)
-                if sum(_page_hash(path).startswith(prefix) for path in pages)
-                > _DIRECTORY_PAGE_LIMIT
-            ), None)
-            if overloaded is None:
-                break
-            matching = [_page_hash(path) for path in pages if _page_hash(path).startswith(overloaded)]
-            if len(overloaded) >= 16:
+        if not leaves and len(pages) <= _DIRECTORY_PAGE_LIMIT:
+            continue
+        # Split only the overloaded bucket. Older leaves survive even when
+        # emptied, and a new sibling cannot shadow a previously split branch.
+        branches = {leaf[:i] for leaf in leaves for i in range(1, len(leaf))}
+        buckets = defaultdict(list)
+        for path in pages:
+            digest = _page_hash(path)
+            size = 1
+            while digest[:size] in branches:
+                size += 1
+            buckets[digest[:size]].append(digest)
+        while buckets:
+            prefix, members = buckets.popitem()
+            if len(members) <= _DIRECTORY_PAGE_LIMIT:
+                leaves.add(prefix)
+                continue
+            if len(prefix) >= 16:
                 raise ValueError("directory shard hash collision exceeds 200 objects")
-            children = {digest[:len(overloaded) + 1] for digest in matching}
-            leaves.remove(overloaded)
-            leaves.update(children)
+            leaves.discard(prefix)
+            for digest in members:
+                buckets[digest[:len(prefix) + 1]].append(digest)
 
         prefixes = sorted(leaves)
         if prefixes != shards.get(directory, []):
@@ -362,22 +361,27 @@ def _render_directory_index(
     return "\n".join(lines) + "\n"
 
 
-def _render_shard_index(
-    state: CompilerState,
-    dir_path: str,
-    prefix: str,
-    index: WikiRenderIndex | WikiRenderIndexOverlay,
-) -> str:
+def _shard_members(state, directory, index):
+    leaves = state.directory_shards.get(directory)
+    if not leaves:
+        return
+    children = defaultdict(set)
+    members = {prefix: [] for prefix in leaves}
+    for leaf in leaves:
+        for size in range(1, len(leaf)):
+            children[leaf[:size]].add(leaf[:size + 1])
+    for path in sorted(index.direct_pages(directory)):
+        digest = _page_hash(path)
+        size = 1
+        while digest[:size] in children:
+            size += 1
+        members[digest[:size]].append(path)
+    for prefix in sorted(members.keys() | children.keys()):
+        yield prefix, sorted(children.get(prefix, ())), members.get(prefix, [])
+
+
+def _render_shard_index(state, dir_path, prefix, child_prefixes, pages) -> str:
     artifact_path = _shard_artifact(dir_path, prefix)
-    leaves = list(state.directory_shards.get(dir_path, ()))
-    child_prefixes = sorted({
-        leaf[:len(prefix) + 1]
-        for leaf in leaves
-        if len(leaf) > len(prefix) and leaf.startswith(prefix)
-    })
-    pages = sorted(
-        path for path in index.direct_pages(dir_path) if _page_hash(path).startswith(prefix)
-    )
     lines = [
         "---",
         "kind: " + _json("index"),
@@ -545,14 +549,9 @@ def render_wiki_tree(
         files["wiki/" + dir_path + _DIR_INDEX_SUFFIX] = _render_directory_index(
             state, dir_path, render_index
         )
-        shard_nodes = sorted({
-            prefix[:length]
-            for prefix in state.directory_shards.get(dir_path, ())
-            for length in range(1, len(prefix) + 1)
-        })
-        for prefix in shard_nodes:
+        for prefix, children, members in _shard_members(state, dir_path, render_index):
             shard_path = "wiki/" + _shard_artifact(dir_path, prefix)
-            files[shard_path] = _render_shard_index(state, dir_path, prefix, render_index)
+            files[shard_path] = _render_shard_index(state, dir_path, prefix, children, members)
 
     return {key: files[key].encode("utf-8") for key in sorted(files)}
 
@@ -618,14 +617,13 @@ def render_wiki_tree_incremental(
         }
         emit("wiki/" + directory + _DIR_INDEX_SUFFIX, material,
              lambda directory=directory: _render_directory_index(state, directory, index))
-        nodes = sorted({prefix[:length]
-                        for prefix in state.directory_shards.get(directory, ())
-                        for length in range(1, len(prefix) + 1)})
-        for prefix in nodes:
+        for prefix, child_prefixes, members in _shard_members(state, directory, index):
             shard_path = "wiki/" + _shard_artifact(directory, prefix)
-            emit(shard_path, {"directory": directory, "prefix": prefix, **material},
-                 lambda directory=directory, prefix=prefix: _render_shard_index(
-                     state, directory, prefix, index))
+            # Only the child links and member titles/descriptions appear on this shard.
+            labels = [(path, state.pages[path].index.title, state.pages[path].index.description)
+                      for path in members]
+            emit(shard_path, (directory, prefix, child_prefixes, labels),
+                 lambda: _render_shard_index(state, directory, prefix, child_prefixes, members))
     return ({path: files[path] for path in sorted(files)}, signatures, changed_pages)
 
 
@@ -662,15 +660,10 @@ def render_wiki_delta(
             files["wiki/" + dir_path + _DIR_INDEX_SUFFIX] = _render_directory_index(
                 state, dir_path, render_index
             ).encode("utf-8")
-            shard_nodes = sorted({
-                prefix[:length]
-                for prefix in state.directory_shards.get(dir_path, ())
-                for length in range(1, len(prefix) + 1)
-            })
-            for prefix in shard_nodes:
+            for prefix, children, members in _shard_members(state, dir_path, render_index):
                 shard_path = "wiki/" + _shard_artifact(dir_path, prefix)
                 files[shard_path] = _render_shard_index(
-                    state, dir_path, prefix, render_index
+                    state, dir_path, prefix, children, members
                 ).encode("utf-8")
 
     return WikiRenderDelta(

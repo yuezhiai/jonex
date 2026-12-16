@@ -26,6 +26,7 @@ from jonex_wiki.domain.engine.compile.source_prep.raw_manifest import (
 from jonex_wiki.domain.engine.compile.source_prep.reading_materials import prepare_reading_materials
 from jonex_wiki.domain.engine.compile.source_prep.spreadsheet_view import parse_spreadsheet
 from jonex_wiki.domain.engine.compile.source_prep.table_artifact import persist_table_observations
+from jonex_wiki.domain.parsing.artifact_io import encode_source_artifacts
 from jonex_wiki.domain.parsing.direct import _read_text
 from jonex_wiki.domain.parsing.mineru.common import normalize_inline_content_list
 from jonex_wiki.kernel.errors import ValidationError
@@ -50,10 +51,7 @@ def _write_artifacts(layout: Layout, tenant_id: str, kb_id: str, document_id: st
                      generation: int, artifacts: list) -> Path:
     """Write one ``SourceArtifact`` per line as JSONL (compile side reads only)."""
     path = layout.artifacts_path(tenant_id, kb_id, document_id, generation)
-    lines = [json.dumps(artifact.model_dump(mode="json"), ensure_ascii=False)
-             for artifact in artifacts]
-    content = ("\n".join(lines) + "\n").encode("utf-8") if lines else b""
-    layout.atomic_write(path, content)
+    layout.atomic_write(path, encode_source_artifacts(artifacts))
     return path
 
 
@@ -124,6 +122,8 @@ def create_parse_runner(session_factory, settings, layout: Layout, mineru, execu
                     packing=packing,
                     inspection=inspection, report=report,
                 )
+                table_dir = layout.gen_dir(tenant_id, kb_id, meta.document_id, new_gen) / "tables"
+                await asyncio.to_thread(persist_table_observations, result, table_dir)
             elif route is InputRoute.SPREADSHEET_NATIVE:
                 # 确定性表格解析:tables.sqlite + markdown 原文(解析期即产出
                 # table_reference 块,含 tables_sqlite_local_path)。

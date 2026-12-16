@@ -15,10 +15,14 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from contextlib import nullcontext
+from multiprocessing import get_context
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from zipfile import BadZipFile
 
 from sqlalchemy import delete, select, text
@@ -30,6 +34,7 @@ from jonex_wiki.domain.engine.compile.source_prep.direct_ingest import blocks_fr
 from jonex_wiki.domain.engine.compile.source_prep.inspect import (
     InspectionPolicy, InspectionReport)
 from jonex_wiki.domain.engine.compile.source_prep.source_archive import write_source_archive
+from jonex_wiki.domain.parsing.artifact_io import encode_source_artifacts
 from jonex_wiki.domain.engine.compile.source_prep.raw_manifest import (
     MANIFEST_FILE, SOURCE_TEXT_FILE, build_manifest, write_manifest)
 from jonex_wiki.domain.engine.compile.source_prep.reading_materials import prepare_reading_materials
@@ -51,6 +56,9 @@ _LOCK_KEY = 730203
 _WIKI_PREFIX = "wiki/"
 
 _IMAGES_DIR = "images"  # 共享卷解析产物的图片子目录(content.md 同级)
+_CHANGE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_BUNDLE_SHA = re.compile(r"[a-f0-9]{64}")
+_MIXED_GENERATION_MARKER = ".mixed-source-change"
 
 
 def _failed_compile_contains_document(task, doc) -> bool:
@@ -100,6 +108,17 @@ def _contract_warnings(artifact: str, source_name: str, route: InputRoute) -> li
     ]
 
 
+def _read_workbook(path, raw_dir, document_id, source_name):
+    result = parse_spreadsheet(path, output_dir=raw_dir, source_id=document_id, document_id=document_id)
+    result.source_name = source_name
+    for block in result.blocks:
+        if block.metadata and "source_name" in block.metadata:
+            block.metadata["source_name"] = source_name
+    (raw_dir / SOURCE_TEXT_FILE).write_text(result.markdown, "utf-8")
+    result.reading_materials = prepare_reading_materials(result)
+    return result
+
+
 class WikiApplication:
     """引擎运行时 + 领域动作门面（进程内）。"""
 
@@ -115,6 +134,7 @@ class WikiApplication:
         self._engine = None
         self._outline = None
         self._article_workers = None
+        self._sheet_worker = None
 
     # ── 生命周期（自 main.lifespan 提取）──
 
@@ -227,6 +247,9 @@ class WikiApplication:
     async def stop(self) -> None:
         if hasattr(self, "_scenarios"):
             await self._scenarios.stop()
+        if self._sheet_worker is not None:
+            await asyncio.to_thread(self._sheet_worker.shutdown, cancel_futures=True)
+            self._sheet_worker = None
         if self._article_workers is not None:
             await asyncio.to_thread(self._article_workers.shutdown, cancel_futures=True)
         if self.gw is not None:
@@ -240,14 +263,26 @@ class WikiApplication:
 
     # ── 领域动作（自 routers 提取）──
 
+    @staticmethod
+    async def _require_no_mixed_compile(session, tenant_id: str, kb_id: str) -> None:
+        pending = (await session.execute(select(TaskRow.task_id).where(
+            TaskRow.tenant_id == tenant_id, TaskRow.kb_id == kb_id,
+            TaskRow.kind == TaskKind.compile.value, TaskRow.task_id.startswith("task-mixed-"),
+            TaskRow.status.in_([TaskStatus.queued.value, TaskStatus.compiling.value, TaskStatus.paused.value]),
+        ).limit(1))).first()
+        if pending is not None:
+            raise ConflictError("WIKI_MIXED_KB_BUSY")
+
     async def ingest_parsed_document(self, tenant_id: str, kb_id: str,
                                      source_path: str, source_name: str,
                                      document_id: str | None = None,
                                      *, compile_model: str = "") -> dict:
         async with self.layout.version_lock(tenant_id, kb_id):
+            async with self.session_factory() as session:
+                await self._require_no_mixed_compile(session, tenant_id, kb_id)
             return await self._ingest_parsed_document_locked(
                 tenant_id, kb_id, source_path, source_name, document_id,
-                compile_model=compile_model)
+                compile_model=compile_model, refresh_existing=True)
 
     async def ingest_parsed_documents(self, tenant_id: str, kb_id: str, documents: list[dict],
                                       *, compile_model: str = "") -> dict:
@@ -266,6 +301,8 @@ class WikiApplication:
         results, errors = [], []
         task = None
         async with self.layout.version_lock(tenant_id, kb_id):
+            async with self.session_factory() as session:
+                await self._require_no_mixed_compile(session, tenant_id, kb_id)
             try:
                 for index, d in enumerate(documents):
                     try:
@@ -294,16 +331,146 @@ class WikiApplication:
         return {"task_id": task.task_id if task else None, "status": task.status if task else "failed",
                 "documents": results, "errors": errors}
 
+    async def apply_document_changes(self, tenant_id: str, kb_id: str, *, change_id: str,
+                                     parent_bundle: str, documents: list[dict],
+                                     remove_document_ids: list[str], compile_model: str = "") -> dict:
+        """Commit the prepared additions, withdrawals and their compile as one change."""
+        from jonex_wiki.adapters.bundle_view import DirectoryBundleView
+        from jonex_wiki.adapters.source_port import SourceArtifactPortAdapter
+
+        if not isinstance(change_id, str) or not _CHANGE_ID.fullmatch(change_id):
+            raise ValidationError("WIKI_MIXED_CHANGE_ID_INVALID")
+        if not isinstance(parent_bundle, str) or not _BUNDLE_SHA.fullmatch(parent_bundle):
+            raise ValidationError("WIKI_MIXED_PARENT_INVALID")
+        if not isinstance(documents, list) or not isinstance(remove_document_ids, list) or not (
+            0 < len(documents) <= self.settings.compile_max_documents
+            and 0 < len(remove_document_ids) <= self.settings.compile_max_documents
+        ):
+            raise ValidationError("WIKI_MIXED_MEMBERS_INVALID")
+        members = []
+        for item in documents:
+            if not isinstance(item, dict) or any(
+                not isinstance(item.get(key), str) or not item[key]
+                for key in ("document_id", "source_path", "source_name")
+            ):
+                raise ValidationError("WIKI_MIXED_MEMBERS_INVALID")
+            generation = item.get("content_generation")
+            if generation is not None and (type(generation) is not int or generation < 0):
+                raise ValidationError("WIKI_MIXED_GENERATION_INVALID")
+            members.append({key: item[key] for key in ("document_id", "source_path", "source_name")}
+                           | {"content_generation": generation})
+        additions = [item["document_id"] for item in members]
+        ids = additions + remove_document_ids
+        if (any(not isinstance(doc, str) or not _CHANGE_ID.fullmatch(doc) for doc in ids)
+                or len(set(ids)) != len(ids)):
+            raise ValidationError("WIKI_MIXED_MEMBERS_INVALID")
+        members.sort(key=lambda item: item["document_id"])
+        removed = sorted(remove_document_ids)
+        task_key = json.dumps([tenant_id, kb_id, change_id], ensure_ascii=False).encode()
+        task_id = "task-mixed-" + hashlib.sha256(task_key).hexdigest()[:40]
+        fingerprint = hashlib.sha256(json.dumps(
+            [parent_bundle, members, removed, compile_model], ensure_ascii=False, sort_keys=True
+        ).encode()).hexdigest()
+        marker = (task_id + ":" + fingerprint).encode("ascii")
+        repo = DocumentRepo()
+        task_repo = TaskRepo()
+        async with self.layout.version_lock(tenant_id, kb_id):
+            async with self.session_factory() as s:
+                prior = await task_repo.get(s, tenant_id, task_id)
+                if prior is not None:
+                    receipt = (prior.summary or {}).get("mixed_change") or {}
+                    if prior.kb_id != kb_id or receipt.get("fingerprint") != fingerprint:
+                        raise ConflictError("WIKI_MIXED_CHANGE_ID_REUSED")
+                    if prior.status == TaskStatus.queued.value:
+                        self.executor.submit(prior)
+                    return {"task_id": prior.task_id, "status": prior.status,
+                            "documents": receipt["documents"], "removed_document_ids": receipt["removed"]}
+                parent = self.layout.resolve_published(tenant_id, kb_id)
+                if parent is None or parent.name != parent_bundle:
+                    raise ConflictError("WIKI_MIXED_PARENT_CHANGED")
+                pending = (await s.execute(select(TaskRow.task_id).where(
+                    TaskRow.tenant_id == tenant_id, TaskRow.kb_id == kb_id,
+                    ((TaskRow.kind == TaskKind.compile.value) & TaskRow.status.in_(
+                        [TaskStatus.queued.value, TaskStatus.compiling.value, TaskStatus.paused.value]))
+                    | ((TaskRow.kind == TaskKind.parse.value) & TaskRow.status.in_(
+                        [TaskStatus.queued.value, TaskStatus.parsing.value])),
+                ).limit(1))).first()
+                if (pending or self.layout.compile_lock(tenant_id, kb_id).locked()
+                        or self.layout.compilation_paused(tenant_id, kb_id)):
+                    raise ConflictError("WIKI_MIXED_KB_BUSY")
+                docs = await repo.list_parsed_for_compile(s, tenant_id, kb_id)
+                current = {row.document_id: (row.content_generation, row.source_sha256, row.parser_id) for row in docs}
+                view = DirectoryBundleView(tenant_id=tenant_id, context_id=kb_id, revision_dir=parent)
+                source_inventory = json.loads(Path(view.verified_file_path("provenance.json")).read_text())["source_inventory"]
+                published = {row["document_id"]: (row["content_generation"], row["document_sha256"], row["parser_id"])
+                             for row in source_inventory["entries"]}
+                if current != published or not set(removed).issubset(current):
+                    raise ConflictError("WIKI_MIXED_SOURCE_INVENTORY_CHANGED")
+                for document_id in additions:
+                    if await s.get(DocumentRow, document_id) is not None:
+                        raise ConflictError("WIKI_MIXED_ADDITION_EXISTS")
+                for row in docs:
+                    if row.document_id in removed:
+                        await repo.soft_delete(s, row)
+                promoted = []
+                try:
+                    with TemporaryDirectory(prefix=".mixed-inputs-", dir=self.layout.root) as staging:
+                        staging_layout = Layout(staging)
+                        results = [await self._ingest_parsed_document_locked(
+                            tenant_id, kb_id, member["source_path"], member["source_name"],
+                            member["document_id"], session=s, staging_layout=staging_layout,
+                            platform_generation=member["content_generation"]) for member in members]
+                        snapshot = SourceArtifactPortAdapter.snapshot(
+                            await repo.list_parsed_for_compile(s, tenant_id, kb_id))
+                        task = TaskRow(task_id=task_id, tenant_id=tenant_id, kb_id=kb_id,
+                                       kind=TaskKind.compile.value, summary={
+                            "compile_model": compile_model,
+                            "mixed_change": {"fingerprint": fingerprint, "parent": parent_bundle,
+                                             "removed": removed, "documents": results, "snapshot": snapshot},
+                        })
+                        s.add(task)
+                        await s.flush()
+                        for document_id in additions:
+                            ready = staging_layout.gen_dir(tenant_id, kb_id, document_id, 1)
+                            target = self.layout.gen_dir(tenant_id, kb_id, document_id, 1)
+                            (ready / _MIXED_GENERATION_MARKER).write_bytes(marker)
+                            if target.exists() or target.is_symlink():
+                                owner = target / _MIXED_GENERATION_MARKER
+                                if (target.is_symlink() or owner.is_symlink() or not owner.is_file()
+                                        or owner.stat().st_size != len(marker) or owner.read_bytes() != marker):
+                                    raise ConflictError("WIKI_MIXED_GENERATION_EXISTS")
+                                shutil.rmtree(target)
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            ready.rename(target)
+                            promoted.append(target)
+                        await s.commit()
+                except BaseException:
+                    # A lost commit response is ambiguous. Never remove a generation that
+                    # already has a durable task. Exact retries can recover own orphan files.
+                    await s.rollback()
+                    if promoted and await task_repo.get(s, tenant_id, task_id) is None:
+                        for path in promoted:
+                            shutil.rmtree(path, ignore_errors=True)
+                    raise
+            try:
+                await self.executor.cancel_kb_queries(tenant_id, kb_id)
+            finally:
+                self.executor.submit(task)
+            return {"task_id": task_id, "status": task.status,
+                    "documents": results, "removed_document_ids": removed}
+
     async def _ingest_parsed_document_locked(self, tenant_id: str, kb_id: str,
                                              source_path: str, source_name: str,
                                              document_id: str | None = None, *, submit: bool = True,
-                                             compile_model: str = "") -> dict:
+                                             compile_model: str = "", refresh_existing: bool = False,
+                                             session=None, staging_layout=None, platform_generation=None) -> dict:
         """平台已解析产物入库:写 gen-1/source.txt + source_artifacts.jsonl 后触发编译,跳过 parse task。
 
         与 parse 的 direct 分支对齐:现场跑 blocks_from_direct_text + prepare_reading_materials
         再投影落 source_artifacts.jsonl(compile 的 source_port 只读 JSONL,不再从 raw 现场重建)。
         """
         settings = self.settings
+        write_layout = staging_layout or self.layout
         # 路径安全:仅相对路径、禁止穿越
         rel = Path(source_path)
         if rel.is_absolute() or ".." in rel.parts:
@@ -314,16 +481,18 @@ class WikiApplication:
         if not full.is_file():
             raise ValidationError(f"共享卷解析产物不存在: {source_path}")
         data = await asyncio.to_thread(full.read_bytes)
-        from jonex_wiki.domain.parsing.consumer_input import read_consumer_receipt
+        input_sha = hashlib.sha256(data).hexdigest()
+        from jonex_wiki.domain.parsing.consumer_input import copy_consumer_assets, read_consumer_receipt
         try:
             receipt = await asyncio.to_thread(read_consumer_receipt, full, tenant_id=tenant_id, kb_id=kb_id,
-                                              document_id=document_id or "")
+                                              document_id=document_id or "", input_sha256=input_sha)
         except (ValueError, KeyError) as exc:
             raise ValidationError(str(exc)) from exc
-        if receipt:
-            expected_input = receipt["original_sha256"] if receipt["input_path"] == receipt["original_path"] else receipt["parsed_sha256"]
-            if hashlib.sha256(data).hexdigest() != expected_input:
-                raise ValidationError("WIKI_INPUT_CHANGED_DURING_READ")
+        if staging_layout is not None:
+            if receipt is None:
+                raise ValidationError("WIKI_MIXED_DELIVERY_IDENTITY_INVALID")
+            if platform_generation is not None and receipt.get("content_generation") != platform_generation:
+                raise ConflictError("WIKI_MIXED_GENERATION_CHANGED")
         # [jonex] 原生表格(.xlsx/.xlsm)走 core 的确定性 OOXML 解析;MinerU 结构化产物
         # (content_list.json)走引擎的 MinerU 归一化路由(与独立部署 parse task 的 MINERU
         # 分支一致,不再把 markdown 重组版当纯文本);其余保持平台已解析文本。
@@ -345,16 +514,19 @@ class WikiApplication:
             parser_id = "text_direct_v1"
             parser_version = "2.0.0"
 
-        async with self.session_factory() as s:
+        async with (nullcontext(session) if session is not None else self.session_factory()) as s:
             repo = DocumentRepo()
             dup = (await s.execute(select(DocumentRow).where(
                 DocumentRow.tenant_id == tenant_id, DocumentRow.kb_id == kb_id,
                 DocumentRow.source_name == source_name, DocumentRow.deleted_at.is_(None)))).scalars().first()
+            if document_id and (dup is None or dup.document_id != document_id):
+                prior = await repo.get(s, tenant_id, kb_id, document_id)
+                if prior is not None and prior.deleted_at is not None:
+                    raise ValidationError("WIKI_INPUT_DOCUMENT_REMOVED")
             if dup is not None and dup.document_id != document_id:
                 raise ConflictError(f"同知识库已存在同名文档 {source_name}(document_id={dup.document_id})")
             if dup is None and await repo.count_active(s, tenant_id, kb_id) >= settings.compile_max_documents:
                 raise ValidationError(f"该知识库文档数已达上限 {settings.compile_max_documents}")
-            input_sha = hashlib.sha256(data).hexdigest()
             sha = receipt["original_sha256"] if receipt else input_sha
             if dup is not None:
                 previous = self.layout.raw_dir(tenant_id, kb_id, dup.document_id, dup.content_generation) / "wiki-input.json"
@@ -380,7 +552,9 @@ class WikiApplication:
                             TaskRow.status == TaskStatus.queued.value))).scalars().first()
                         fresh_task = task is None
                         if fresh_task:
-                            if not await _resume_failed_document(s, tenant_id, kb_id, dup):
+                            # A retried upload batch keeps the same source identity.
+                            # The single-document recompile entry still refreshes it.
+                            if refresh_existing and not await _resume_failed_document(s, tenant_id, kb_id, dup):
                                 dup.recompile_generation += 1
                             task = await TaskRepo().create(
                                 s, tenant_id=tenant_id, kb_id=kb_id, kind=TaskKind.compile,
@@ -405,14 +579,17 @@ class WikiApplication:
                                      parser_id=parser_id, parser_version=parser_version,
                                      document_id=document_id)
                 new_gen = 1
-            raw_dir = self.layout.raw_dir(tenant_id, kb_id, row.document_id, new_gen)
+            raw_dir = write_layout.raw_dir(tenant_id, kb_id, row.document_id, new_gen)
             raw_dir.mkdir(parents=True, exist_ok=True)
+            receipt_ref = None
             if receipt:
                 await asyncio.to_thread(shutil.copyfile, full.parent / receipt["original_path"], raw_dir / receipt["original_path"])
                 with (raw_dir / receipt["original_path"]).open("rb") as original_stream:
                     if (await asyncio.to_thread(hashlib.file_digest, original_stream, "sha256")).hexdigest() != sha:
                         raise ValidationError("WIKI_INPUT_ORIGINAL_CHANGED_DURING_COPY")
-                (raw_dir / "wiki-input.json").write_text(json.dumps(receipt, ensure_ascii=False), "utf-8")
+                encoded_receipt = json.dumps(receipt, ensure_ascii=False).encode("utf-8")
+                await asyncio.to_thread(write_layout.atomic_write, raw_dir / "wiki-input.json", encoded_receipt)
+                receipt_ref = hashlib.sha256(encoded_receipt).hexdigest()
                 if settings.pdf_text_layer_enabled and Path(receipt["original_path"]).suffix.lower() == ".pdf":
                     from jonex_wiki.domain.parsing.pdf_text_layer import extract_text_layer
                     await asyncio.to_thread(extract_text_layer, raw_dir / receipt["original_path"], raw_dir,
@@ -425,13 +602,16 @@ class WikiApplication:
                         interval_seconds=settings.media_keyframes_interval_seconds)
             # [jonex] 图片随源搬入 data_root(共享卷 images/ → raw/images/)
             source_images = full.parent / _IMAGES_DIR
-            if source_images.is_dir():
+            if receipt:
+                try:
+                    await asyncio.to_thread(copy_consumer_assets, full.parent, raw_dir, receipt.get("assets", {}))
+                except (OSError, ValueError) as exc:
+                    raise ValidationError("WIKI_INPUT_ASSET_COPY_FAILED") from exc
+            elif source_images.is_dir():
                 try:
                     await asyncio.to_thread(
                         shutil.copytree, source_images, raw_dir / _IMAGES_DIR, dirs_exist_ok=True)
                 except Exception:
-                    if receipt:
-                        raise ValidationError("WIKI_INPUT_ASSET_COPY_FAILED")
                     log.warning("[jonex] 复制共享卷 images 失败,继续编译: %s", source_images,
                                 exc_info=True)
             packing = PackingOptions.from_settings(settings)
@@ -440,18 +620,14 @@ class WikiApplication:
             inspection = InspectionPolicy.from_settings(settings)
             report = InspectionReport(source_name=source_name)
             if route is InputRoute.SPREADSHEET_NATIVE:
-                # core 原生 OOXML 解析:tables.sqlite + 工作簿级阅读材料。
-                result = await asyncio.to_thread(
-                    parse_spreadsheet, raw_dir / receipt["original_path"] if receipt else full, output_dir=raw_dir,
-                    source_id=row.document_id, document_id=row.document_id)
-                # 保留平台侧原始文件名:parse_spreadsheet 以暂存文件名作为 source_name,
-                # 保留原始来源身份，避免暂存文件名取代用户文件名。
-                result.source_name = source_name
-                for block in result.blocks:
-                    if block.metadata and "source_name" in block.metadata:
-                        block.metadata["source_name"] = source_name
-                await asyncio.to_thread(lambda: (raw_dir / SOURCE_TEXT_FILE).write_text(
-                    result.markdown, "utf-8"))
+                # SQLite releases the GIL per cell. An active compile can otherwise
+                # delay a single workbook past the intake RPC deadline. Spawn on
+                # demand, never inheriting the gateway or database connections.
+                if self._sheet_worker is None:
+                    self._sheet_worker = ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn"))
+                result = await asyncio.get_running_loop().run_in_executor(
+                    self._sheet_worker, _read_workbook, raw_dir / receipt["original_path"] if receipt else full,
+                    raw_dir, row.document_id, source_name)
             elif route is InputRoute.MINERU:
                 # [jonex] 平台已把 MinerU 结构化产物落盘为 content_list.json + images/;
                 # 读回 items 走 normalize_inline_content_list(与独立部署 parse task 的
@@ -467,14 +643,10 @@ class WikiApplication:
                     from jonex_wiki.domain.engine.compile.source_prep.docx_native import supplement_docx
                     try:
                         items, native_inventory = await asyncio.to_thread(supplement_docx, items,
-                            full.parent / receipt["original_path"], raw_dir)
+                            raw_dir / receipt["original_path"], raw_dir)
                     except (BadZipFile, KeyError, ValueError) as exc:
-                        # [jonex] 原生补充是增强步骤，不是编译前置条件：原件不是合法
-                        # OOXML 时降级为只用 content_list，并留下可检索的 warning。
-                        log.warning(
-                            "[jonex] 原件不是合法 OOXML，跳过 docx 原生补充: doc=%s err=%s",
-                            row.document_id, exc,
-                        )
+                        log.warning("[jonex] 原件不是合法 OOXML，跳过 docx 原生补充: doc=%s err=%s",
+                                    row.document_id, exc)
                         native_inventory = {"objects": {}, "gaps": [],
                             "warnings": [f"supplement_skipped:{type(exc).__name__}"], "alignment": []}
                 if receipt and settings.pdf_table_repair_enabled and Path(receipt["original_path"]).suffix.lower()==".pdf":
@@ -487,12 +659,12 @@ class WikiApplication:
                     source_sha256=sha, source_id=row.document_id,
                     document_id=row.document_id, markdown="", packing=packing,
                     inspection=inspection, report=report)
-                if receipt and Path(receipt["original_path"]).suffix == ".docx" and result.blocks:
+                if native_inventory is not None and result.blocks:
                     result.blocks[0].metadata["native_inventory"] = {
                         "objects": native_inventory["objects"], "gaps": native_inventory["gaps"],
                         "warnings": native_inventory["warnings"], "alignment": native_inventory.get("alignment", [])}
                 # 表资产后处理:table_observation → tables.sqlite(对齐 parse_task MINERU 分支)
-                table_dir = self.layout.gen_dir(
+                table_dir = write_layout.gen_dir(
                     tenant_id, kb_id, row.document_id, new_gen) / "tables"
                 await asyncio.to_thread(persist_table_observations, result, table_dir)
             else:
@@ -507,17 +679,20 @@ class WikiApplication:
                     source_name=source_name, source_id=row.document_id, document_id=row.document_id,
                     source_sha256=sha, parser_id=parser_id, parser_version=parser_version,
                     packing=packing, inspection=inspection, report=report)
+                table_dir = write_layout.gen_dir(tenant_id, kb_id, row.document_id, new_gen) / "tables"
+                await asyncio.to_thread(persist_table_observations, result, table_dir)
             # [jonex] 源侧留档:被体检摘出编译面的原文切片落 gen-N/source-archive/(与 raw/ 平级),
             # 让判据可复核、后续接 VLM 判官时能只对被摘除的部分重跑;没有缺陷就不建目录。
             archive_path = await asyncio.to_thread(
                 write_source_archive,
-                self.layout.gen_dir(tenant_id, kb_id, row.document_id, new_gen),
+                write_layout.gen_dir(tenant_id, kb_id, row.document_id, new_gen),
                 report, data.decode("utf-8", errors="replace"), source_name=source_name)
             if archive_path is not None:
                 log.warning("[jonex] 源侧体检摘除 %d 个单元(%d 字符,%.2f%%):%s",
                             len(report.defects), report.isolated_chars,
                             report.isolated_ratio * 100, archive_path)
-            result.reading_materials = await asyncio.to_thread(prepare_reading_materials, result)
+            if route is not InputRoute.SPREADSHEET_NATIVE:
+                result.reading_materials = await asyncio.to_thread(prepare_reading_materials, result)
             artifacts = result.to_source_artifacts(content_generation=new_gen)
             if not artifacts:
                 raise ValidationError("JONEX_WIKI_SOURCE_EMPTY: 未生成可编译的文本、表格或媒体")
@@ -534,16 +709,12 @@ class WikiApplication:
                 artifact.source_metadata["parsed_sha256"] = receipt["parsed_sha256"] if receipt else input_sha
                 artifact.source_metadata["source_sha256_kind"] = "original_bytes" if receipt or route is InputRoute.SPREADSHEET_NATIVE else "legacy_parser_input"
                 if receipt:
-                    artifact.source_metadata["consumer_receipt"] = receipt
+                    artifact.source_metadata["consumer_receipt_ref"] = receipt_ref
                     artifact.source_metadata["platform_content_generation"] = receipt["content_generation"]
                     for key, value in receipt.get("source_context", {}).items():
                         artifact.source_metadata[key] = value
-            art_path = self.layout.artifacts_path(tenant_id, kb_id, row.document_id, new_gen)
-            art_lines = [json.dumps(a.model_dump(mode="json"), ensure_ascii=False)
-                         for a in artifacts]
-            await asyncio.to_thread(self.layout.atomic_write, art_path,
-                                    ("\n".join(art_lines) + "\n").encode("utf-8")
-                                    if art_lines else b"")
+            art_path = write_layout.artifacts_path(tenant_id, kb_id, row.document_id, new_gen)
+            await asyncio.to_thread(write_layout.atomic_write, art_path, encode_source_artifacts(artifacts))
             manifest = build_manifest(document_id=row.document_id, source_name=source_name,
                                       source_sha256=sha, route=route.value,
                                       parser_id=parser_id, parser_version=parser_version,
@@ -551,26 +722,24 @@ class WikiApplication:
             await asyncio.to_thread(write_manifest, raw_dir / MANIFEST_FILE, manifest)
             row.content_generation = new_gen
             row.status = "parsed"
-            task = (await s.execute(select(TaskRow).where(
-                TaskRow.tenant_id == tenant_id, TaskRow.kb_id == kb_id,
-                TaskRow.kind == TaskKind.compile.value,
-                TaskRow.status == TaskStatus.queued.value,
-            ))).scalars().first()
-            new_task = task is None
-            if new_task:
-                task = await TaskRepo().create(
-                    s, tenant_id=tenant_id, kb_id=kb_id, kind=TaskKind.compile,
-                    compile_model=compile_model)
-            else:
-                TaskRepo.restamp_compile_model(task, compile_model)
-            await s.commit()
-            if submit:
-                self.executor.submit(task)
+            task_fields = {}
+            if session is None:
+                task_repo = TaskRepo()
+                task = await task_repo.queued_compile_for_kb(s, tenant_id, kb_id)
+                if task is None:
+                    task = await task_repo.create(
+                        s, tenant_id=tenant_id, kb_id=kb_id, kind=TaskKind.compile,
+                        compile_model=compile_model)
+                else:
+                    task_repo.restamp_compile_model(task, compile_model)
+                await s.commit()
+                if submit:
+                    self.executor.submit(task)
+                task_fields = {"task_id": task.task_id, "status": task.status}
             unrepresented = sum(len(block.metadata.get("unrepresented_items") or [])
                                 for block in result.blocks)
             structured = route in (InputRoute.MINERU, InputRoute.SPREADSHEET_NATIVE)
-            return {"task_id": task.task_id, "document_id": row.document_id,
-                    "status": task.status,
+            return {**task_fields, "document_id": row.document_id,
                     # 体检结论 + 产物形状契约随 ingest 响应回平台(写
                     # llm_wiki_compile_warnings);体检结论同时已写进 ParseResult.warnings
                     # → artifacts metadata。
@@ -600,6 +769,7 @@ class WikiApplication:
                 # The platform may retry after the engine committed but its own
                 # state transition failed. Do not strand that retry on a 404.
                 return {"document_id": document_id, "status": "already_removed"}
+            await self._require_no_mixed_compile(s, tenant_id, kb_id)
             parsing = (await s.execute(select(TaskRow).where(
                 TaskRow.tenant_id == tenant_id, TaskRow.kb_id == kb_id,
                 TaskRow.document_id == document_id, TaskRow.kind == TaskKind.parse.value,
@@ -640,10 +810,11 @@ class WikiApplication:
     async def reparse_document(self, tenant_id: str, kb_id: str, document_id: str,
                                *, compile_model: str = "") -> dict:
         """重新解析原上传文件。"""
-        async with self.session_factory() as s:
+        async with self.layout.version_lock(tenant_id, kb_id), self.session_factory() as s:
             doc = await DocumentRepo().get(s, tenant_id, kb_id, document_id)
             if doc is None or doc.deleted_at is not None:
                 raise NotFoundError(f"文档 {document_id} 不存在")
+            await self._require_no_mixed_compile(s, tenant_id, kb_id)
             running = (await s.execute(select(TaskRow).where(
                 TaskRow.tenant_id == tenant_id, TaskRow.kb_id == kb_id,
                 TaskRow.document_id == document_id, TaskRow.kind == TaskKind.parse.value,
@@ -751,6 +922,7 @@ class WikiApplication:
                 raise NotFoundError(f"文档 {document_id} 不存在")
             if doc.status != "parsed":
                 raise ConflictError(f"文档尚未解析完成(当前 {doc.status}),无法重编译")
+            await self._require_no_mixed_compile(s, tenant_id, kb_id)
             compile_task = (await s.execute(select(TaskRow).where(
                 TaskRow.tenant_id == tenant_id, TaskRow.kb_id == kb_id,
                 TaskRow.kind == TaskKind.compile.value,
@@ -796,6 +968,7 @@ class WikiApplication:
             if name == old_name:
                 return {"document_id": document_id, "source_name": name,
                         "compile_task_id": None, "status": "unchanged"}
+            await self._require_no_mixed_compile(s, tenant_id, kb_id)
             if Path(name).suffix.lower() != Path(old_name).suffix.lower():
                 raise ValidationError("显示改名不能改变扩展名；格式变化请重新上传并解析")
             conflict = (await s.execute(select(DocumentRow.document_id).where(
@@ -835,8 +1008,9 @@ class WikiApplication:
 
     async def query(self, tenant_id: str, kb_id: str, question: str,
                     *, thinking_mode: str | None = None, retrieval_strategy: str | None = None,
-                    query_context: dict | None = None, trace_id: str | None = None) -> dict:
-        """提交查询任务；trace_id 可关联平台本次查询的计量记录。"""
+                    query_context: dict | None = None, trace_id: str | None = None,
+                    previous_query_id: str | None = None) -> dict:
+        """Submit a query. Only the trusted caller supplies a previous task ID."""
         question = (question or "").strip()
         from jonex_wiki.kernel.query_images import normalized_context
         query_context = normalized_context(query_context)
@@ -849,19 +1023,29 @@ class WikiApplication:
             raise ValidationError("QUERY_RETRIEVAL_STRATEGY_INVALID")
         async with self.layout.version_lock(tenant_id, kb_id):
             published = self.layout.resolve_published(tenant_id, kb_id)
-            if published is None or not published.is_dir():
-                raise NotFoundError(f"知识库 {kb_id} 不存在或无可查询的已发布 bundle")
             async with self.session_factory() as s:
+                if previous_query_id is not None:
+                    from jonex_wiki.domain.query.query_task import resolve_previous_question
+                    await resolve_previous_question(
+                        s, tenant_id=tenant_id, kb_id=kb_id, query_id=previous_query_id,
+                        bundle_sha=published.name if published is not None and published.is_dir() else None,
+                    )
+                if published is None or not published.is_dir():
+                    raise NotFoundError(f"知识库 {kb_id} 不存在或无可查询的已发布 bundle")
                 from jonex_wiki.domain.source_visibility import bundle_document_ids, ensure_sources_visible
                 await ensure_sources_visible(s, tenant_id, kb_id, published)
                 source_ids = bundle_document_ids(published)
                 row = await QueryTaskRepo().create(s, tenant_id=tenant_id, kb_id=kb_id,
                                                    question=question, bundle_sha=published.name)
                 query_id = row.query_id
-                if retrieval_strategy is not None or query_context is not None:
-                    self.layout.atomic_write(self.layout.kb_dir(tenant_id,kb_id) / "query-options" / (query_id+".json"),
-                        json.dumps({**({'retrieval_strategy':retrieval_strategy} if retrieval_strategy else {}),
-                            **({'query_context':query_context} if query_context else {})}, ensure_ascii=False).encode())
+                query_options = {key: value for key, value in (
+                    ("retrieval_strategy", retrieval_strategy),
+                    ("query_context", query_context),
+                    ("previous_query_id", previous_query_id),
+                ) if value is not None}
+                if query_options:
+                    options_path = self.layout.kb_dir(tenant_id, kb_id) / "query-options" / (query_id + ".json")
+                    self.layout.atomic_write(options_path, json.dumps(query_options, ensure_ascii=False).encode())
                 await s.commit()
         options = {}
         if thinking_mode is not None:
@@ -935,7 +1119,9 @@ class WikiApplication:
                 TaskRow.tenant_id == tenant_id, TaskRow.kb_id == kb_id,
                 TaskRow.kind == TaskKind.parse.value,
                 TaskRow.status.in_([TaskStatus.queued.value, TaskStatus.parsing.value])))).all()
+        active = self.layout.resolve_published(tenant_id, kb_id)
         return {"kb_id": kb_id, "paused": self.layout.compilation_paused(tenant_id, kb_id),
+                "active_bundle": active.name if active is not None and active.is_dir() else None,
                 "pending_source_count": len(parses),
                 "last_task_status": latest.status if latest else None,
                 "last_task_error": latest.error if latest else None,
@@ -971,15 +1157,62 @@ class WikiApplication:
             raise NotFoundError(f"知识库 {kb_id} 尚未编译发布")
         return d
 
+    def _read_version(self, tenant_id: str, kb_id: str, bundle_sha: str = "") -> Path:
+        if not bundle_sha:
+            return self._published_dir(tenant_id, kb_id)
+        import re
+        if not re.fullmatch(r"[0-9a-f]{64}", bundle_sha):
+            raise ValidationError("版本编号无效")
+        path = self.layout.versions_dir(tenant_id, kb_id, bundle_sha)
+        if not path.is_dir():
+            raise NotFoundError("该版本已不可用")
+        return path
+
+    async def get_authored_edit(self, tenant_id: str, kb_id: str, path: str, bundle_sha: str = "") -> dict:
+        from jonex_wiki.adapters.artifact_store import ArtifactStoreAdapter
+        from jonex_wiki.domain.reading.authored_edits import read_edit
+        async with self.layout.version_lock(tenant_id, kb_id):
+            pub = self._read_version(tenant_id, kb_id, bundle_sha)
+            await self._ensure_read_visible(tenant_id, kb_id, pub)
+            view = ArtifactStoreAdapter(self.layout, tenant_id=tenant_id, kb_id=kb_id).open_revision(pub.name)
+            return await asyncio.to_thread(read_edit, view, path)
+
+    async def publish_authored(self, tenant_id: str, kb_id: str, payload: dict) -> dict:
+        from jonex_wiki.domain.reading.authored_publication import publish_authored
+        return await publish_authored(self, tenant_id, kb_id, payload)
+
+    async def authored_versions(self, tenant_id: str, kb_id: str) -> dict:
+        from jonex_wiki.domain.reading.publications import list_publications
+        return await list_publications(self, tenant_id, kb_id)
+
+    async def restore_authored(self, tenant_id: str, kb_id: str, bundle_sha: str,
+                                  expected_current: str = "") -> dict:
+        from jonex_wiki.domain.reading.publications import restore_publication
+        return await restore_publication(self, tenant_id, kb_id, bundle_sha, expected_current)
+
+    async def read_authored_asset(self, tenant_id: str, kb_id: str, asset_id: str,
+                                  bundle_sha: str = "") -> tuple[bytes, dict]:
+        from jonex_wiki.adapters.artifact_store import ArtifactStoreAdapter
+        from jonex_wiki.domain.reading.authored_edits import metadata
+        async with self.layout.version_lock(tenant_id, kb_id):
+            pub = self._read_version(tenant_id, kb_id, bundle_sha)
+            await self._ensure_read_visible(tenant_id, kb_id, pub)
+            view = ArtifactStoreAdapter(self.layout, tenant_id=tenant_id, kb_id=kb_id).open_revision(pub.name)
+            asset = metadata(view)["assets"].get(asset_id)
+            if asset is None or asset["path"] not in view.list_entries(asset["path"]):
+                raise NotFoundError("此版本没有该图片")
+            return await asyncio.to_thread(view.read_bytes, asset["path"]), asset
+
     async def _ensure_read_visible(self, tenant_id: str, kb_id: str, pub: Path) -> None:
         from jonex_wiki.domain.source_visibility import ensure_sources_visible
         async with self.session_factory() as session:
             await ensure_sources_visible(session, tenant_id, kb_id, pub)
 
-    async def list_pages(self, tenant_id: str, kb_id: str) -> dict:
+    async def list_pages(self, tenant_id: str, kb_id: str, *, bundle_sha: str = "") -> dict:
         from jonex_wiki.domain.reading import list_pages as _list_pages
         async with self.layout.version_lock(tenant_id, kb_id):
-            pub = self.layout.resolve_published(tenant_id, kb_id)
+            pub = (self._read_version(tenant_id, kb_id, bundle_sha) if bundle_sha
+                   else self.layout.resolve_published(tenant_id, kb_id))
             if pub is None:
                 return {"kb_id": kb_id, "pages": [], "published": False}
             await self._ensure_read_visible(tenant_id, kb_id, pub)
@@ -997,15 +1230,22 @@ class WikiApplication:
             await self._ensure_read_visible(tenant_id, kb_id, pub)
             return {"kb_id": kb_id, "counts": await asyncio.to_thread(_count_pages, pub)}
 
-    async def read_page(self, tenant_id: str, kb_id: str, page_id: str) -> dict:
+    async def read_page(self, tenant_id: str, kb_id: str, page_id: str, bundle_sha: str = "") -> dict:
         async with self.layout.version_lock(tenant_id, kb_id):
-            return await self._read_page_content(tenant_id, kb_id, page_id)
+            return await self._read_page_content(tenant_id, kb_id, page_id, bundle_sha)
 
-    async def _read_page_content(self, tenant_id: str, kb_id: str, page_id: str) -> dict:
+    async def _read_page_content(self, tenant_id: str, kb_id: str, page_id: str,
+                                 bundle_sha: str = "", *, body_override: str | None = None) -> dict:
         from jonex_wiki.domain.reading import read_page as _read_page
-        pub = self._published_dir(tenant_id, kb_id)
+        pub = self._read_version(tenant_id, kb_id, bundle_sha)
         await self._ensure_read_visible(tenant_id, kb_id, pub)
-        result = await asyncio.to_thread(_read_page, pub, page_id)
+        if body_override is None:
+            result = await asyncio.to_thread(_read_page, pub, page_id)
+        else:
+            from jonex_wiki.domain.reading.authored_articles import read_authored
+            result = await asyncio.to_thread(read_authored, pub, page_id, body_override=body_override)
+            if result is None:
+                raise NotFoundError("这篇文章没有可编辑稿")
         source_links = result.pop("source_link_documents", None)
         from jonex_wiki.adapters.bundle_view import DirectoryBundleView
         from jonex_wiki.domain.reading.image_service import page_images
@@ -1028,10 +1268,18 @@ class WikiApplication:
         result["bundle_sha"] = pub.name
         return result
 
-    async def get_page_backlinks(self, tenant_id: str, kb_id: str, path: str) -> dict:
+    async def preview_authored(self, tenant_id: str, kb_id: str, path: str, body: str,
+                               bundle_sha: str = "") -> dict:
+        if len(body.encode()) > 4 * 1024 * 1024:
+            raise ValidationError("预览正文超出 4 MB")
+        async with self.layout.version_lock(tenant_id, kb_id):
+            return await self._read_page_content(
+                tenant_id, kb_id, path, bundle_sha, body_override=body)
+
+    async def get_page_backlinks(self, tenant_id: str, kb_id: str, path: str, *, bundle_sha: str = "") -> dict:
         from jonex_wiki.domain.reading import get_backlinks as _get_backlinks
         async with self.layout.version_lock(tenant_id, kb_id):
-            pub = self._published_dir(tenant_id, kb_id)
+            pub = self._read_version(tenant_id, kb_id, bundle_sha)
             await self._ensure_read_visible(tenant_id, kb_id, pub)
             result = await asyncio.to_thread(_get_backlinks, pub, path)
         result["kb_id"] = kb_id
@@ -1046,10 +1294,11 @@ class WikiApplication:
             await self._ensure_read_visible(tenant_id, kb_id, pub)
             return await asyncio.to_thread(_get_claims, pub, page_path=path, document_id=document_id, limit=limit)
 
-    async def list_page_documents(self, tenant_id: str, kb_id: str) -> dict:
+    async def list_page_documents(self, tenant_id: str, kb_id: str, *, bundle_sha: str = "") -> dict:
         from jonex_wiki.domain.reading import list_page_documents as _list_page_documents
         async with self.layout.version_lock(tenant_id, kb_id):
-            pub = self.layout.resolve_published(tenant_id, kb_id)
+            pub = (self._read_version(tenant_id, kb_id, bundle_sha) if bundle_sha
+                   else self.layout.resolve_published(tenant_id, kb_id))
             if pub is None:
                 return {"kb_id": kb_id, "documents": {}}
             await self._ensure_read_visible(tenant_id, kb_id, pub)
@@ -1109,14 +1358,19 @@ class WikiApplication:
                 layout=self.layout, settings=self.settings)
         return self._outline
 
-    async def get_outline(self, tenant_id: str, kb_id: str, document_id: str = "") -> dict:
+    async def get_outline(self, tenant_id: str, kb_id: str, document_id: str = "",
+                          bundle_sha: str = "") -> dict:
         """读目录 + 页面清单（阅读页首屏一次拿全；document_id 非空 = 文档级投影）。"""
         async with self.layout.version_lock(tenant_id, kb_id):
-            pub = self.layout.resolve_published(tenant_id, kb_id)
+            current = self.layout.resolve_published(tenant_id, kb_id)
+            pub = self._read_version(tenant_id, kb_id, bundle_sha) if bundle_sha else current
             if pub is not None:
                 await self._ensure_read_visible(tenant_id, kb_id, pub)
-            result = await self._outline_service().get_view(tenant_id, kb_id, document_id)
+            result = await self._outline_service().get_view(
+                tenant_id, kb_id, document_id, pub=pub, historical=pub != current)
             result["bundle_sha"] = pub.name if pub is not None else None
+            previous = self.layout.previous_publication(tenant_id, kb_id)
+            result["previous_revision"] = previous.name if previous is not None else None
             return result
 
     async def draft_outline(self, tenant_id: str, kb_id: str, request: dict,
@@ -1148,15 +1402,15 @@ class WikiApplication:
 
     async def put_prompt(self, tenant_id: str, kb_id: str, prompt_key: str,
                          template: str, expected_version: int,
-                         *, compile_model: str = "") -> dict:
+                         *, compile_model: str = "", request_compile: bool = False) -> dict:
         async with self.layout.version_lock(tenant_id, kb_id):
             return await self._put_prompt_locked(
                 tenant_id, kb_id, prompt_key, template, expected_version,
-                compile_model=compile_model)
+                compile_model=compile_model, request_compile=request_compile)
 
     async def _put_prompt_locked(self, tenant_id: str, kb_id: str, prompt_key: str,
                                  template: str, expected_version: int,
-                                 *, compile_model: str = "") -> dict:
+                                 *, compile_model: str = "", request_compile: bool = False) -> dict:
         if prompt_key not in PUBLIC_PROMPT_KEYS:
             raise ValidationError(f"未知 prompt_key: {prompt_key}")
         validate_template(prompt_key, template)
@@ -1166,7 +1420,7 @@ class WikiApplication:
                                             prompt_key=prompt_key, template=template,
                                             expected_version=expected_version)
             task, created = (None, False)
-            if previous.template.strip() != template.strip():
+            if request_compile or previous.template.strip() != template.strip():
                 task, created = await self._queue_compile_after_prompt_edit(
                     s, tenant_id, kb_id, compile_model)
             await s.commit()
@@ -1208,6 +1462,7 @@ class WikiApplication:
         """
         if not await DocumentRepo().list_parsed_for_compile(session, tenant_id, kb_id):
             return None, False
+        await self._require_no_mixed_compile(session, tenant_id, kb_id)
         queued = await TaskRepo().queued_compile_for_kb(session, tenant_id, kb_id)
         if queued is not None:
             TaskRepo.restamp_compile_model(queued, compile_model)

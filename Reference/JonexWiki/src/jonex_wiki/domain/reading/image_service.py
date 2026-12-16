@@ -9,7 +9,9 @@ import tempfile
 from contextlib import closing
 from pathlib import Path
 
-from jonex_wiki.domain.engine.compile.image_index import INDEX, SCHEMA, search_tokens
+from jonex_wiki.domain.engine.compile.image_index import (
+    INDEX, SCHEMA, located_asset_context, search_tokens,
+)
 from jonex_wiki.kernel.errors import NotFoundError, ValidationError
 
 CATALOG = "query/media_catalog.json"
@@ -36,6 +38,15 @@ def open_index(view):
     return view.open_sqlite(INDEX)
 
 
+def _with_context(view, asset, sources):
+    path = asset.get("source_path")
+    if not path or not asset.get("located_context"):
+        return asset
+    if path not in sources:
+        sources[path] = view.read_bytes(path).decode("utf-8")
+    return {**asset, "context_evidence": located_asset_context(asset, sources[path])}
+
+
 def get_image(view, asset_id, document_id=""):
     if not ASSET_ID.fullmatch(asset_id or ""):
         raise ValidationError("IMAGE_ID_INVALID")
@@ -59,7 +70,7 @@ def get_image(view, asset_id, document_id=""):
         asset = None
     if asset is None or document_id and asset["document_id"] != document_id:
         raise NotFoundError("IMAGE_NOT_IN_DOCUMENT_OR_VERSION")
-    return {**asset, "bundle_sha": view.manifest_hash, "occurrence_id": asset_id}
+    return {**_with_context(view, asset, {}), "bundle_sha": view.manifest_hash, "occurrence_id": asset_id}
 
 
 def find_images(view, options):
@@ -151,9 +162,10 @@ def find_images(view, options):
             (*params, limit, offset),
         ).fetchall()
         count = db.execute("SELECT count(*) FROM images").fetchone()[0]
+        sources = {}
         items = [
             {
-                **json.loads(row[0]),
+                **_with_context(view, json.loads(row[0]), sources),
                 "bundle_sha": view.manifest_hash,
                 "score": -row[1],
                 "score_kind": "lexical_rank",
@@ -202,9 +214,9 @@ def page_images(view, paths, body, limit=24):
             + " ORDER BY i.id,p.page LIMIT ?",
             (*paths, limit * 2),
         ).fetchall()
-    out, seen = [], set()
+    out, seen, sources = [], set(), {}
     for raw, anchor, method, source_page in rows:
-        asset = json.loads(raw)
+        asset = _with_context(view, json.loads(raw), sources)
         if asset["asset_id"] in seen or len(out) >= limit:
             continue
         seen.add(asset["asset_id"])

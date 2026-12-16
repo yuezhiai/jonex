@@ -15,6 +15,7 @@ dependencies = [
     "python-multipart>=0.0.9",
     "openai>=1.50",
     "jieba>=0.42",
+    "leidenalg>=0.11,<0.12",
     "structlog>=24.1",
     "pillow>=11.0",
 ]

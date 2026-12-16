@@ -1,92 +1,40 @@
-/**
- * [jonex] Wiki 阅读界面首页：主题卡片 + 目录状态（生成/调整/过期提示）。
- *
- * 未生成目录时不留白：直接按引擎分类目录给出可点页面列表，
- * 并在有写权限时引导「生成目录」（AI 起草阅读顺序）。
- */
-import React, { useMemo, useState } from 'react';
+/** Wiki reading home with a direct article list for older releases without a saved outline. */
+import React, { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Alert, Button, Card, Empty, Tag } from 'antd';
+import { Alert, Button, Card, Tag } from 'antd';
 import {
-  BulbOutlined,
   FileTextOutlined,
-  ThunderboltOutlined,
 } from '@ant-design/icons';
 import type { WikiOutline, WikiReaderPage } from '@/types/domainKnowledge';
-import { countEntries, roleLabelKey } from './wikiMarkdown';
+import { countEntries } from './wikiMarkdown';
 
 interface WikiHomeViewProps {
   pages: WikiReaderPage[];
+  standalone: WikiReaderPage[];
   outline: WikiOutline | null;
   stale: boolean;
-  canWrite: boolean;
-  busy: boolean;
   generatedAt: string | null;
   onOpenTopic: (nodeId: string) => void;
   onOpenPage: (path: string) => void;
-  onDraft: () => void;
 }
 
 export default function WikiHomeView({
   pages,
+  standalone,
   outline,
   stale,
-  canWrite,
-  busy,
   generatedAt,
   onOpenTopic,
   onOpenPage,
-  onDraft,
 }: WikiHomeViewProps) {
   const { t } = useTranslation();
-  const [expandedCategory, setExpandedCategory] = useState<string>('');
-
-  const categoryGroups = useMemo(() => {
-    const groups = new Map<string, WikiReaderPage[]>();
-    for (const page of pages) {
-      const key = page.category || t('domainKnowledge.wikiReader.unclassified');
-      groups.set(key, [...(groups.get(key) || []), page]);
-    }
-    return Array.from(groups.entries()).sort((a, b) => b[1].length - a[1].length);
-  }, [pages, t]);
+  const [limit, setLimit] = useState(30);
+  useEffect(() => setLimit(30), [standalone]);
 
   const topics = outline?.topics || [];
 
   return (
     <div>
-      {/* 未生成目录：引导 + 分类兜底 */}
-      {!outline && (
-        <Card
-          style={{ borderRadius: 12, border: '1px dashed #cbd5e1', background: '#fbfdff' }}
-          styles={{ body: { padding: '20px 24px' } }}
-        >
-          <div style={{ display: 'flex', gap: 14, alignItems: 'flex-start' }}>
-            <div style={{ fontSize: 22, color: 'var(--yx-accent)' }}>
-              <BulbOutlined />
-            </div>
-            <div style={{ flex: 1 }}>
-              <div style={{ fontSize: 16, fontWeight: 600, color: 'var(--yx-brand-dark)' }}>
-                {t('domainKnowledge.wikiReader.emptyTitle')}
-              </div>
-              <div style={{ fontSize: 13, color: 'var(--yx-text-secondary)', marginTop: 6, lineHeight: 1.8 }}>
-                {t('domainKnowledge.wikiReader.emptyDesc')}
-              </div>
-              <div style={{ marginTop: 12 }}>
-                {canWrite ? (
-                  <Button type="primary" icon={<ThunderboltOutlined />} loading={busy} onClick={onDraft}>
-                    {t('domainKnowledge.wikiReader.generate')}
-                  </Button>
-                ) : (
-                  <span style={{ fontSize: 12, color: 'var(--yx-text-muted)' }}>
-                    {t('domainKnowledge.wikiReader.needWritePermission')}
-                  </span>
-                )}
-              </div>
-            </div>
-          </div>
-        </Card>
-      )}
-
       {/* 目录已生成：总览 + 主题卡片 */}
       {outline && (
         <div>
@@ -124,14 +72,11 @@ export default function WikiHomeView({
             <div style={{ marginTop: 8, fontSize: 14, color: '#475569', lineHeight: 1.8 }}>{outline.overview}</div>
           )}
 
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))',
-              gap: 14,
-              marginTop: 16,
-            }}
-          >
+        </div>
+      )}
+
+      <div style={{ display: 'grid', gap: 14, marginTop: 16,
+        gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 280px), 1fr))' }}>
             {topics.map((topic) => {
               const count = countEntries(topic);
               const preview = collectPreviewEntries(topic, 4);
@@ -148,7 +93,9 @@ export default function WikiHomeView({
                   styles={{ body: { padding: '16px 18px' } }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <span style={{ fontSize: 15, fontWeight: 600, color: 'var(--yx-brand-dark)', flex: 1 }}>
+                    <span title={topic.title} style={{ fontSize: 15, fontWeight: 600, color: 'var(--yx-brand-dark)', flex: 1,
+                      minWidth: 0, overflowWrap: 'anywhere', display: '-webkit-box', WebkitBoxOrient: 'vertical',
+                      WebkitLineClamp: 2, overflow: 'hidden' }}>
                       {topic.kind === 'unclassified' ? t('domainKnowledge.wikiReader.unclassified') : topic.title}
                     </span>
                     <Tag
@@ -169,7 +116,7 @@ export default function WikiHomeView({
                         key={entry.path}
                         style={{
                           fontSize: 13,
-                          color: '#2563eb',
+                          color: '#355861',
                           lineHeight: 1.9,
                           whiteSpace: 'nowrap',
                           overflow: 'hidden',
@@ -194,61 +141,16 @@ export default function WikiHomeView({
                 </Card>
               );
             })}
-          </div>
-        </div>
-      )}
-
-      {/* 分类兜底浏览（未生成目录时的主要入口；已生成时作为附录） */}
-      {!outline && (
-        <div style={{ marginTop: 20 }}>
-          <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--yx-brand-dark)', marginBottom: 10 }}>
-            <FileTextOutlined /> {t('domainKnowledge.wikiReader.browseByCategory')}
-          </div>
-          {categoryGroups.length === 0 ? (
-            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('domainKnowledge.wikiReader.noPages')} />
-          ) : (
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))',
-                gap: 12,
-              }}
-            >
-              {categoryGroups.map(([category, items]) => (
-                <Card
-                  key={category}
-                  hoverable
-                  onClick={() => setExpandedCategory((prev) => (prev === category ? '' : category))}
-                  style={{ borderRadius: 12, border: '1px solid var(--yx-border-light)' }}
-                  styles={{ body: { padding: '14px 16px' } }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <span style={{ fontSize: 14, fontWeight: 600, color: 'var(--yx-brand-dark)', flex: 1 }}>{category}</span>
-                    <Tag style={{ margin: 0 }}>{items.length}</Tag>
-                  </div>
-                  {expandedCategory === category && (
-                    <div style={{ marginTop: 10, maxHeight: 260, overflowY: 'auto' }}>
-                      {items.map((page) => (
-                        <div
-                          key={page.path}
-                          style={{ fontSize: 13, color: '#2563eb', lineHeight: 1.9 }}
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            onOpenPage(page.path);
-                          }}
-                        >
-                          <span style={{ color: 'var(--yx-text-muted)', marginRight: 6 }}>[{t(roleLabelKey(page.type))}]</span>
-                          {page.title}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </Card>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
+          {standalone.slice(0, limit).map(page => (
+            <button key={page.path} type="button" className="wiki-reader-entry-card"
+              data-wiki-entry-path={page.path} onClick={() => onOpenPage(page.path)}>
+              <span className="wiki-reader-entry-title"><FileTextOutlined />{page.title}</span>
+              {page.description && <span className="wiki-reader-entry-description">{page.description}</span>}
+            </button>
+          ))}
+      </div>
+      {standalone.length > limit && <Button type="text" style={{ marginTop: 10 }}
+        onClick={() => setLimit(current => current + 30)}>{t('wikiTableReading.showMore')}</Button>}
 
     </div>
   );

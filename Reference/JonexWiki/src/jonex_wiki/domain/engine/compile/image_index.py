@@ -1,5 +1,6 @@
 """Immutable, source-only image search. No graphs, embeddings or model calls."""
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -44,6 +45,15 @@ def _documents_by_page(pub):
     return docs
 
 
+def located_asset_context(asset, source_body):
+    if (not asset.get("located_context") or not source_body
+            or hashlib.sha256(source_body.encode()).hexdigest() != asset.get("source_body_sha256")):
+        return []
+    return [{**ref, "path": asset["source_path"], "text": source_body[start:end]}
+            for ref in asset["located_context"]
+            if 0 <= (start := ref["start_char"]) < (end := ref["end_char"]) <= len(source_body)]
+
+
 def build_image_index(pub, catalog):
     target = Path(pub) / INDEX
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -78,6 +88,7 @@ def build_image_index(pub, catalog):
                 json.dumps(catalog.get("unresolved", []), ensure_ascii=False),
             ),
         )
+        source_cache = {}
         for number, asset in enumerate(catalog["assets"], 1):
             db.execute(
                 "INSERT INTO images VALUES(?,?,?,?)",
@@ -88,11 +99,19 @@ def build_image_index(pub, catalog):
                     json.dumps(asset, ensure_ascii=False),
                 ),
             )
+            source = asset.get("source_path")
+            located = []
+            if asset.get("located_context") and source:
+                if source not in source_cache:
+                    if len(source_cache) >= 4:
+                        source_cache.pop(next(iter(source_cache)))
+                    source_cache[source] = (Path(pub) / source).read_text("utf-8")
+                located = located_asset_context(asset, source_cache[source])
             fields = [
                 asset.get("label", ""),
                 asset.get("caption", ""),
                 asset.get("ocr_text", ""),
-                asset.get("context", ""),
+                "\n".join([*(r["text"] for r in located), asset.get("context", "")]),
                 asset.get("description", ""),
             ]
             db.execute(

@@ -235,6 +235,7 @@ def _compile_model(data: dict) -> str:
 
 _ACTIONS = {
     "init_kb", "compile_parsed_document", "compile_parsed_documents", "query", "query_start", "query_status", "status", "list_contents",
+    "apply_document_changes", "authored_edit",
     "recompile", "remove_document", "delete_kb", "list_graph", "list_page_graph", "read_page",
     "list_wiki_contents", "get_compile_status", "list_compile_tasks", "get_document_chunks",
     "apply_schema", "reparse", "cancel_task", "cancel_query", "resolve_evidence",
@@ -350,8 +351,14 @@ class JonexWikiCapability(BaseCapability):
         if action not in _ACTIONS:
             return False
         data = request.payload.get("data") or {}
-        if action == "compile_parsed_documents":
+        if action in ("compile_parsed_documents", "apply_document_changes"):
             documents = data.get("documents")
+            if action == "apply_document_changes" and not (
+                isinstance(data.get("change_id"), str)
+                and isinstance(data.get("parent_bundle"), str)
+                and isinstance(data.get("remove_document_ids"), list)
+            ):
+                return False
             return (isinstance(documents, list) and bool(documents) and all(
                 isinstance(d, dict) and d.get("source_path") and d.get("source_name")
                 and d.get("document_id") for d in documents))
@@ -414,22 +421,37 @@ class JonexWikiCapability(BaseCapability):
         if action == "compile_parsed_documents":
             return await app.ingest_parsed_documents(tenant_id, kb_id, data["documents"],
                                                     compile_model=_compile_model(data))
+        if action == "apply_document_changes":
+            return await app.apply_document_changes(
+                tenant_id, kb_id, change_id=data["change_id"], parent_bundle=data["parent_bundle"],
+                documents=data["documents"], remove_document_ids=data["remove_document_ids"],
+                compile_model=_compile_model(data),
+            )
         if action == "compile_parsed_document":
             return await app.ingest_parsed_document(tenant_id, kb_id, data["source_path"],
                                                     data["source_name"], data.get("document_id"),
                                                     compile_model=_compile_model(data))
         if action == "query_start":
             options = {}
-            for key in ("thinking_mode", "query_context", "trace_id"):
+            for key in ("thinking_mode", "query_context", "trace_id", "previous_query_id"):
                 if data.get(key) is not None:
                     options[key] = data[key]
             return await app.query(tenant_id, kb_id, str(data.get("question") or ""), **options)
         if action == "query_status":
             query_id = str(data.get("query_id") or "")
-            state = await app.get_task(tenant_id, query_id)
-            if state.get("kind") != "query" or state.get("kb_id") != kb_id:
-                raise ValueError("Query does not belong to this knowledge base")
-            status = str(state.get("status") or "")
+            # Keep short status reads local to Wiki. Each get_task releases
+            # its database session before we sleep. Old callers return at once.
+            wait = data.get("wait_ms")
+            deadline = time.monotonic() + (min(wait, 4000) / 1000 if type(wait) is int else 0)
+            while True:
+                state = await app.get_task(tenant_id, query_id)
+                if state.get("kind") != "query" or state.get("kb_id") != kb_id:
+                    raise ValueError("Query does not belong to this knowledge base")
+                status = str(state.get("status") or "")
+                remaining = deadline - time.monotonic()
+                if status not in ("queued", "running") or remaining <= 0:
+                    break
+                await asyncio.sleep(min(0.25, remaining))
             return {"status": status, "progress": state.get("progress") or {},
                     "error": state.get("error") if status in ("failed", "cancelled") else None,
                     "result": _project_query_result(state.get("result") or {}, query_id,
@@ -473,7 +495,10 @@ class JonexWikiCapability(BaseCapability):
             # 内容清单 = 已发布 Wiki 页面清单
             return await app.list_pages(tenant_id, kb_id)
         if action == "read_page":
-            return await self._read_page(app, tenant_id, kb_id, str(data.get("path") or ""))
+            return await self._read_page(app, tenant_id, kb_id, str(data.get("path") or ""),
+                                         bundle_sha=str(data.get("bundle_sha") or ""))
+        if action == "authored_edit":
+            return await self._authored_edit(app, tenant_id, kb_id, data)
         if action == "query_graph":
             from jonex_wiki.domain.reading.graph_service import QUERY_FIELDS
             operation = str(data.get("operation") or "")
@@ -495,6 +520,9 @@ class JonexWikiCapability(BaseCapability):
                 return await service.configure(tenant_id, kb_id, data.get("scenario_id"), options, str(data.get("actor") or ""))
             return await service.operation(tenant_id, kb_id, data.get("scenario_id"), operation, options, str(data.get("actor") or ""))
         if action == "query_resources":
+            if data.get("operation") == "compile_history":
+                from .compile_history import read_compile_history
+                return await read_compile_history(app, tenant_id, kb_id, data.get("options") or {})
             return await app.query_resources(tenant_id, kb_id, str(data.get("operation") or ""),
                 data.get("options") or {})
         if action == "list_graph":
@@ -507,14 +535,19 @@ class JonexWikiCapability(BaseCapability):
         if action == "get_wiki_backlinks":
             return await self._get_backlinks(app, tenant_id, kb_id,
                                              str(data.get("path") or ""),
-                                             str(data.get("document_id") or ""))
+                                             str(data.get("document_id") or ""),
+                                             bundle_sha=str(data.get("bundle_sha") or ""))
         if action == "get_wiki_claims":
             return await self._get_claims(app, tenant_id, kb_id,
                                           str(data.get("path") or ""),
                                           str(data.get("document_id") or ""),
                                           _as_int(data.get("limit")) or _MAX_CLAIMS_PER_QUERY)
         if action == "list_wiki_outline":
-            return await app.get_outline(tenant_id, kb_id, str(data.get("document_id") or ""))
+            bundle_sha = str(data.get("bundle_sha") or "")
+            result = await app.get_outline(tenant_id, kb_id, str(data.get("document_id") or ""),
+                                           **({"bundle_sha": bundle_sha} if bundle_sha else {}))
+            result["base_revision"] = result.get("bundle_sha")
+            return result
         if action == "draft_wiki_outline":
             return await app.draft_outline(
                 tenant_id, kb_id, _outline_request(data), user_id=data.get("user_id"))
@@ -844,7 +877,40 @@ class JonexWikiCapability(BaseCapability):
             "truncated_reason": truncated_reason,
         }
 
-    async def _read_page(self, app, tenant_id: str, kb_id: str, path: str) -> dict:
+    @staticmethod
+    async def _authored_edit(app, tenant_id: str, kb_id: str, data: dict) -> dict:
+        from base64 import b64encode
+
+        from jonex_wiki.kernel.errors import ValidationError
+
+        scope = (tenant_id, kb_id)
+        operation = data.get("operation")
+        revision = str(data.get("bundle_sha") or "")
+        if operation == "versions":
+            return await app.authored_versions(*scope)
+        if operation == "article":
+            return await app.get_authored_edit(*scope, str(data.get("path") or ""), bundle_sha=revision)
+        if operation == "merge_draft":
+            from jonex_wiki.domain.reading.authored_edits import merge_article
+
+            fields = [data.get(field) for field in ("base_body", "body", "published_body")]
+            if not all(isinstance(body, str) and len(body.encode()) <= 4 * 1024 * 1024 for body in fields):
+                raise ValidationError("合并预览正文无效")
+            body, conflicts = await asyncio.to_thread(merge_article, *fields)
+            return {"markdown": body, "conflicts": conflicts}
+        if operation == "preview":
+            return await app.preview_authored(*scope, str(data.get("path") or ""),
+                                              str(data.get("body") or ""), bundle_sha=revision)
+        if operation == "publish":
+            return await app.publish_authored(*scope, data.get("payload"))
+        if operation == "restore":
+            return await app.restore_authored(*scope, revision, expected_current=str(data.get("expected_current") or ""))
+        if operation == "asset":
+            content, metadata = await app.read_authored_asset(*scope, str(data.get("asset_id") or ""), bundle_sha=revision)
+            return {"content_base64": b64encode(content).decode("ascii"), "media_type": metadata["mime_type"]}
+        raise ValidationError("未知 Wiki 编辑操作")
+
+    async def _read_page(self, app, tenant_id: str, kb_id: str, path: str, *, bundle_sha: str = "") -> dict:
         """读取 Wiki 页面并投影为阅读侧形状（正文 + 元数据 + 页面级 References）。
 
         路径口径两套并存：
@@ -871,9 +937,10 @@ class JonexWikiCapability(BaseCapability):
         else:
             raise ValidationError(f"无效页面路径: {path}")
 
-        res = await app.read_page(tenant_id, kb_id, engine_path)
+        res = await app.read_page(tenant_id, kb_id, engine_path, **({"bundle_sha": bundle_sha} if bundle_sha else {}))
         index = res.get("index") or {}
         page = res.get("page") or {}
+        source_links = res.get("source_links")
         ptype = str(res.get("type") or _SECTION_BY_TYPE.get(section, "concept"))
         stem_out = _page_stem(engine_path, ptype)
         section_out = _SECTION_BY_TYPE.get(ptype)
@@ -941,12 +1008,13 @@ class JonexWikiCapability(BaseCapability):
             ][:100],
             # ── 页面级 References（源文档溯源）──
             "references": references,
+            "source_links": source_links if isinstance(source_links, dict) else {},
             "content": res.get("body") or "",
             "table_data": res.get("table_data"),
         }
 
     async def _get_backlinks(self, app, tenant_id: str, kb_id: str, path: str,
-                             document_id: str = "") -> dict:
+                             document_id: str = "", *, bundle_sha: str = "") -> dict:
         """「链入本页」：谁链接到了这一页（维基百科 What links here）。
 
         数据来自引擎 ``get_page_backlinks``（编译期 links 反向 + 正文提及，识别口径
@@ -959,11 +1027,12 @@ class JonexWikiCapability(BaseCapability):
         engine_path = raw if raw.endswith(".md") else (
             _section_to_engine_path(raw.partition("/")[0], raw.partition("/")[2])
             if raw.partition("/")[0] in _SECTION_PREFIX and raw.partition("/")[1] else raw)
-        backlinks = await app.get_page_backlinks(tenant_id, kb_id, engine_path)
-        docs_index = (await app.list_page_documents(tenant_id, kb_id)).get("documents", {})
+        version = {"bundle_sha": bundle_sha} if bundle_sha else {}
+        backlinks = await app.get_page_backlinks(tenant_id, kb_id, engine_path, **version)
+        docs_index = (await app.list_page_documents(tenant_id, kb_id, **version)).get("documents", {})
         page_docs = docs_index.get(engine_path) or ()
         # 反向链接 source 的展示标题来自引擎 list_pages（PageIndexEntry.title）
-        pages = (await app.list_pages(tenant_id, kb_id)).get("pages", []) or []
+        pages = (await app.list_pages(tenant_id, kb_id, **version)).get("pages", []) or []
         titles: dict[str, str] = {}
         for p in pages:
             ppath = str(p.get("path") or "")
@@ -1044,6 +1113,8 @@ class JonexWikiCapability(BaseCapability):
         expected_version = 0 if current["version"] is None else current["version"]
         prompt = await self._app.put_prompt(tenant_id, kb_id, _SCHEMA_PROMPT_KEY,
                                             data["agents_md"], expected_version,
-                                            compile_model=compile_model)
+                                            compile_model=compile_model,
+                                            **({"request_compile": True} if isinstance(config, dict)
+                                               and config.get("generate") is True else {}))
         return {"applied": True, "schema_version": schema_version,
                 "prompt_key": _SCHEMA_PROMPT_KEY, "prompt": prompt}

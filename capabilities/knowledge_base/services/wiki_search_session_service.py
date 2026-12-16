@@ -8,7 +8,9 @@ from jonex_core.common.cache import get_redis_client
 from jonex_core.common.config import config
 from jonex_core.common.exceptions import ResourceNotFoundError
 from jonex_core.common.timeout_budget import spawn_detached
-from jonex_core.common.wiki_search_session import SESSION_TTL, session_key
+from jonex_core.common.wiki_search_session import (
+    FOLLOWUP_MESSAGES, SESSION_TTL, WikiFollowupError, session_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +125,30 @@ class WikiSearchSessionService:
             raise ResourceNotFoundError(message="Wiki search session not found")
         return redis, key, state
 
+    async def resolve_followup_query(self, tenant_id: str, user_id: str,
+                                     session_id: str, kb_id: str) -> str:
+        """Resolve an explicit follow-up from the previous task's server-owned state."""
+        if not user_id or user_id == "anonymous":
+            raise WikiFollowupError()
+        try:
+            _, _, state = await self._owned(tenant_id, user_id, session_id)
+            result = json.loads(state.get("result") or "{}")
+        except (ResourceNotFoundError, ValueError, TypeError) as exc:
+            raise WikiFollowupError() from exc
+
+        query_field = f"query:{kb_id}"
+        query_id = state.get(query_field, "")
+        if (state.get("status") != "done" or not isinstance(result, dict)
+                or result.get("knowledge_base_ids") != [kb_id]
+                or {field for field in state if field.startswith("query:")} != {query_field}
+                or not (isinstance(query_id, str) and query_id.startswith("qry-") and 4 < len(query_id) <= 64)):
+            raise WikiFollowupError()
+        try:
+            await self._assert_session_scopes(tenant_id, user_id, state, {kb_id})
+        except ResourceNotFoundError as exc:
+            raise WikiFollowupError() from exc
+        return query_id
+
     async def start(self, tenant_id, user_id, payload, search, trace_id):
         session_id = uuid.uuid4().hex
         key = session_key(tenant_id, session_id)
@@ -150,14 +176,18 @@ class WikiSearchSessionService:
             except asyncio.CancelledError:
                 pass
             except Exception as exc:
-                reason = f"timeout after {limit}s" if isinstance(exc, asyncio.TimeoutError) else exc
-                logger.warning("Wiki search session %s failed: %s", session_id, reason)
+                if isinstance(exc, WikiFollowupError):
+                    message, code = exc.message, exc.reason
+                else:
+                    reason = f"timeout after {limit}s" if isinstance(exc, asyncio.TimeoutError) else exc
+                    logger.warning("Wiki search session %s failed: %s", session_id, reason)
+                    message, code = "Wiki search failed; please retry", ""
                 await redis.eval("""
                   if redis.call('HGET', KEYS[1], 'status') == 'running' then
-                    redis.call('HSET', KEYS[1], 'status', 'failed', 'error', ARGV[1])
+                    redis.call('HSET', KEYS[1], 'status', 'failed', 'error', ARGV[1], 'error_code', ARGV[2])
                   end
                   return 1
-                """, 1, key, "Wiki search failed; please retry")
+                """, 1, key, message, code)
             finally:
                 self._tasks.pop(key, None)
 
@@ -189,7 +219,8 @@ class WikiSearchSessionService:
             await self._assert_session_scopes(tenant_id, user_id, state, required_kbs)
         return {"status": state["status"], "events": events[-96:],
                 "result": json.loads(state["result"]) if state.get("result") else None,
-                "error": state.get("error")}
+                "error": state.get("error"),
+                **({"error_code": state["error_code"]} if state.get("error_code") in FOLLOWUP_MESSAGES else {})}
 
     async def _assert_session_scopes(self, tenant_id, user_id, state, required_kbs=frozenset()):
         from types import SimpleNamespace

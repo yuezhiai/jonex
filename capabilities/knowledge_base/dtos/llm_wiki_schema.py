@@ -8,9 +8,9 @@
 import re
 
 try:
-    from pydantic.v1 import BaseModel, Field, validator
+    from pydantic.v1 import BaseModel, Field, root_validator, validator
 except ImportError:
-    from pydantic import BaseModel, Field, validator
+    from pydantic import BaseModel, Field, root_validator, validator
 
 from typing import Literal, Optional
 
@@ -73,6 +73,34 @@ class LlmWikiConceptType(BaseModel):
         return v
 
 
+class WikiContentComposition(BaseModel):
+    directory: Literal["auto", "topic", "workflow", "custom"] = "auto"
+    articles: Literal["auto", "item", "topic"] = "auto"
+    columns: list[str] = Field(default_factory=list, max_items=12)
+    reader: str = Field(default="", max_length=500)
+
+    @validator("reader")
+    def _trim_reader(cls, value):
+        return value.strip()
+
+    @validator("columns", each_item=True)
+    def _column_name(cls, value):
+        name = value.strip()
+        if not name or len(name) > 40 or "\n" in name or "\r" in name:
+            raise ValueError("栏目名称应为 1 至 40 个字符")
+        return name
+
+    @root_validator(skip_on_failure=True)
+    def _has_custom_columns(cls, values):
+        if values["directory"] == "custom":
+            if not values["columns"]:
+                raise ValueError("自定栏目至少需要一个栏目名称")
+            values["columns"] = list(dict.fromkeys(values["columns"]))
+        else:
+            values["columns"] = []
+        return values
+
+
 class SaveLlmWikiSchemaRequest(BaseModel):
     knowledge_base_id: str = Field(..., min_length=1, max_length=128)
     expected_schema_version: int = Field(..., ge=0)
@@ -85,6 +113,8 @@ class SaveLlmWikiSchemaRequest(BaseModel):
     concept_types: list[LlmWikiConceptType] = Field(default_factory=list)
     # [jonex] 用户自定义追加块（多行 markdown，渲染时原样拼到 AGENTS.md 末尾）
     agents_md_extra: str = Field(default="", max_length=50_000)
+    composition: Optional[WikiContentComposition] = None
+    generate: bool = False
 
 
 class ImportLlmWikiSchemaRequest(BaseModel):

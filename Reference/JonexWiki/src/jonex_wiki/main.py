@@ -108,12 +108,14 @@ def create_app(settings=None, session_factory=None, executor=None):
     from jonex_wiki.api.routers import pages as pages_router
     from jonex_wiki.api.routers import prompts as prompts_router
     from jonex_wiki.api.routers import query as query_router
+    from jonex_wiki.api.routers import resource_media as resource_media_router
     from jonex_wiki.api.routers import tasks as tasks_router
 
     app.include_router(tasks_router.router)
     app.include_router(documents_router.router)
     app.include_router(kbs_router.router)
     app.include_router(pages_router.router)
+    app.include_router(resource_media_router.router, prefix="/reader")
     app.include_router(outline_router.router)
     app.include_router(prompts_router.router)
     app.include_router(compile_router.router)

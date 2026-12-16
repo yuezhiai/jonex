@@ -19,6 +19,9 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 
+from jonex_wiki.domain.engine.compile.source_prep.chunking import PackingError
+from jonex_wiki.domain.engine.compile.source_prep.tables import html_table_grid
+
 VERSION = 'pdf-native-grid-v1'
 NUMBER = re.compile(r'^(?:[$€£¥]?\(?[+−-]?\d[\d,.]*%?\)?%?|[—–−-])$')
 CURRENCY = {'$', '€', '£', '¥'}
@@ -71,7 +74,69 @@ def _text(words):
     return ' '.join(w['text'] for w in words)
 
 
-def recover_region(page, bbox, *, bbox_space='normalized_1000'):
+def _recover_merged_stub(page, crop, words, lines, body_height, observed_html):
+    """Split a merged first parser column only when the original proves every cell."""
+    if len(lines) < 4 or not isinstance(observed_html, str) or len(observed_html) > 256_000:
+        return None
+    try:
+        observed, spans = html_table_grid(observed_html)
+    except PackingError:
+        return None
+    if spans or len(observed) != len(lines) or len(observed[0]) != 2:
+        return None
+
+    segments = [_segments(line) for line in lines]
+    if any(len(row) != 3 for row in segments):
+        return None
+    body = segments[1:]
+    for stub, first, second in body:
+        if NUMBER.fullmatch(_text(stub)) or any(
+            len(cell) != 1 or not NUMBER.fullmatch(cell[0]['text'])
+            or cell[0]['bbox'][3] - cell[0]['bbox'][1] < body_height * .85
+            for cell in (first, second)
+        ):
+            return None
+
+    # Left-aligned totals can have a different right edge from shorter values.
+    starts = [statistics.mean(row[col][0]['bbox'][0] for row in body) for col in (1, 2)]
+    if starts[1] - starts[0] < 14 or any(
+        abs(row[col][0]['bbox'][0] - starts[col - 1]) > 5
+        for row in segments for col in (1, 2)
+    ):
+        return None
+    if any(left[-1]['bbox'][2] >= right[0]['bbox'][0] - 5
+           for row in segments for left, right in zip(row, row[1:])):
+        return None
+
+    rows = [[' '.join(_text(cell).split()) for cell in row] for row in segments]
+    if any(not field for field in rows[0]) or len(set(rows[0])) != 3:
+        return None
+    reconstructed = [[f'{stub} {first}', second] for stub, first, second in rows]
+    if reconstructed != [[' '.join(value.split()) for value in row] for row in observed]:
+        return None
+
+    locations = []
+    for r, row in enumerate(segments, 1):
+        for c, cell in enumerate(row, 1):
+            locations.append({'row': r, 'column': c, 'word_ids': [word['id'] for word in cell],
+                'bbox': [min(word['bbox'][0] for word in cell), min(word['bbox'][1] for word in cell),
+                         max(word['bbox'][2] for word in cell), max(word['bbox'][3] for word in cell)]})
+    word_ids = [word_id for location in locations for word_id in location['word_ids']]
+    if len(word_ids) != len(words) or len(set(word_ids)) != len(words):
+        return None
+    header_ids = [location['word_ids'] for location in locations[:3]]
+    digest = hashlib.sha256(json.dumps({'rows': rows, 'coordinates': locations, 'header_word_ids': header_ids},
+        ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return {'status': 'accepted', 'processor': VERSION, 'rows': rows, 'cell_locations': locations,
+        'header_stub_text': rows[0][0], 'header_word_ids': header_ids,
+        'header_projection': 'observed_merged_stub_split', 'page_number': page['page_number'],
+        'bbox_points': crop, 'coordinate_space': 'pdf_points_top_left', 'body_word_coverage': 'exact_once',
+        'body_word_count': len(word_ids) - sum(map(len, header_ids)), 'projection_sha256': digest,
+        'row_roles': {str(i): 'values_present' for i in range(1, len(rows) + 1)},
+        'source_fidelity': 'native_words_verified;layout_inferred', 'column_left_edges': starts, 'words': words}
+
+
+def recover_region(page, bbox, *, bbox_space='normalized_1000', observed_html=None):
     """Return a source-backed projection or an explicit refusal.
 
     Numeric right edges establish column tracks. Repeated group headings may
@@ -106,7 +171,8 @@ def recover_region(page, bbox, *, bbox_space='normalized_1000'):
             clusters.append([w])
     clusters = [c for c in clusters if len(c) >= 3]
     if not 2 <= len(clusters) <= 32:
-        return reject('PDF_NATIVE_COLUMN_TRACKS_UNPROVEN')
+        return (_recover_merged_stub(page, crop, words, lines, body_height, observed_html)
+                or reject('PDF_NATIVE_COLUMN_TRACKS_UNPROVEN'))
     edges = [statistics.mean(w['bbox'][2] for w in c) for c in clusters]
     spacing = statistics.median(b-a for a,b in zip(edges,edges[1:]))
     if min(b-a for a,b in zip(edges,edges[1:])) < 14:
@@ -224,7 +290,8 @@ def supplement_pdf(items, original: Path, output_dir: Path, *, max_pages=128):
         pages={}
     for index,item in candidates:
         page=pages.get(item['page_idx']+1)
-        repaired=recover_region(page,item['bbox']) if page else {'status':'rejected','reason':'PDF_NATIVE_PAGE_UNAVAILABLE'}
+        repaired = (recover_region(page, item['bbox'], observed_html=item.get('table_body')) if page
+                    else {'status': 'rejected', 'reason': 'PDF_NATIVE_PAGE_UNAVAILABLE'})
         decision={'item_index':index,**repaired}
         report['decisions'].append(decision)
         if repaired['status']!='accepted':continue

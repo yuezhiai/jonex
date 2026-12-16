@@ -233,6 +233,20 @@ def _payload_json(interpretation: Mapping[str, Any] | None) -> Dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
+def _native_pdf_header_stub(payload):
+    repair = payload.get("pdf_native_repair")
+    if (not isinstance(repair, dict) or repair.get("status") != "accepted"
+            or repair.get("body_word_coverage") != "exact_once"
+            or repair.get("header_projection") != "composed_native_word_paths"
+            or repair.get("source_fidelity") != "native_words_verified;layout_inferred"):
+        return None
+    text = repair.get("header_stub_text")
+    if not isinstance(text, str):
+        return None
+    text = " ".join(text.split())
+    return text if 0 < len(text.encode("utf-8")) <= 256 else None
+
+
 def _excerpt(text: str, limit: int) -> tuple[str, bool]:
     """Return the text, or an explicitly marked excerpt beyond ``limit`` bytes."""
     encoded = text.encode("utf-8")
@@ -473,6 +487,8 @@ class TableReader:
                            "path": list(field.path), "header_rows": list(field.header_rows),
                            "unit": field.unit, "label_source": field.label_source}
                           for field in runtime.header.fields]
+            if stub := _native_pdf_header_stub(payload):
+                header_state["source_header_stub"] = stub
             if not grid_state.get('present'):
                 # An old failed structure reading can coexist with a real,
                 # sparse native grid. Raw coordinates remain readable; this
@@ -666,7 +682,8 @@ class TableReader:
 
         with self._connection() as connection:
             table = connection.execute(
-                "SELECT * FROM logical_tables WHERE table_id=?", (scope.table_id,)).fetchone()
+                "SELECT t.*,s.date_epoch FROM logical_tables t JOIN sheets s USING(sheet_id) "
+                "WHERE table_id=?", (scope.table_id,)).fetchone()
             header_rows = self._header_rows(inspect, table["row_start"])
             header_context = self._raw_header_context(connection, inspect, table, header_rows,
                                                       column_start, column_end)
@@ -752,6 +769,38 @@ class TableReader:
                 response = assemble(min(candidate, window))
             return response
 
+    def read_sheet_coordinates(self, table_id, row_start, column_start, row_end, column_end):
+        """Read native workbook positions across the sheet's logical regions."""
+        with self._connection() as connection:
+            table = connection.execute(
+                "SELECT t.*,s.date_epoch FROM logical_tables t JOIN sheets s USING(sheet_id) "
+                "WHERE table_id=?", (table_id,)).fetchone()
+            if not table or table["date_epoch"] not in ("1900", "1904"):
+                raise ValueError("TABLE_NATIVE_SHEET_REQUIRED")
+            minimum_row, minimum_column, maximum_row, maximum_column = connection.execute(
+                "SELECT min(row_start),min(column_start),max(row_end),max(column_end) "
+                "FROM logical_tables WHERE sheet_id=?", (table["sheet_id"],)).fetchone()
+            if not (minimum_row <= row_start <= row_end <= maximum_row
+                    and minimum_column <= column_start <= column_end <= maximum_column):
+                raise ValueError("TABLE_SHEET_RANGE_OUT_OF_BOUNDS")
+            overlapping = connection.execute(
+                "SELECT table_id,row_start,column_start,column_end FROM logical_tables "
+                "WHERE sheet_id=? AND row_start<=? AND row_end>=? AND column_start<=? AND column_end>=? "
+                "ORDER BY ordinal",
+                (table["sheet_id"], row_end, row_start, column_end, column_start)).fetchall()
+            cells = [self._raw_cell(connection, table, row, column)
+                     for row in range(row_start, row_end + 1)
+                     for column in range(column_start, column_end + 1)]
+            headers = []
+            for region in overlapping:
+                inspection = self.inspect(region["table_id"])
+                context = self._raw_header_context(
+                    connection, inspection, table, self._header_rows(inspection, region["row_start"]),
+                    max(column_start, region["column_start"]), min(column_end, region["column_end"]))
+                headers.append({"table_id": region["table_id"], "columns": context,
+                                "header_state": inspection.get("header_state", {}).get("confirmed")})
+        return {"cells": cells, "headers": headers, "coverage": "complete"}
+
     def _header_rows(self, inspect: Mapping[str, Any], row_start: int) -> List[int]:
         """The stored header rows of the effective interpretation of this table."""
         rows: set[int] = set()
@@ -795,37 +844,45 @@ class TableReader:
 
     @staticmethod
     def _raw_cell(connection, table, row_index: int, column_index: int) -> Dict[str, Any]:
-        """One stored cell exactly as saved, with its merge anchor when covered.
-
-        A coordinate inside the table bounds with no stored cell row is returned
-        as an explicit absent coordinate rather than dropped, so a page never
-        silently shifts the coordinates it claims to have delivered.
-        """
+        """Return the saved cell and resolve an explicitly saved merge anchor."""
         row = connection.execute(
             "SELECT coordinate,raw_type,raw_value,formula,cached_value,number_format,"
             "date_candidate,empty_kind,hidden_row,hidden_column FROM cells "
             "WHERE sheet_id=? AND row_index=? AND column_index=?",
             (table["sheet_id"], row_index, column_index)).fetchone()
+        native = "date_epoch" in table.keys() and table["date_epoch"] in ("1900", "1904")
         if row is None:
-            return {"coordinate": "R{}C{}".format(row_index, column_index),
-                    "row_index": row_index, "column_index": column_index,
-                    "raw_type": None, "raw_value": None, "empty_kind": None,
-                    "absent": True}
-        cell = dict(row)
+            if native:
+                letters = []
+                value = column_index
+                while value:
+                    value, digit = divmod(value - 1, 26)
+                    letters.append(chr(65 + digit))
+                coordinate = "".join(reversed(letters)) + str(row_index)
+            else:
+                coordinate = "R{}C{}".format(row_index, column_index)
+            cell = {"coordinate": coordinate, "raw_type": None, "raw_value": None,
+                    "empty_kind": None, "absent": True}
+        else:
+            cell = dict(row)
         cell["row_index"], cell["column_index"] = row_index, column_index
         if cell.get("formula") and cell.get("cached_value") is None:
             cell["value_status"] = "formula_without_cached_value"
         anchor = connection.execute(
-            "SELECT anchor FROM merges WHERE sheet_id=? AND row_start<=? AND column_start<=? "
-            "AND row_end>=? AND column_end>=?",
+            "SELECT m.anchor,a.raw_value,a.cached_value,a.formula FROM merges m "
+            "LEFT JOIN cells a ON a.sheet_id=m.sheet_id "
+            "AND a.row_index=m.row_start AND a.column_index=m.column_start "
+            "WHERE m.sheet_id=? AND m.row_start<=? AND m.column_start<=? "
+            "AND m.row_end>=? AND m.column_end>=?",
             (table["sheet_id"], row_index, column_index, row_index, column_index)).fetchone()
         if anchor is not None:
             cell["merge_anchor"] = anchor["anchor"]
-            cell["merge_role"] = ("anchor" if anchor["anchor"] == cell["coordinate"]
-                                  else "covered")
+            cell["merge_role"] = ("anchor" if anchor["anchor"] == cell["coordinate"] else "covered")
             if cell["merge_role"] == "covered":
-                cell["effective_value"] = (cell["cached_value"] if cell["cached_value"] is not None
-                                           else cell["raw_value"])
+                own = cell.get("cached_value") if cell.get("formula") else cell.get("raw_value")
+                cell["effective_value"] = (
+                    own if cell.get("formula") or own not in (None, "") else
+                    anchor["cached_value"] if anchor["formula"] else anchor["raw_value"])
         return cell
 
     @staticmethod
@@ -1030,6 +1087,13 @@ class TableReader:
         target_columns = sorted(target_columns)
         with self._connection() as connection:
             table = connection.execute("SELECT * FROM logical_tables WHERE table_id=?", (scope.table_id,)).fetchone()
+            physical_location = self._physical_location(connection, scope.table_id)
+            repair = inspect["quality"].get("native_repair")
+            source_header_stub = None
+            if (physical_location["page_number"] is not None and isinstance(repair, dict)
+                    and type(repair.get("page_number")) is int
+                    and repair["page_number"] == physical_location["page_number"]):
+                source_header_stub = _native_pdf_header_stub({"pdf_native_repair": repair})
             header_row = max(field["header_row"] for field in fields.values())
             captions, footnotes = self._observations(connection, scope.table_id)
             notes = self._table_notes(connection, table, header_row)
@@ -1271,7 +1335,9 @@ class TableReader:
                 return {
                     **identity,
                     "table_path": self.bundle_path, "table_title": inspect.get("title"),
-                    "physical_location": self._physical_location(connection, scope.table_id),
+                    "physical_location": physical_location,
+                    # Keep the source's left-hand header separate from per-column units.
+                    **({"source_header_stub": source_header_stub} if source_header_stub and cells else {}),
                     # ``header_refs``/``label_refs`` and ``returned_ranges`` are
                     # not emitted: they repeated what ``context_items`` (same
                     # objects, with ``kind``) and ``coverage.read_scope`` already
@@ -1931,11 +1997,14 @@ def full_table_body(connection, source_id: str, table_id: str) -> str:
     sheet_name = str(sheet_row["name"]) if sheet_row is not None else None
     table_info=dict(table)
     stored=connection.execute("SELECT payload_json FROM interpretations WHERE table_id=? ORDER BY version DESC LIMIT 1",(table_id,)).fetchone()
-    if stored:
-        for key,value in json.loads(stored["payload_json"] or "{}").items():
-            if key in {"title_origin","source_name"}:table_info[key]=value
+    payload = _payload_json(stored)
+    for key in ("title_origin", "source_name"):
+        if key in payload:
+            table_info[key] = payload[key]
     body = render_full_table_markdown(source_id, table_info, cells, merges, sheet_name=sheet_name,
         epoch=sheet_row["date_epoch"] if sheet_row is not None else None)
+    if stub := _native_pdf_header_stub(payload):
+        body += "\n\n原件左侧表头：" + stub
     exists = connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='table_observations'").fetchone()
     if exists:
@@ -1956,6 +2025,10 @@ def full_table_body(connection, source_id: str, table_id: str) -> str:
             notes = [(json.loads(observation[key] or "[]") or []) for key in ("caption_json", "footnote_json")]
             body += "\n\n" + "\n".join(str(note) for group in notes for note in (group if isinstance(group, list) else [group]))
             body += "\n来源页：{}".format(observation["page_number"])
+            nearby_notes = raw.get("nearby_table_notes") or []
+            if nearby_notes:
+                body += "\n\n本页表后原文说明（依据适用范围核对）：\n" + "\n".join(
+                    note["text"] for note in nearby_notes)
     return body
 
 

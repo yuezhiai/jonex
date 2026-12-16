@@ -9,6 +9,11 @@ import shlex
 
 
 _ADVICE = {
+    'empty_finder': (
+        'The same catalog lookup has repeatedly returned no hits or related leads. Check the missing '
+        'fact against the relevant original or use a different predicate, source or kind that can '
+        'find it. Keep the requested scope and report any remaining gap.'
+    ),
     'batch_search': (
         'The same filter is returning no matches on successive individual files. Use a single batch '
         'search across the relevant originals with file names and line numbers, or a ranked lookup '
@@ -68,6 +73,58 @@ def _shell_result(output):
     return (int(status[1]) if status else None), body
 
 
+def _empty_finder_key(installed, command, workdir, output):
+    """Recognize exhaustive empty results from the installed catalog search."""
+    if not installed or len(output) > 4096 or re.search(r"[\r\n`$|;&<>]", command):
+        return None
+    status, body = _shell_result(output)
+    if status != 0:
+        return None
+    try:
+        tokens = shlex.split(command)
+        if not tokens:
+            return None
+        executable = Path(tokens[0])
+        if not executable.is_absolute() and not Path(workdir).is_absolute():
+            return None
+        if (Path(workdir) / executable).resolve() != installed:
+            return None
+        result = json.loads(body)
+    except (OSError, ValueError):
+        return None
+    groups = {"hits", "authored_articles", "independent_sources", "source_sections", "contextual_claims"}
+    if (not isinstance(result, dict) or result.get("available") is not True or result.get("more") is not False
+            or result.get("hits") != [] or any(result.get(name, []) != [] for name in groups)
+            or result.keys() - groups - {"available", "more"}):
+        return None
+
+    options, terms = {}, []
+    args = iter(tokens[1:])
+    for token in args:
+        if token == "--any" and token not in options:
+            options[token] = True
+        elif token.startswith("-"):
+            flag, sep, value = token.partition("=")
+            if flag not in {"--kind", "--source", "--limit"} or flag in options:
+                return None
+            value = value if sep else next(args, "")
+            if not value or value.startswith("-"):
+                return None
+            options[flag] = value
+        elif any(char.isalnum() for char in token):
+            terms.append(token)
+        else:
+            return None
+    kind = options.get("--kind", "auto")
+    limit = options.get("--limit", "6")
+    if (kind not in {"auto", "text", "relation", "table", "claim", "article"}
+            or not 1 <= len(terms) <= 12 or not re.fullmatch(r"[0-9]{1,4}", limit)
+            or not 1 <= int(limit) <= 20):
+        return None
+    # The complete phrases, source scope, match mode and limit stay distinct.
+    return kind, options.get("--source"), int(limit), options.get("--any", False), tuple(sorted(terms))
+
+
 def _empty_search_family(command, status):
     """Detect operational repetition while keeping distinct search predicates distinct."""
     page = _PAGED_SEARCH.fullmatch(command) if status == 0 else None
@@ -108,6 +165,17 @@ def _empty_query_key(command, workdir, output):
         return tuple(tokens[:pipe]), workdir
     return command, workdir
 
+# Only this read-only search wrapper may suppress stderr in progress accounting.
+# Other redirections, shell composition and different filters keep separate identities.
+_QUIET_SEARCH = re.compile(r"^(?=\s*(?:rg|grep)\b)(?P<search>[^\r\n]*?)\s+2>/dev/null(?P<pipe>\s*(?:\|[^\r\n]*)?)$")
+
+
+def _without_quiet_search_stderr(command):
+    match = _QUIET_SEARCH.fullmatch(command)
+    if match is None:
+        return command
+    return match["search"] + match["pipe"]
+
 
 def _observable_command(command):
     """Limit identical-turn termination to commands used for search and reading.
@@ -124,6 +192,7 @@ def _observable_command(command):
             command = args[2]
         if re.search(r"[\r\n`$]", command):
             return False
+        command = _without_quiet_search_stderr(command)
         lexer = shlex.shlex(command, posix=True, punctuation_chars="|;&<>")
         lexer.whitespace_split = True
         lexer.commenters = ""
@@ -168,8 +237,12 @@ class SearchProgress:
     more identical turns, a recoverable stop.
     """
 
-    def __init__(self, *, reasoning_effort="off"):
+    def __init__(self, *, reasoning_effort="off", find_command=None):
         self.reasoning_effort = reasoning_effort
+        self.installed_finder = Path(find_command).resolve() if find_command else None
+        self.finder_empty_queries = set()
+        self.last_repeated_finder_batch = None
+        self.finder_replan_sent = False
         self.calls = {}
         self.processed = set()
         self.seen = set()
@@ -183,6 +256,8 @@ class SearchProgress:
         self.empty_run = None
         self.advised_searches = set()
         self.latest_chat = None
+        self.skipped_known_reads = 0
+        self.reuse_composition_calls = 0
 
     @staticmethod
     def _fingerprints(command, output):
@@ -269,6 +344,7 @@ class SearchProgress:
 
     def observe(self, request, *, exact_repeats=()):
         new_results = set()
+        empty_finder = {}
         action = None
         for item in request.get("input") or []:
             if not isinstance(item, dict):
@@ -313,6 +389,9 @@ class SearchProgress:
                 )
                 if action := self._empty_run_action(command, workdir, output):
                     break
+                if key := _empty_finder_key(self.installed_finder, command, workdir, output):
+                    empty_finder[ident] = key
+                    continue
                 values = self._fingerprints(command, output)
                 if values is None:
                     continue
@@ -353,6 +432,18 @@ class SearchProgress:
                     action = "stop" if self.warned else "replan"
                     self.warned = True
                     break
+        if new_results:
+            keys = frozenset(empty_finder.values())
+            # Only earlier turns establish repetition. A tool batch can have
+            # duplicate calls, but counts once and must contain no new result.
+            repeated_finder_batch = (keys if new_results == empty_finder.keys()
+                                      and keys <= self.finder_empty_queries else None)
+            if (not action and repeated_finder_batch and not self.finder_replan_sent
+                    and repeated_finder_batch == self.last_repeated_finder_batch):
+                action = "empty_finder"
+                self.warned = self.finder_replan_sent = True
+            self.last_repeated_finder_batch = repeated_finder_batch
+            self.finder_empty_queries.update(keys)
         if action:
             self.identical_turns = 0
             return self._apply_action(request, action)

@@ -45,6 +45,33 @@ export function hideFragmentLinks(markdown: string, visiblePaths: Set<string>, s
   });
 }
 
+/** Give each run of registered citations one number in visible reading order. */
+export function numberArticleSources(
+  parts: string[], sources: WikiPageContent['sourceLinks'], pages?: Map<string, WikiReaderPage>,
+) {
+  const groups = new Map<string, { number: number; links: string[] }>();
+  const tables = new Map<string, WikiReaderPage>();
+  const ref = /(?<!!)\[[^\]\n]*\]\((#wiki(?:-source)?\/[^\s)]+)\)/g;
+  const runs = new RegExp(ref.source + '(?:[ \\t]*(?:[·、,，][ \\t]*)?' + ref.source + ')*', 'g');
+  const markdown = parts.map(part => part.replace(runs, original => {
+    const links = [...new Set([...original.matchAll(ref)].map(match => match[1]))];
+    for (const link of links) {
+      if (sources?.[link]) continue;
+      if (!pages || !link.startsWith('#wiki/')) return original;
+      try {
+        const page = pages.get(decodeURIComponent(link.slice('#wiki/'.length)));
+        if (page?.type !== 'table') return original;
+        tables.set(link, page);
+      } catch { return original; }
+    }
+    const number = groups.size + 1;
+    const href = '#wiki-source/citation#evidence=' + number;
+    groups.set(href, { number, links });
+    return '[' + number + '](' + href + ' "查看引用 ' + number + '")';
+  }));
+  return { markdown, groups, tables };
+}
+
 /** 归一化相对路径（`../a/b.md` + `menus/x.md` → `a/b.md`）。 */
 export function normalizeWikiPath(fromPath: string, target: string): string {
   if (!target.startsWith('./') && !target.startsWith('../')) return target;
@@ -391,7 +418,9 @@ export interface WikiPageLinkAnalysis {
  * 条目页（渲染正文）与图谱页（画 1-hop 关系）都要这套结果；抽成一个纯函数，
  * 避免两处各写一遍导致「图上的邻居」和「正文里的蓝字」对不上。
  */
-export function analyzePageLinks(content: string, pages: WikiReaderPage[], currentPath: string): WikiPageLinkAnalysis {
+export function analyzePageLinks(
+  content: string, pages: WikiReaderPage[], currentPath: string, showAutomaticLinks = true,
+): WikiPageLinkAnalysis {
   const resolve = makeWikiResolver(pages, currentPath);
   const parts = splitWikiBody(content || '');
   const leadResolved = resolveWikiLinks(parts.lead, resolve);
@@ -411,8 +440,8 @@ export function analyzePageLinks(content: string, pages: WikiReaderPage[], curre
     maxLinks: 8,
   });
   return {
-    leadMarkdown: leadAuto.markdown,
-    bodyMarkdown: bodyAuto.markdown,
+    leadMarkdown: showAutomaticLinks ? leadAuto.markdown : leadResolved.markdown,
+    bodyMarkdown: showAutomaticLinks ? bodyAuto.markdown : bodyResolved.markdown,
     toc: extractToc(bodyAuto.markdown),
     explicitPaths: [...explicit],
     mentionPaths: [...leadAuto.linked, ...bodyAuto.linked],

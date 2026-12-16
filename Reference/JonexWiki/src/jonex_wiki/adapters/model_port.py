@@ -161,13 +161,14 @@ class ModelPortAdapter(ModelPort):
     """
 
     def __init__(self, gw, *, scene: str | None = None, tenant_id: str = "", kb_id: str = "",
-                 before_call=None, model_slots=None) -> None:
+                 before_call=None, model_slots=None, default_max_attempts: int = 3) -> None:
         self._gw = gw
         self._scene = scene
         self._tenant_id = tenant_id
         self._kb_id = kb_id
         self._before_call = before_call
         self._model_slots = model_slots
+        self._default_max_attempts = max(1, min(3, int(default_max_attempts or 3)))
 
     async def complete(
         self,
@@ -184,6 +185,7 @@ class ModelPortAdapter(ModelPort):
         reasoning_effort: str | None = None,
         scene: str | None = None,
         doc_id: str = "",
+        max_attempts: int | None = None,
     ) -> Dict[str, Any]:
         if self._before_call is not None:
             await self._before_call()
@@ -198,6 +200,7 @@ class ModelPortAdapter(ModelPort):
             "schema": schema,
             "max_tokens": max_tokens,
             "model": model,
+            "max_attempts": max_attempts or self._default_max_attempts,
         }
         if doc_id:
             gw_kwargs["doc_id"] = doc_id

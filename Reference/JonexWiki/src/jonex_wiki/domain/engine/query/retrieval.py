@@ -1112,7 +1112,7 @@ def _support_rule_is_current(version: str | None) -> bool:
     corpus builds), so the current rule applies and mismatches stay fatal.
     """
     from jonex_wiki.domain.engine.models.claim import SUPPORT_RULE_VERSION
-    if version not in (None, SUPPORT_RULE_VERSION, "claim-support-v1", "claim-support-v2"):
+    if version not in (None, SUPPORT_RULE_VERSION, "claim-support-v1", "claim-support-v2", "claim-support-v3"):
         raise ValueError("unsupported claim support rule: " + str(version))
     return version is None or version == SUPPORT_RULE_VERSION
 

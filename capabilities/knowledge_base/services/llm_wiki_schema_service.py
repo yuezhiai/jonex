@@ -9,6 +9,8 @@
 - apply_schema_to_engine：按 kb_type 分流 apply（openkb/jonex_wiki，含 sync 回写与补偿）
 - update_documents_target_schema_version：schema 变更后文档过期标记
 """
+from base64 import b64encode
+import json
 import logging
 import re
 from typing import Any, Optional
@@ -22,6 +24,7 @@ from ..dtos.llm_wiki_schema import (
     DEFAULT_AGENTS_MD_EXTRA,
     DEFAULT_ENTITY_TYPES,
     SaveLlmWikiSchemaRequest,
+    WikiContentComposition,
 )
 from ..models import LlmWikiSchema, STATUS_ACTIVE, SYNC_APPLY_FAILED, SYNC_SYNCED
 from ..repository.llm_wiki_schema_repository import LlmWikiSchemaRepository
@@ -288,6 +291,13 @@ class LlmWikiSchemaService:
                 },
             )
 
+        if is_jonex and req.generate and req.composition is None:
+            # The owner can generate with unchanged settings, including a legacy preference.
+            # Reuse the current schema revision and its existing engine projection.
+            projection = await self.apply_schema_to_engine(
+                tenant_id, kb_id, current.schema_version, generate=True)
+            return {**current.to_dict(), **_generation_result(projection)}
+
         # ② code 格式强校验（方案 §7 第 3 步，DTO 已做；此处防御性复查 other 存在）
         #    jonex_wiki 无词表语义，跳过 other 校验（entity/concept 不渲染进 prompt）。
         codes = [t.code for t in req.entity_types]
@@ -308,13 +318,21 @@ class LlmWikiSchemaService:
 
         # ③ 渲染 + 构建投影
         if is_jonex:
-            # jonex_wiki 编译设置 = 用户「编译偏好」suffix（agents_md_extra 复用为前端
-            # 编辑态；不渲染 openkb 词表段）。空串合法 = 无偏好 = 引擎用纯固定骨架。
             entity_types: list = []
             concept_types: list = []
-            agents_md = (req.agents_md_extra or "").strip()
-            agents_md_extra = agents_md
             config = {"model": req.model, "language": req.language}
+            agents_md_extra = (req.agents_md_extra or "").strip()
+            agents_md = agents_md_extra
+            if req.composition is not None:
+                config["composition"] = req.composition.dict()
+                agents_md_extra = ""
+                if config["composition"] == WikiContentComposition().dict():
+                    agents_md = ""
+                else:
+                    encoded = b64encode(json.dumps(
+                        config["composition"], ensure_ascii=False, separators=(",", ":")
+                    ).encode("utf-8")).decode("ascii")
+                    agents_md = "wiki-composition:v1\n" + encoded
         else:
             entity_types = [t.dict() for t in req.entity_types]
             concept_types = [c.dict() for c in req.concept_types]
@@ -338,7 +356,8 @@ class LlmWikiSchemaService:
         )
 
         # ⑤ apply 投影（失败不阻断：sync_status=apply_failed，编译前补偿）
-        await self.apply_schema_to_engine(tenant_id, kb_id, new_version)
+        generation = {"generate": True} if is_jonex and req.generate else {}
+        projection = await self.apply_schema_to_engine(tenant_id, kb_id, new_version, **generation)
 
         # ⑥ 更新文档 target 版本（不复用 stale，方案 §7 第 8 步）
         affected = await self.update_documents_target_schema_version(
@@ -346,10 +365,11 @@ class LlmWikiSchemaService:
 
         result = row.to_dict()
         result["affected_documents"] = affected
+        result.update(_generation_result(projection))
         return result
 
     async def apply_schema_to_engine(self, tenant_id: str, kb_id: str,
-                              schema_version: Optional[int] = None) -> dict:
+                              schema_version: Optional[int] = None, *, generate: bool = False) -> dict:
         """按 kb_type 分流 apply；结果回写 sync_status（方案 §7 第 7 步）。
 
         openkb → OpenKB apply_schema；jonex_wiki → jonex_wiki apply_schema
@@ -391,7 +411,7 @@ class LlmWikiSchemaService:
                 result = await get_jonex_wiki_client().apply_schema(
                     kb_name=kb_id, tenant_id=tenant_id, kb_id=kb_id,
                     schema_version=version,
-                    config={"model": compile_model, "language": row.language},
+                    config={"model": compile_model, "language": row.language, **({"generate": True} if generate else {})},
                     agents_md=row.agents_md,
                 )
             else:
@@ -406,8 +426,17 @@ class LlmWikiSchemaService:
                     },
                     agents_md=row.agents_md,
                 )
+            if result.get("applied") is False:
+                await self._repo.mark_sync(tenant_id, kb_id, version, sync_status=SYNC_APPLY_FAILED)
+                return result
             await self._repo.mark_sync(tenant_id, kb_id, version,
                                        sync_status=SYNC_SYNCED, applied=True)
+            if kb_type == "jonex_wiki" and generate:
+                from .wiki_generation import request_first_generation
+
+                if not await request_first_generation(tenant_id, kb_id, version):
+                    return {"applied": False, "schema_version": version,
+                            "error": "内容编排已更新，请刷新后重新生成"}
             return result
         except Exception as exc:
             logger.warning("LLM-Wiki Schema apply 失败 kb=%s type=%s ver=%s: %s",
@@ -588,6 +617,14 @@ class LlmWikiSchemaService:
             "failed": failed,
             "schema_version": target_version,
         }
+
+
+def _generation_result(projection: dict) -> dict:
+    prompt = projection.get("prompt") or {}
+    return {
+        "sync_status": SYNC_SYNCED if projection.get("applied", True) else SYNC_APPLY_FAILED,
+        "compile_task_id": prompt.get("compile_task_id"),
+    }
 
 
 def _payload(model_or_dict: Any) -> dict[str, Any]:

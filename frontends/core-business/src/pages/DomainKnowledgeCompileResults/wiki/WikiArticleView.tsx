@@ -13,7 +13,7 @@
  */
 import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Button, Tag, Tooltip } from 'antd';
+import { Button, Drawer, Tag, Tooltip } from 'antd';
 import { ArrowLeftOutlined, ArrowRightOutlined, BookOutlined, FileTextOutlined, LinkOutlined } from '@ant-design/icons';
 import MarkdownContent from '@/components/MarkdownContent';
 import WikiSourcePicture from '@/components/WikiSourcePicture';
@@ -26,8 +26,9 @@ import WikiLinkGroups from './WikiLinkGroups';
 import WikiArticleToc, { ARTICLE_START } from './WikiArticleToc';
 import styles from './WikiArticleToc.module.scss';
 import { buildLinkGroups } from './wikiRelations';
-import { analyzePageLinks, hideFragmentLinks, isRepeatedWikiLead, roleLabelKey } from './wikiMarkdown';
+import { analyzePageLinks, hideFragmentLinks, isRepeatedWikiLead, numberArticleSources, roleLabelKey } from './wikiMarkdown';
 import type { WikiTocItem } from './wikiMarkdown';
+import { placeArticleAssets } from './readerPresentation';
 
 /** 「相关页面」至少给这么多（不足时用同分类页补齐，保证条目不是死胡同） */
 const SEE_ALSO_MIN = 5;
@@ -52,8 +53,11 @@ interface WikiArticleViewProps {
   onOpenPage: (path: string) => void;
   onOpenTopic: (nodeId: string) => void;
   initialSection?: string;
+  initialExcerpt?: string;
   previous?: WikiReaderPage;
   next?: WikiReaderPage;
+  actions?: React.ReactNode;
+  authoredDraft?: boolean;
 }
 
 const roleColor = (role: string) =>
@@ -70,8 +74,11 @@ export default function WikiArticleView({
   onOpenPage,
   onOpenTopic,
   initialSection,
+  initialExcerpt,
   previous,
   next,
+  actions,
+  authoredDraft = false,
 }: WikiArticleViewProps) {
   const { t } = useTranslation();
   const { openDocument, viewer } = useDocumentViewer();
@@ -81,7 +88,8 @@ export default function WikiArticleView({
   const canonicalPath = page.enginePath || page.path;
   // 引擎 frontmatter 偶尔没有标题 → 回退目录清单里的标题，避免 h1 空白
   const catalogPage = pagesByPath.get(canonicalPath);
-  const displayTitle = page.title || catalogPage?.title || canonicalPath;
+  const displayTitle = authoredDraft ? page.title || canonicalPath : catalogPage?.title || page.title || canonicalPath;
+  const authoredAssets = { kbId, revision: authoredDraft ? undefined : page.bundleSha, draft: authoredDraft };
   const readingPagesByPath = useMemo(
     () => new Map([...pagesByPath].filter(([, item]) => item.type === 'article' || item.type === 'table')),
     [pagesByPath],
@@ -92,10 +100,18 @@ export default function WikiArticleView({
   } : null, [backlinks, readingPaths]);
 
   // 正文分段 + 链接解析 + 首次提及自动链接 + 页内目录（纯函数，见 wikiMarkdown.ts）
-  const { leadMarkdown, bodyMarkdown, mentionPaths } = useMemo(
-    () => analyzePageLinks(hideFragmentLinks(page.content || '', readingPaths, page.sourceLinks), pages, canonicalPath),
-    [page.content, page.sourceLinks, pages, canonicalPath, readingPaths],
-  );
+  const [opened, setOpened] = useState<{ path: string; href: string }>();
+  const { leadMarkdown, bodyMarkdown, mentionPaths, appendix, groups, tables } = useMemo(() => {
+    const authored = page.type === 'article';
+    const content = hideFragmentLinks(page.content || '', readingPaths, page.sourceLinks);
+    const reading = authored ? placeArticleAssets(content, page.images || []) : { body: content, appendix: '' };
+    const result = analyzePageLinks(reading.body, pages, canonicalPath, !authored);
+    const { markdown, groups, tables } = numberArticleSources(
+      [result.leadMarkdown, result.bodyMarkdown, reading.appendix], authored ? page.sourceLinks : undefined,
+      authored ? readingPagesByPath : undefined,
+    );
+    return { ...result, leadMarkdown: markdown[0], bodyMarkdown: markdown[1], appendix: markdown[2], groups, tables };
+  }, [page.content, page.type, page.images, page.sourceLinks, pages, canonicalPath, readingPaths, readingPagesByPath]);
   function openSection(section: string) {
     const headings = articleRef.current?.querySelectorAll<HTMLElement>('[data-wiki-section]');
     const slug = wikiSectionSlug(section);
@@ -117,6 +133,21 @@ export default function WikiArticleView({
     })));
     if (initialSection) openSection(initialSection);
   }, [leadMarkdown, bodyMarkdown, initialSection, canonicalPath]);
+
+  useLayoutEffect(() => {
+    if (!initialExcerpt || !articleRef.current) return;
+    const normalize = (text: string) => text.replace(/\s+/g, ' ').trim();
+    const excerpt = normalize(initialExcerpt);
+    if (!excerpt) return;
+    const paragraphs = articleRef.current.querySelectorAll<HTMLElement>('p, li, th, td, h1, h2, h3, h4');
+    const matching = Array.from(paragraphs).filter((node) => normalize(node.textContent || '').includes(excerpt));
+    // An ambiguous excerpt can still be read above the article in the citation drawer.
+    if (matching.length !== 1) return;
+    const [hit] = matching;
+    hit.dataset.wikiCitationHit = 'true';
+    hit.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+    return () => { delete hit.dataset.wikiCitationHit; };
+  }, [leadMarkdown, bodyMarkdown, initialExcerpt]);
 
   // 相关页面：显式页间链接 → 正文提及 → 同分类补齐（保证任何条目都有横向出口）
   const seeAlso = useMemo(() => {
@@ -166,10 +197,12 @@ export default function WikiArticleView({
   );
 
   const openReference = (documentId: string, fileName: string, mimeType: string, page?: number, source?: WikiArticleSourceLink) => {
+    const pinnedPdfUrl = references.find(ref => ref.documentId === documentId)?.originalUrl;
     openDocument({
       docId: documentId,
       fileName: fileName || documentId,
-      mediaType: inferMediaType(fileName || mimeType),
+      mediaType: pinnedPdfUrl ? 'pdf' : inferMediaType(fileName || mimeType),
+      pinnedPdfUrl,
       page: source?.page_number ?? page,
       timeStart: source?.time_start,
       timeEnd: source?.time_end,
@@ -189,7 +222,12 @@ export default function WikiArticleView({
     openReference(image.document_id, image.source_name, '',
       typeof page === 'number' && Number.isInteger(page) && page > 0 ? page : undefined);
   };
+  const activeGroup = opened?.path === canonicalPath ? groups.get(opened.href) : undefined;
   const openSourceLink = (documentId: string, href: string) => {
+    if (groups.has(href)) {
+      setOpened({ path: canonicalPath, href });
+      return;
+    }
     const ref = references.find((item) => item.documentId === documentId);
     const location = sourceLinks[href];
     if (ref) openReference(documentId, ref.fileName, ref.mimeType, undefined,
@@ -201,11 +239,12 @@ export default function WikiArticleView({
       <div ref={articleRef} className={styles.article} data-wiki-article-path={canonicalPath}>
         <div className={page.tableData ? undefined : styles.prose}>
         {/* 标题 */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-          <h1 id={ARTICLE_START} style={{ margin: 0, fontSize: 26, color: 'var(--yx-brand-dark)' }}>{displayTitle}</h1>
-          <Tag color={roleColor(role)} style={{ borderRadius: 6 }}>
+        <header className={styles.articleHeader}>
+          <h1 id={ARTICLE_START}>{displayTitle}</h1>
+          {role !== 'article' && <Tag color={roleColor(role)} style={{ borderRadius: 6 }}>
             {t(roleLabelKey(role))}
-          </Tag>
+          </Tag>}
+          {actions}
           {location && (
             <Tooltip title={t('domainKnowledge.wikiReader.locateInOutline')}>
               <a style={{ fontSize: 12, color: 'var(--yx-text-muted)' }} onClick={() => onOpenTopic(location.topicId)}>
@@ -213,12 +252,12 @@ export default function WikiArticleView({
               </a>
             </Tooltip>
           )}
-        </div>
+        </header>
 
         {/* 导语 */}
         {leadMarkdown ? (
-          <div style={{ marginTop: 10, fontSize: 15, lineHeight: 1.9, color: 'var(--yx-text-body)' }}>
-            <MarkdownContent wikiMath wikiSections="lead" content={leadMarkdown} onInternalLink={openReadingLink} onSectionLink={openSection} onSourceLink={openSourceLink} images={page.images} onOpenImageSource={openImageSource} />
+          <div style={{ marginTop: 12, fontSize: 16, lineHeight: 1.85, color: 'var(--yx-text-body)' }}>
+            <MarkdownContent wikiMath wikiSections="lead" content={leadMarkdown} onInternalLink={openReadingLink} onSectionLink={openSection} onSourceLink={openSourceLink} images={page.images} onOpenImageSource={openImageSource} authoredAssets={authoredAssets} />
           </div>
         ) : (
           page.description && !isRepeatedWikiLead(page.description, bodyMarkdown) && <div style={{ marginTop: 10, fontSize: 15, color: '#475569' }}>{page.description}</div>
@@ -228,15 +267,26 @@ export default function WikiArticleView({
         <div style={{ marginTop: 12 }}>
           {page.tableData ? <WikiTableReader key={`${page.tableData.revision}:${page.tableData.selected_table_id}`}
             kbId={kbId} data={page.tableData} fileName={references.find(ref => ref.documentId === page.tableData?.document_id)?.fileName || ''}
-            onOpenSource={() => {
+            onOpenSource={(sourcePage) => {
               const ref = references.find(item => item.documentId === page.tableData?.document_id);
-              if (ref) openPageReference(ref);
-              else openReference(page.tableData!.document_id, page.tableData!.document_id, '');
-            }} /> : <MarkdownContent wikiMath wikiSections="body" content={bodyMarkdown} onInternalLink={openReadingLink} onSectionLink={openSection} onSourceLink={openSourceLink} images={page.images} onOpenImageSource={openImageSource} />}
+              if (ref && sourcePage != null) openReference(ref.documentId, ref.fileName, ref.mimeType, sourcePage);
+              else if (ref) openPageReference(ref);
+              else openReference(page.tableData!.document_id, page.tableData!.document_id, '', sourcePage);
+            }} /> : <MarkdownContent wikiMath wikiSections="body" content={bodyMarkdown} onInternalLink={openReadingLink} onSectionLink={openSection} onSourceLink={openSourceLink} images={page.images} onOpenImageSource={openImageSource} authoredAssets={authoredAssets} />}
         </div>
 
-        {(page.images || []).filter((image) => image.placement !== 'inline').map((image) =>
-          <WikiSourcePicture key={image.asset_id} image={image} onOpenSource={openImageSource} />)}
+        {(appendix || page.images?.some(image => image.placement !== 'inline')) && (
+          <details className={styles.articleSources}>
+            <summary>{t('domainKnowledge.wikiReader.articleFigures')}</summary>
+            {appendix && <MarkdownContent wikiMath wikiSections="appendix" content={appendix}
+              onInternalLink={openReadingLink} onSectionLink={openSection} onSourceLink={openSourceLink}
+              images={page.images} onOpenImageSource={openImageSource} authoredAssets={authoredAssets} />}
+            <div className={styles.gallery}>
+              {(page.images || []).filter(image => image.placement !== 'inline').map(image =>
+                <WikiSourcePicture key={image.asset_id} image={image} onOpenSource={openImageSource} />)}
+            </div>
+          </details>
+        )}
         {page.imageError && <div role="status" style={{ color: 'var(--yx-text-secondary)' }}>图片暂不可读，正文仍可阅读。请查看原文。</div>}
         {(page.imagesTotal || 0) > (page.images?.length || 0) && <p style={{ color: 'var(--yx-text-secondary)' }}>本页还有更多原文图片，可通过顶部「找图」分页浏览。</p>}
 
@@ -272,16 +322,16 @@ export default function WikiArticleView({
           <WikiBacklinks result={readingBacklinks} loading={backlinksLoading} onOpenPage={onOpenPage} />}
 
         {/* 参考来源：页面级溯源 → 源文档 */}
-        {references.length > 0 && <div style={{ marginTop: 26 }}>
-          <div style={{ fontSize: 16, fontWeight: 600, color: 'var(--yx-brand-dark)', marginBottom: 8 }}>
+        {references.length > 0 && <details className={styles.articleSources}>
+          <summary>
             <FileTextOutlined /> {t('domainKnowledge.wikiReader.references')}
             {references.length > 0 && (
               <span style={{ fontSize: 12, color: 'var(--yx-text-muted)', fontWeight: 400, marginLeft: 8 }}>
                 {t('domainKnowledge.wikiReader.referencesCount', { count: references.length })}
               </span>
             )}
-          </div>
-            <ol style={{ paddingLeft: 20, margin: 0, fontSize: 13, color: '#475569' }}>
+          </summary>
+          <ol style={{ paddingLeft: 20, margin: 0, fontSize: 13, color: '#475569' }}>
               {references.map((ref) => (
                 <li key={ref.documentId} style={{ marginBottom: 10, lineHeight: 1.7 }}>
                   <a
@@ -316,7 +366,7 @@ export default function WikiArticleView({
                 </li>
               ))}
             </ol>
-        </div>}
+        </details>}
 
         {/* 分类 / 标签 */}
         {((page.category && page.category !== 'articles') || (page.tags || []).length > 0) && <div
@@ -418,6 +468,41 @@ export default function WikiArticleView({
         />
         </div>
       </div>}
+      {activeGroup && (
+        <Drawer open placement="right" size="min(460px, 100vw)" onClose={() => setOpened(undefined)}
+          title={'引用 ' + activeGroup.number + '　证据摘录 · ' + activeGroup.links.length + ' 条'}>
+          {activeGroup.links.map(href => {
+            const table = tables.get(href);
+            if (table) return (
+              <section className={styles.excerpt} key={href}>
+                <strong>{table.title}</strong>
+                <div><Button size="small" onClick={() => {
+                  setOpened(undefined);
+                  onOpenPage(table.path);
+                }}>打开原表</Button></div>
+              </section>
+            );
+            const source = sourceLinks[href];
+            const ref = references.find(item => item.documentId === source.document_id);
+            const position = source.page_number != null ? '第 ' + source.page_number + ' 页'
+              : source.time_start != null ? source.time_start + ' 秒' : source.label;
+            return (
+              <section className={styles.excerpt} key={href}>
+                <strong>{ref?.fileName || source.label}</strong>
+                <div>{position}</div>
+                {!!source.context_segments?.length && <blockquote>
+                  {source.context_segments.map((segment, index) => segment.highlight
+                    ? <mark key={index}>{segment.text}</mark> : <span key={index}>{segment.text}</span>)}
+                </blockquote>}
+                {ref && <Button size="small" onClick={() => {
+                  setOpened(undefined);
+                  openReference(ref.documentId, ref.fileName, ref.mimeType, undefined, source);
+                }}>打开原文</Button>}
+              </section>
+            );
+          })}
+        </Drawer>
+      )}
       {viewer}
     </div>
   );

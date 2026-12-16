@@ -22,5 +22,15 @@ class ValidationError(DomainError):
         super().__init__("validation_failed", message, 422)
 
 
+class QueryFollowupError(DomainError):
+    """Safe, stable failures for a trusted previous-query binding."""
+
+    def __init__(self, *, publication_changed: bool = False):
+        if publication_changed:
+            super().__init__("query_followup_publication_changed", "知识库发布版本已变化，请重新发起查询。", 409)
+        else:
+            super().__init__("query_followup_unavailable", "上一问无法用于跟进，请重新发起查询。", 409)
+
+
 class CompileModelUnavailable(RuntimeError):
     """The configured model or gateway credentials rejected the compile."""

@@ -53,7 +53,7 @@ from jonex_wiki.domain.engine.compile.source_prep.inspect import InspectionPolic
 # 产物内容的**手工版本号**（B）。改产物形状/内容而没进 PARSE_RULE_SOURCES → +1。
 #   1 = 初版（structure-pack 产物 + parse_input_signature）
 #   2 = 产物带 parse_input_components（分量摘要，让过期原因可诊断；2026-10-21）
-PARSE_OUTPUT_VERSION = 4  # source-image anchors and no-text images remain readable
+PARSE_OUTPUT_VERSION = 5  # Compact generation receipts and identical source slices.
 
 # 指纹 payload 自身的结构版本（与 A/B 无关）：字段增删或含义变化 → +1。
 #   1 = code / packing / inspection / text_encoding / mineru_model_version
@@ -77,6 +77,7 @@ PARSE_RULE_SOURCES: tuple[str, ...] = (
     "domain/parsing/mineru/local.py",
     "domain/parsing/mineru/self_host.py",
     # 解析后的投影 / 打包 / 体检 / 表结构（产物内容的实际决定者）
+    "domain/engine/compile/resource_context.py",
     "domain/engine/compile/source_prep/blocks.py",
     "domain/engine/compile/source_prep/chunking.py",
     "domain/engine/compile/source_prep/classify.py",

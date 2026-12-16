@@ -805,7 +805,7 @@ async def organize_sources(
     commit_lock = asyncio.Lock()
     tasks: Dict[int, "asyncio.Task[Any]"] = {}
     results: Dict[int, Optional[_Pending]] = {}
-    organized: List[str] = []
+    organized: set[str] = set()
     #: Claims per page, replaced (never appended) on each commit: a page that
     #: is touched twice must contribute its claim set once, or the query
     #: validator sees the same claim id twice.
@@ -825,6 +825,33 @@ async def organize_sources(
 
     def _source_of(pid: str) -> str:
         return str(stage.state.source_archive[pid].source_id)
+
+    def prepare_batch(group):
+        touched = {}
+        # Assign the whole batch first, then materialize each touched
+        # page exactly once: validating inside the loop would validate
+        # the pages an earlier passage in the same batch already
+        # touched, and re-appending their claims.
+        for pending in group:
+            for path in organizer.add(
+                    pending.checkpoint,
+                    source_id=_source_of(pending.passage_id),
+                    source_text=stage.state.source_archive[pending.passage_id].text):
+                touched[path] = None
+        prepared: Dict[str, Any] = {}
+        carried: Dict[str, Any] = {}
+        for path in touched:
+            if _page_is_reusable(path, organizer, reusable=reusable,
+                                 previous_records=previous_records,
+                                 previous_claims=previous_claims):
+                snapshot = previous_pages[path]
+                if organizer.carry_page(path, snapshot,
+                                        previous_claims[path]):
+                    carried[path] = snapshot
+                    continue
+                count_work("compile_organization_page_reuse_refused")
+            prepared[path] = organizer.materialize(path, state=result.state)
+        return touched, prepared, carried
 
     try:
         while next_commit < len(order):
@@ -849,37 +876,13 @@ async def organize_sources(
                     group.append(pending)
                 cursor += 1
             if cursor > next_commit:
-                touched: List[str] = []
-                # Assign the whole batch first, then materialize each touched
-                # page exactly once: validating inside the loop would validate
-                # the pages an earlier passage in the same batch already
-                # touched, and re-appending their claims.
-                for pending in group:
-                    for path in organizer.add(
-                            pending.checkpoint,
-                            source_id=_source_of(pending.passage_id),
-                            source_text=stage.state.source_archive[pending.passage_id].text):
-                        if path not in touched:
-                            touched.append(path)
-                    organized.append(pending.passage_id)
-                    result.passages_organized += 1
-                # The expensive half -- evidence validation and page projection
-                # -- happens here, outside the lock.  The lock below only
-                # re-checks the page versions the projection was based on and
-                # writes the snapshots; it never calls the gate.
-                prepared: Dict[str, Any] = {}
-                carried: Dict[str, Any] = {}
-                for path in touched:
-                    if _page_is_reusable(path, organizer, reusable=reusable,
-                                         previous_records=previous_records,
-                                         previous_claims=previous_claims):
-                        snapshot = previous_pages[path]
-                        if organizer.carry_page(path, snapshot,
-                                                previous_claims[path]):
-                            carried[path] = snapshot
-                            continue
-                        count_work("compile_organization_page_reuse_refused")
-                    prepared[path] = organizer.materialize(path, state=result.state)
+                # One writer per compile. Only the projection moves off the
+                # event loop. Commit and passage order stay at this frontier.
+                touched, prepared, carried = await asyncio.to_thread(prepare_batch, group)
+                if cancel:
+                    cancel.raise_if_cancelled()
+                organized.update(pending.passage_id for pending in group)
+                result.passages_organized += len(group)
                 started = time.monotonic()
                 async with commit_lock:
                     result.state, _page_claims = commit_prepared(
@@ -903,7 +906,7 @@ async def organize_sources(
                     # batch, and it is counted under its own name.
                     count_work("compile_organization_skipped_passages", cursor - next_commit)
                 if touched:
-                    count_work("compile_organization_pages", len(set(touched)))
+                    count_work("compile_organization_pages", len(touched))
                 next_commit = cursor
                 continue
 
@@ -933,7 +936,7 @@ async def organize_sources(
             await asyncio.gather(*tasks.values(), return_exceptions=True)
 
     result.state = result.state.model_copy(update={
-        "processed_passage_ids": [pid for pid in order if pid in set(organized)],
+        "processed_passage_ids": [pid for pid in order if pid in organized],
         "passage_failures": dict(stage.result.failures),
     })
     # Pages whose *last* write was a carried snapshot: the run reused them
@@ -947,7 +950,7 @@ async def organize_sources(
                      for claim in claims_by_page.get(path, ())]
     # The canonical ledger of this compile: the very records the pages were
     # projected from, with the display bindings the projection produced.
-    result.contributions = organizer.contributions()
+    result.contributions = await asyncio.to_thread(organizer.contributions)
     result.identity_unresolved = organizer.unresolved
     result.organization_model_calls = organizer.identity_model_calls
     result.identity_judgments = organizer.identity_judgments

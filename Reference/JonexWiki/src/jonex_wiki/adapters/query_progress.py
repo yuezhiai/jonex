@@ -1,4 +1,4 @@
-"""Bounded progress snapshots: two writes/second while running, plus the final snapshot."""
+"""Bounded progress snapshots with one early flush for verified indexed evidence."""
 import asyncio
 import logging
 from datetime import datetime, timezone
@@ -13,6 +13,7 @@ class QueryProgressAdapter:
     def __init__(self, session_factory, tenant_id, query_id):
         self.factory, self.tenant, self.query_id = session_factory, tenant_id, query_id
         self.events, self.seq, self.dirty = [], 0, False
+        self.first_indexed_evidence = asyncio.Event()
 
     def record(self, event):
         self.seq += 1
@@ -28,8 +29,26 @@ class QueryProgressAdapter:
         row["seq"] = self.seq
         self.events = (self.events + [row])[-96:]
         self.dirty = True
+        if (
+            event.get("operation_id") == "indexed-preflight-agent_read"
+            and event.get("status") == "done"
+            and isinstance(row.get("details"), dict)
+            and row["details"].get("output")
+        ):
+            self.first_indexed_evidence.set()
 
     async def _flush(self):
+        while True:
+            try:
+                await asyncio.wait_for(self.first_indexed_evidence.wait(), timeout=.5)
+            except asyncio.TimeoutError:
+                pass
+            # Wake once for verified source text, then resume the ordinary
+            # cadence. The watcher and ACL path remain unchanged.
+            first_preview_ready = self.first_indexed_evidence.is_set()
+            await self._flush_once()
+            if first_preview_ready:
+                break
         while True:
             await asyncio.sleep(.5)
             await self._flush_once()

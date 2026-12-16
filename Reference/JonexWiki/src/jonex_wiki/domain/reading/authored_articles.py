@@ -178,7 +178,10 @@ def _catalog(root: str, stamp: tuple[int, int]) -> tuple[dict, ...]:
         access = _BundleEvidenceAccess(Path(root))
         if _ROOT_INDEX not in access.files:
             return ()
+        from .article_reader_metadata import ReaderSourceOutline
+
         owners = _source_paths(access)
+        reader = ReaderSourceOutline(access)
         articles = {}
         linked_owners = {}
         for target, title, article in iter_authored_articles(access.files, lambda path: _safe_read(access, path)):
@@ -196,6 +199,7 @@ def _catalog(root: str, stamp: tuple[int, int]) -> tuple[dict, ...]:
                 'description': _description(article),
                 'source_ids': sorted({source for source, _ in linked}),
                 'document_ids': sorted({document for _, document in linked}),
+                'reading': reader.article(target, title, article, {source for source, _ in linked}, owners),
                 '_link_candidates': targets,
             }
         # Article-to-article links are navigation, not evidence inheritance.
@@ -218,12 +222,14 @@ def authored_articles(pub: Path) -> list[dict]:
     return [dict(item) for item in _catalog(str(pub.resolve()), (stat.st_mtime_ns, stat.st_size))]
 
 
-def read_authored(pub: Path, page_id: str) -> dict | None:
+def read_authored(pub: Path, page_id: str, *, body_override: str | None = None) -> dict | None:
     item = next((row for row in authored_articles(pub) if row['path'] == page_id), None)
     if item is None:
         return None
     access = _BundleEvidenceAccess(pub)
-    body = _safe_read(access, page_id)
+    body = _safe_read(access, page_id) if body_override is None else body_override
+    title = item['title'] if body_override is None else _title(body, item['title'])
+    description = item['description'] if body_override is None else _description(body)
     # Convert only registered source-article links to platform document links.
     # The document viewer still performs the platform's authorization check.
     from urllib.parse import quote
@@ -293,13 +299,90 @@ def read_authored(pub: Path, page_id: str) -> dict | None:
     body = _LINK.sub(source_link, body)
     return {
         'path': page_id, 'type': 'article',
-        'index': {'title': item['title'], 'description': item['description']},
+        'index': {'title': title, 'description': description},
         'page': {'version': 0, 'related_pages': [], 'links': item['links'], 'source_ids': item['source_ids']},
         'body': body, 'content': body,
         'source_link_documents': source_link_documents,
         'source_links': source_links,
         'references': [{'document_id': doc, 'excerpts': [], 'claim_count': 0} for doc in item['document_ids']],
     }
+
+
+_ORIGINAL_FIGURE_ASSET = re.compile(r"media/assets/[a-f0-9]{64}\.(?:jpg|jpeg|png|webp)")
+
+
+def _matches_original_figure(view, asset, figure):
+    """Confirm that a plain asset link names an illustration on its original page."""
+    import json
+    from jonex_wiki.domain.engine.compile.resource_context import numbered_figure_caption
+
+    path, source_path = asset.get('path') or '', asset.get('source_path') or ''
+    caption = asset.get('caption') or ''
+    locator = asset.get('source_locator') or {}
+    box = asset.get('bbox')
+    source_marker = asset.get('source_marker') or ''
+    if (asset.get('usage') != 'illustration' or not isinstance(caption, str)
+            or numbered_figure_caption(caption) != figure
+            or not _ORIGINAL_FIGURE_ASSET.fullmatch(path)
+            or not re.fullmatch(r'sources/articles/[^/]+\.md', source_path)
+            or not isinstance(locator, dict)
+            or locator.get('kind') != 'pdf_image'
+            or type(locator.get('page_number')) is not int or locator['page_number'] < 1
+            or locator['page_number'] != asset.get('pdf_page')
+            or not isinstance(box, list) or len(box) != 4 or box != locator.get('bbox')
+            or not isinstance(source_marker, str)
+            or not source_marker.startswith('#wiki-source-image/')):
+        return False
+    try:
+        source_id = Path(source_path).stem
+        digest = json.loads(view.read_bytes(f'sources/digests/{source_id}.json'))
+        if (digest.get('source_id') != source_id or digest.get('document_id') != asset.get('document_id')
+                or digest.get('content_generation') != asset.get('content_generation')):
+            return False
+        original = view.read_bytes(source_path)
+        source = original.decode('utf-8')
+        start, end = asset.get('source_span') or ()
+        if (not 0 <= start < end <= len(source) or source[start:end] != source_marker
+                or hashlib.sha256(original).hexdigest() != asset.get('source_body_sha256')
+                or sum(line.strip() == caption for line in source.splitlines()) != 1):
+            return False
+        expected = next((entry['sha256'] for entry in view.manifest['files'] if entry['path'] == path), None)
+        if expected != asset.get('sha256') or expected != Path(path).stem:
+            return False
+        view.verified_file_path(path)
+        return True
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return False
+
+
+def _bind_numbered_asset_links(text, page_id, bind):
+    from jonex_wiki.domain.engine.compile.resource_context import _numbered_references
+
+    parts = re.split(r'(\r?\n[ \t]*\r?\n)', text)
+    for i in range(0, len(parts), 2):
+        paragraph = parts[i]
+        if paragraph.lstrip().startswith(('#', '>', '|')):
+            continue
+        links = {}
+        for match in _LINK.finditer(paragraph):
+            raw = match.group(2)
+            path = _target(page_id, raw)
+            if path and _ORIGINAL_FIGURE_ASSET.fullmatch(path) and not any(mark in raw for mark in ('#', '?')):
+                links.setdefault(path, match)
+        if len(links) != 1:
+            continue
+        prose = _LINK.sub(lambda match: match.group(1), paragraph)
+        figures = {key for _, key in _numbered_references(unicodedata.normalize('NFKC', prose))
+                   if key[0] == 'image'}
+        if len(figures) != 1:
+            continue
+        path, match = next(iter(links.items()))
+        asset = bind(path, 'authored_numbered_figure_asset_link', figure=next(iter(figures)))
+        if asset:
+            label = asset['caption'].replace('[', '(').replace(']', ')')
+            prose = paragraph[:match.start()] + match.group(1) + paragraph[match.end():]
+            parts[i] = f"{prose.rstrip()}\n\n![{label}](#wiki-image/{asset['asset_id']})"
+    return ''.join(parts)
 
 
 def bind_article_images(view, page_id: str, body: str, document_ids: list[str], limit: int = 6, *,
@@ -321,7 +404,7 @@ def bind_article_images(view, page_id: str, body: str, document_ids: list[str], 
     with closing(open_index(view)) as db:
         _validate_index(db)
 
-        def bind(path, method):
+        def bind(path, method, *, figure=None):
             if len(selected) >= limit:
                 return None
             if not path or not path.startswith('media/assets/') or path not in view.list_entries():
@@ -336,6 +419,8 @@ def bind_article_images(view, page_id: str, body: str, document_ids: list[str], 
                     or matches[0]['asset_id'] in seen):
                 return None
             asset = matches[0]
+            if figure and not _matches_original_figure(view, asset, figure):
+                return None
             seen.add(asset['asset_id'])
             selected.append({**asset, 'bundle_sha': view.manifest_hash, 'placement': 'inline',
                              'association_method': method,
@@ -353,7 +438,9 @@ def bind_article_images(view, page_id: str, body: str, document_ids: list[str], 
         # Markdown image syntax. Render that single unambiguous choice; never
         # infer a choice from proximity or insert all pictures. Code spans and
         # existing Markdown destinations remain literal.
-        parts = re.split(r'(```[\s\S]*?```|`[^`\n]+`)', body)
+        parts = re.split(r'(```[\s\S]*?(?:```|\Z)|~~~[\s\S]*?(?:~~~|\Z)|`[^`\n]+`)', body)
+        for index in range(0, len(parts), 2):
+            parts[index] = _bind_numbered_asset_links(parts[index], page_id, bind)
         plain = re.compile(r'(?<![\w/(])media/assets/[0-9a-f]{64}\.(?:png|jpe?g|webp)(?![\w/])', re.I)
         choices = {match.group(0) for part in parts[::2] for match in plain.finditer(part)}
         if len(choices) == 1:
@@ -366,7 +453,7 @@ def bind_article_images(view, page_id: str, body: str, document_ids: list[str], 
                         if match.group(0) == path else match.group(0), parts[index], count=1)
                     if count:
                         break
-                body = ''.join(parts)
+        body = ''.join(parts)
         body = supplement_article_figures(
             view, db, body, source_links, selected, min(2, limit - len(selected)))
     return body, selected, len(selected)

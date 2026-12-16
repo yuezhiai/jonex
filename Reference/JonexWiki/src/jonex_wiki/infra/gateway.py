@@ -21,6 +21,21 @@ class GwModelNotConfigured(RuntimeError):
     """
 
 
+def add_usage(total, usage):
+    """Accumulate gateway charges in a Counter, including truncated completions."""
+    names = {"prompt_tokens": "input_tokens", "completion_tokens": "output_tokens"}
+    total.update({names.get(key, key): value for key, value in (usage or {}).items() if type(value) is int})
+
+
+def concise_retry_limit(usage, before=None):
+    """Reserve the last input and prompt overhead before one short recovery."""
+    charged = usage - before if before is not None else usage
+    if not charged["total_tokens"] or not charged["input_tokens"]:
+        return 0
+    remaining = 10000 - usage["total_tokens"] - charged["input_tokens"] - 150
+    return min(1024, remaining) if remaining >= 512 else 0
+
+
 class GwOutputTooLong(RuntimeError):
     """输出撞上 max_tokens 被截断。**不可重试**——同样的请求只会再撞一次上限。
 
@@ -224,11 +239,13 @@ class GwClient:
                 "LLM 模型名未配置：请设置环境变量 LLM_MODEL 或 DEFAULT_LLM_MODEL"
             )
         kwargs = dict(model=resolved_model, messages=messages,
-                      max_tokens=max_tokens, temperature=0,
+                      max_tokens=max_tokens,
                       timeout=(self.settings.llm_timeout if request_timeout is _DEFAULT_REQUEST_TIMEOUT
                                else request_timeout),
                       extra_headers=self._headers(scene=scene, tenant_id=tenant_id,
                                                   kb_id=kb_id, trace_id=trace_id, doc_id=doc_id))
+        if (thinking or {}).get("type") != "enabled":
+            kwargs["temperature"] = getattr(self.settings, "llm_temperature", 0.0)
         if schema is not None:
             # 网关不支持 json_schema 结构化输出(实测 400 "type unavailable now")。
             # 按 core 的 evaluate_poc 做法:schema 内联进 system 消息 + json_object

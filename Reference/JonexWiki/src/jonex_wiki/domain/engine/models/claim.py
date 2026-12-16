@@ -34,7 +34,7 @@ ClaimSupportDecision = Tuple[ClaimSupportStatus, str]
 #: trailing percent units in matched windows; the version is what
 #: lets the bundle codec tell "compiled by an older rule" apart from "audit
 #: inconsistent with its own sources".
-SUPPORT_RULE_VERSION = "claim-support-v3"
+SUPPORT_RULE_VERSION = "claim-support-v4"
 
 _TOKEN_RE = re.compile(
     r"[a-z]+(?:'[a-z]+)?|(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|[\u3400-\u9fff]+",
@@ -227,6 +227,7 @@ def _collapse(value: str) -> str:
 #: Clause/sentence boundaries used to bound one matched region.
 _CLAUSE_SEPARATOR_RE = re.compile(r"[。！？；;，,\n!?]|(?<!\d)\.(?!\d)")
 #: Exactly the characters ``_collapse`` keeps (``[\W_]`` is removed).
+_TRAILING_PERCENT = re.compile(r"[^\S\r\n]*%+")
 _COLLAPSE_KEEP_RE = re.compile(r"[^\W_]", re.UNICODE)
 _ENGLISH_TOKEN_RE = re.compile(r"[a-z]+(?:'[a-z]+)?")
 #: How far before the matched region a negator may sit and still govern it.
@@ -282,8 +283,8 @@ def _matched_windows(
         last = origin[positions[cursor + len(surface_claim) - 1]] + 1
         # Punctuation folding omits the percent unit after the last digit.
         # Keep it in multi-clause windows as well as single-clause windows.
-        while last < len(folded) and folded[last] == "%":
-            last += 1
+        if unit := _TRAILING_PERCENT.match(folded, last):
+            last = unit.end()
         left, right = _clause_bounds(folded, first, last)
         windows.append((folded[left:right], first - left, last - left))
         cursor = collapsed.find(surface_claim, cursor + 1)

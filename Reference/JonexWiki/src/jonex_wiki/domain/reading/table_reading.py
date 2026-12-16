@@ -188,19 +188,24 @@ def project_table(connection: sqlite3.Connection, table: dict, sheet: dict,
         if 1 < len(counts) <= 40 and (axes or max(counts.values(), default=0) > 1):
             dimensions.append({"key": key, "label": values[0]["label"], "values": list(counts)})
     context = []
+    source_notes = []
     if not axes:
         context = [" / ".join(dict.fromkeys(_value(grid.get((r, c), {}))
             for c in range(c1, c2 + 1) if _value(grid.get((r, c), {}))))
             for r in range(r1, min(header_end, end) + 1)]
     if connection.execute("SELECT 1 FROM sqlite_master WHERE name='table_observations'").fetchone():
-        notes = connection.execute("SELECT caption_json,footnote_json FROM table_observations WHERE table_id=?",
+        notes = connection.execute("SELECT caption_json,footnote_json,raw_item_json,status FROM table_observations WHERE table_id=?",
                                    (table["table_id"],)).fetchone()
         if notes:
-            for text in notes:
+            for text in (notes[0], notes[1]):
                 value = json.loads(text or "[]")
                 context.extend(str(item) for item in (value if isinstance(value, list) else [value]) if item)
+            source_notes = (json.loads(notes[2] or "{}").get("nearby_table_notes") or [])
+            if notes[3] == "ambiguous_raw_only":
+                rows = []
     return {"table_id": table["table_id"], "sheet_id": sheet["sheet_id"],
         "context": list(dict.fromkeys(text for text in context if text)),
+        **({"nearby_note_evidence": source_notes} if source_notes else {}),
         "title": (sheet["name"] if axes else table["title"]), "structure_status": table["status"],
         "bounds": {"row_start": r1, "row_end": r2, "column_start": c1, "column_end": c2},
         "rows": rows, "merges": merges, "records": records[:MAX_RECORDS], "dimensions": dimensions,

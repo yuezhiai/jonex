@@ -12,12 +12,13 @@ import hashlib
 from itertools import chain
 import json
 from pathlib import Path
+import re
 import sqlite3
 import tempfile
 
 from jonex_wiki.domain.engine.compile.material_aggregation import build_index, encoded,fts_text
 
-RULE = 'coherent-catalog-v4-preview-links'
+RULE = 'coherent-catalog-v7-joined-passages'
 PATH = 'catalog.sqlite'
 COVERAGE = 'coverage.json'
 CONTEXT_RULE='located-source-context-v2'
@@ -33,8 +34,13 @@ def unique_offset(article: str, text: str) -> int | None:
     return first
 
 
-def passage_offset(source: str, text: str, metadata: dict) -> int | None:
+def passage_offset(source: str, text: str, metadata: dict, joined_start=None) -> int | None:
     """Prefer a verified source span, then require a unique textual match."""
+    # When a transcript repeats, only the actual concatenation identifies
+    # this occurrence. Never substitute an arbitrary first match.
+    if (type(joined_start) is int and joined_start >= 0 and text
+            and metadata.get("snapshot_text", text) == text and source.startswith(text, joined_start)):
+        return joined_start
     start = metadata.get("char_start")
     end = metadata.get("char_end")
     snapshot = metadata.get("snapshot_text")
@@ -166,7 +172,7 @@ def build_core(*, scope, snapshots, corpus, records, relations, source_paths,
                 source_hashes[sid] = revision
                 metadata = portable(snap.get('source_metadata') or {})
                 title = metadata.get('source_name') or sid
-                source = {k: portable(v) for k, v in snap.items() if k != 'text'}
+                source = {k: portable(v) for k, v in snap.items() if k not in ('text', 'passage_starts')}
                 source.update(canonical_text_digest=revision, **{k:v for k,v in attachments.get(sid, {}).items() if k!='tables_inventory'})
                 add_object(db, 'source', sid, revision, title, [sid], path=source_paths[sid], payload=source,
                            capabilities=['open', 'children', 'resources'], status='available' if text else 'partial')
@@ -333,7 +339,17 @@ def index_source_pages(db,sid,text,metadata,revision):
     Page adjacency is a reading path, not a semantic table/paragraph binding.
     Packed prose and separate tables may occur far apart in canonical text.
     """
-    for chunk in metadata.get('chunks') or []:
+    from .source_prep.blocks import locate_parser_items
+
+    chunks = metadata.get('chunks') or []
+    # Parser offsets belong to the original text run. Separate resources and
+    # screening can shift the same text in the assembled article.
+    ranges = set()
+    for start, end, location in locate_parser_items(text, chunks):
+        page = location.get('page_number')
+        if type(page) is int and page > 0:
+            ranges.add((start, end, page))
+    for chunk in chunks:
         meta=chunk.get('metadata') or {};body=meta.get('snapshot_text')
         if not isinstance(body,str) or not body:continue
         start=meta.get('char_start')
@@ -341,10 +357,13 @@ def index_source_pages(db,sid,text,metadata,revision):
             start=unique_offset(text,body)
         if start is None:continue
         for location in meta.get('source_locations') or []:
+            if isinstance(location.get('raw_item') or meta.get('raw_item'), dict):
+                continue
             a,b,page=(location.get(k) for k in ('char_start','char_end','page_number'))
             if not (type(a) is int and type(b) is int and type(page) is int and 0<=a<b<=len(body) and page>0):continue
-            db.execute('INSERT OR IGNORE INTO source_page_spans VALUES(?,?,?,?,?)',
-                (sid,start+a,start+b,page,revision))
+            ranges.add((start+a,start+b,page))
+    db.executemany('INSERT OR IGNORE INTO source_page_spans VALUES(?,?,?,?,?)',
+                   ((sid,start,end,page,revision) for start,end,page in sorted(ranges)))
 
 
 def article_resource_index_path(source_id):
@@ -475,8 +494,9 @@ def index_context(db,records,snapshots,archive,source_hashes):
     offsets={}
     for pid,passage in archive.items():
         if hasattr(passage,'model_dump'):passage=passage.model_dump()
-        sid=passage['source_id'];text=passage['text'];source=snapshots.get(sid,{}).get('text','')
-        base=passage_offset(source,text,passage.get('source_metadata') or {})
+        sid=passage['source_id'];text=passage['text'];snapshot=snapshots.get(sid,{})
+        base=passage_offset(snapshot.get('text',''), text, passage.get('source_metadata') or {},
+                            snapshot.get('passage_starts', {}).get(pid))
         offsets[pid]=(base,text,sid)
     empty_source_revision = hashlib.sha256(b'').hexdigest()
     passage_hashes = {}
@@ -609,19 +629,29 @@ def enrich_resources(publication):
                 add_object(db, 'image', asset['asset_id'], digest(payload), asset.get('caption') or asset['asset_id'], [sid],
                            parent=sid, path=asset['path'], payload=payload, body=asset.get('caption') or asset.get('ocr_text') or '',
                            capabilities=['open', 'image_inspect'])
+                ranges = asset.get('located_context') or []
                 span = asset.get('source_span') or {}
-                a,b=(span if isinstance(span,list) and len(span)==2 else
-                     (span.get('start_char'),span.get('end_char')) if isinstance(span,dict) else (None,None))
-                if type(a) is int and type(b) is int:
-                    for uid, in db.execute('SELECT id FROM units WHERE source_id=? AND start_char<=? AND end_char>=?', (sid, a, b)):
-                        if source_path not in source_texts:
-                            if len(source_texts)>=4:source_texts.pop(next(iter(source_texts)))
-                            original=(publication/source_path).read_text()
-                            source_texts[source_path]=(original,hashlib.sha256(original.encode()).hexdigest())
-                        original,original_sha=source_texts[source_path]
-                        marker=asset.get('source_marker')
-                        located=bool(marker and marker in original[a:b] and
-                            original_sha==asset.get('source_body_sha256'))
+                a, b = (span if isinstance(span, list) and len(span) == 2 else
+                        (span.get('start_char'), span.get('end_char')) if isinstance(span, dict) else (None, None))
+                has_span = type(a) is int and type(b) is int
+                if not ranges and not has_span:
+                    continue
+                if source_path not in source_texts:
+                    if len(source_texts) >= 4:
+                        source_texts.pop(next(iter(source_texts)))
+                    original = (publication / source_path).read_text()
+                    source_texts[source_path] = (original, hashlib.sha256(original.encode()).hexdigest())
+                original, original_sha = source_texts[source_path]
+                source_matches = original_sha == asset.get('source_body_sha256')
+                if ranges and source_matches:
+                    _bind_context_ranges(db, sid, asset['asset_id'],
+                        [{**ref, 'canonical_text_digest': original_sha} for ref in ranges
+                         if 0 <= ref['start_char'] < ref['end_char'] <= len(original)], 'explicit_context')
+                if has_span:
+                    marker = asset.get('source_marker')
+                    located = bool(marker and source_matches and marker in original[a:b])
+                    for uid, in db.execute('SELECT id FROM units WHERE source_id=? AND start_char<=? AND end_char>=?',
+                                            (sid, a, b)):
                         db.execute('INSERT OR IGNORE INTO resource_links VALUES(?,?,?,?)',
                                    (asset['asset_id'], uid, 'located' if located else 'candidate',
                                     'exact_source_image_marker; semantic association unverified' if located else
@@ -635,7 +665,7 @@ def enrich_resources(publication):
     return coverage
 
 
-def index_authored_articles(path, registered_files, overlays):
+def index_authored_articles(path, registered_files, overlays, *, rebuild=False):
     """Index reachable authored prose without changing source and table ranking."""
     from jonex_wiki.domain.reading.authored_articles import (
         _MAX_ARTICLE_BYTES, authored_link_targets, iter_authored_articles,
@@ -654,6 +684,9 @@ def index_authored_articles(path, registered_files, overlays):
 
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("BEGIN")
+        if rebuild:
+            db.execute("DROP TABLE IF EXISTS authored_search")
+            db.execute("DROP TABLE IF EXISTS authored_articles")
         db.execute(
             "CREATE TABLE authored_articles(ordinal INTEGER PRIMARY KEY, "
             "path TEXT NOT NULL UNIQUE, title TEXT NOT NULL, source_ids TEXT NOT NULL)"
@@ -687,18 +720,52 @@ def index_authored_articles(path, registered_files, overlays):
     return True
 
 
+def _native_calendar_alias(cell, epoch):
+    """Index the whole-day value of a saved native Excel calendar cell."""
+    if epoch not in {"1900", "1904"} or cell.get("raw_type") != "n" or not cell.get("date_candidate"):
+        return None
+    value = cell.get("cached_value") if cell.get("formula") else cell.get("raw_value")
+    try:
+        serial = float(value)
+    except (TypeError, ValueError):
+        return None
+    if (not serial.is_integer() or serial < (1 if epoch == "1900" else 0)
+            or (epoch == "1900" and serial == 60)):
+        return None
+
+    number_format = cell.get("number_format") or ""
+    # Built-in formats have already passed the parser's calendar allowlist.
+    # For custom formats, a time field or an escaped label alone proves no date.
+    if not number_format.startswith("builtin:"):
+        if re.search(r"\[[<>=]", number_format):
+            return None
+        parts = re.sub(r'"[^"]*"|\\.|_.|\*.|\[[^\]]*\]', "", number_format).lower().split(";")
+        active = parts[2] if serial == 0 and len(parts) >= 3 else parts[0]
+        if "y" not in active and not ("m" in active and re.search(r"(?<!d)d{1,2}(?!d)", active)):
+            return None
+
+    from jonex_wiki.domain.engine.compile.source_prep.spreadsheet_view import excel_serial_iso
+    try:
+        return excel_serial_iso(serial, epoch)
+    except OverflowError:
+        return None
+
+
 def index_native_cells(db,publication):
     """Index saved native values in bounded parts, including zero-claim XLSX.
 
     No table is reconstructed or interpreted here. The native reader remains
     responsible for merges, headers, formulas and actual complete delivery.
     """
-    from jonex_wiki.domain.engine.query.table_reader import read_logical_table,stream_cells
-    signature=digest(['native-common-search-v1',list(db.execute(
-        "SELECT id,revision FROM objects WHERE kind IN ('source','table') ORDER BY kind,id"))])
+    from jonex_wiki.domain.engine.query.table_reader import read_logical_table
+    revisions=list(db.execute("SELECT id,revision FROM objects WHERE kind IN ('source','table') ORDER BY kind,id"))
+    signature=digest(['native-common-search-v2-calendar-alias',revisions])
     previous=db.execute("SELECT value FROM meta WHERE key='native_cells_index'").fetchone()
     if previous:
-        if previous[0]==signature:return
+        # Pre-existing native terms belong to a fixed catalog. Fresh
+        # publications start with a new build_core catalog and no marker.
+        if previous[0] in {signature, digest(['native-common-search-v1', revisions])}:
+            return
         raise ValueError('CATALOG_NATIVE_INDEX_REQUIRES_FRESH_BUILD')
     db.execute('DELETE FROM native_table_parts')
     for source in db.execute("SELECT id,payload FROM objects WHERE kind='source' ORDER BY id").fetchall():
@@ -706,8 +773,10 @@ def index_native_cells(db,publication):
         if not path:continue
         with sqlite3.connect((publication/path).resolve().as_uri()+'?mode=ro&immutable=1',uri=True) as grid:
             grid.row_factory=sqlite3.Row
+            epochs = {row["sheet_id"]: dict(row).get("date_epoch") for row in grid.execute("SELECT * FROM sheets")}
             for obj in db.execute("SELECT ordinal,id FROM objects WHERE kind='table' AND parent=? ORDER BY id",(sid,)).fetchall():
                 ordinal,tid=obj;table=read_logical_table(grid,tid);parts=[];size=0;first=None;last=None;count=0
+                epoch = epochs.get(table["sheet_id"])
                 def flush():
                     nonlocal parts,size,first,last,count
                     if not parts:return
@@ -717,10 +786,18 @@ def index_native_cells(db,publication):
                     search_id=db.execute('INSERT INTO catalog_search_objects(object,origin) VALUES(?,?)',(ordinal,'native_cells')).lastrowid
                     db.execute('INSERT INTO catalog_search(rowid,title,body) VALUES(?,?,?)',(search_id,'',fts_text(text)))
                     parts=[];size=0;first=last=None;count=0
-                for cell in stream_cells(grid,table):
+                # Read saved columns by name, including older grids that
+                # have raw values but no calendar metadata.
+                for cell in grid.execute(
+                    "SELECT * FROM cells WHERE sheet_id=? AND row_index BETWEEN ? AND ? "
+                    "AND column_index BETWEEN ? AND ? ORDER BY row_index,column_index",
+                    (table["sheet_id"], table["row_start"], table["row_end"],
+                     table["column_start"], table["column_end"]),
+                ):
                     cell=dict(cell);point=(cell['row_index'],cell['column_index'])
-                    values=list(dict.fromkeys(str(cell[key]) for key in ('raw_value','cached_value','formula') if cell.get(key) is not None))
-                    text=' '.join(values)
+                    values = [cell.get(key) for key in ("raw_value", "cached_value", "formula")]
+                    values.append(_native_calendar_alias(cell, epoch))
+                    text = " ".join(dict.fromkeys(str(value) for value in values if value is not None))
                     if not text:continue
                     # Even a very large single cell is indexed without a large
                     # accumulator. Part coordinates remain the saved cell.
@@ -731,6 +808,19 @@ def index_native_cells(db,publication):
                         last=point;parts.append(value);size+=len(value);count+=1
                 flush()
     db.execute("INSERT INTO meta VALUES('native_cells_index',?)",(signature,))
+
+
+def _bind_context_ranges(db, sid, resource, ranges, status):
+    by_unit = {}
+    for ref in ranges:
+        start, end = ref['start_char'], ref['end_char']
+        for (unit,) in db.execute(
+                'SELECT id FROM units WHERE source_id=? AND start_char<=? AND end_char>=?',
+                (sid, start, end)):
+            by_unit.setdefault(unit, []).append(ref)
+    db.executemany('INSERT OR IGNORE INTO resource_links VALUES(?,?,?,?)',
+                   [(resource, unit, status, encoded({'source_id': sid, 'ranges': refs}))
+                    for unit, refs in by_unit.items()])
 
 
 def bind_native_observations(db,publication):
@@ -745,6 +835,16 @@ def bind_native_observations(db,publication):
             for observation in grid.execute('SELECT table_id,raw_item_json FROM table_observations ORDER BY table_id'):
                 tid=observation['table_id'];raw=json.loads(observation['raw_item_json'] or '{}')
                 item=raw.get('raw_item') or {};printed=raw.get('text') or ''
+                note_ranges = []
+                for note in raw.get('nearby_table_notes') or []:
+                    quote = note.get('text') or ''
+                    start = unique_offset(text, quote)
+                    if start is not None:
+                        note_ranges.append({'start_char': start, 'end_char': start + len(quote),
+                                            'page_number': note.get('page_number'), 'bbox': note.get('bbox'),
+                                            'canonical_text_digest': sha,
+                                            'basis': 'same_page_marked_table_notes'})
+                _bind_context_ranges(db, sid, tid, note_ranges, 'nearby_candidate')
                 candidates=[printed,item.get('table_body') or '',printed.split('\n\n',1)[0]]
                 for quote in dict.fromkeys(candidates):
                     if len(quote)<16:continue

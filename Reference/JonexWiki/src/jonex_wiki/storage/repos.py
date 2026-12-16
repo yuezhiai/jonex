@@ -130,6 +130,18 @@ class QueryTaskRepo:
                                        QueryTaskRow.query_id == query_id)
         )).scalar_one_or_none()
 
+    async def completed_question(self, session: AsyncSession, *, tenant_id: str, kb_id: str,
+                                 query_id: str, max_chars: int) -> tuple[str, str | None] | None:
+        row = (await session.execute(
+            select(func.substr(QueryTaskRow.question, 1, max_chars), QueryTaskRow.bundle_sha).where(
+                QueryTaskRow.tenant_id == tenant_id,
+                QueryTaskRow.kb_id == kb_id,
+                QueryTaskRow.query_id == query_id,
+                QueryTaskRow.status == TaskStatus.done.value,
+            )
+        )).one_or_none()
+        return tuple(row) if row is not None else None
+
     async def list_expired(self, session: AsyncSession, *, before, limit=500) -> list[QueryTaskRow]:
         """done/failed/cancelled 且 finished_at 早于 before 的行(TTL 清理)。"""
         from jonex_wiki.storage.models import QueryTaskRow as Q

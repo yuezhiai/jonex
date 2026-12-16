@@ -180,6 +180,12 @@ def build_source_snapshots(
     artifacts: List[SourceArtifact],
 ) -> Dict[str, Dict[str, Any]]:
     """Group artifacts by source id into snapshots with concatenated text."""
+    def portable_metadata(artifact: SourceArtifact) -> Dict[str, Any]:
+        # The attachment writer consumes the original transport handles and the
+        # reading catalog uses the registered Bundle paths.
+        return {key: value for key, value in (artifact.source_metadata or {}).items()
+                if key != "source_reading_materials" and not key.endswith("_local_path")}
+
     by_source: Dict[str, List[SourceArtifact]] = {}
     for artifact in artifacts:
         by_source.setdefault(artifact.source_id, []).append(artifact)
@@ -195,31 +201,35 @@ def build_source_snapshots(
             if candidate is not None:
                 reading_materials = candidate
                 break
-        chunks = []
+        chunks, parts, passage_ids, starts = [], [], [], {}
+        cursor = 0
         for item in ordered:
-            chunk_metadata = dict(item.source_metadata or {})
-            chunk_metadata.pop("source_reading_materials", None)
+            text = item.source_metadata.get("snapshot_text", item.text)
+            pid = derive_passage_id(item)
+            passage_ids.append(pid)
+            starts[pid] = cursor if pid not in starts else None
+            parts.append(text)
+            cursor += len(text)
             chunks.append({
                 "chunk_id": item.chunk_id,
                 "position": item.position,
                 "page_number": item.page_number,
-                "metadata": chunk_metadata,
+                "metadata": portable_metadata(item),
             })
-        base_metadata = dict(ordered[0].source_metadata or {})
-        base_metadata.pop("source_reading_materials", None)
         snapshots[source_id] = {
             "source_id": source_id,
             "document_id": ordered[0].document_id,
             "content_sha256": ordered[0].sha256,
-            "passage_ids": [derive_passage_id(a) for a in ordered],
+            "passage_ids": passage_ids,
+            "passage_starts": starts,
             "parser_id": ordered[0].parser_id,
             "content_generation": ordered[0].content_generation,
             "source_metadata": {
-                **base_metadata,
+                **portable_metadata(ordered[0]),
                 "chunk_count": len(ordered),
                 "chunks": chunks,
             },
-            "text": "".join(a.source_metadata.get("snapshot_text", a.text) for a in ordered),
+            "text": "".join(parts),
             "reading_materials": reading_materials,
         }
     return snapshots
@@ -585,7 +595,18 @@ def iter_bundle_files(
             return "{}_{}".format(slug, sha256_hex(source_id.encode("utf-8"))[:12])
         return slug
 
-    digests: Dict[str, Dict[str, Any]] = {}
+    # Register each source's first grid before emitting its digest. Keep the
+    # published file order and include the complete table list on the first write.
+    table_ids_by_source: Dict[str, List[str]] = {}
+    for artifact in artifacts:
+        local = (artifact.source_metadata or {}).get("tables_sqlite_local_path")
+        if not local or artifact.source_id in table_ids_by_source:
+            continue
+        path = Path(str(local))
+        if not path.is_file():
+            raise ValueError("bundle attachment is missing: " + str(path))
+        table_ids_by_source[artifact.source_id] = _registered_table_ids(path)
+
     for source_id, snap in snapshots.items():
         slug = source_slug(source_id)
         yield ("sources/articles/{}.md".format(slug), snap["text"].encode("utf-8"))
@@ -602,7 +623,8 @@ def iter_bundle_files(
             digest["reading_materials"] = _finalize_reading_materials(
                 snap["reading_materials"], slug
             )
-        digests[source_id] = digest
+        if source_id in table_ids_by_source:
+            digest["table_ids"] = table_ids_by_source[source_id]
         yield ("sources/digests/{}.json".format(slug), _canonical_bytes(digest))
 
     # A separate source-grounded relation projection keeps occurrence identity
@@ -619,7 +641,6 @@ def iter_bundle_files(
     # artifact_to_passage, so a moved Bundle never depends on the build host.
     attachments_seen = set()
     attachment_registry: Dict[str, Dict[str, Any]] = {}
-    table_ids_by_source: Dict[str, List[str]] = {}
     for artifact in artifacts:
         slug = source_slug(artifact.source_id)
         metadata = artifact.source_metadata or {}
@@ -639,9 +660,6 @@ def iter_bundle_files(
             if key in {"original_local_path",'declared_original_local_path'} and sha256_hex(data) != artifact.sha256:
                 raise ValueError("original attachment checksum changed during compile")
             if key == "tables_sqlite_local_path":
-                # The grid is the authoritative list of published tables: a
-                # source may declare fewer handles than its artifact holds.
-                table_ids_by_source[artifact.source_id] = _registered_table_ids(path)
                 import sqlite3
                 from jonex_wiki.domain.engine.compile.table_navigation import read_inventory,full_table_path,full_table_file
                 with sqlite3.connect(path.resolve().as_uri()+'?mode=ro&immutable=1',uri=True) as grid:
@@ -662,12 +680,6 @@ def iter_bundle_files(
                 "original" if key == "original_local_path" else 'declared_original' if key=='declared_original_local_path' else "tables"
             ] = target
     _validate_skipped_table_claims(artifacts, table_ids_by_source)
-    for source_id, digest in digests.items():
-        published = table_ids_by_source.get(source_id)
-        if published is None:
-            continue
-        digest["table_ids"] = published
-        yield ("sources/digests/{}.json".format(source_slug(source_id)), _canonical_bytes(digest))
     yield ("sources/registry.json", _canonical_bytes({
         "schema_version": 1,
         "revision_id": revision_id,
@@ -1074,7 +1086,7 @@ def _decode_previous_decoded(decoded: DecodedBundle) -> PreviousBundle:
         # *current* rule must still match exactly.
         trusted_claim_audit = expected_claim_audit
         stored_support_rule = claim_audit.get("support_rule")
-        if stored_support_rule not in (None, "claim-support-v1", "claim-support-v2", SUPPORT_RULE_VERSION):
+        if stored_support_rule not in (None, "claim-support-v1", "claim-support-v2", "claim-support-v3", SUPPORT_RULE_VERSION):
             raise ValueError("unsupported claim support rule: " + str(stored_support_rule))
         if claim_audit != expected_claim_audit:
             if stored_support_rule == SUPPORT_RULE_VERSION:

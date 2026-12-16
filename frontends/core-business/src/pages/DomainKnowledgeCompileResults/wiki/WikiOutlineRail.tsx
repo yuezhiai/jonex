@@ -4,22 +4,21 @@
  * 目录树 = LLM 起草的 Topic → Section → Entry（后端 knowledge_base.wiki_outlines）。
  * 未生成目录时退化为「按分类浏览」（引擎分类目录），保证任何编译产物都能读。
  */
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button, Empty, Input, Tag, Tooltip } from 'antd';
 import {
   CaretDownOutlined,
   CaretRightOutlined,
-  FileTextOutlined,
   HomeOutlined,
   SearchOutlined,
-  UnorderedListOutlined,
 } from '@ant-design/icons';
 import type { WikiOutline, WikiOutlineNode, WikiReaderPage } from '@/types/domainKnowledge';
 import { countEntries, roleLabelKey } from './wikiMarkdown';
+import { READING_TOPIC } from './readerPresentation';
 
 interface WikiOutlineRailProps {
-  pages: WikiReaderPage[];
+  standalone: WikiReaderPage[];
   outline: WikiOutline | null;
   activePath: string;
   activeTopicId: string;
@@ -62,7 +61,7 @@ const groupTitleStyle: React.CSSProperties = {
 };
 
 export default function WikiOutlineRail({
-  pages,
+  standalone,
   outline,
   activePath,
   activeTopicId,
@@ -81,21 +80,13 @@ export default function WikiOutlineRail({
   const { t } = useTranslation();
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [searchLimit, setSearchLimit] = useState(50);
-  const [categoryLimits, setCategoryLimits] = useState<Record<string, number>>({});
+  const [standaloneLimit, setStandaloneLimit] = useState(60);
   useEffect(() => setSearchLimit(50), [query]);
 
-  // 未生成目录时的分类兜底视图（引擎分类目录 → 页面清单）
-  const categoryGroups = useMemo(() => {
-    const groups = new Map<string, WikiReaderPage[]>();
-    for (const page of pages) {
-      const key = page.category || t('domainKnowledge.wikiReader.unclassified');
-      groups.set(key, [...(groups.get(key) || []), page]);
-    }
-    return Array.from(groups.entries()).sort((a, b) => b[1].length - a[1].length);
-  }, [pages, t]);
+  useEffect(() => setStandaloneLimit(60), [standalone]);
 
   const renderEntry = (path: string, title: string, role: string, note?: string) => (
-    <Tooltip key={path} title={note ? `${title} · ${note}` : title} placement="right">
+    <Tooltip key={path} title={activePath === path ? undefined : note ? `${title} · ${note}` : title} placement="right">
       <span
         style={{
           ...entryStyle,
@@ -112,18 +103,19 @@ export default function WikiOutlineRail({
         }}
       >
         {title}
-        <Tag
+        {role !== 'article' && <Tag
           style={{ marginLeft: 6, fontSize: 11, lineHeight: '16px', transform: 'scale(0.92)' }}
           color={role === 'concept' ? 'blue' : role === 'table' ? 'purple' : 'default'}
         >
           {t(roleLabelKey(role))}
-        </Tag>
+        </Tag>}
       </span>
     </Tooltip>
   );
 
   const renderNode = (node: WikiOutlineNode, depth: number): React.ReactNode => {
-    const isCollapsed = collapsed[node.id];
+    const isCollapsed = collapsed[node.id] ?? (node.id.startsWith(READING_TOPIC) && node.id !== activeTopicId &&
+      !(node.entries || []).some(entry => entry.path === activePath));
     const count = countEntries(node);
     return (
       <div key={node.id} style={{ marginLeft: depth * 10 }}>
@@ -134,13 +126,13 @@ export default function WikiOutlineRail({
           }}
           onClick={() => {
             if (node.kind === 'topic' || node.kind === 'unclassified') onOpenTopic(node.id);
-            else setCollapsed((prev) => ({ ...prev, [node.id]: !prev[node.id] }));
+            else setCollapsed((prev) => ({ ...prev, [node.id]: !isCollapsed }));
           }}
         >
           <span
             onClick={(event) => {
               event.stopPropagation();
-              setCollapsed((prev) => ({ ...prev, [node.id]: !prev[node.id] }));
+              setCollapsed((prev) => ({ ...prev, [node.id]: !isCollapsed }));
             }}
             style={{ color: 'var(--yx-text-muted)', fontSize: 10, width: 10 }}
           >
@@ -221,27 +213,13 @@ export default function WikiOutlineRail({
           {bodySearchLoading && <div style={{ fontSize: 11, padding: '4px 6px' }}>{t('wikiTableReading.articleSearching')}</div>}
           {bodySearchHasMore && <Button type="link" onClick={onSearchMore} loading={bodySearchLoading}>{t('wikiTableReading.searchMoreArticles')}</Button>}
         </div>
-      ) : outline && outline.topics.length > 0 ? (
-        (outline.topics || []).map((topic) => renderNode(topic, 0))
       ) : (
-        <div>
-          <div style={{ fontSize: 12, color: 'var(--yx-text-muted)', padding: '0 6px 6px' }}>
-            <UnorderedListOutlined /> {t('domainKnowledge.wikiReader.browseByCategory')}
-          </div>
-          {categoryGroups.map(([category, items]) => (
-            <div key={category} style={{ marginBottom: 6 }}>
-              <div style={{ ...groupTitleStyle, fontSize: 12, cursor: 'default' }}>
-                <FileTextOutlined style={{ color: 'var(--yx-text-muted)' }} />
-                <span style={{ flex: 1 }}>{category}</span>
-                <span style={{ color: '#cbd5e1', fontWeight: 400 }}>{items.length}</span>
-              </div>
-              <div style={{ paddingLeft: 8 }}>
-                {items.slice(0, categoryLimits[category] || 100).map((page) => renderEntry(page.path, page.title, page.type))}
-                {items.length > (categoryLimits[category] || 100) && <Button type="link" onClick={() => setCategoryLimits(prev => ({ ...prev, [category]: (prev[category] || 100) + 100 }))}>{t('wikiTableReading.showMore')}</Button>}
-              </div>
-            </div>
-          ))}
-        </div>
+        <>
+          {(outline?.topics || []).map(topic => renderNode(topic, 0))}
+          {standalone.slice(0, standaloneLimit).map(page => renderEntry(page.path, page.title, page.type))}
+          {standalone.length > standaloneLimit && <Button type="text"
+            onClick={() => setStandaloneLimit(current => current + 60)}>{t('wikiTableReading.showMore')}</Button>}
+        </>
       )}
 
       {metaText && (

@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
+import shlex
 import threading
 import time
 import uuid
@@ -108,7 +109,9 @@ def _deduplicate_identical_shell_results(messages, exact_repeats):
         if (exact_repeats is not None and exact_repeat and
                 (status.isdigit() or content.startswith("exec_command failed:"))):
             exact_repeats.add(message["tool_call_id"])
-        if exact_repeat or (simple_read and output_key in read_outputs):
+        # A query can need both documents even when they print the same
+        # passage. Compare their read arguments before hiding either copy.
+        if exact_repeat or (exact_repeats is None and simple_read and output_key in read_outputs):
             message["content"] = (
                 "This command returned the same printed output already shown above. "
                 "If it failed, inspect the error and working directory; if it edited a file, inspect the current "
@@ -142,14 +145,14 @@ def _deduplicate_search_hits(messages):
                 try:
                     arguments = json.loads(function.get("arguments") or "{}")
                     if isinstance(arguments, dict) and isinstance(arguments.get("cmd"), str):
-                        calls[call.get("id")] = arguments["cmd"]
+                        calls[call.get("id")] = arguments["cmd"], arguments.get("workdir")
                 except (ValueError, TypeError):
                     pass
-        command = (
+        command, workdir = (
             calls.get(message.get("tool_call_id"))
             if message.get("role") == "tool"
             else None
-        )
+        ) or ("", None)
         content = message.get("content")
         if (
             not command
@@ -161,10 +164,11 @@ def _deduplicate_search_hits(messages):
         removed = 0
         for line in content.split("\n"):
             if re.search(r"\.(?:md|jsonl?):\d+[:\-]", line):
-                if line in seen:
+                key = (workdir if isinstance(workdir, str) else None, line)
+                if key in seen:
                     removed += 1
                     continue
-                seen.add(line)
+                seen.add(key)
             kept.append(line)
         if removed:
             kept.append(
@@ -173,7 +177,106 @@ def _deduplicate_search_hits(messages):
             message["content"] = "\n".join(kept)
 
 
-def to_chat(request, model, *, exact_repeats=None):
+_CLAIM_DISCOVERY_BYTES = 12 * 1024
+_CLAIM_INDEXES = {"claims.jsonl", "claims/index.jsonl"}
+
+
+def _claim_index_discovery(command):
+    """Recognize broad preview commands over generated claim indexes only."""
+    command = command.strip()
+    if "\n" in command or "\r" in command:
+        return False
+    command = re.sub(r"\s*\|\s*head(?:\s+-?(?:n\s*)?\d+)?$", "", command).rstrip()
+    command = re.sub(r"\s+2>/dev/null$", "", command)
+    try:
+        args = shlex.split(command)
+    except ValueError:
+        return False
+    if len(args) < 3 or args[0] not in {"rg", "grep"}:
+        return False
+    # Consume the registered files from the end, where rg takes its paths.
+    # A matching term or any additional file is insufficient to clip a read.
+    end = len(args)
+    while len(args) > 2 and args[-1].removeprefix("./") in _CLAIM_INDEXES:
+        args.pop()
+    return len(args) < end and not any(
+        re.search(r"[;&|<>]|\.(?:md|jsonl?|txt|csv|tsv)$", arg) for arg in args[1:]
+    )
+
+
+def _bound_claim_previews(messages):
+    """Keep full evidence reads intact and bound verbose JSONL discovery previews."""
+    calls = {}
+    for message in messages:
+        for call in message.get("tool_calls") or []:
+            fn = call.get("function") or {}
+            if fn.get("name") != "exec_command":
+                continue
+            try:
+                arguments = json.loads(fn.get("arguments") or "{}")
+            except (ValueError, TypeError):
+                continue
+            if isinstance(arguments, dict) and isinstance(arguments.get("cmd"), str):
+                calls[call.get("id")] = arguments["cmd"]
+
+        if message.get("role") != "tool":
+            continue
+        command = calls.get(message.get("tool_call_id"), "")
+        content = message.get("content")
+        if not isinstance(content, str) or not _claim_index_discovery(command):
+            continue
+        if len(content.encode("utf-8")) <= _CLAIM_DISCOVERY_BYTES:
+            continue
+
+        # Preserve complete lines and do not present a cut JSON row as evidence.
+        size = 0
+        lines = []
+        for line in content.splitlines(keepends=True):
+            byte_count = len(line.encode("utf-8"))
+            if size + byte_count > _CLAIM_DISCOVERY_BYTES:
+                break
+            lines.append(line)
+            size += byte_count
+        message["content"] = "".join(lines).rstrip() + (
+            "\n[Claim index preview clipped. Run a focused wiki-find lookup, or read a "
+            "specific source location before drawing a conclusion.]"
+        )
+
+
+
+def _compact_older_searches(messages):
+    """Retain recent tool results and original reads, compact old search previews."""
+    recent = {id(message) for message in [m for m in messages if m.get("role") == "tool"][-3:]}
+    searches = set()
+    for message in messages:
+        for call in message.get("tool_calls") or ():
+            function = call.get("function") or {}
+            if function.get("name") != "exec_command":
+                continue
+            try:
+                command = json.loads(function.get("arguments") or "{}").get("cmd", "")
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if isinstance(command, str) and re.match(r"^\s*(?:rg|grep)\s+", command):
+                # Keep compound commands that also read originals intact.
+                if not re.search(r"[;\n]|&&|\|\||\|\s*(?:cat|xargs|while)\b", command):
+                    searches.add(call.get("id"))
+        if (message.get("role") != "tool" or message.get("tool_call_id") not in searches
+                or id(message) in recent):
+            continue
+        value = message.get("content") or ""
+        if len(value.encode()) <= 1200:
+            continue
+        kept, used = [], 0
+        for line in value.splitlines():
+            size = len(line.encode()) + 1
+            if used + size <= 1200:
+                kept.append(line)
+                used += size
+        message["content"] = "\n".join(kept) + "\n[Earlier search preview shortened. Open the relevant source if needed.]"
+
+
+def to_chat(request, model, *, exact_repeats=None, compact_query_context=False):
     if request.get("model") != model:
         raise ValueError("MODEL_MISMATCH")
     messages = []
@@ -241,7 +344,11 @@ def to_chat(request, model, *, exact_repeats=None):
         else:
             raise ValueError("UNSUPPORTED_RESPONSES_ITEM:" + str(kind))
     repeated = _deduplicate_identical_shell_results(messages, exact_repeats)
+    if compact_query_context:
+        _bound_claim_previews(messages)
     _deduplicate_search_hits(messages)
+    if compact_query_context:
+        _compact_older_searches(messages)
     tools = []
     for tool in request.get("tools") or []:
         # The read-only experiment needs shell execution and continuation only.
@@ -284,6 +391,27 @@ def to_chat(request, model, *, exact_repeats=None):
     if tools:
         value.update(tools=tools, tool_choice="auto")
     return value
+
+
+def chat_token_usage(usage):
+    old = usage or {}
+    incoming = old.get("prompt_tokens")
+    outgoing = old.get("completion_tokens")
+    if not isinstance(incoming, int) or not isinstance(outgoing, int):
+        return None
+    return {
+        "input_tokens": incoming,
+        "output_tokens": outgoing,
+        "total_tokens": incoming + outgoing,
+        "input_tokens_details": {
+            "cached_tokens": (old.get("prompt_tokens_details") or {}).get(
+                "cached_tokens", old.get("prompt_cache_hit_tokens", 0)
+            ) or 0,
+        },
+        "output_tokens_details": {
+            "reasoning_tokens": (old.get("completion_tokens_details") or {}).get("reasoning_tokens", 0) or 0,
+        },
+    }
 
 
 def events_from_chat(value, response_id=None):
@@ -396,31 +524,7 @@ def events_from_chat(value, response_id=None):
         send("response.output_item.done", output_index=idx, item=item)
     if not output:
         raise ValueError("EMPTY_UPSTREAM_OUTPUT")
-    old = value.get("usage") or {}
-    incoming = old.get("prompt_tokens")
-    outgoing = old.get("completion_tokens")
-    measured = isinstance(incoming, int) and isinstance(outgoing, int)
-    usage = (
-        {
-            "input_tokens": incoming,
-            "output_tokens": outgoing,
-            "total_tokens": incoming + outgoing,
-            "input_tokens_details": {
-                "cached_tokens": (old.get("prompt_tokens_details") or {}).get(
-                    "cached_tokens", old.get("prompt_cache_hit_tokens", 0)
-                )
-                or 0
-            },
-            "output_tokens_details": {
-                "reasoning_tokens": (old.get("completion_tokens_details") or {}).get(
-                    "reasoning_tokens", 0
-                )
-                or 0
-            },
-        }
-        if measured
-        else None
-    )
+    usage = chat_token_usage(value.get("usage"))
     final = {
         **base,
         "status": "completed",
@@ -445,6 +549,12 @@ def serve(
     request_size_guard=None,
     record_payloads=True,
     on_error=None,
+    prepare_query=None,
+    prepare_model_request=None,
+    compact_query_context=False,
+    on_successful_model_request=None,
+    may_finalize_reused_reads=None,
+    accept_reused_answer=None,
 ):
     """Bridge protocol only; ``complete`` calls the existing model gateway.
 
@@ -468,6 +578,99 @@ def serve(
                 path.chmod(0o600)
                 json.dump(value, stream, ensure_ascii=False)
 
+    def start_record(**metadata):
+        with lock:
+            record = {"id": len(records) + 1, "status": "started", "usage": None,
+                      "started": time.time(), **metadata}
+            records.append(record)
+        return record
+
+    def run_model(chat, record):
+        ident = f"{record['id']:03d}"
+        save(ident + ".chat-request.json", chat)
+        with lock:
+            if closing:
+                raise RuntimeError("AGENT_BRIDGE_CLOSED")
+            future = asyncio.run_coroutine_threadsafe(complete(chat), loop)
+            pending.add(future)
+        try:
+            value = future.result()
+        except BaseException:
+            future.cancel()
+            raise
+        finally:
+            with lock:
+                pending.discard(future)
+        for choice in value.get("choices") or []:
+            message = choice.get("message") or {}
+            reasoning = message.pop("reasoning_content", None)
+            if reasoning:
+                record["reasoning_sha256"] = hashlib.sha256(reasoning.encode()).hexdigest()
+        save(ident + ".chat-response.json", value)
+        events, usage = events_from_chat(value)
+        record.update(status="complete", usage=usage, returned_model=value.get("model"),
+                      seconds=time.time() - record["started"])
+        with lock:
+            ledger.observe_successful_request(chat["messages"])
+            if on_successful_model_request is not None:
+                on_successful_model_request(chat["messages"])
+            if on_delivery is not None:
+                on_delivery(ledger)
+        return value, events
+
+    def finish_with_reused_reads(chat, value, progress_action):
+        if (accept_reused_answer is None or may_finalize_reused_reads is None or not may_finalize_reused_reads()
+                or search_progress is None or not search_progress.warned
+                or chat.get("tool_choice") != "auto"
+                or (progress_action != "repeat_command" and not search_progress.identical_turns)):
+            return None
+        choices = value.get("choices") or []
+        if len(choices) != 1:
+            return None
+        message = choices[0].get("message") or {}
+        if message.get("content"):
+            return None
+        with lock:
+            if search_progress.reuse_composition_calls:
+                return None
+            count = ledger.reusable_read_batch(chat["messages"], message.get("tool_calls"))
+            if not count:
+                return None
+            search_progress.reuse_composition_calls += 1
+            composition_ready = ledger.has_composition_evidence()
+        # The proposed commands would return the same complete, visible
+        # source results. Reuse those results without instructing the CLI to
+        # dispatch the commands. Keep the existing traversal reply as fallback.
+        final = {**chat, "tool_choice": "none", "verified_composition_ready": composition_ready}
+        final.pop("tools", None)
+        final["messages"] = [*chat["messages"], {"role": "system", "content": (
+            "The requested reads match complete results already present above. Use the visible "
+            "results and their source locations to answer now. If any required fact or relationship "
+            "is still missing, state the gap and mark the structured answer incomplete."
+        )}]
+        record = start_record(stage="reused_read_composition", known_read_proposals=count)
+        try:
+            reply, events = run_model(final, record)
+            final_choices = reply.get("choices") or []
+            message = (final_choices[0].get("message") or {}) if len(final_choices) == 1 else {}
+            answer = json.loads(message.get("content") or "")
+            with lock:
+                if message.get("tool_calls") or not accept_reused_answer(answer):
+                    record["reuse_status"] = "fallback"
+                    record["reuse_error"] = "uncited_incomplete_or_invalid_answer"
+                    return None
+                search_progress.stopped = True
+                search_progress.skipped_known_reads += count
+            record["agent_reads_skipped"] = count
+            return events
+        except Exception as error:
+            record.update(reuse_status="fallback", reuse_error=type(error).__name__)
+            if record["status"] == "started":
+                record.update(status="bridge_error", seconds=time.time() - record["started"])
+            return None
+        finally:
+            save(f"{record['id']:03d}.receipt.json", record, receipt=True)
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"
 
@@ -489,14 +692,7 @@ def serve(
                     request_size_guard(n)
                 raw = self.rfile.read(n)
                 request = json.loads(raw)
-                with lock:
-                    record = {
-                        "id": len(records) + 1,
-                        "status": "started",
-                        "usage": None,
-                        "started": time.time(),
-                    }
-                    records.append(record)
+                record = start_record()
                 ident = f"{record['id']:03d}"
                 if directory and record_payloads:
                     recorded = dict(request)
@@ -512,47 +708,30 @@ def serve(
                         recorded["input"] = visible
                     save(ident + ".responses-request.json", recorded)
                 exact_repeats = set() if search_progress is not None else None
-                chat = to_chat(request, model, exact_repeats=exact_repeats)
+                chat = to_chat(
+                    request, model, exact_repeats=exact_repeats,
+                    compact_query_context=compact_query_context,
+                )
                 if request_size_guard is not None:
                     record["client_request_bytes"] = n
+                progress_action = None
                 if search_progress is not None:
                     with lock:
                         progress_action = search_progress.apply(request, chat, exact_repeats=exact_repeats)
                     if progress_action:
                         record["search_progress"] = progress_action
-                save(ident + ".chat-request.json", chat)
-                with lock:
-                    if closing:
-                        raise RuntimeError("AGENT_BRIDGE_CLOSED")
-                    future = asyncio.run_coroutine_threadsafe(complete(chat), loop)
-                    pending.add(future)
-                try:
-                    value = future.result()
-                except BaseException:
-                    future.cancel()
-                    raise
-                finally:
+                if prepare_model_request is not None:
                     with lock:
-                        pending.discard(future)
-                for c in value.get("choices") or []:
-                    message = c.get("message") or {}
-                    reasoning = message.pop("reasoning_content", None)
-                    if reasoning:
-                        record["reasoning_sha256"] = hashlib.sha256(
-                            reasoning.encode()
-                        ).hexdigest()
-                save(ident + ".chat-response.json", value)
-                ev, usage = events_from_chat(value)
-                record.update(
-                    status="complete",
-                    usage=usage,
-                    returned_model=value.get("model"),
-                    seconds=time.time() - record["started"],
-                )
-                with lock:
-                    ledger.observe_successful_request(chat["messages"])
-                    if on_delivery is not None:
-                        on_delivery(ledger)
+                        prepare_model_request(chat["messages"])
+                if compact_query_context and chat.get("tool_choice") == "none":
+                    chat["verified_composition_ready"] = ledger.has_composition_evidence()
+                if prepare_query is not None:
+                    with lock:
+                        prepare_query(chat)
+                    if chat.get("evidence_finish_reason"):
+                        record["evidence_finish_reason"] = chat["evidence_finish_reason"]
+                value, ev = run_model(chat, record)
+                ev = finish_with_reused_reads(chat, value, progress_action) or ev
                 data = "".join(
                     "event: "
                     + e["type"]

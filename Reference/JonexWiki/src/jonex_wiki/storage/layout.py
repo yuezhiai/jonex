@@ -18,6 +18,7 @@ class Layout:
         self.root = Path(data_root).expanduser()
         self._version_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._compile_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._publication_reads: dict[tuple[str, str], dict[str, int]] = {}
 
     def compile_lock(self, tenant_id: str, kb_id: str) -> asyncio.Lock:
         """Run at most one compilation pipeline for a KB at a time."""
@@ -30,6 +31,21 @@ class Layout:
         coroutine interleavings, including the query-commit/GC window.
         """
         return self._version_locks.setdefault((tenant_id, kb_id), asyncio.Lock())
+
+    def pin_publication_read(self, tenant_id: str, kb_id: str, revision: str) -> None:
+        """Pin an immutable publication for local work outside the version lock."""
+        pins = self._publication_reads.setdefault((tenant_id, kb_id), {})
+        pins[revision] = pins.get(revision, 0) + 1
+
+    def release_publication_read(self, tenant_id: str, kb_id: str, revision: str) -> None:
+        scope = (tenant_id, kb_id)
+        pins = self._publication_reads[scope]
+        if pins[revision] == 1:
+            del pins[revision]
+        else:
+            pins[revision] -= 1
+        if not pins:
+            del self._publication_reads[scope]
 
     @asynccontextmanager
     async def publication_lock(self, tenant_id: str, kb_id: str, wait_resume):
@@ -105,6 +121,36 @@ class Layout:
             return None
         return Path(os.path.realpath(link))
 
+    def previous_publication(self, tenant_id: str, kb_id: str) -> Path | None:
+        """Resolve the preceding activation, independent of retention pins."""
+        active = self.resolve_published(tenant_id, kb_id)
+        if active is None or not active.is_dir():
+            return None
+        history = self.kb_dir(tenant_id, kb_id) / "compile" / "activation"
+        previous = history / active.name
+        if previous.is_file():
+            name = previous.read_text("utf-8").strip()
+            if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}", name):
+                return None
+            target = active.parent / name
+            return target if target != active and target.is_dir() else None
+        # Legacy manifests recorded the revision parent, but not its Bundle
+        # hash. Give a compatible history view when that parent is unambiguous.
+        from jonex_wiki.adapters.bundle_view import read_revision_header
+
+        try:
+            parent_id = read_revision_header(active).get("parent_revision")
+            if not parent_id:
+                return None
+            candidates = [
+                path for path in active.parent.iterdir()
+                if path != active and path.is_dir()
+                and read_revision_header(path).get("revision_id") == parent_id
+            ]
+        except (OSError, ValueError):
+            return None
+        return candidates[0] if len(candidates) == 1 else None
+
     def atomic_write(self, path: Path, content: bytes) -> None:
         """临时文件 + os.replace 原子写(spec §3.2)。"""
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -134,12 +180,19 @@ class Layout:
         if not target.is_dir():
             raise FileNotFoundError(target)
         link = self.published_symlink(tenant_id, kb_id)
+        previous = self.resolve_published(tenant_id, kb_id)
+        if previous == target:
+            return
+        # Prepare the new activation's history before switching. Readers of
+        # the old pointer still select its own history entry if switching fails.
+        if previous is not None and previous.is_dir() and previous.parent == target.parent:
+            self.atomic_write(compile_dir / "activation" / bundle_sha, previous.name.encode())
         tmp_link = compile_dir / "published.tmp"
         if tmp_link.exists() or tmp_link.is_symlink():
             os.unlink(tmp_link)
         os.symlink(f"versions/{bundle_sha}", tmp_link)  # 相对路径目标
-        os.replace(tmp_link, link)
         os.utime(target, None)
+        os.replace(tmp_link, link)
 
     def prune_versions(self, tenant_id: str, kb_id: str, keep_history: int | None,
                        protected_refs: set[str] | None = None) -> list[str]:
@@ -161,13 +214,19 @@ class Layout:
             durable_pins = self.version_pins(tenant_id, kb_id)
         except (ValueError, OSError):
             return []
-        keep = {active.name, *(protected_refs or set()), *durable_pins.values()}
+        transient_reads = self._publication_reads.get((tenant_id, kb_id), {})
+        keep = {active.name, *(protected_refs or set()), *durable_pins.values(), *transient_reads}
+        previous = self.previous_publication(tenant_id, kb_id)
+        if previous is not None:
+            keep.add(previous.name)
         keep.update(path.name for path in history[:max(0, keep_history)])
         removed = []
         graph_cache = versions.parent / "graph-cache"
         for path in history:
             if path.name not in keep:
                 shutil.rmtree(path)
+                (versions.parent / "activation" / path.name).unlink(missing_ok=True)
+                (versions.parent / "activation-outlines" / path.name).unlink(missing_ok=True)
                 removed.append(path.name)
                 if graph_cache.is_dir():
                     for schema in graph_cache.iterdir():

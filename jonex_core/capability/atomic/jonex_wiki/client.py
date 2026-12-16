@@ -3,7 +3,10 @@
 # 注：B1 单容器后，引擎侧 HTTP 客户端（原 JonexWikiEngineClient）已移除——
 # JonexWikiCapability 进程内 import jonex_wiki 直接调 WikiApplication，不经 HTTP 转调。
 # 本文件只保留 knowledge_base → Sidecar → capability /invoke 的调用侧接口。
+import logging
 from abc import ABC, abstractmethod
+
+logger = logging.getLogger(__name__)
 
 
 class JonexWikiClient(ABC):
@@ -24,6 +27,11 @@ class JonexWikiClient(ABC):
         空串 = 本次不指定 ⇒ 引擎回落部署默认。平台只在发起任务时给值，
         引擎不存任何 KB 级配置副本。
         """
+        raise NotImplementedError
+
+    async def apply_document_changes(self, tenant_id: str, kb_id: str, *, change_id: str,
+                                     parent_bundle: str, documents: list[dict],
+                                     remove_document_ids: list[str], model: str = "") -> dict:
         raise NotImplementedError
 
     @abstractmethod
@@ -52,7 +60,7 @@ class JonexWikiClient(ABC):
     @abstractmethod
     async def query(self, kb_name: str, question: str, tenant_id: str, kb_id: str,
                     return_trace: bool = False, thinking_mode: str | None = None, query_context: dict | None = None,
-                    trace_id: str | None = None) -> dict: ...
+                    trace_id: str | None = None, previous_query_id: str | None = None) -> dict: ...
 
     @abstractmethod
     async def status(self, kb_name: str, tenant_id: str, kb_id: str) -> dict: ...
@@ -64,6 +72,9 @@ class JonexWikiClient(ABC):
         raise NotImplementedError
 
     async def query_resources(self, tenant_id: str, kb_id: str, operation: str, options: dict) -> dict:
+        raise NotImplementedError
+
+    async def authored_edit(self, tenant_id: str, kb_id: str, operation: str, **options) -> dict:
         raise NotImplementedError
 
     @abstractmethod
@@ -79,7 +90,8 @@ class JonexWikiClient(ABC):
         """
 
     @abstractmethod
-    async def read_page(self, kb_name: str, path: str, tenant_id: str, kb_id: str) -> dict: ...
+    async def read_page(self, kb_name: str, path: str, tenant_id: str, kb_id: str, *,
+                        bundle_sha: str = "") -> dict: ...
 
     @abstractmethod
     async def list_wiki_contents(self, kb_name: str, tenant_id: str, kb_id: str,
@@ -87,7 +99,7 @@ class JonexWikiClient(ABC):
 
     @abstractmethod
     async def get_wiki_backlinks(self, kb_name: str, path: str, tenant_id: str, kb_id: str,
-                                 document_id: str = "") -> dict: ...
+                                 document_id: str = "", *, bundle_sha: str = "") -> dict: ...
 
     @abstractmethod
     async def get_wiki_claims(self, kb_name: str, tenant_id: str, kb_id: str, *,
@@ -96,7 +108,7 @@ class JonexWikiClient(ABC):
 
     @abstractmethod
     async def get_outline(self, kb_name: str, tenant_id: str, kb_id: str,
-                          document_id: str = "") -> dict: ...
+                          document_id: str = "", *, bundle_sha: str = "") -> dict: ...
 
     async def draft_outline(self, kb_name: str, tenant_id: str, kb_id: str,
                             request: dict, user_id=None) -> dict: ...
@@ -153,6 +165,7 @@ class RemoteJonexWikiClient(JonexWikiClient):
     async def _invoke(self, action: str, data: dict, tenant_id: str, kb_id: str,
                       trace_id: str | None = None) -> dict:
         from jonex_core.common.exceptions import InvalidParameterError, ResourceNotFoundError
+        from jonex_core.common.wiki_search_session import FOLLOWUP_MESSAGES, WikiFollowupError
 
         body = {
             "capability_id": self._capability_id,
@@ -171,6 +184,21 @@ class RemoteJonexWikiClient(JonexWikiClient):
         if not result.get("success"):
             err_code = (result.get("details") or {}).get("error_code", "")
             message = str(result.get("message") or "Jonex Wiki invoke failed")
+            # 编译批量入参被引擎拒绝时留下形状摘要：`Parameter validation failed`
+            # 只说「校验没过」，不说是空列表还是缺字段，排障时无从下手。
+            if action == "compile_parsed_documents":
+                documents = data.get("documents") or []
+                logger.warning(
+                    "[jonex] compile_parsed_documents 被引擎拒绝: kb=%s "
+                    "docs=%d keys=%s err_code=%s",
+                    kb_id,
+                    len(documents),
+                    [sorted(d) if isinstance(d, dict) else type(d).__name__
+                     for d in documents[:2]],
+                    err_code,
+                )
+            if action == "query_start" and data.get("previous_query_id") and err_code in FOLLOWUP_MESSAGES:
+                raise WikiFollowupError(err_code)
             # [jonex] 引擎 err_code（conflict / not_found / validation_failed / …）是**稳定且
             # 不翻译**的机器信号，必须随异常带出去：调用方若靠 message 文案分支，会在引擎或
             # 适配器任何一次本地化/改词之后**静默失效**（自愈变死代码，比不写更糟）。
@@ -178,6 +206,10 @@ class RemoteJonexWikiClient(JonexWikiClient):
             machine = {"engine_error_code": err_code}
             if err_code in ("not_found",):
                 raise ResourceNotFoundError(message=message, details=machine)
+            if action in {"apply_document_changes", "authored_edit", "read_page", "list_wiki_outline"} and err_code == "conflict":
+                from jonex_core.common.exceptions import ResourceConflictError
+
+                raise ResourceConflictError(message=message, details=machine)
             if err_code in ("conflict", "validation", "validation_failed", "missing_tenant", "MISSING_PARAM"):
                 raise InvalidParameterError(message=message, details=machine)
             raise RuntimeError(f"Jonex Wiki invoke failed: {message}")
@@ -199,7 +231,25 @@ class RemoteJonexWikiClient(JonexWikiClient):
         data = {"kb": kb_name, "documents": documents}
         if model:
             data["model"] = model
-        return await self._invoke("compile_parsed_documents", data, tenant_id, kb_id)
+        from httpx import ReadTimeout
+
+        try:
+            return await self._invoke("compile_parsed_documents", data, tenant_id, kb_id)
+        except ReadTimeout:
+            # The engine serializes this batch under the KB version lock and
+            # reuses identical delivery receipts. A lost response after intake
+            # must not mark the entire window failed. Replay this batch once.
+            if not all(doc.get("document_id") and doc.get("source_path") for doc in documents):
+                raise
+            logger.warning("Wiki batch response timed out, recovering receipt kb=%s docs=%d", kb_id, len(documents))
+            return await self._invoke("compile_parsed_documents", data, tenant_id, kb_id)
+
+    async def apply_document_changes(self, tenant_id, kb_id, *, change_id, parent_bundle,
+                                     documents, remove_document_ids, model=""):
+        return await self._invoke("apply_document_changes", {
+            "change_id": change_id, "parent_bundle": parent_bundle,
+            "documents": documents, "remove_document_ids": remove_document_ids, "model": model,
+        }, tenant_id, kb_id)
 
     async def apply_schema(self, kb_name, tenant_id, kb_id, *, schema_version, config, agents_md):
         return await self._invoke("apply_schema", {
@@ -223,17 +273,20 @@ class RemoteJonexWikiClient(JonexWikiClient):
 
     async def query(self, kb_name, question, tenant_id, kb_id, return_trace: bool = False,
                     thinking_mode: str | None = None, progress_session: str | None = None, query_context: dict | None = None,
-                    trace_id: str | None = None):
+                    trace_id: str | None = None, previous_query_id: str | None = None):
         # Start once, then poll with short Sidecar calls. A multi-step Agent
         # query must not hold a single HTTP request open for its whole run.
         import asyncio
         import json
         from contextlib import suppress
+        from jonex_core.common.wiki_search_session import FOLLOWUP_MESSAGES, WikiFollowupError
+
         start = await self._invoke("query_start", {
             "kb": kb_name, "question": question,
             **({"thinking_mode": thinking_mode} if thinking_mode is not None else {}),
             **({'query_context': query_context} if query_context is not None else {}),
             **({"trace_id": trace_id} if trace_id else {}),
+            **({"previous_query_id": previous_query_id} if previous_query_id is not None else {}),
         }, tenant_id, kb_id, trace_id=trace_id)
         task_id = str(start.get("task_id") or "")
         if not task_id:
@@ -255,13 +308,15 @@ class RemoteJonexWikiClient(JonexWikiClient):
                 if not bound:
                     raise RuntimeError("Wiki search cancelled")
             last_progress = None
+            wait_ms = 1000 if progress_session else 4000
             while True:
                 if redis is not None:
                     session_status = await redis.hget(key, "status")
                     if session_status not in ("running", b"running"):
                         raise RuntimeError("Wiki search cancelled")
                     await redis.expire(key, SESSION_TTL)
-                state = await self._invoke("query_status", {"query_id": task_id,
+                poll_start = asyncio.get_running_loop().time()
+                state = await self._invoke("query_status", {"query_id": task_id, "wait_ms": wait_ms,
                     "return_trace": return_trace}, tenant_id, kb_id, trace_id=trace_id)
                 status = state.get("status")
                 progress = state.get("progress") or {}
@@ -271,10 +326,16 @@ class RemoteJonexWikiClient(JonexWikiClient):
                 if status == "done":
                     return state.get("result") or {}
                 if status in ("failed", "cancelled"):
+                    error_code = str(state.get("error") or "").partition(":")[0]
+                    if status == "failed" and previous_query_id is not None and error_code in FOLLOWUP_MESSAGES:
+                        raise WikiFollowupError(error_code)
                     raise RuntimeError(f"jonex_wiki query {status}: {state.get('error') or 'no detail'}")
                 if status not in ("queued", "running"):
                     raise RuntimeError("jonex_wiki query: invalid task state")
-                await asyncio.sleep(1)
+                # Older Wiki services return immediately without waiting.
+                remaining = 0.8 - (asyncio.get_running_loop().time() - poll_start)
+                if remaining > 0:
+                    await asyncio.sleep(remaining)
         except BaseException:
             # Stop/disconnect/error must not leave a worker running in the background.
             with suppress(Exception, asyncio.CancelledError):
@@ -309,8 +370,11 @@ class RemoteJonexWikiClient(JonexWikiClient):
         return await self._invoke("list_page_graph", {"kb": kb_id, "document_id": ""},
                                   tenant_id, kb_id)
 
-    async def read_page(self, kb_name, path, tenant_id, kb_id):
-        return await self._invoke("read_page", {"kb": kb_name, "path": path}, tenant_id, kb_id)
+    async def read_page(self, kb_name, path, tenant_id, kb_id, *, bundle_sha=""):
+        data = {"kb": kb_name, "path": path}
+        if bundle_sha:
+            data["bundle_sha"] = bundle_sha
+        return await self._invoke("read_page", data, tenant_id, kb_id)
 
     async def list_wiki_contents(self, kb_name, tenant_id, kb_id, document_id: str = "",
                                  view: str = ""):
@@ -320,10 +384,11 @@ class RemoteJonexWikiClient(JonexWikiClient):
             payload["view"] = view
         return await self._invoke("list_wiki_contents", payload, tenant_id, kb_id)
 
-    async def get_wiki_backlinks(self, kb_name, path, tenant_id, kb_id, document_id: str = ""):
-        return await self._invoke("get_wiki_backlinks",
-                                  {"kb": kb_name, "path": path, "document_id": document_id},
-                                  tenant_id, kb_id)
+    async def get_wiki_backlinks(self, kb_name, path, tenant_id, kb_id, document_id: str = "", *, bundle_sha=""):
+        data = {"kb": kb_name, "path": path, "document_id": document_id}
+        if bundle_sha:
+            data["bundle_sha"] = bundle_sha
+        return await self._invoke("get_wiki_backlinks", data, tenant_id, kb_id)
 
     async def get_wiki_claims(self, kb_name, tenant_id, kb_id, *, path: str = "",
                               document_id: str = "", limit: int = 500):
@@ -332,9 +397,14 @@ class RemoteJonexWikiClient(JonexWikiClient):
                                    "document_id": document_id, "limit": limit},
                                   tenant_id, kb_id)
 
-    async def get_outline(self, kb_name, tenant_id, kb_id, document_id: str = ""):
-        return await self._invoke("list_wiki_outline", {"kb": kb_name, "document_id": document_id},
-                                  tenant_id, kb_id)
+    async def get_outline(self, kb_name, tenant_id, kb_id, document_id: str = "", *, bundle_sha=""):
+        data = {"kb": kb_name, "document_id": document_id}
+        if bundle_sha:
+            data["bundle_sha"] = bundle_sha
+        return await self._invoke("list_wiki_outline", data, tenant_id, kb_id)
+
+    async def authored_edit(self, tenant_id, kb_id, operation, **options):
+        return await self._invoke("authored_edit", {"operation": operation, **options}, tenant_id, kb_id)
 
     async def draft_outline(self, kb_name, tenant_id, kb_id, request, user_id=None):
         return await self._invoke("draft_wiki_outline",

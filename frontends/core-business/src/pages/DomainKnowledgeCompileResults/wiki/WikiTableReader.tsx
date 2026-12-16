@@ -10,7 +10,7 @@ type Mode = 'date' | 'group' | 'raw';
 
 /** The display angles never own a second copy of the facts. */
 export default function WikiTableReader({ kbId, data, fileName, onOpenSource }: {
-  kbId: string; data: WikiTableData; fileName: string; onOpenSource: () => void;
+  kbId: string; data: WikiTableData; fileName: string; onOpenSource: (page?: number) => void;
 }) {
   const { t } = useTranslation();
   const tr = (key: string) => t(`wikiTableReading.${key}`);
@@ -49,7 +49,10 @@ export default function WikiTableReader({ kbId, data, fileName, onOpenSource }: 
   const filtered = entries.filter(entry => Object.entries(filters).every(([key, value]) => !value || entry.dimensions.some(d => `${d.key}:${d.label}` === key && d.value === value)));
   const visibleEntries = filtered.filter(entry => activeMode !== 'date' || entry.date);
   const visibleTables = new Set(visibleEntries.map(entry => entry.tableId));
-  const context = [...new Set(tables.filter(table => activeMode === 'raw' || visibleTables.has(table.table_id)).flatMap(table => table.context || []))];
+  const displayedTables = tables.filter(table => activeMode === 'raw' || visibleTables.has(table.table_id));
+  const context = [...new Set(displayedTables.flatMap(table => table.context || []))];
+  const nearNotes = displayedTables.flatMap(table => (table.nearby_note_evidence || [])
+    .map(note => ({ ...note, tableId: table.table_id })));
   const groups = new Map<string, Entry[]>();
   visibleEntries.forEach(entry => {
     const title = activeMode === 'date' ? entry.date?.value : dimensionValue(entry);
@@ -98,6 +101,14 @@ export default function WikiTableReader({ kbId, data, fileName, onOpenSource }: 
         ]} /></label>)}
     </div>
     {context.length > 0 && <Alert type="info" title={context.join(' · ')} />}
+    {nearNotes.length > 0 && <Alert type="info" title={tr('nearbyNotes')} description={<ul>
+      {nearNotes.map(note => <li key={`${note.tableId}:${note.page_number}:${note.text}`}>
+        {note.text}{' '}
+        <Button type="link" size="small" onClick={() => onOpenSource(note.page_number)}>
+          {t('wikiTableReading.sourcePage', { page: note.page_number })}
+        </Button>
+      </li>)}
+    </ul>} />}
     {tables.some(table => table.date_inferred) && <Alert type="warning" showIcon title={tr('inferredDate')} />}
     {(!data.complete || tables.some(table => !table.complete)) && <Alert type="info" showIcon title={tr('partial')} />}
     {(!data.complete || tables.some(table => !table.complete)) && <Button onClick={() => setPagedOpen(true)}>{tr('pagedTable')}</Button>}
@@ -134,7 +145,7 @@ export default function WikiTableReader({ kbId, data, fileName, onOpenSource }: 
             {selected.measures.map(d => <React.Fragment key={d.key}><dt>{d.label}</dt><dd>{d.value || tr('unfilled')} <small>{d.coordinate}</small></dd></React.Fragment>)}
           </> : <dd className="wiki-table-reader__hint">{tr('selectValue')}</dd>}</dl>
         {selected && <Button type="link" onClick={showRaw}>{tr('showOriginal')}</Button>}
-        <Button type="link" onClick={onOpenSource}>{tr('openSource')}</Button>
+        <Button type="link" onClick={() => onOpenSource()}>{tr('openSource')}</Button>
         <p className="wiki-table-reader__hint">{tr('sourceLabels')}</p>
       </aside>
     </div>

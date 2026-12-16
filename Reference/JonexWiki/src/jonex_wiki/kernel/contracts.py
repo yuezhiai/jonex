@@ -190,6 +190,21 @@ class SourceArtifact(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
+    @model_validator(mode="before")
+    @classmethod
+    def restore_snapshot_reference(cls, payload: Any) -> Any:
+        if not isinstance(payload, dict):
+            return payload
+        metadata = payload.get("source_metadata")
+        if not isinstance(metadata, dict) or metadata.get("snapshot_is_text") is not True:
+            return payload
+        text = payload.get("text")
+        if not isinstance(text, str) or ("snapshot_text" in metadata and metadata["snapshot_text"] != text):
+            raise ValueError("SOURCE_SNAPSHOT_REFERENCE_INVALID")
+        fields = dict(metadata, snapshot_text=text)
+        del fields["snapshot_is_text"]
+        return {**payload, "source_metadata": fields}
+
 
 # Claim policy governs how a compilation treats claim-level evidence.
 ClaimPolicy = Literal["production", "benchmark"]

@@ -83,10 +83,10 @@ async def get_page_claims(kb_id: str, page_id: str, request: Request,
 
 
 @router.get("/pages/{page_id:path}")
-async def get_page(kb_id: str, page_id: str, request: Request,
+async def get_page(kb_id: str, page_id: str, request: Request, bundle_sha: str = "",
                    tenant_id: str = Depends(require_tenant)):
     """读取单页(结构化 index/page/body/content 别名/references)。"""
-    return await request.app.state.app.read_page(tenant_id, kb_id, page_id)
+    return await request.app.state.app.read_page(tenant_id, kb_id, page_id, bundle_sha)
 
 
 @router.get("/claims")

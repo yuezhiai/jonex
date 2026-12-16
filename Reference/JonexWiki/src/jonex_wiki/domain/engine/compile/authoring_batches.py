@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from heapq import heapify, heappop, heappush
+from heapq import heappop, heappush
+from itertools import chain
 import json
 import re
 import unicodedata
@@ -79,32 +80,49 @@ def _connected_topics(count, neighbors):
 
 
 def group_related_topics(topics, source_topics, claim_index, size):
-    """Keep connected topics close while retaining every seed and batch slot."""
+    """Schedule whole candidate components without assigning their articles."""
     sequential = [topics[start : start + size] for start in range(0, len(topics), size)]
-    if len(sequential) < 2 or not claim_index.is_file():
+    if len(sequential) < 2:
         return sequential
-    try:
-        neighbors = _related_topics(topics, source_topics, claim_index)
-    except (OSError, ValueError):
-        return sequential
+
+    neighbors = defaultdict(set)
+    if claim_index.is_file():
+        try:
+            neighbors = _related_topics(topics, source_topics, claim_index)
+        except (OSError, ValueError):
+            pass
+
+    titles = defaultdict(list)
+    for index, topic in enumerate(topics):
+        title, separator, seed = topic.rpartition(" — ")
+        if separator and title and seed.startswith("articles/linked/"):
+            titles[title].append(index)
+
+    same_original = (indices for path, indices in source_topics.items() if path.startswith("sources/articles/"))
+    for indices in chain(titles.values(), same_original):
+        if len(indices) < 2:
+            continue
+        first, *others = sorted(indices)
+        neighbors[first].update(others)
+        for index in others:
+            neighbors[index].add(first)
     if not neighbors:
         return sequential
 
-    pieces = [
-        group[start : start + size]
-        for group in _connected_topics(len(topics), neighbors)
-        for start in range(0, len(group), size)
-    ]
-    batches = [[] for _ in sequential]
-    available = [(0, index) for index in range(len(batches))]
-    heapify(available)
-    for group in sorted(pieces, key=lambda part: -len(part)):
-        while group:
+    batches = []
+    available = []
+    groups = _connected_topics(len(topics), neighbors)
+    for group in sorted(groups, key=lambda members: -len(members)):
+        members = [topics[index] for index in sorted(group)]
+        if len(members) > size:
+            batches.append(members)
+            continue
+        if available and available[0][0] + len(members) <= size:
             used, index = heappop(available)
-            n = size - used
-            batches[index].extend(topics[number] for number in group[:n])
-            group = group[n:]
-            filled = len(batches[index])
-            if filled < size:
-                heappush(available, (filled, index))
+            batches[index].extend(members)
+        else:
+            used, index = 0, len(batches)
+            batches.append(members)
+        if used + len(members) < size:
+            heappush(available, (used + len(members), index))
     return batches

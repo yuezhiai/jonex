@@ -52,7 +52,9 @@ async def upload_document(kb_id: str, request: Request, file: UploadFile,
         finally:
             Path(tmp_name).unlink(missing_ok=True)
 
-    async with sf() as s:
+    app = request.app.state.app
+    async with app.layout.version_lock(tenant_id, kb_id), sf() as s:
+        await app._require_no_mixed_compile(s, tenant_id, kb_id)
         repo = DocumentRepo()
         # 文档数硬闸(spec §4.1/§7.3)
         if await repo.count_active(s, tenant_id, kb_id) >= settings.compile_max_documents:

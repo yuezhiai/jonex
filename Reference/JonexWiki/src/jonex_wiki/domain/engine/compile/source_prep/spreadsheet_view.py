@@ -125,8 +125,15 @@ def _styles(archive: zipfile.ZipFile) -> tuple[list[str], set[int]]:
     date_ids = {14,15,16,17,22,27,28,29,30,31,36,50,51,52,53,54,57,58}
     date_styles = {index for index, value in enumerate(style_formats)
                    if int(xfs[index].attrib.get("numFmtId",0)) in date_ids or (not value.startswith("builtin:")
-                   and re.search(r"(?<!\\)[ymdhis]", re.sub(r'"[^"]*"', "", value), re.I))}
+                   and _date_format(value))}
     return style_formats or ["General"], date_styles
+
+
+def _date_format(value: str) -> bool:
+    """Ignore Excel's quoted literals, colours and escaped formatting characters."""
+    value = re.sub(r'"[^"]*"|\\.|_.|\*.', "", value)
+    value = re.sub(r"\[([^]]*)\]", lambda match: match[1] if re.fullmatch(r"[hms]+", match[1], re.I) else "", value)
+    return bool(re.search(r"[ymdhs]", value, re.I))
 
 
 def _regions(cells: Dict[tuple[int, int], Dict[str, Any]], merges: list[str]) -> list[tuple[int, int, int, int]]:
@@ -148,9 +155,147 @@ def _regions(cells: Dict[tuple[int, int], Dict[str, Any]], merges: list[str]) ->
                     occupied.remove(neighbor)
                     component.add(neighbor)
                     queue.append(neighbor)
+        if not any((cell := cells.get(point)) and (
+                cell.get("raw_value") not in (None, "") or cell.get("cached_value") not in (None, "")
+                or cell.get("formula")) for point in component):
+            continue
         rows, columns = zip(*component)
         output.append((min(rows), min(columns), max(rows), max(columns)))
-    return sorted(output)
+
+    # A bounding rectangle already includes any disconnected cell inside it.
+    # Style-only singletons are not separate tables either.
+    substantial = [rect for rect in output if rect[0] != rect[2] or rect[1] != rect[3]]
+    output = [rect for rect in output if rect[0] != rect[2] or rect[1] != rect[3] or (
+        (cell := cells.get((rect[0], rect[1])))
+        and (cell.get("raw_value") not in (None, "") or cell.get("cached_value") not in (None, "")
+             or cell.get("formula"))
+        and not any(a <= rect[0] <= d and b <= rect[1] <= e for a, b, d, e in substantial))]
+
+    # A merged sheet heading directly above a grid is part of that grid, not
+    # a separate one- or two-row logical table. Similarly retain adjacent
+    # single-column textual notes with the preceding grid. Only connect a
+    # component when the neighbour is unambiguous and the columns align.
+    output.sort()
+    merge_bounds = []
+    for merge in merges:
+        left, right = merge.split(":") if ":" in merge else (merge, merge)
+        r1, c1 = _coordinates(left)
+        r2, c2 = _coordinates(right)
+        merge_bounds.append((r1, c1, r2, c2))
+    parents = list(range(len(output)))
+    starts = {}
+    ends = {}
+    starts_by_row = {}
+    for index, (first_row, first_col, last_row, last_col) in enumerate(output):
+        starts.setdefault((first_row, first_col, last_col), []).append(index)
+        ends.setdefault((last_row, first_col), []).append(index)
+        if first_row != last_row or first_col != last_col:
+            starts_by_row.setdefault(first_row, []).append(index)
+    merges_by_row = {}
+    for bounds in merge_bounds:
+        merges_by_row.setdefault(bounds[0], []).append(bounds)
+
+    def root(index):
+        while parents[index] != index:
+            index = parents[index]
+        return index
+
+    def join(first, second):
+        parents[root(second)] = root(first)
+
+    for i, (r1, c1, r2, c2) in enumerate(output):
+        # Rectangles can overlap even when their occupied-cell components do
+        # not; publishing both would assign the same cells twice.
+        if r1 != r2 or c1 != c2:
+            for j in range(i + 1, len(output)):
+                a, b, d, e = output[j]
+                if a > r2:
+                    break
+                if b <= c2 and c1 <= e:
+                    join(i, j)
+        below = starts.get((r2 + 2, c1, c2), [])
+        heading = (r2 - r1 < 2 and c2 > c1 and any(
+            r1 <= a <= d <= r2 and b <= c1 + 1 and e == c2
+            for row in range(r1, r2 + 1) for a, b, d, e in merges_by_row.get(row, ())))
+        if heading and len(below) == 1:
+            join(i, below[0])
+        if c1 == c2:
+            notes = [cell for row in range(r1, r2 + 1)
+                     if (cell := cells.get((row, c1))) and cell.get("raw_value") is not None]
+            above = [j for j in ends.get((r1 - 2, c1), ()) if output[j][3] > c1]
+            if (notes and all(cell.get("raw_type") in {"s", "str", "inlineStr"} and not cell.get("formula")
+                              and len(str(cell["raw_value"]).strip()) > 30
+                              for cell in notes) and len(above) == 1):
+                join(above[0], i)
+            if r1 == r2 and notes and notes[0].get("raw_type") in {"s", "str", "inlineStr"}:
+                below = [j for row in (r2 + 1, r2 + 2) for j in starts_by_row.get(row, ())
+                         if output[j][1] <= c1 <= output[j][3]]
+                if len(below) == 1:
+                    join(i, below[0])
+
+        # A short title or one-row column header directly above a wider grid
+        # belongs to that grid even when blank cells disconnect the components.
+        if r2 - r1 < 3:
+            below = [j for row in (r2 + 1, r2 + 2) for j in starts_by_row.get(row, ())
+                     if output[j][1] <= c2 + 1 and c1 <= output[j][3] + 1
+                     and ((c1 == c2 and output[j][3] > output[j][1])
+                          or (r1 == r2 and output[j][2] > output[j][0]))]
+            if len(below) == 1:
+                join(i, below[0])
+
+    # Adjacent grids with exactly the same columns and the same source header
+    # are contiguous sections of one logical table, not dozens of fragments.
+    signatures = {}
+
+    def headers(bounds):
+        if bounds not in signatures:
+            a, b, d, e = bounds
+            values = set()
+            for row in range(a, min(d, a + 7) + 1):
+                fields = tuple((column, str(cell["raw_value"])) for column in range(b, e + 1)
+                               if (cell := cells.get((row, column))) and cell.get("raw_value") not in (None, "")
+                               and cell.get("raw_type") in {"s", "str", "inlineStr"})
+                if len(fields) >= 3:
+                    values.add(fields)
+            signatures[bounds] = values
+        return signatures[bounds]
+
+    for i, (r1, c1, r2, c2) in enumerate(output):
+        if c1 == c2:
+            continue
+        for j in range(i + 1, len(output)):
+            a, b, _d, e = output[j]
+            if a > r2 + 4:
+                break
+            if a > r2 and (b, e) == (c1, c2) and headers(output[i]) & headers(output[j]):
+                join(i, j)
+    groups = {}
+    for i, bounds in enumerate(output):
+        groups.setdefault(root(i), []).append(bounds)
+    merged = sorted((min(x[0] for x in group), min(x[1] for x in group),
+                     max(x[2] for x in group), max(x[3] for x in group))
+                    for group in groups.values())
+    # Combining titles can itself make two bounding rectangles overlap. Merge
+    # these and repeat the same-header rule until every cell has one owner.
+    while True:
+        parents = list(range(len(merged)))
+        for i, (r1, c1, r2, c2) in enumerate(merged):
+            for j in range(i + 1, len(merged)):
+                a, b, d, e = merged[j]
+                if a > r2 + 4:
+                    break
+                overlap = a <= r2 and b <= c2 and c1 <= e
+                repeated = a > r2 and (b, e) == (c1, c2) and bool(headers(merged[i]) & headers(merged[j]))
+                if overlap or repeated:
+                    join(i, j)
+        groups = {}
+        for i, bounds in enumerate(merged):
+            groups.setdefault(root(i), []).append(bounds)
+        if len(groups) == len(merged):
+            return merged
+        merged = sorted((min(x[0] for x in group), min(x[1] for x in group),
+                         max(x[2] for x in group), max(x[3] for x in group))
+                        for group in groups.values())
 
 
 def _display(cell: Dict[str, Any], epoch=None) -> str:
@@ -172,7 +317,12 @@ def excel_serial_iso(value: Any, epoch: str) -> str | None:
     else:
         # Excel preserves the historical fictitious 1900-02-29 at serial 60.
         origin = datetime(1899, 12, 31) if serial < 60 else datetime(1899, 12, 30)
-    resolved = origin + timedelta(days=serial)
+    try:
+        resolved = origin + timedelta(days=serial)
+    except (OverflowError, ValueError):
+        # A date-like cell format is only a hint; the underlying numeric value
+        # may be outside Python's date range. Retain the original value.
+        return None
     return resolved.date().isoformat() if serial.is_integer() else resolved.isoformat(timespec="seconds")
 
 

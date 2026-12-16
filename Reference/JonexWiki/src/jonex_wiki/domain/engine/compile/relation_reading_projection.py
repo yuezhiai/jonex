@@ -10,7 +10,9 @@ import json
 import unicodedata
 import zlib
 
-RULE = 'agent-claim-discovery-v4-unbound-leads'
+from .claim_groups import group_locations
+
+RULE = 'located-claim-groups-v1'
 
 
 def _key(value):
@@ -90,7 +92,7 @@ def _discovery_leads(record):
 
 
 def reading_files(db):
-    """Yield source-only files, retaining full claim records in bounded JSONL shards."""
+    """Yield source navigation while keeping complete claim records in the catalog."""
     available={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')")}
     if not {'objects','units','records','record_locations','record_units','catalog_relations'} <= available:
         return
@@ -213,15 +215,14 @@ def reading_files(db):
         entry={'source_id':sid,'source_path':source_path,'unit_path':unit_path,
                'start_char':start,'end_char':end,'status':status}
         if entry not in locations[rid]:locations[rid].append(entry)
-    summary=[];shard=[];shard_no=0
-    for rid,payload in db.execute('SELECT id,payload FROM records ORDER BY ordinal'):
-        record=json.loads(zlib.decompress(payload));name='claims/records-'+str(shard_no).zfill(5)+'.jsonl'
-        shard.append(json.dumps(record,ensure_ascii=False,separators=(',',':')))
-        summary.append(json.dumps({'record_id':rid,'topic':record.get('topic_hint'),
-            'proposition':record.get('proposition'),'qualifiers':record.get('qualifiers'),
-            'support_status':record.get('support_status'),'source_locations':locations.get(rid,[]),
-            'full_record_file':name,**_discovery_leads(record)},ensure_ascii=False,separators=(',',':')))
-        if len(shard)==2000:
-            yield name, ('\n'.join(shard)+'\n').encode();shard=[];shard_no+=1
-    if shard:yield 'claims/records-'+str(shard_no).zfill(5)+'.jsonl', ('\n'.join(shard)+'\n').encode()
-    yield 'claims/index.jsonl', ('\n'.join(summary)+'\n').encode()
+    summary = []
+    for record_id, payload in db.execute('SELECT id,payload FROM records ORDER BY ordinal'):
+        record = json.loads(zlib.decompress(payload))
+        entry = {"record_id": record_id, "topic": record.get("topic_hint"),
+                 "proposition": record.get("proposition"), "qualifiers": record.get("qualifiers"),
+                 "support_status": record.get("support_status"), "source_locations": locations.get(record_id, []),
+                 **_discovery_leads(record)}
+        summary.append(entry)
+    group_locations(summary)
+    lines = (json.dumps(entry, ensure_ascii=False, separators=(",", ":")) for entry in summary)
+    yield 'claims/index.jsonl', ('\n'.join(lines) + '\n').encode()

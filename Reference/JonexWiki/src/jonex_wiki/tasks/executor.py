@@ -6,7 +6,7 @@ from datetime import timedelta
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from jonex_wiki.kernel.errors import ConflictError, NotFoundError
+from jonex_wiki.kernel.errors import ConflictError, NotFoundError, QueryFollowupError
 from jonex_wiki.kernel.task import TaskKind, TaskStatus
 from jonex_wiki.storage.models import QueryTaskRow, TaskRow, _now
 from jonex_wiki.storage.repos import QueryTaskRepo
@@ -202,11 +202,14 @@ class TaskExecutor:
                         await s.commit()
                     raise
                 except Exception as e:  # noqa: BLE001
-                    log.exception("query failed query_id=%s", row.query_id)
+                    if isinstance(e, QueryFollowupError):
+                        error = f"{e.code}: {e}"
+                    else:
+                        log.exception("query failed query_id=%s", row.query_id)
+                        error = f"{type(e).__name__}: {e}"[:512]
                     async with self.session_factory() as s:
                         await self._transition_query(s, row.tenant_id, row.query_id,
-                                                     TaskStatus.failed.value,
-                                                     error=f"{type(e).__name__}: {e}"[:512])
+                                                     TaskStatus.failed.value, error=error)
                         await s.commit()
                 else:
                     async with self.session_factory() as s:

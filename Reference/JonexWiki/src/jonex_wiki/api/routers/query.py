@@ -11,7 +11,7 @@ router = APIRouter(prefix="/api/v1/kbs/{kb_id}", tags=["query"])
 class QueryBody(BaseModel):
     model_config = {"extra": "forbid"}
     question: str
-    thinking_mode: Literal["fast", "standard", "deep"] | None = None  # legacy, ignored by the runner
+    thinking_mode: Literal["fast", "low", "standard", "deep"] | None = None
     retrieval_strategy: Literal["agent_direct"] | None = None
     query_context: QueryImageContext | None = None
 

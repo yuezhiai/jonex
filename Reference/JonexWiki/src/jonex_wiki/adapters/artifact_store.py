@@ -244,13 +244,13 @@ class ArtifactStoreAdapter(ArtifactStore):
             target = (base / relative).resolve()
             return target if target.is_relative_to(base) else None
         previous_publication = self._layout.resolve_published(tenant_id, context_id)
-        build_catalog(staging, resolve_media,
-                      reuse_assets=previous_publication / "media/assets" if previous_publication else None)
+        media = build_catalog(staging, resolve_media,
+                              reuse_assets=previous_publication / "media/assets" if previous_publication else None)
         from jonex_wiki.domain.engine.compile.image_index import INDEX as IMAGE_INDEX
         if (staging / IMAGE_INDEX).is_file():
             file_digests[IMAGE_INDEX] = hashlib.sha256((staging / IMAGE_INDEX).read_bytes()).hexdigest()
         from jonex_wiki.domain.engine.compile.resource_catalog import build_resources, PATH as RESOURCE_PATH
-        resources = build_resources(staging, resolve_media)
+        resources = build_resources(staging, resolve_media, media=media)
         from jonex_wiki.domain.engine.compile.navigation_graph import build as build_navigation_graph, PATH as NAV_GRAPH_PATH
         build_navigation_graph(staging)
         file_digests[NAV_GRAPH_PATH] = hashlib.sha256((staging / NAV_GRAPH_PATH).read_bytes()).hexdigest()
@@ -323,10 +323,15 @@ class ArtifactStoreAdapter(ArtifactStore):
             "sources/registry.json", "provenance.json", "articles/index.md",
             "compile_agent.json", "coverage.json",
         }
+        from jonex_wiki.adapters.authored_facts import CORRECTIONS
+        from jonex_wiki.domain.reading.authored_edits import ASSETS, EDITS, OUTLINE
+        allowed.update({EDITS, OUTLINE, CORRECTIONS})
         for path, data in overlays.items():
-            if (path not in allowed and (
-                    not path.startswith("articles/authored/") or ".." in Path(path).parts
-                    or not path.endswith(".md"))):
+            authored_markdown = (path.startswith("articles/authored/") and path.endswith(".md")
+                                 and ".." not in Path(path).parts)
+            authored_image = path.startswith(ASSETS) and re.fullmatch(
+                r"[0-9a-f]{64}\.(?:png|jpg|gif|webp)", path.removeprefix(ASSETS))
+            if path not in allowed and not authored_markdown and not authored_image:
                 raise ValueError("INVALID_AUTHORED_PUBLICATION_PATH")
             if path == "revision.json":
                 data = json.dumps({**json.loads(data), "fingerprints": dict(fingerprints)},
@@ -348,6 +353,61 @@ class ArtifactStoreAdapter(ArtifactStore):
         self._write_index_manifest(staging, json.dumps(header).encode(),
                                    bundle_sha_from_files(file_digests), file_digests=file_digests)
         return key
+
+    def stage_human_revision(self, key, parent, overlays, removed, revision_id):
+        """Fork the pinned publication without modifying its files or indexes."""
+        from jonex_wiki.domain.engine.compile.coherent_catalog import PATH as CATALOG, index_authored_articles
+        from jonex_wiki.domain.reading.authored_edits import ASSETS, _retitle_index, encoded
+
+        staging = self._layout.staging_dir(self._tenant_id, self._kb_id, key)
+        parent.verify_integrity()
+        shutil.copytree(parent._dir, staging, copy_function=os.link)
+        header = json.loads(parent.read_bytes(_MANIFEST_EXCLUDED))
+        checksums = header.pop("files")
+        for path in removed:
+            if not path.startswith(ASSETS) or path not in checksums:
+                raise ValueError("INVALID_AUTHORED_ASSET_REMOVAL")
+            (staging / path).unlink()
+            checksums.pop(path)
+
+        articles_changed = any(path.startswith("articles/authored/") for path in overlays)
+        if articles_changed:
+            complete = {path: overlays.get(path) or parent.read_bytes(path)
+                        for path in parent.list_entries("articles/authored/") if path.endswith(".md")}
+            for path, original in complete.items():
+                if path.rsplit("/", 1)[-1] == "index.md":
+                    updated = _retitle_index(path, original, overlays)
+                    if updated != original:
+                        overlays[path] = updated
+                        complete[path] = updated
+
+        for path in ("revision.json", "manifest.json", "query/corpus.json",
+                     "query/navigation.json", "sources/registry.json", "provenance.json"):
+            if path not in checksums:
+                continue
+            content = json.loads(parent.read_bytes(path))
+            content["revision_id"] = revision_id
+            if path == "revision.json":
+                content["parent_revision"] = parent.revision_id
+            overlays[path] = encoded(content)
+        for path, data in overlays.items():
+            self._layout.atomic_write(staging / path, data)
+            checksums[path] = hashlib.sha256(data).hexdigest()
+            identity = DirectoryBundleView._file_identity((staging / path).stat())
+            remember_verified_file(identity, checksums[path])
+
+        catalog = staging / CATALOG
+        if articles_changed and catalog.is_file():
+            _detach_catalog(catalog)
+            index_authored_articles(catalog, checksums, complete, rebuild=True)
+            with catalog.open("rb") as stream:
+                checksums[CATALOG] = hashlib.file_digest(stream, "sha256").hexdigest()
+
+        header["revision_id"] = revision_id
+        bundle_sha = bundle_sha_from_files(checksums)
+        self._write_index_manifest(staging, encoded(header), bundle_sha, file_digests=checksums)
+        self.open_staged_revision(key).verify_integrity()
+        return bundle_sha
 
     async def publish_revision(
         self,
@@ -385,6 +445,10 @@ class ArtifactStoreAdapter(ArtifactStore):
         )
         self._last_view = view
         return view
+
+    def current_publication(self):
+        published = self._layout.resolve_published(self._tenant_id, self._kb_id)
+        return self.open_revision(published.name) if published is not None else None
 
     async def published_revision_id(self, tenant_id: str, context_id: str) -> str:
         """The revision id the published pointer resolves to (S7-B).

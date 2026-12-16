@@ -1,7 +1,7 @@
 import os
 from typing import Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 
@@ -58,6 +58,10 @@ class Settings(BaseSettings):
     # 单次 chat 调用超时。OpenAI SDK 默认 600s,一次挂起就能堵死整个页面串行链
     # (页面内 passage 逐条串行),也会让延迟统计彻底失真;超时后交给 complete 的重试预算
     llm_timeout: float = Field(default=120.0, validation_alias="LLM_TIMEOUT")
+    # 单次 LLM 调用的应用层重试预算（含首次，1..3）。`GwClient.complete` 已实现
+    # 408/409/425/429/5xx/连接失败/超时的退避重试；编译写作此前显式传 1（不重试），
+    # 一次 DNS/502 就会让整批编译失败。默认 2 = 首次 + 一次重试，仍受批次总超时约束。
+    llm_max_attempts: int = Field(default=2, ge=1, le=3, validation_alias="LLM_MAX_ATTEMPTS")
     # query_tasks 终态行保留时长(秒)。done/failed/cancelled 且 finished_at 早于该窗口的
     # 行由启动 GC 清除,防 query_tasks 无界增长(方案 §6.4)。
     query_task_ttl_seconds: int | None = Field(default=None, ge=0)
@@ -108,7 +112,11 @@ class Settings(BaseSettings):
     semantic_review_output_tokens: int = 4096
     semantic_review: str = Field(default="off", validation_alias="LLM_WIKI_SEMANTIC_REVIEW")
     # One file-reading agent route for both query and article compilation.
-    agent_reasoning_effort: Literal['off', 'high', 'xhigh'] = 'off'
+    llm_temperature: float = Field(default=0.0, ge=0, le=2)
+    article_reasoning_effort: Literal['off', 'low', 'high', 'max'] = 'off'
+    agent_reasoning_effort: Literal['auto', 'off', 'low', 'high', 'max', 'xhigh'] = Field(
+        default='off', validation_alias=AliasChoices(
+            'JONEX_WIKI_QUERY_REASONING_EFFORT', 'JONEX_WIKI_AGENT_REASONING_EFFORT'))
     agent_cli_path: str = ''
     agent_model_catalog: str = ''
     agent_query_search_seconds: float = Field(default=130.0, gt=0, allow_inf_nan=False)
@@ -218,6 +226,9 @@ class Settings(BaseSettings):
             "JONEX_WIKI_QUERY_MATERIAL_CACHE_BYTES": str(self.query_material_cache_bytes),
             "JONEX_WIKI_QUERY_TOKEN_CACHE_BYTES": str(self.query_token_cache_bytes),
             "JONEX_WIKI_AGENT_REASONING_EFFORT": self.agent_reasoning_effort,
+            "JONEX_WIKI_QUERY_REASONING_EFFORT": self.agent_reasoning_effort,
+            "JONEX_WIKI_ARTICLE_REASONING_EFFORT": self.article_reasoning_effort,
+            "JONEX_WIKI_LLM_TEMPERATURE": str(self.llm_temperature),
             "JONEX_WIKI_AGENT_CLI_PATH": self.agent_cli_path,
             "JONEX_WIKI_AGENT_MODEL_CATALOG": self.agent_model_catalog,
             # 解析杂项

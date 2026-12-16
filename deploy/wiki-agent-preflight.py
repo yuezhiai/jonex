@@ -5,7 +5,6 @@ import subprocess
 import sys
 import tempfile
 
-from jonex_wiki.adapters.agent_compile import _link_publication_roots
 from jonex_wiki.adapters.agent_direct import _preflight, _profile
 from jonex_wiki.adapters.agent_find import install_command
 
@@ -18,10 +17,10 @@ with tempfile.TemporaryDirectory(prefix="wiki-root-") as temp_root, tempfile.Tem
     package, output = work / "package", work / "articles/authored"
     for path in (work, package, private / "agent-home", output, bundle / "indexes", bundle / "sources/articles"):
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    (bundle / "indexes/manifest.json").write_text("{}")
+    (bundle / "indexes/manifest.json").write_text('{"files": {}}')
     source = bundle / "sources/articles/sample.md"
     source.write_text("original")
-    _link_publication_roots(bundle, work)
+    (work / "sources").symlink_to(bundle / "sources", target_is_directory=True)
     cli = shutil.which("codex")
     profile = _profile(root, bundle, work, package, Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve(), cli)
     command = install_command(package, bundle)

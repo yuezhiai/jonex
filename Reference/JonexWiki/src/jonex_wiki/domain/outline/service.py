@@ -73,12 +73,13 @@ class OutlineService:
         return d
 
     async def _load_catalog(self, tenant_id: str, kb_id: str,
-                            document_id: str = "") -> list[dict]:
+                            document_id: str = "", *, pub=None) -> list[dict]:
         """读引擎页面清单并归一化为目录/前端共用的扁平结构（可按文档过滤）。"""
         from jonex_wiki.domain.reading import list_page_documents as _list_docs
         from jonex_wiki.domain.reading import list_pages as _list_pages
 
-        pub = self._published_dir(tenant_id, kb_id)
+        if pub is None:
+            pub = self._published_dir(tenant_id, kb_id)
         pages, doc_pages = await asyncio.to_thread(lambda: (_list_pages(pub), _list_docs(pub)))
         doc_slug = (
             hashlib.sha256(document_id.encode("utf-8")).hexdigest()[:16]
@@ -107,6 +108,7 @@ class OutlineService:
                 "fields": [str(f) for f in (p.get("fields") or [])][:40],
                 "scope": p.get("scope") if isinstance(p.get("scope"), dict) else {},
                 "reference_count": len(doc_pages.get(path) or ()),
+                **({"reading": p["reading"]} if isinstance(p.get("reading"), dict) else {}),
             })
         items.sort(key=lambda p: (p.get("category") or "", p.get("title") or ""))
         return items
@@ -124,16 +126,19 @@ class OutlineService:
     # ────────────────────────────────────────────────────────────
     # 对外三个入口：读 / 起草 / 调整
     # ────────────────────────────────────────────────────────────
-    async def get_view(self, tenant_id: str, kb_id: str, document_id: str = "") -> dict:
+    async def get_view(self, tenant_id: str, kb_id: str, document_id: str = "", *,
+                       pub=None, historical: bool = False) -> dict:
         """读目录 + 页面清单（阅读页首屏一次拿全）。
 
         未生成过目录时 outline=None（前端显示「生成目录」引导），但 pages 一定
         返回。``document_id`` 非空 = 文档级阅读视图：页面清单按该文档过滤，落库
         的知识库级目录做**过滤投影**（不改库里的目录）。
         """
-        if self.layout.resolve_published(tenant_id, kb_id) is None:
+        if pub is None:
+            pub = self.layout.resolve_published(tenant_id, kb_id)
+        if pub is None:
             return self._view_payload(kb_id, [], None)
-        pages = await self._load_catalog(tenant_id, kb_id, document_id)
+        pages = await self._load_catalog(tenant_id, kb_id, document_id, pub=pub)
         if not pages:
             # An empty published Bundle has no readable entries. Preserve the
             # saved outline in storage, but do not expose stale deleted titles.
@@ -141,9 +146,24 @@ class OutlineService:
             if document_id:
                 payload["document_id"] = document_id
             return payload
-        async with self.session_factory() as s:
-            row = await self._repo.get_active(s, tenant_id, kb_id)
-        payload = await asyncio.to_thread(self._project, tenant_id, kb_id, pages, row)
+        snapshot = await asyncio.to_thread(self._version_outline, tenant_id, kb_id, pub, pages)
+        if snapshot is None and not historical:
+            async with self.session_factory() as s:
+                row = await self._repo.get_active(s, tenant_id, kb_id)
+            payload = await asyncio.to_thread(self._project, tenant_id, kb_id, pages, row)
+        else:
+            payload = self._view_payload(kb_id, pages, None)
+            if snapshot is not None:
+                outline, source = snapshot
+                payload.update(outline=outline, source=source, topic_edges=build_topic_edges(outline, pages))
+        if not payload.get("outline"):
+            from jonex_wiki.adapters.bundle_view import DirectoryBundleView
+            from jonex_wiki.domain.reading.article_reader_metadata import read_legacy_topics
+
+            view = DirectoryBundleView(tenant_id=tenant_id, context_id=kb_id, revision_dir=pub)
+            legacy = await asyncio.to_thread(read_legacy_topics, view, pages)
+            if legacy is not None:
+                payload.update(outline=legacy, source="publication", topic_edges=build_topic_edges(legacy, pages))
         if document_id:
             scoped = scope_outline_to_pages(payload.get("outline"), {p["path"] for p in pages})
             payload["outline"] = scoped
@@ -152,15 +172,39 @@ class OutlineService:
             # 文档级：目录是知识库级的投影，过期/重新生成都只在知识库级有意义
             payload["stale"] = False
         else:
-            usage = await asyncio.to_thread(self._compile_usage, tenant_id, kb_id)
+            usage = await asyncio.to_thread(self._compile_usage, tenant_id, kb_id, pub)
             if usage is not None:
                 payload["compile_usage"] = usage
         return payload
 
-    def _compile_usage(self, tenant_id: str, kb_id: str) -> dict | None:
+    def _version_outline(self, tenant_id, kb_id, pub, pages):
+        from jonex_wiki.adapters.bundle_view import DirectoryBundleView
+        from jonex_wiki.domain.reading.authored_edits import OUTLINE, normalized_outline
+
+        view = DirectoryBundleView(tenant_id=tenant_id, context_id=kb_id, revision_dir=pub)
+        if OUTLINE in view.list_entries(OUTLINE):
+            raw = json.loads(view.read_bytes(OUTLINE))["outline"]
+            return normalized_outline(raw, pages), "authored"
+        compatibility = pub.parent.parent / "activation-outlines" / pub.name
+        if compatibility.is_file():
+            raw = json.loads(compatibility.read_bytes())
+            return normalized_outline(raw, pages), "authored"
+        try:
+            from jonex_wiki.domain.engine.compile.article_composition import read_composed_outline
+        except ModuleNotFoundError as exc:
+            if exc.name != "jonex_wiki.domain.engine.compile.article_composition":
+                raise
+        else:
+            outline = read_composed_outline(pub, pages)
+            if outline is not None:
+                return outline, "composition"
+        return None
+
+    def _compile_usage(self, tenant_id: str, kb_id: str, path=None) -> dict | None:
         from jonex_wiki.adapters.bundle_view import DirectoryBundleView
 
-        path = self.layout.resolve_published(tenant_id, kb_id)
+        if path is None:
+            path = self.layout.resolve_published(tenant_id, kb_id)
         if path is None:
             return None
         try:

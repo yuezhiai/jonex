@@ -31,6 +31,7 @@ wired.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -391,7 +392,7 @@ def _asset_digest(artifact: SourceArtifact) -> str:
     metadata = artifact.source_metadata or {}
     material: List[Any] = []
     for key in sorted(metadata):
-        if key in {"consumer_receipt", "source_reading_materials", "contextual_text", "file_name"}:
+        if key in {"consumer_receipt", "source_reading_materials", "contextual_text", "file_name", "upload_seq"}:
             continue
         if key.endswith("_local_path"):
             material.append([key, local_asset_identity(key, artifact)])
@@ -467,8 +468,8 @@ def understanding_cache_key(
             "content_generation": artifact.content_generation,
             "artifact_sha256": artifact.sha256,
             "text_sha256": sha256_hex(artifact.text.encode("utf-8")),
-            "context_sha256": sha256_hex(str(
-                (artifact.source_metadata or {}).get("contextual_text") or ""
+            "context_sha256": sha256_hex((pipeline.passage_context(
+                artifact.text, (artifact.source_metadata or {}).get("contextual_text")) or ""
             ).encode("utf-8")),
         },
         "parser": {"parser_id": artifact.parser_id, "parser_version": artifact.parser_version},
@@ -559,6 +560,10 @@ def _instructions() -> str:
 def passage_payload(passage: Any, *, active_constraints: Sequence[str] = ()) -> Dict[str, Any]:
     """The model input: the passage and its own context, nothing global."""
     source_metadata = getattr(passage, "source_metadata", {}) or {}
+    if hasattr(passage, "context_text"):
+        context_text = passage.context_text
+    else:
+        context_text = pipeline.passage_context(passage.text, source_metadata.get("contextual_text"))
     # Delivery receipts, whole-source reading structures and transport metadata
     # stay in the archive. The passage already carries the source evidence.
     metadata = {key: source_metadata[key] for key in (
@@ -580,7 +585,7 @@ def passage_payload(passage: Any, *, active_constraints: Sequence[str] = ()) -> 
             "chunk_id": passage.chunk_id,
             "position": getattr(passage, "position", None),
             "text": passage.text,
-            "context_text": source_metadata.get("contextual_text"),
+            "context_text": context_text,
             "source_metadata": metadata,
         },
         "active_constraints": list(active_constraints),
@@ -701,10 +706,10 @@ def build_understanding(
     report = validate_claim_evidence(state, drafts)
 
     records: List[SourceContributionRecord] = []
+    validated = {(item.text, item.evidence[0].excerpt): item
+                 for item in report.validated_claims if item.evidence}
     for draft, (fact, reference) in zip(drafts, pending):
-        claim = next((item for item in report.validated_claims
-                      if item.text == draft.text and item.evidence
-                      and item.evidence[0].excerpt == reference.excerpt), None)
+        claim = validated.get((draft.text, reference.excerpt))
         if claim is None:
             rejected.append("UNDERSTANDING_CLAIM_REJECTED")
             continue
@@ -713,7 +718,8 @@ def build_understanding(
             "evidence": "validated_claim_evidence",
             "qualifiers": "deterministic_extractor_v1+model_notes",
             "entity_mentions": "model_original_names+capitalized_run_extractor_v1",
-            "topic_hint": "model_topic_hint" if fact.topic_hint else "none",
+            "topic_hint": ("source_heading" if model_name == SOURCE_CLAIM_RULE else "model_topic_hint")
+                          if fact.topic_hint else "none",
             "understanding_rule": UNDERSTANDING_RULE_VERSION,
         })
         # Preserve model-proposed names for discovery; their appearance here
@@ -1142,6 +1148,47 @@ async def understand_one_passage(
     return None, last_error
 
 
+SOURCE_CLAIM_RULE = "source-sentences-v2"
+
+
+def _source_lines(text):
+    """A PDF line break inside English prose is part of the verbatim sentence."""
+    pending = ""
+    for line in text.split("\n"):
+        if (pending and re.match(r"[a-z]", line)
+                and re.search(r"[a-z][a-z,\-]$", pending)
+                and not pending.startswith(("#", "-", "*")) and "|" not in pending and "|" not in line):
+            pending += "\n" + line
+        else:
+            if pending:
+                yield pending
+            pending = line
+    if pending:
+        yield pending
+
+
+def _source_facts(passage) -> SourceUnderstandingResponse:
+    """Keep verbatim, independently locatable pieces. Tables have their own reader."""
+    facts = []
+    heading = ""
+    for line in _source_lines(passage.text):
+        line = line.strip()
+        if not line:
+            continue
+        if re.match(r"^#{1,6}\s", line):
+            heading = line.lstrip("# ").strip()
+        for part in re.split(r"(?<=[。！？])|(?<=[.!?])\s+(?=[A-Z])", line):
+            while part:
+                limit = content_validation._MAX_EXCERPT
+                cut = len(part)
+                if cut > limit:
+                    cut = max(part.rfind(sep, 0, limit) for sep in (" ", "；", "，")) + 1 or limit
+                excerpt, part = part[:cut].strip(), part[cut:].strip()
+                if excerpt:
+                    facts.append(UnderstandingFact(excerpt=excerpt, topic_hint=heading))
+    return SourceUnderstandingResponse(facts=facts)
+
+
 class UnderstandingStage:
     """One source-understanding stage bound to one compile's inputs.
 
@@ -1170,7 +1217,6 @@ class UnderstandingStage:
         cancel: Optional[CancelPort] = None,
         compile_main_prompt: str = "",
     ) -> None:
-        import asyncio
 
         from jonex_wiki.domain.engine.compile.repair.planner import compile_output_tokens
 
@@ -1179,7 +1225,8 @@ class UnderstandingStage:
         self.store = store
         self.tenant_id = tenant_id
         self.kb_id = kb_id
-        self.model_name = model_name
+        self.verbatim = (manifest.get("curation") or {}).get("source_claim_rule") == SOURCE_CLAIM_RULE
+        self.model_name = SOURCE_CLAIM_RULE if self.verbatim else model_name
         self.routing = dict(routing)
         self.telemetry = telemetry
         self.cancel = cancel
@@ -1317,21 +1364,22 @@ class UnderstandingStage:
                         logger.warning(
                             "source understanding checkpoint refused as stale | pid=%s reason=%s",
                             pid, REASON_STALE_CHECKPOINT)
-                    # A miss is a passage that needed the model, whether or not
-                    # the model then produced a usable checkpoint.
                     async with self.lock:
                         self.result.cache_misses += 1
-                    if self.model_error is not None:
-                        raise self.model_error
-                    try:
-                        response, error = await understand_one_passage(
-                            self.state, passage, model=self.model, model_name=self.model_name,
-                            routing=self.routing, max_tokens=self.max_tokens,
-                            compile_main_prompt=self.compile_main_prompt, cancel=self.cancel,
-                            attempt_sink=self._record_attempt)
-                    except CompileModelUnavailable as exc:
-                        self.model_error = exc
-                        raise
+                    if self.verbatim:
+                        response = await asyncio.to_thread(_source_facts, passage)
+                    else:
+                        if self.model_error is not None:
+                            raise self.model_error
+                        try:
+                            response, error = await understand_one_passage(
+                                self.state, passage, model=self.model, model_name=self.model_name,
+                                routing=self.routing, max_tokens=self.max_tokens,
+                                compile_main_prompt=self.compile_main_prompt, cancel=self.cancel,
+                                attempt_sink=self._record_attempt)
+                        except CompileModelUnavailable as exc:
+                            self.model_error = exc
+                            raise
                     if response is None:
                         failure = understanding_failure(passage, error)
                         async with self.lock:
@@ -1341,8 +1389,8 @@ class UnderstandingStage:
                         self.state.passage_failures[pid] = failure
                         count_work("compile_understanding_failed")
                         return None
-                    checkpoint = build_understanding(
-                        response.model_dump(), passage, cache_key=cache_key,
+                    checkpoint = await asyncio.to_thread(
+                        build_understanding, response.model_dump(), passage, cache_key=cache_key,
                         tenant_id=self.tenant_id, kb_id=self.kb_id, artifact=artifact,
                         model_name=self.model_name,
                         config_fingerprint=self.config_fingerprint)
@@ -1391,7 +1439,6 @@ async def understand_sources(
     all-passages form is the S7.1 entry point; the layered compile drives the
     same stage through its bounded window (``organization.py``).
     """
-    import asyncio
 
     stage = UnderstandingStage(
         state, artifacts, model=model, store=store, tenant_id=tenant_id, kb_id=kb_id,

@@ -890,9 +890,6 @@ async def run_error_repair_round(
     round leaves the returned state unchanged and records the failed verification
     in the returned Error Book; the applied candidate remains available for audit.
     """
-    state = state.model_copy(deep=True)
-    book = book.model_copy(deep=True)
-
     open_entries = sorted(
         (e for e in book.entries if is_repair_candidate(e)), key=lambda e: e.id
     )
@@ -918,6 +915,8 @@ async def run_error_repair_round(
             accepted=True,
         )
 
+    state = state.model_copy(deep=True)
+    book = book.model_copy(deep=True)
     # 3. One repair_error_book call with open errors (entry-ID order) and only
     #    affected paths present in state.pages.  Shared paths are de-duplicated
     #    and the result is sorted by path: exactly one snapshot per affected
@@ -1255,8 +1254,8 @@ async def finalize_error_book(
     Rounds with no open errors make no model call (see
     ``run_error_repair_round``), so clean compiles already stop paying here.
     """
-    cur_state = state.model_copy(deep=True)
-    cur_book = book.model_copy(deep=True)
+    # No-op rounds only read these snapshots. A round with work owns its copy.
+    cur_state, cur_book = state, book
     render_index = render_index or WikiRenderIndex.from_state(cur_state)
     rounds: List[RepairRoundResult] = []
 

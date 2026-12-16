@@ -240,7 +240,10 @@ def blocks_from_items(
     文本单元（超限摘除）；没有正文的原始 item 走既有的 ``opaque`` /
     ``unrepresented_items`` 计数通道，不再另造一套空表检测。
     """
+    from jonex_wiki.domain.engine.compile.resource_context import table_note_candidates
     from jonex_wiki.domain.engine.compile.source_prep.chunking import pack_text
+    items = list(items)
+    nearby_notes = table_note_candidates([item if isinstance(item, dict) else {} for item in items])
     normalized, locations, cursor = [], [], 0
     text_runs = []
     table_blocks: List[ParseBlock] = []
@@ -275,23 +278,30 @@ def blocks_from_items(
         if str(raw.get("type") or "") in {"image", "chart"}:
             relative = raw.get("img_path") or raw.get("image_path") or raw.get("chart_path")
             if isinstance(relative, str) and relative:
-                from jonex_wiki.domain.image_identity import image_anchor, plain
+                from jonex_wiki.domain.image_identity import (
+                    PERSISTED_SPAN_PROCESSOR, image_anchor, plain, source_image_caption,
+                )
                 marker = image_anchor(source_name, position, relative)
                 raw["wiki_image_anchor"] = marker
                 caption = plain(raw.get("image_caption") or raw.get("chart_caption") or raw.get("caption"), 200)
+                if not caption and raw.get("processor") == PERSISTED_SPAN_PROCESSOR:
+                    observed = source_image_caption(raw)
+                    if "\n" not in observed and len(observed) <= 200:
+                        caption = observed
                 alt = caption.replace('[', '').replace(']', '').replace('\n', ' ')
                 text = (text + "\n\n" if text else "") + f"![{alt}]({marker})"
                 if not _item_text(raw):
                     raw["evidence_kind"] = "source_image_unread"
-        if not text:
+        is_table = str(raw.get("type") or raw.get("original_type") or "").casefold() in {"table", "complex_table"}
+        if not text and not (is_table and page_number and raw.get("bbox")):
             opaque.append({"position": position, "raw_item": raw})
             continue
-        if str(raw.get("type") or raw.get("original_type") or "").casefold() in {"table", "complex_table"}:
+        if is_table:
             flush_text_run()
             table_blocks.append(ParseBlock(
                 block_id="{}-table-{}".format(Path(source_name).stem, position),
                 position=position,
-                text=text,
+                text=text or "（原表区域，未取得单元格）",
                 block_type="table_observation",
                 page_number=page_number,
                 metadata={"source_name": source_name, "parser_id": parser_id,
@@ -302,7 +312,8 @@ def blocks_from_items(
                           "native_locator": raw.get("native_locator"),
                           "evidence_kind": raw.get("evidence_kind", "parsed_table_observation"),
                           "quality": raw.get("quality"), "pdf_native_repair":raw.get("pdf_native_repair"), "parent_object": raw.get("parent_object"),
-                          "raw_item": raw, "compile_table_values": False},
+                          "raw_item": raw, "compile_table_values": False,
+                          **({"nearby_table_notes": nearby_notes[position]} if position in nearby_notes else {})},
             ))
             continue
         if str(raw.get("type") or "") in {"audio", "video", "image", "chart"}:
@@ -357,13 +368,13 @@ def blocks_from_items(
                 source_locations=refs)
             pages = {item["page_number"] for item in refs}
             block.page_number = next(iter(pages)) if len(pages) == 1 else None
-            if opaque and not blocks:
-                block.metadata["unrepresented_items"] = opaque
             block.metadata["source_position"] = min((item["position"] for item in refs), default=block.position)
             blocks.append(block)
     if report_total_was_unset and report.total_chars:
         report.total_chars = cursor
     combined = sorted([*blocks, *table_blocks], key=lambda block: (block.metadata.get("source_position", block.position), block.block_type != "table_observation"))
+    if combined and opaque:
+        combined[0].metadata["unrepresented_items"] = opaque
     article_cursor = 0
     for position, block in enumerate(combined):
         block.position = position
@@ -394,8 +405,8 @@ def _item_text(item: Dict[str, Any]) -> str:
         kind = "table"
     aliases = {
         "table": (("table_caption", "caption"), ("table_body", "html", "text", "content"), ("table_footnote", "footnote")),
-        "image": (("image_caption", "img_caption", "caption"), ("text", "text_content", "ocr_text"), ("description",), ("image_footnote", "img_footnote")),
-        "chart": (("chart_caption", "caption"), ("content", "text", "text_content", "ocr_text"), ("description",), ("chart_footnote", "footnote")),
+        "image": (("image_caption", "img_caption", "caption"), ("text", "text_content", "ocr_text"), ("image_footnote", "img_footnote")),
+        "chart": (("chart_caption", "caption"), ("content", "text", "text_content", "ocr_text"), ("chart_footnote", "footnote")),
         "list": (("list_items", "text", "content"),),
         "equation": (("equation", "text", "content"), ("description",)),
         "interline_equation": (("equation", "text", "content"), ("description",)),
@@ -436,6 +447,37 @@ def _item_text(item: Dict[str, Any]) -> str:
     if item.get("text_level") and text and not text.startswith("#"):
         text = "#" * min(6, max(1, int(item["text_level"]))) + " " + text
     return text
+
+
+def unique_source_start(body: str, quote: str, start: int, end: int) -> int | None:
+    offset = body.find(quote, start, end)
+    return offset if offset >= 0 and body.find(quote, offset + 1, end) < 0 else None
+
+
+def locate_parser_items(body: str, chunks):
+    """Place parser text in the canonical article before using its native anchors."""
+    for chunk in chunks:
+        meta = chunk.get("metadata") or {}
+        start, end = meta.get("char_start"), meta.get("char_end")
+        snapshot = meta.get("snapshot_text")
+        if not (isinstance(snapshot, str) and type(start) is int and type(end) is int
+                and 0 <= start < end <= len(body) and body[start:end] == snapshot):
+            start, end = 0, len(body)
+        for location in meta.get("source_locations") or [meta]:
+            if location.get("page_number") is None and location.get("time_start") is None:
+                continue
+            raw = location.get("raw_item") or meta.get("raw_item")
+            if not isinstance(raw, dict):
+                continue
+            quote = _item_text(raw).strip()
+            if not quote:
+                continue
+            offset = unique_source_start(body, quote, start, end)
+            if offset is None and (start or end < len(body)):
+                # A single observed item can cross the packed chunk boundary.
+                offset = unique_source_start(body, quote, 0, len(body))
+            if offset is not None and offset < end and offset + len(quote) > start:
+                yield offset, offset + len(quote), location
 
 
 def _page_number(item: Dict[str, Any]) -> Optional[int]:

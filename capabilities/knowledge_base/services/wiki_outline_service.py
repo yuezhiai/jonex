@@ -32,7 +32,7 @@ class WikiOutlineService:
     def _wiki(self) -> JonexWikiService:
         return self._wiki_override or JonexWikiService()
 
-    async def get_view(self, tenant_id: str, kb_id: str, document_id: str = "") -> dict:
+    async def get_view(self, tenant_id: str, kb_id: str, document_id: str = "", *, bundle_sha: str = "") -> dict:
         """读目录 + 页面清单（透传引擎 ``OutlineService.get_view``）。
 
         未生成过目录时 ``outline=None``（前端显示「生成目录」引导），但 ``pages`` 一定返回。
@@ -40,6 +40,7 @@ class WikiOutlineService:
         """
         return await self._wiki().get_outline(
             kb_name=kb_id, tenant_id=tenant_id, kb_id=kb_id, document_id=document_id,
+            **({"bundle_sha": bundle_sha} if bundle_sha else {}),
         )
 
     async def draft(

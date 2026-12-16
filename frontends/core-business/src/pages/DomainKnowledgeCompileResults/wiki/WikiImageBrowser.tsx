@@ -13,7 +13,7 @@ type VisualCandidate = {
   observation: string;
 };
 
-export default function WikiImageBrowser({ kbId, documentId = '' }: { kbId: string; documentId?: string }) {
+export default function WikiImageBrowser({ kbId, documentId = '', revision }: { kbId: string; documentId?: string; revision?: string }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [result, setResult] = useState<WikiImageSearch | null>(null);
@@ -30,7 +30,7 @@ export default function WikiImageBrowser({ kbId, documentId = '' }: { kbId: stri
     setVisual(null);
     setLoading(false);
     setOpen(false);
-  }, [kbId, documentId]);
+  }, [kbId, documentId, revision]);
   const search = async (more = false) => {
     const token = ++sequence.current;
     setLoading(true);
@@ -40,6 +40,7 @@ export default function WikiImageBrowser({ kbId, documentId = '' }: { kbId: stri
       const next = await findWikiImages(kbId, {
         query,
         ...(documentId ? { document_id: documentId } : {}),
+        ...(revision ? { revision } : {}),
         ...(more && result ? { revision: result.revision, cursor: result.cursor } : {}),
       });
       if (token === sequence.current)
@@ -63,6 +64,7 @@ export default function WikiImageBrowser({ kbId, documentId = '' }: { kbId: stri
       const batch = await findWikiImages(kbId, {
         query: '', limit: 4,
         ...(documentId ? { document_id: documentId } : {}),
+        ...(revision ? { revision } : {}),
         ...(more && visual ? { revision: visual.revision, cursor: visual.cursor } : {}),
       });
       if (batch.coverage === 'image_index_unavailable') throw new Error('当前版本没有图片索引，请先重新编译');
@@ -148,6 +150,7 @@ export default function WikiImageBrowser({ kbId, documentId = '' }: { kbId: stri
                   docId: item.document_id,
                   fileName: item.source_name,
                   mediaType: inferMediaType(item.source_name),
+                  page: item.source_locator?.page_number,
                 })
               }
             />
@@ -163,6 +166,7 @@ export default function WikiImageBrowser({ kbId, documentId = '' }: { kbId: stri
                 <p>{match === 'MATCH' ? '可能匹配' : match === 'NO_MATCH' ? '可能不匹配' : '待确认'}：{observation}</p>
                 <WikiSourcePicture image={image} onOpenSource={(item) => openDocument({
                   docId: item.document_id, fileName: item.source_name, mediaType: inferMediaType(item.source_name),
+                  page: item.source_locator?.page_number,
                 })} />
                 <ReadPicture kbId={kbId} image={image} />
               </div>

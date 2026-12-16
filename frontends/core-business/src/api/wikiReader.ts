@@ -4,12 +4,13 @@
  * 与旧 `getWikiPage` / `getWikiContents`（openkb 只读投影）的关系：
  * - 旧接口按 `{section}/{stem}`（summaries|concepts|entities）寻址，服务旧组件；
  * - 本文件按**引擎 canonical 路径**（`canteen/lunch-dishes.md`）寻址，页面身份唯一，
- *   目录（LLM 起草/调整）与页面级 References 都挂在这套路径上。
+ *   目录（百科生成和人工发布）与页面级 References 都挂在这套路径上。
  *
  * 后端返回 snake_case，这里统一映射为 camelCase 后再交给组件。
  */
 import { getData, request } from './request';
 import type {
+  WikiArticleReading,
   WikiBacklink,
   WikiBacklinkResult,
   WikiClaim,
@@ -24,6 +25,30 @@ import type {
   WikiReaderPage,
   WikiTopicEdge,
 } from '@/types/domainKnowledge';
+
+export interface WikiCompilePublication {
+  bundle_sha: string;
+  active: boolean;
+  published_at: string | null;
+  source_count: number | null;
+  usage: { tokens: number; partial: boolean } | null;
+}
+
+interface WikiCompileHistoryResponse {
+  versions?: WikiCompilePublication[];
+  revision?: string;
+  pages?: { path: string; title: string }[];
+  page?: { path: string; title: string; content: string };
+}
+
+export function getWikiCompileHistory(
+  kbId: string,
+  options?: { revision: string; document_id?: string; path?: string },
+): Promise<WikiCompileHistoryResponse> {
+  return getData(request.get('/knowledge-base/wiki/compile-history', {
+    params: { knowledge_base_id: kbId, ...options },
+  }));
+}
 
 export interface WikiArticleBodySearch {
   revision: string;
@@ -70,6 +95,7 @@ interface BackendOutline {
 }
 
 interface BackendReaderPage {
+  reading?: WikiArticleReading;
   path: string;
   title: string;
   type: string;
@@ -94,6 +120,7 @@ interface BackendOutlineView {
   compile_usage?: WikiCompileUsage;
   knowledge_base_id: string;
   bundle_sha?: string | null;
+  previous_revision?: string | null;
   page_count: number;
   pages: BackendReaderPage[];
   outline: BackendOutline | null;
@@ -111,6 +138,7 @@ interface BackendReference {
   document_id: string;
   file_name?: string;
   mime_type?: string;
+  original_url?: string;
   excerpts?: string[];
   claim_count?: number;
   start_char?: number | null;
@@ -166,6 +194,7 @@ function mapPages(pages: BackendReaderPage[] | undefined): WikiReaderPage[] {
   return (pages || []).map((p) => ({
     path: p.path,
     title: p.title,
+    reading: p.reading,
     type: p.type || 'concept',
     category: p.category || '',
     description: p.description || '',
@@ -192,6 +221,7 @@ function mapReferences(refs: BackendReference[] | undefined): WikiPageReference[
     documentId: r.document_id,
     fileName: r.file_name || '',
     mimeType: r.mime_type || '',
+    originalUrl: r.original_url,
     excerpts: r.excerpts || [],
     claimCount: r.claim_count || 0,
     startChar: r.start_char ?? null,
@@ -203,6 +233,7 @@ function mapView(res: BackendOutlineView): WikiOutlineView {
   return {
     knowledgeBaseId: res.knowledge_base_id,
     bundleSha: res.bundle_sha,
+    previousRevision: res.previous_revision,
     pageCount: res.page_count || 0,
     pages: mapPages(res.pages),
     outline: mapOutline(res.outline),
@@ -226,54 +257,23 @@ function mapView(res: BackendOutlineView): WikiOutlineView {
  * `documentId` 非空 = 文档级阅读视图（文档详情页的「Wiki 界面」）：页面清单按该文档
  * 过滤，落库的知识库级目录做过滤投影（目录本身仍是知识库级的，不会被改写）。
  */
-export function getWikiOutline(kbId: string, documentId?: string): Promise<WikiOutlineView> {
+export function getWikiOutline(kbId: string, documentId?: string, revision?: string): Promise<WikiOutlineView> {
   return getData<BackendOutlineView>(
     request.get('/knowledge-base/wiki/outline', {
       params: {
         knowledge_base_id: kbId,
         ...(documentId ? { document_id: documentId } : {}),
+        ...(revision ? { bundle_sha: revision } : {}),
       },
     }),
   ).then(mapView);
 }
 
-/** LLM 起草目录（覆盖旧 active 版本）。 */
-export function draftWikiOutline(
-  kbId: string,
-  options?: { extraInstruction?: string; unclassifiedTitle?: string; model?: string },
-): Promise<WikiOutlineView> {
-  return getData<BackendOutlineView>(
-    request.post('/knowledge-base/wiki/outline/draft', {
-      knowledge_base_id: kbId,
-      ...(options?.extraInstruction ? { extra_instruction: options.extraInstruction } : {}),
-      ...(options?.unclassifiedTitle ? { unclassified_title: options.unclassifiedTitle } : {}),
-      ...(options?.model ? { model: options.model } : {}),
-    }),
-  ).then(mapView);
-}
-
-/** LLM 按自然语言要求调整目录（未提及部分保持原样）。 */
-export function adjustWikiOutline(
-  kbId: string,
-  instruction: string,
-  options?: { expectedVersion?: number; unclassifiedTitle?: string; model?: string },
-): Promise<WikiOutlineView> {
-  return getData<BackendOutlineView>(
-    request.post('/knowledge-base/wiki/outline/adjust', {
-      knowledge_base_id: kbId,
-      instruction,
-      ...(options?.expectedVersion != null ? { expected_version: options.expectedVersion } : {}),
-      ...(options?.unclassifiedTitle ? { unclassified_title: options.unclassifiedTitle } : {}),
-      ...(options?.model ? { model: options.model } : {}),
-    }),
-  ).then(mapView);
-}
-
 /** 读取单个页面（canonical 路径）+ 页面级 References。 */
-export function getWikiReaderPage(kbId: string, path: string): Promise<WikiPageContent> {
+export function getWikiReaderPage(kbId: string, path: string, revision?: string): Promise<WikiPageContent> {
   return getData<BackendPageContent>(
     request.get('/knowledge-base/parse-results/wiki-page', {
-      params: { knowledge_base_id: kbId, path },
+      params: { knowledge_base_id: kbId, path, ...(revision ? { bundle_sha: revision } : {}) },
     }),
   ).then((res) => ({
     ...(res as WikiPageContent),
@@ -303,7 +303,7 @@ export function getWikiReaderPage(kbId: string, path: string): Promise<WikiPageC
 }
 
 /** 「链入本页」：谁链接到了这一页（frontmatter 页间链接 + 正文首次提及）。 */
-export function getWikiBacklinks(kbId: string, path: string, documentId?: string): Promise<WikiBacklinkResult> {
+export function getWikiBacklinks(kbId: string, path: string, documentId?: string, revision?: string): Promise<WikiBacklinkResult> {
   return getData<{
     path: string;
     total: number;
@@ -315,6 +315,7 @@ export function getWikiBacklinks(kbId: string, path: string, documentId?: string
         knowledge_base_id: kbId,
         path,
         ...(documentId ? { document_id: documentId } : {}),
+        ...(revision ? { bundle_sha: revision } : {}),
       },
     }),
   ).then((res) => ({

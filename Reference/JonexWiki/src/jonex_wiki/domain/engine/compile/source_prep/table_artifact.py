@@ -14,7 +14,6 @@ import os
 import re
 import sqlite3
 import uuid
-from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +25,7 @@ from jonex_wiki.domain.engine.compile.source_prep.header_interpretation import (
     interpret_table,
 )
 from jonex_wiki.domain.engine.compile.source_prep.spreadsheet_view import _create_schema
-from jonex_wiki.domain.engine.compile.source_prep.tables import html_table_regions
+from jonex_wiki.domain.engine.compile.source_prep.tables import html_table_grid
 
 
 def _observation_identity(result: ParseResult, block) -> str:
@@ -70,7 +69,6 @@ def persist_table_observations(result: ParseResult, output_dir: Path) -> Path | 
     connection = sqlite3.connect(temporary)
     decisions: list[tuple[object, dict]] = []
     skipped: list[tuple[str, str]] = []
-    omissions: list[tuple[str, str]] = []
     try:
         _create_schema(connection)
         connection.execute("CREATE TABLE table_observations(table_id TEXT,page_number INTEGER,"
@@ -79,7 +77,7 @@ def persist_table_observations(result: ParseResult, output_dir: Path) -> Path | 
             table_id, sheet_id = _table_ids(result, block)
             default_title = "PDF table" if Path(result.source_name).suffix.casefold() == ".pdf" else "Table"
             title = _first_text(block.metadata.get("caption")) or "{} {}".format(default_title, ordinal)
-            rows, structure = _table_rows(block.text)
+            rows, regions, structure = _table_rows(block)
             decision = {"table_id": table_id, "sheet_id": sheet_id,
                         "interpretation_id": _interpretation_id(table_id),
                         "tables_sqlite_local_path": str(database), "compile_table_values": False,
@@ -94,12 +92,11 @@ def persist_table_observations(result: ParseResult, output_dir: Path) -> Path | 
                                 observation_level="raw_fragment")
             else:
                 try:
-                    omitted, interpretation = _write_table(
+                    interpretation = _write_table(
                         connection, table_id=table_id, sheet_id=sheet_id,
-                        ordinal=ordinal, title=title, block=block, rows=rows)
+                        ordinal=ordinal, title=title, block=block, rows=rows,
+                        regions=regions)
                 except sqlite3.IntegrityError as error:
-                    connection.execute("ROLLBACK TO table_observation")
-                    connection.execute("RELEASE table_observation")
                     _record_table_error(connection, table_id, result, "TABLE_PERSIST_CONFLICT", str(error))
                     _write_raw_only(connection, table_id=table_id, sheet_id=sheet_id, ordinal=ordinal,
                                     title=title, block=block, reason="TABLE_PERSIST_CONFLICT",
@@ -111,10 +108,6 @@ def persist_table_observations(result: ParseResult, output_dir: Path) -> Path | 
                 else:
                     decision.update(interpretation_status=interpretation.status,
                                     observation_level="table_region")
-                    if omitted:
-                        # The grid is complete and claimable; only the source's
-                        # merge geometry is missing, and the compile says so.
-                        omissions.append((table_id, omitted))
             decisions.append((block, decision))
         connection.commit()
     except BaseException:
@@ -130,8 +123,6 @@ def persist_table_observations(result: ParseResult, output_dir: Path) -> Path | 
             block.block_type = "table_reference"
     for table_id, code in skipped:
         result.warnings.append("table_skipped:{}:{}".format(code, table_id))
-    for table_id, code in omissions:
-        result.warnings.append("table_merges_omitted:{}:{}".format(code, table_id))
     return database
 
 
@@ -139,6 +130,13 @@ def _record_table_error(connection: sqlite3.Connection, table_id: str, result: P
                         code: str, detail: str) -> None:
     connection.execute("INSERT INTO table_errors VALUES (?,?,?,?,?)",
                        (table_id, result.source_id, result.document_id, code, detail))
+
+
+def _raw_observation(block) -> dict:
+    result = {"text": block.text, "raw_item": block.metadata.get("raw_item")}
+    if notes := block.metadata.get("nearby_table_notes"):
+        result["nearby_table_notes"] = notes
+    return result
 
 
 def _raw_only_payload(block, reason: str, table_id: str) -> dict:
@@ -173,8 +171,7 @@ def _write_raw_only(connection: sqlite3.Connection, *, table_id: str, sheet_id: 
             (table_id, block.page_number, json.dumps(block.metadata.get("bbox")),
              json.dumps(block.metadata.get("caption"), ensure_ascii=False),
              json.dumps(block.metadata.get("footnote"), ensure_ascii=False),
-             json.dumps({"text": block.text, "raw_item": block.metadata.get("raw_item")},
-                        ensure_ascii=False),
+             json.dumps(_raw_observation(block), ensure_ascii=False),
              "ambiguous_raw_only"))
         connection.execute("INSERT INTO table_errors VALUES (?,?,?,?,?)",
                            (table_id, source_id, document_id, reason,
@@ -187,20 +184,18 @@ def _write_raw_only(connection: sqlite3.Connection, *, table_id: str, sheet_id: 
 
 
 def _write_table(connection: sqlite3.Connection, *, table_id: str, sheet_id: str, ordinal: int,
-                 title: str, block, rows: list[list[str]]) -> tuple[str, Any]:
+                 title: str, block, rows: list[list[str]],
+                 regions: list[tuple[int, int, int, int]]) -> Any:
     """Write one observed table, or leave no partial rows behind.
 
     A savepoint makes a single table atomic, so one conflict cannot abort the
-    archive of the whole source or leave half of its cells behind.  Returns the
-    reason the source's merge geometry was not stored (or an empty string) and
-    the shared header interpretation this grid was admitted under.
+    archive of the whole source or leave half of its cells behind.
     """
     connection.execute("SAVEPOINT table_observation")
     try:
         connection.execute("INSERT INTO sheets VALUES (?,?,?,?,?,?,?)",
                            (sheet_id, title, ordinal, "visible", "not_applicable", "[]", "[]"))
         width = max((len(row) for row in rows), default=0)
-        regions, omitted = _merge_regions(block, rows, width)
         covered = {(row, column)
                    for r1, c1, r2, c2 in regions
                    for row in range(r1, r2 + 1) for column in range(c1, c2 + 1)
@@ -256,8 +251,6 @@ def _write_table(connection: sqlite3.Connection, *, table_id: str, sheet_id: str
             connection.execute("CREATE TABLE IF NOT EXISTS table_source_cells(table_id TEXT,row_index INTEGER,column_index INTEGER,page_number INTEGER,bbox_json TEXT,word_ids_json TEXT,PRIMARY KEY(table_id,row_index,column_index))")
             for cell in repair.get("cell_locations",[]):
                 connection.execute("INSERT INTO table_source_cells VALUES(?,?,?,?,?,?)",(table_id,cell["row"],cell["column"],block.page_number,json.dumps(cell["bbox"]),json.dumps(cell["word_ids"])))
-        if omitted:
-            payload["structure_reason"] = omitted
         connection.execute("INSERT INTO interpretations VALUES (?,?,?,?,?)",
             (interpretation_id, table_id, 1, status, json.dumps(payload, ensure_ascii=False)))
         for field in interpretation.header.fields:
@@ -267,53 +260,14 @@ def _write_table(connection: sqlite3.Connection, *, table_id: str, sheet_id: str
             (table_id, block.page_number, json.dumps(block.metadata.get("bbox")),
              json.dumps(block.metadata.get("caption"), ensure_ascii=False),
              json.dumps(block.metadata.get("footnote"), ensure_ascii=False),
-             json.dumps({"text": block.text, "raw_item": block.metadata.get("raw_item")},
-                        ensure_ascii=False),
+             json.dumps(_raw_observation(block), ensure_ascii=False),
              status))
     except BaseException:
         connection.execute("ROLLBACK TO table_observation")
         connection.execute("RELEASE table_observation")
         raise
     connection.execute("RELEASE table_observation")
-    return omitted, interpretation
-
-
-# A merge row is ~39 B against ~124 B for the cell row it annotates, so keeping
-# regions under a quarter of the grid's cells bounds the merges table at well
-# under a tenth of the grid's own bytes.  Measured on the 171x6 commission
-# table: 44 regions (37 valued) = ~1.7 KB of 356 KB artifact; 256 is the hard
-# ceiling for a table whose geometry is worth carrying at all.
-_MERGE_REGION_LIMIT = 256
-_MERGE_REGION_CELL_RATIO = 4
-
-
-def _merge_regions(block, rows: list[list[str]], width: int) -> tuple[list[tuple[int, int, int, int]], str]:
-    """The source's explicit spans, or the reason they are not stored.
-
-    The block keeps the parser's raw item, so the HTML table the markdown grid
-    was expanded from is still available here: the geometry is read back from
-    the source, never guessed from the blanks the expansion left behind.  A
-    table whose geometry is unreadable, does not fit the stored grid, or costs
-    more than the budget below keeps its complete grid and claims no merges --
-    an explicit omission the compile warnings carry, not a silent guess.
-    """
-    raw_item = block.metadata.get("raw_item")
-    html = raw_item.get("table_body") if isinstance(raw_item, dict) else None
-    if not html:
-        return [], ""
-    try:
-        regions = html_table_regions(str(html))
-    except PackingError:
-        return [], "TABLE_SPANS_UNREADABLE"
-    if not regions:
-        return [], ""
-    if any(row_end > len(rows) or column_end > max(1, width)
-           for _row_start, _column_start, row_end, column_end in regions):
-        return [], "TABLE_MERGES_GRID_MISMATCH"
-    cells = sum(len(row) for row in rows)
-    if len(regions) > _MERGE_REGION_LIMIT or len(regions) * _MERGE_REGION_CELL_RATIO > max(1, cells):
-        return [], "TABLE_MERGES_OVERSIZED"
-    return regions, ""
+    return interpretation
 
 
 def _first_text(value) -> str:
@@ -325,88 +279,47 @@ def _first_text(value) -> str:
 
 
 def _markdown_rows(text: str) -> list[list[str]]:
+    from jonex_wiki.domain.engine.compile.source_prep.chunking import is_separator_row, split_table_row
+
+    if re.search(r"<table\b", text, re.IGNORECASE):
+        return []
     rows = []
+    divider_seen = False
     for line in text.splitlines():
-        if not (line.strip().startswith("|") and line.strip().endswith("|")):
+        if "|" not in line:
             continue
-        cells = [cell.strip().replace(r"\|", "|") for cell in re.split(r"(?<!\\)\|", line.strip()[1:-1])]
-        if cells and all(re.fullmatch(r":?-+:?", cell.replace(" ", "")) for cell in cells):
+        cells = split_table_row(line)
+        if len(rows) == 1 and not divider_seen and is_separator_row(cells):
+            # The first separator is syntax; dash-valued data below it is not.
+            divider_seen = True
             continue
         rows.append(cells)
     return rows
 
 
-def _span_value(raw) -> int:
-    """Read a colspan/rowspan attribute; only a positive integer widens a cell."""
-    if raw is None:
-        return 1
-    try:
-        value = int(str(raw).strip())
-    except (TypeError, ValueError):
-        return 1
-    return value if value > 1 else 1
-
-
-class _HTMLTable(HTMLParser):
-    """Collect HTML rows plus anything a plain grid cannot represent."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.rows: list[list[str]] = []
-        self.spans: list[tuple[str, int, int]] = []
-        self.nested = False
-        self._table_depth = 0
-        self._row: list[str] | None = None
-        self._cell: list[str] | None = None
-
-    def handle_starttag(self, tag: str, attrs) -> None:
-        lowered = tag.casefold()
-        if lowered == "table":
-            self._table_depth += 1
-            if self._table_depth > 1:
-                self.nested = True
-        elif lowered == "tr":
-            self._row = []
-        elif lowered in {"td", "th"} and self._row is not None:
-            self._cell = []
-            attributes = {name.casefold(): value for name, value in attrs}
-            colspan = _span_value(attributes.get("colspan"))
-            rowspan = _span_value(attributes.get("rowspan"))
-            if colspan > 1 or rowspan > 1:
-                self.spans.append((lowered, colspan, rowspan))
-
-    def handle_startendtag(self, tag: str, attrs) -> None:
-        self.handle_starttag(tag, attrs)
-
-    def handle_data(self, data: str) -> None:
-        if self._cell is not None:
-            self._cell.append(data)
-
-    def handle_endtag(self, tag: str) -> None:
-        lowered = tag.casefold()
-        if lowered == "table":
-            self._table_depth = max(0, self._table_depth - 1)
-        elif lowered in {"td", "th"} and self._row is not None and self._cell is not None:
-            self._row.append(" ".join("".join(self._cell).split()))
-            self._cell = None
-        elif lowered == "tr" and self._row is not None:
-            if self._row:
-                self.rows.append(self._row)
-            self._row = None
-
-
-def _table_rows(text: str) -> tuple[list[list[str]], str | None]:
-    """Return parsed rows and the reason a grid cannot be claimed, if any."""
-    rows = _markdown_rows(text)
-    if rows:
-        return rows, None
-    parser = _HTMLTable()
-    parser.feed(text)
-    if parser.nested:
-        return parser.rows, "NESTED_TABLE_NOT_SUPPORTED"
-    if parser.spans:
-        return parser.rows, "SPAN_NOT_REPRESENTABLE"
-    return parser.rows, None
+def _table_rows(block) -> tuple[list[list[str]], list[tuple[int, int, int, int]], str | None]:
+    """Prefer the parser's grid over its display-oriented Markdown projection."""
+    raw = block.metadata.get("raw_item") or {}
+    parts = []
+    for key in ("table_body", "html", "text", "content"):
+        value = raw.get(key)
+        candidates = value if isinstance(value, list) else [value]
+        parts = [part for part in candidates if isinstance(part, str) and part.strip()]
+        if parts:
+            break
+    html = [part for part in parts if "<table" in part.casefold()]
+    if not parts and "<table" in block.text.casefold():
+        html = [block.text]
+    if html:
+        if len(html) != 1 or len(parts) > 1:
+            return [], [], "TABLE_STRUCTURE_UNREADABLE"
+        try:
+            rows, regions = html_table_grid(html[0])
+        except PackingError:
+            return [], [], "TABLE_STRUCTURE_UNREADABLE"
+        return rows, regions, None
+    rows = _markdown_rows(block.text)
+    return rows, [], None if rows else "TABLE_STRUCTURE_UNREADABLE"
 
 
 __all__ = ["persist_table_observations"]

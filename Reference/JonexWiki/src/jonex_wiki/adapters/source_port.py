@@ -6,6 +6,7 @@ ParseResult,而是逐行反序列化 ``SourceArtifact`` 后按 document_id → p
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from typing import List
@@ -66,6 +67,7 @@ class SourceArtifactPortAdapter(SourceArtifactPort):
                     f"source_artifacts missing for doc={row.document_id} "
                     f"gen={row.content_generation}: {path}"
                 )
+            receipt_ref, receipt = None, None
             with path.open("r", encoding="utf-8") as handle:
                 for line in handle:
                     line = line.strip()
@@ -77,6 +79,19 @@ class SourceArtifactPortAdapter(SourceArtifactPort):
                             and metadata.get("parse_input_signature") != self._parse_signature):
                         stale_documents.add(row.document_id)
                         continue
+                    frozen_receipt = metadata.pop("consumer_receipt_ref", None)
+                    if frozen_receipt is not None:
+                        if receipt is None:
+                            encoded = (self._layout.raw_dir(tenant_id, context_id, row.document_id,
+                                                           row.content_generation) / "wiki-input.json").read_bytes()
+                            receipt_ref = hashlib.sha256(encoded).hexdigest()
+                            if receipt_ref != frozen_receipt:
+                                raise ValidationError("WIKI_INPUT_GENERATION_RECEIPT_MISMATCH")
+                            receipt = json.loads(encoded)
+                            # Digest and resource catalogs use the first artifact's source metadata.
+                            metadata["consumer_receipt"] = receipt
+                        elif receipt_ref != frozen_receipt:
+                            raise ValidationError("WIKI_INPUT_GENERATION_RECEIPT_MISMATCH")
                     if row.source_name != metadata.get("source_name"):
                         old_name = metadata.get("source_name")
                         metadata["source_name"] = row.source_name
@@ -116,5 +131,4 @@ class SourceArtifactPortAdapter(SourceArtifactPort):
 
     @staticmethod
     def dependencies_current(snapshot, rows):
-        current = {item[0]: item for item in SourceArtifactPortAdapter.snapshot(rows)}
-        return all(current.get(item[0]) == tuple(item) for item in snapshot)
+        return tuple(sorted(tuple(item) for item in snapshot)) == SourceArtifactPortAdapter.snapshot(rows)

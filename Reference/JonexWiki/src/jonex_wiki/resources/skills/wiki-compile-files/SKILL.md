@@ -7,11 +7,11 @@ The input is a pinned publication made only from source materials. It contains
 claims and source contributions as discovery leads, original source chapters,
 table files and links. No question set or answer key is available or needed.
 
-Use normal shell commands to inspect `articles/linked/index.md`,
-`claims/index.jsonl`, source articles and their source links. Select useful
-topics from the material itself. Follow claims and relationships across files,
-open their original passages to check identity, direction, dates and context,
-and write readable articles combining supported relationships. Same names alone
+Start from the assigned subjects and their supplied evidence and source links.
+When no subjects are assigned, use `articles/linked/index.md` to find useful
+topics in the material. Follow claims and relationships where they resolve a
+gap, and open their original passages to check identity, direction, dates and
+context. Write readable articles combining supported relationships. Same names alone
 do not prove identity. An `alias_candidate` is an unconfirmed lead; older
 records may also contain unverified `declared_alias` fields. Check the source
 before treating either as the same identity. Separate uncertain leads and
@@ -24,10 +24,10 @@ to the source excerpt, not every suggestion. A relation marked
 omits a subject, condition or neighboring fact, read its source unit from
 `source_locations`; other claims sharing that unit can provide further leads.
 
-Keep exploration focused: use the topic and title directories to choose a
-subject, search claim indexes for that subject, then read only the matching
-claims and their source passages. Start with file paths or short match lines
-instead of whole JSONL records (for example, `rg -l -F -- "$subject" claims/`).
+Use a focused claim search for a concrete missing fact, condition, or
+relationship that the assigned sources do not settle. If a compact index is
+needed, search for the unresolved subject or phrase and open only the
+matching original passages.
 Reuse passages already read. Do not list the
 entire Bundle or dump `query/corpus.json`, `query/navigation.json`,
 `source_contributions.json`, or whole claim indexes: these largely repeat the
@@ -39,25 +39,55 @@ relative to their final destination and do not resolve there. Reuse the source
 paths already read rather than repeating that filesystem check. Read one
 original representation of a passage, not both its source article and its
 duplicate source-unit projection unless the second adds context. The compact
-claim index and linked pages are for discovery; open a full claim only when its
-extra fields are needed. Avoid returning many complete JSONL records when a
-targeted search or the original passage already supplies the necessary context.
+claim index and linked pages are for discovery. When a full record adds needed
+fields and the session supplies a Wiki finder path, call that path with
+`--record-id ID` using the `record_id` in the compact claim index or claim search
+result. Repeat the option for multiple selected records. If the result lists
+`remaining_record_ids`, request only those still listed. If an ID is in
+`oversized_record_ids` or its shell output was cut short, add `--record-offset 0`
+to read a fragment in `record_json`. Allow 16,384 shell output tokens for a page.
+Use `next_offset` for more fields until it is null or you have enough. If the
+helper is unavailable, open its original passage or an older publication's
+full-record file named in the index. Verify facts against the source passage.
 Work through the assigned subjects incrementally and write each useful article
 as you go. If the same search is being repeated with progressively longer
 output, open the needed record once or move to a different source; a longer
 copy of the same search is not a new relationship.
 
+Use the supplied ranges for material already delivered. When the session lists
+remaining checks, read the remaining original ranges with the Wiki finder in
+preference to opening an entire chapter or topic page. Use the supplied finder
+path with `--read PATH FIRST:LAST`, and split longer ranges into adjacent
+selections of at most 24 lines until they are delivered. For a concrete gap
+without a locator, search for the missing condition, reference, table or
+figure, then open the needed result. If no range is available, read the
+necessary part of the named file with `sed -n`, `head -n`, or `cat` for a
+short file. Send independent reads as separate tool calls in the same turn.
+Use `apply_patch` to write the handoff or draft. Keeping reads scoped allows
+unchanged articles to be reused when an unrelated file changes.
+
 Write article Markdown in the supplied output directory. Start each article
 with a level-one title. The compiler generates the article index from these files.
-Each article should have useful headings, substantive prose,
-and relative links to supporting original files, readable tables and related
-authored articles. Write in an encyclopedic voice for a reader: organize the
-source-supported information around questions or tasks a reader can understand
-from the page. Choose headings and the placement of examples, figures, formulas
-and procedures from what the sources support and what the reader needs. Explain
-meaningful uncertainty in plain language. Do not present claims, model
-relationship proposals, discovery steps, or references to concept and evidence
-pages as article content. Put
+Each article should have useful headings, substantive prose, and relative links
+to supporting original files, readable tables and related authored articles.
+
+Write in an encyclopedic voice for a reader. Make the topic the subject of the
+prose, summaries and captions. Organize the material around questions or tasks a
+reader can understand from the page. Choose headings and the placement of
+examples, figures, formulas and procedures from what the sources support and
+what the reader needs. State supported facts directly, retain conditions and
+uncertainty that change their meaning, and place the relevant source link with
+each claim. Attribute statements in the prose when that attribution affects the
+topic or when the reader asks to compare what particular sources say.
+Use the supplied verified row comparisons for any stated change. Retain the
+row, period, unit, and original table link. Explain the calculation when it
+helps readers interpret the result. Keep evidence validation labels and
+writing-process details in the producer records. Without a verified
+comparison, report the source values unless you can check the calculation.
+Keep year labels as given unless the source defines the kind of reporting year.
+
+Do not present claims, model relationship proposals, discovery
+steps, or references to concept and evidence pages as article content. Put
 unexamined leads and notes about the writing process in coverage.md instead.
 Include source, scope, period, units and conditions when relevant. Provide a
 brief description and link to a complete logical table, including its title and
@@ -79,6 +109,14 @@ Use the source's established terms in the title or relevant headings. Keep
 verified alternate names, clause or item identifiers, and exact terms readers
 may search for in the prose where they apply. Use headings that name the
 actual subject and keep precise terms close to the evidence that explains them.
+
+When sources disagree about the same subject, scope, period and unit, the
+active source with the highest recorded `upload_seq` gives the current Wiki
+conclusion. This is Platform receipt order. Keep material differences in scope,
+exceptions and original figures when they explain earlier or qualified claims.
+When needed, obtain `upload_seq` from `source_metadata` in the relevant
+`sources/digests/` files. If the order is missing or tied, explain the conflict
+without inventing a winner.
 
 Read a single small table with `cat` and the default output budget. Check the
 tool response for truncation even if the shell printed the whole file. For a

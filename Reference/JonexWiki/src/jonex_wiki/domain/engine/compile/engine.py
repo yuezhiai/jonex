@@ -384,11 +384,13 @@ class LLMWikiV1Engine:
         previous_bundle: bytes | str | None = None,
         previous_bundle_key: str | None = None,
         publication_parent_revision: str | None = None,
+        published_parent_bundle: str | None = None,
         artifact_attempt_id: str | None = None,
         telemetry: RuntimeTelemetryRecorder | None = None,
         cancel: CancelPort | None = None,
         compile_main_prompt: str = "",
         article_preference: str = "",
+        article_composition=None,
         omission_confirmations: "Sequence[Mapping[str, Any]]" = (),
         agent_compiler=None,
     ) -> tuple[RevisionArtifacts, str]:
@@ -429,11 +431,14 @@ class LLMWikiV1Engine:
         curation.pop('coherent_article_compilation', None)
         if agent_compiler is not None:
             curation['agent_article_rule'] = agent_compiler.RULE
+            curation['source_claim_rule'] = getattr(agent_compiler, 'source_claim_rule', '')
             curation['agent_article_skill'] = getattr(agent_compiler, 'skill_sha', '')
             curation['agent_article_implementation'] = getattr(agent_compiler, 'implementation_sha', '')
             if article_preference:
                 import hashlib
                 curation['agent_article_preference_sha256'] = hashlib.sha256(article_preference.encode()).hexdigest()
+            if article_composition is not None:
+                curation['agent_article_composition'] = article_composition.checkpoint_identity()
         manifest = {**manifest, "curation": curation}
 
         if cancel:
@@ -513,6 +518,12 @@ class LLMWikiV1Engine:
 
         article_source_identity = source_identity(revision_id) if (
             article_source_key and agent_compiler is not None and not omission_confirmations) else ""
+        previous_view = None
+
+        def is_authoring_parent(view):
+            return (view is not None and getattr(view, "is_published_revision", False)
+                    and view.revision_id == resume_parent
+                    and view.tenant_id == tenant_id and view.context_id == context_id)
 
         async def finish_articles(candidate, view, counts):
             from hashlib import sha256
@@ -523,11 +534,28 @@ class LLMWikiV1Engine:
             if progress:
                 await progress.update("", "authoring", 88, "Writing source-grounded articles")
             with telemetry_stage(telemetry, "agent_article_compilation"):
+                authoring_parent = None
+                if getattr(agent_compiler, "supports_parent_artifacts", False):
+                    if is_authoring_parent(previous_view):
+                        authoring_parent = previous_view
+                    elif published_parent_bundle and resume_parent:
+                        # A retry uses its staged candidate for source work. Authored
+                        # bytes must still come from the pinned published parent.
+                        authoring_parent = await asyncio.to_thread(store.open_revision, published_parent_bundle)
+                        if (not is_authoring_parent(authoring_parent)
+                                or authoring_parent.manifest_hash != published_parent_bundle):
+                            raise ValueError("PUBLISHED_AUTHORING_PARENT_MISMATCH")
+                        await asyncio.to_thread(authoring_parent.verify_integrity)
+                if authoring_parent is not None:
+                    from jonex_wiki.domain.reading.authored_edits import AutomaticParent
+                    authoring_parent = await asyncio.to_thread(AutomaticParent, authoring_parent)
                 summary = await agent_compiler.compile(
                     view=view, model=(manifest.get("models") or {}).get("curation") or "",
                     tenant_id=tenant_id, context_id=context_id,
                     run_id=artifact_attempt_id or view.revision_id, cancel=cancel,
                     **({"article_preference": article_preference} if article_preference else {}),
+                    **({"article_composition": article_composition} if article_composition is not None else {}),
+                    **({"previous_view": authoring_parent} if authoring_parent is not None else {}),
                 )
             if cancel:
                 cancel.raise_if_cancelled()
@@ -536,6 +564,13 @@ class LLMWikiV1Engine:
             summary["files"], issues = check_authored_table_links(view, summary["files"])
             if issues:
                 summary["table_link_issues"] = issues
+            manual_overlays = {}
+            read_parent = getattr(store, "current_publication", None)
+            if read_parent is not None:
+                from jonex_wiki.domain.reading.authored_edits import rebase_automatic
+                parent = await asyncio.to_thread(read_parent)
+                if parent is not None and parent.revision_id == resume_parent:
+                    manual_overlays = await asyncio.to_thread(rebase_automatic, parent, summary["files"], view)
             source_entries = set(view.list_entries())
             summary["article_source_dependencies"] = {
                 path: sorted({target for target in authored_link_targets(path, content.decode("utf-8"))
@@ -553,13 +588,18 @@ class LLMWikiV1Engine:
                                        "compile_writing_gateway_", "compile_finalization_gateway_"))
                 }
             files_digest = [(path, sha256(data).hexdigest()) for path, data in sorted(summary["files"].items())]
-            authored_revision = digest([view.revision_id, agent_compiler.RULE, files_digest])
+            identity = [view.revision_id, agent_compiler.RULE, files_digest]
+            if manual_overlays:
+                identity.append([(path, sha256(data).hexdigest())
+                                 for path, data in sorted(manual_overlays.items())])
+            authored_revision = digest(identity)
             counts["synthesized_articles"] = sum(
                 path.rsplit("/", 1)[-1] != "index.md" for path, _ in files_digest)
             counts["article_model_calls"] = summary.get("gateway_calls", summary["model_calls"])
             with telemetry_stage(telemetry, "bundle_render_and_persist"):
                 overlays = await asyncio.to_thread(bundle_codec.authored_publication_overlays,
                                                     view, authored_revision, counts, summary)
+                overlays.update(manual_overlays)
                 options = {"output_key": artifact_attempt_id or view.revision_id} if (
                     article_source_key and candidate == article_source_key
                 ) else {}
@@ -619,7 +659,6 @@ class LLMWikiV1Engine:
         # accepted for backward compatibility but cannot restore state without
         # a bundle, so it is intentionally ignored.
         previous = None
-        previous_view = None
         # A completed retry candidate can supply reusable compiler work while
         # its publication still belongs on the currently published revision.
         parent_revision = publication_parent_revision
@@ -943,15 +982,15 @@ class LLMWikiV1Engine:
             effective_runtime
         )
         from jonex_wiki.domain.engine.compile import source_contribution
-        contribution_set, dangling = _prune_dangling_displays(contribution_set, claims)
+        contribution_set, dangling = await asyncio.to_thread(_prune_dangling_displays, contribution_set, claims)
         if dangling:
             error_book = _record_contribution_rejections(error_book, dangling, state)
         with telemetry_stage(telemetry, 'contribution_payload'):
-            contribution_payload = source_contribution.payload(contribution_set)
+            contribution_payload = await asyncio.to_thread(source_contribution.payload, contribution_set)
 
         from jonex_wiki.domain.engine.compile.publication import RULE_VERSION as evidence_rule_version
         with telemetry_stage(telemetry, 'publication_identity'):
-            publication_checksum = bundle_codec.canonical_checksum({
+            publication_checksum = await asyncio.to_thread(bundle_codec.canonical_checksum, {
                 'state':{key:value for key,value in state}, 'claims':claims,
                 'error_book':error_book, 'source_contributions':contribution_payload,
                 'evidence_rule_version':evidence_rule_version})
@@ -1355,8 +1394,8 @@ class LLMWikiV1Engine:
         # checkpoint is *additionally* identity-checked against its own artifact
         # when it is loaded, so a stale reading cannot enter here at all.
         live_versions = dict(current_digests or {})
-        contributions, rejections = source_contribution.reconcile_publication(
-            previous_contributions,
+        contributions, rejections = await asyncio.to_thread(
+            source_contribution.reconcile_publication, previous_contributions,
             incoming=result.contributions,
             read_versions=live_versions,
             current_versions=live_versions,
@@ -1490,7 +1529,7 @@ class LLMWikiV1Engine:
     # ── Phase C ───────────────────────────────────────────────────────
 
     async def query(self, request, revision, ports, *, cancel: CancelPort | None = None,
-                    trace_id: str | None = None) -> QueryRunResult:
+                    trace_id: str | None = None, previous_question: str | None = None) -> QueryRunResult:
         """Bind the Agent to an immutable publication and its model snapshot."""
         if cancel:
             cancel.raise_if_cancelled()
@@ -1571,7 +1610,8 @@ class LLMWikiV1Engine:
         return await direct.query(view=directory_view,
             question=question, model=query_model, tenant_id=tenant_id,
             context_id=context_id, run_id=run_id, revision_id=directory_view.revision_id, cancel=cancel,
-            **image_options, **({'trace_id': trace_id} if trace_id else {}))
+            **image_options, **({'trace_id': trace_id} if trace_id else {}),
+            **({"previous_question": previous_question} if previous_question is not None else {}))
 
     async def inspect(self, revision, ports=None) -> dict[str, str]:
         """Inspect a published revision's decoded bundle content tree.
