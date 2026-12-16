@@ -37,9 +37,11 @@ export function sanitizeGrant(value: OpenApiGrantValue): OpenApiGrantValue {
       (key) => value.selectedServices[parseGrantKey(key).serviceId] === 'call',
     ),
   );
+  const writeKeys = value.writeKeys.filter((key) => allowed.has(key) && writable.has(key));
   return {
     ...value,
-    writeKeys: value.writeKeys.filter((key) => allowed.has(key) && writable.has(key)),
+    writeKeys,
+    writeEnabled: writeKeys.length > 0,
   };
 }
 
@@ -69,5 +71,19 @@ export function fromGrants(
   const writeKeys = kbGrants
     .filter((item) => item.can_write === 1)
     .map((item) => grantKey(item.service_id, item.knowledge_base_id));
-  return { selectedServices, allowedKeys, writeEnabled: writeKeys.length > 0, writeKeys };
+  return {
+    selectedServices,
+    allowedKeys,
+    writeEnabled: writeKeys.length > 0,
+    writeKeys,
+  };
+}
+
+/** 新建页基础信息草稿：弹窗「精细化授权」跳转整页时通过路由 state 带入 */
+export interface OpenApiKeyBasicDraft {
+  name?: string;
+  note?: string;
+  expiry_type?: string;
+  /** 自定义有效期的 ISO 时间字符串 */
+  expiry_custom?: string | null;
 }

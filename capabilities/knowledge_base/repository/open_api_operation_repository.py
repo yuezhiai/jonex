@@ -34,6 +34,15 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from jonex_core.common.exceptions import InvalidParameterError
+from jonex_core.common.open_api_operation import (
+    STATUSES as OP_STATUSES,
+    STATUS_CANCELLED as OP_STATUS_CANCELLED,
+    STATUS_FAILED as OP_STATUS_FAILED,
+    STATUS_PENDING as OP_STATUS_PENDING,
+    STATUS_RUNNING as OP_STATUS_RUNNING,
+    STATUS_SUCCEEDED as OP_STATUS_SUCCEEDED,
+    TERMINAL_STATUSES as OP_TERMINAL_STATUSES,
+)
 from jonex_core.common.tenant import require_tenant
 
 _open_api_metadata = MetaData(schema="platform")
@@ -43,7 +52,7 @@ open_api_operations = Table(
     _open_api_metadata,
     Column("operation_id", String(64), primary_key=True),
     Column("tenant_id", String(64), nullable=False),
-    Column("service_id", String(64), nullable=False),
+    Column("service_id", String(64), nullable=True),
     Column("key_id", String(64), nullable=False),
     Column("idempotency_key", String(128), nullable=True),
     Column("request_hash", String(64), nullable=True),
@@ -58,6 +67,12 @@ open_api_operations = Table(
     Column("updated_at", TIMESTAMP(timezone=True), nullable=False),
     Column("finished_at", TIMESTAMP(timezone=True), nullable=True),
     Column("expires_at", TIMESTAMP(timezone=True), nullable=True),
+    Column("action", String(64), nullable=True),
+    Column("required_permission", String(128), nullable=True),
+    Column("target_type", String(32), nullable=True),
+    Column("target_id", String(64), nullable=True),
+    Column("space_id", String(64), nullable=True),
+    Column("state_version", Integer, nullable=False, server_default="0"),
 )
 
 
@@ -65,18 +80,17 @@ open_api_operations = Table(
 class OpenApiOperation:
     """一行 operation 的只读快照（Core Row → dataclass，避免 ORM 冲突）。"""
 
-    STATUS_PENDING = "pending"
-    STATUS_RUNNING = "running"
-    STATUS_SUCCEEDED = "succeeded"
-    STATUS_FAILED = "failed"
-    STATUS_CANCELLED = "cancelled"
-    STATUSES = frozenset(
-        {STATUS_PENDING, STATUS_RUNNING, STATUS_SUCCEEDED, STATUS_FAILED, STATUS_CANCELLED}
-    )
+    STATUS_PENDING = OP_STATUS_PENDING
+    STATUS_RUNNING = OP_STATUS_RUNNING
+    STATUS_SUCCEEDED = OP_STATUS_SUCCEEDED
+    STATUS_FAILED = OP_STATUS_FAILED
+    STATUS_CANCELLED = OP_STATUS_CANCELLED
+    STATUSES = OP_STATUSES
+    TERMINAL_STATUSES = OP_TERMINAL_STATUSES
 
     operation_id: str
     tenant_id: str
-    service_id: str
+    service_id: Optional[str]
     key_id: str
     status: str
     progress: int
@@ -91,6 +105,12 @@ class OpenApiOperation:
     document_id: Optional[str] = None
     finished_at: Optional[datetime] = None
     expires_at: Optional[datetime] = None
+    action: Optional[str] = None
+    required_permission: Optional[str] = None
+    target_type: Optional[str] = None
+    target_id: Optional[str] = None
+    space_id: Optional[str] = None
+    state_version: int = 0
 
 
 def _record(row: Any) -> OpenApiOperation:
@@ -138,6 +158,7 @@ class OpenApiOperationRepository:
         values.setdefault("updated_at", now)
         values.setdefault("status", OpenApiOperation.STATUS_PENDING)
         values.setdefault("progress", 0)
+        values.setdefault("state_version", 0)
         result = await self.session.execute(
             insert(open_api_operations).values(**values).returning(
                 *open_api_operations.c
@@ -159,16 +180,22 @@ class OpenApiOperationRepository:
         internal_task_id: str | None = None,
         document_id: str | None = None,
         finished_at: datetime | None = None,
+        expected_version: int | None = None,
     ) -> bool:
-        """更新状态与可选字段；只写显式传入的字段。返回是否命中行。"""
-        if status not in OpenApiOperation.STATUSES:
+        """推进状态与可选字段；终态不可覆盖，成功时 ``state_version`` +1。
+
+        ``expected_version`` 可选：传入时要求当前版本严格相等（乐观并发控制），
+        防止 worker / 清理任务并发覆盖。返回是否命中并更新了行。
+        """
+        if status not in OP_STATUSES:
             raise InvalidParameterError(
                 f"无效的任务状态: {status!r}，"
-                f"必须为 {sorted(OpenApiOperation.STATUSES)} 之一"
+                f"必须为 {sorted(OP_STATUSES)} 之一"
             )
         values: dict = {
             "status": status,
             "updated_at": datetime.now(timezone.utc),
+            "state_version": open_api_operations.c.state_version + 1,
         }
         for name, val in (
             ("progress", progress),
@@ -181,10 +208,16 @@ class OpenApiOperationRepository:
         ):
             if val is not None:
                 values[name] = val
+        conditions = [
+            open_api_operations.c.operation_id == operation_id,
+            open_api_operations.c.status.notin_(tuple(sorted(OP_TERMINAL_STATUSES))),
+        ]
+        if expected_version is not None:
+            conditions.append(
+                open_api_operations.c.state_version == expected_version
+            )
         result = await self.session.execute(
-            update(open_api_operations)
-            .where(open_api_operations.c.operation_id == operation_id)
-            .values(**values)
+            update(open_api_operations).where(*conditions).values(**values)
         )
         await self.session.flush()
         return result.rowcount > 0

@@ -5,6 +5,8 @@
 * ``OpenApiKeyRepository``          — 继承 ``BaseRepository``（有 tenant_id / is_deleted）
 * ``OpenApiServiceGrantRepository`` — 无父类（关联表，无 tenant_id、无软删除）
 * ``OpenApiKbGrantRepository``      — 无父类（同上）
+* ``OpenApiPermissionRepository``   — 无父类（同上）
+* ``OpenApiResourcePermissionRepository`` — 无父类（同上，每资源一行）
 * ``OpenApiOperationRepository``    — 无父类（主键是 ``operation_id``，不是 ``id``）
 
 约定：所有写操作后 ``flush()``，事务边界由 service 层持有。
@@ -20,7 +22,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from capabilities.platform.models.open_api_key import (
     OpenApiKbGrant,
     OpenApiKey,
+    OpenApiKeyPermission,
     OpenApiOperation,
+    OpenApiResourcePermission,
     OpenApiServiceGrant,
 )
 from capabilities.platform.repository.base import BaseRepository
@@ -69,6 +73,34 @@ class OpenApiKeyRepository(BaseRepository[OpenApiKey]):
             .order_by(OpenApiKey.created_at.desc())
         )
         return list(result.scalars().all())
+
+    async def exists_by_name(
+        self,
+        tenant_id: str,
+        space_id: str,
+        name: str,
+        exclude_id: Optional[str] = None,
+    ) -> bool:
+        """同租户同空间内是否已存在同名 Key。
+
+        口径：``is_deleted == 0`` 且 ``revoked_at IS NULL`` —— 撤销是终态，
+        名称随之释放，允许在同空间建同名新 Key；过期/停用仍占名。
+        ``exclude_id`` 用于编辑与重建时排除自身。
+        """
+        tenant_id = require_tenant(tenant_id)
+        conditions = [
+            OpenApiKey.tenant_id == tenant_id,
+            OpenApiKey.space_id == space_id,
+            OpenApiKey.name == name,
+            OpenApiKey.is_deleted == 0,
+            OpenApiKey.revoked_at.is_(None),
+        ]
+        if exclude_id:
+            conditions.append(OpenApiKey.id != exclude_id)
+        result = await self.session.execute(
+            select(OpenApiKey.id).where(*conditions).limit(1)
+        )
+        return result.first() is not None
 
     async def get_by_key_hash(self, key_hash: str) -> Optional[OpenApiKey]:
         """按哈希单点查询（Sidecar 自省链路）。
@@ -126,6 +158,23 @@ class OpenApiKeyRepository(BaseRepository[OpenApiKey]):
         await self.session.flush()
         return result.rowcount > 0
 
+    async def set_disabled(
+        self, key_id: str, tenant_id: str, disabled_at: Optional[datetime]
+    ) -> bool:
+        """写 ``disabled_at``（``None`` 表示启用）；返回是否命中行。
+
+        与 :meth:`revoke` 同口径：状态迁移走一条 UPDATE，不在 ORM 对象上改字段。
+        「读当前状态 → 定目标状态」由 service 在 ``get_for_update`` 行锁内完成。
+        """
+        tenant_id = require_tenant(tenant_id)
+        result = await self.session.execute(
+            update(OpenApiKey)
+            .where(OpenApiKey.id == key_id, OpenApiKey.tenant_id == tenant_id)
+            .values(disabled_at=disabled_at)
+        )
+        await self.session.flush()
+        return result.rowcount > 0
+
     async def touch_last_used(self, key_id: str, ip: str | None = None) -> None:
         """更新最近使用时间/ IP。
 
@@ -150,23 +199,29 @@ class OpenApiKeyRepository(BaseRepository[OpenApiKey]):
             {"lock_key": f"open_api_keys:{tenant_id}"},
         )
 
-    async def count_quota_usage(self, tenant_id: str) -> int:
+    async def count_quota_usage(
+        self, tenant_id: str, space_id: Optional[str] = None
+    ) -> int:
         """计入配额的 Key 数：未软删 + 未撤销 + 未过期。
 
+        ``space_id`` 非空时只统计该领域空间，用于空间级配额。
         **停用仍然占用配额** —— 停用可逆，若不计入，租户可以「停用一批 → 再建
         一批 → 全部启用」绕过上限。只有不可逆的撤销、到期的失效、软删才释放名额。
         """
         tenant_id = require_tenant(tenant_id)
+        conditions = [
+            OpenApiKey.tenant_id == tenant_id,
+            OpenApiKey.is_deleted == 0,
+            OpenApiKey.revoked_at.is_(None),
+            or_(
+                OpenApiKey.expires_at.is_(None),
+                OpenApiKey.expires_at > datetime.now(timezone.utc),
+            ),
+        ]
+        if space_id is not None:
+            conditions.append(OpenApiKey.space_id == space_id)
         result = await self.session.execute(
-            select(func.count(OpenApiKey.id)).where(
-                OpenApiKey.tenant_id == tenant_id,
-                OpenApiKey.is_deleted == 0,
-                OpenApiKey.revoked_at.is_(None),
-                or_(
-                    OpenApiKey.expires_at.is_(None),
-                    OpenApiKey.expires_at > datetime.now(timezone.utc),
-                ),
-            )
+            select(func.count(OpenApiKey.id)).where(*conditions)
         )
         return int(result.scalar() or 0)
 
@@ -192,6 +247,24 @@ class OpenApiKeyRepository(BaseRepository[OpenApiKey]):
                 or_(
                     OpenApiKey.expires_at.is_(None),
                     OpenApiKey.expires_at > datetime.now(timezone.utc),
+                ),
+            )
+        )
+        return int(result.scalar() or 0)
+
+    async def count_in_flight_operations(self, tenant_id: str, key_id: str) -> int:
+        """统计该 Key 名下**未完成**的异步任务数量（撤权审计口径）。
+
+        非终态 = ``pending`` / ``running``。撤权不中止任务、跑完为止，对外
+        查询 404；这里只给审计留下「撤销瞬间还有多少在途」。
+        """
+        tenant_id = require_tenant(tenant_id)
+        result = await self.session.execute(
+            select(func.count(OpenApiOperation.operation_id)).where(
+                OpenApiOperation.tenant_id == tenant_id,
+                OpenApiOperation.key_id == key_id,
+                OpenApiOperation.status.in_(
+                    (OpenApiOperation.STATUS_PENDING, OpenApiOperation.STATUS_RUNNING)
                 ),
             )
         )
@@ -492,6 +565,212 @@ class OpenApiKbGrantRepository:
         return result.rowcount
 
 
+class OpenApiPermissionRepository:
+    """Key ↔ 接口权限仓储（联合主键 ``(api_key_id, permission_code)``）。"""
+
+    def __init__(self, session: AsyncSession):
+        self.session = session
+
+    async def get_permissions(self, key_id: str) -> list[str]:
+        """返回某 Key 已存储的全部接口权限码（顺序以调用方稳定排序为准）。"""
+        result = await self.session.execute(
+            select(OpenApiKeyPermission.permission_code).where(
+                OpenApiKeyPermission.api_key_id == key_id
+            )
+        )
+        return [row[0] for row in result.all()]
+
+    async def get_permissions_batch(
+        self, key_ids: list[str]
+    ) -> dict[str, list[str]]:
+        """批量查询多个 Key 的接口权限码，一次 SQL 避免 N+1。
+
+        保证每个入参 Key 都有键（无权限 → 空列表）。
+        """
+        mapping: dict[str, list[str]] = {k: [] for k in key_ids}
+        if not key_ids:
+            return mapping
+        result = await self.session.execute(
+            select(
+                OpenApiKeyPermission.api_key_id,
+                OpenApiKeyPermission.permission_code,
+            ).where(OpenApiKeyPermission.api_key_id.in_(key_ids))
+        )
+        for row in result.all():
+            mapping.setdefault(row[0], []).append(row[1])
+        return mapping
+
+    async def set_permissions(self, key_id: str, permissions: Iterable[str]) -> None:
+        """全量替换该 Key 的接口权限：先删旧 → 再写新。在事务内调用。"""
+        await self.session.execute(
+            delete(OpenApiKeyPermission).where(
+                OpenApiKeyPermission.api_key_id == key_id
+            )
+        )
+        seen: set[str] = set()
+        for code in permissions:
+            if code in seen:
+                continue
+            seen.add(code)
+            self.session.add(
+                OpenApiKeyPermission(api_key_id=key_id, permission_code=code)
+            )
+        await self.session.flush()
+
+    async def delete_permissions(self, key_id: str) -> int:
+        """删除某 Key 的全部接口权限行；返回删除行数。"""
+        result = await self.session.execute(
+            delete(OpenApiKeyPermission).where(
+                OpenApiKeyPermission.api_key_id == key_id
+            )
+        )
+        await self.session.flush()
+        return result.rowcount
+
+
+#: 与模型名 ``OpenApiKeyPermission`` 保持一致的别名（两套命名均可导入）。
+OpenApiKeyPermissionRepository = OpenApiPermissionRepository
+
+
+class OpenApiResourcePermissionRepository:
+    """Key × 资源 × 权限码数组仓储（联合主键 ``(api_key_id, resource_key)``）。"""
+
+    def __init__(self, session: AsyncSession):
+        self.session = session
+
+    @staticmethod
+    def _as_permission_list(raw) -> list[str]:
+        """把 DB 中的 JSONB 值防御性归一为权限码列表（NULL/非数组回落空列表）。"""
+        if isinstance(raw, (list, tuple)):
+            return list(raw)
+        return []
+
+    @staticmethod
+    def _as_is_custom(raw) -> bool:
+        """DB 模式列归一：仅显式 false 视为沿用默认，其余按自定义处理。"""
+        return True if raw is None else bool(raw)
+
+    async def get_permissions(
+        self, key_id: str
+    ) -> list[tuple[str, list[str], bool]]:
+        """返回该 Key 的 ``(resource_key, permissions, is_custom)``，按键升序。"""
+        result = await self.session.execute(
+            select(
+                OpenApiResourcePermission.resource_key,
+                OpenApiResourcePermission.permissions,
+                OpenApiResourcePermission.is_custom,
+            )
+            .where(OpenApiResourcePermission.api_key_id == key_id)
+            .order_by(OpenApiResourcePermission.resource_key.asc())
+        )
+        rows = [
+            (
+                row[0],
+                self._as_permission_list(row[1]),
+                self._as_is_custom(row[2]),
+            )
+            for row in result.all()
+        ]
+        return sorted(rows, key=lambda item: item[0])
+
+    async def get_permissions_batch(
+        self, key_ids: list[str]
+    ) -> dict[str, list[tuple[str, list[str], bool]]]:
+        """批量查询多个 Key 的每资源权限，一次 SQL 避免 N+1。
+
+        保证每个入参 Key 都有键（无记录 → 空列表），每个 Key 内按 ``resource_key``
+        升序稳定返回。
+        """
+        mapping: dict[str, list[tuple[str, list[str], bool]]] = {
+            k: [] for k in key_ids
+        }
+        if not key_ids:
+            return mapping
+        result = await self.session.execute(
+            select(
+                OpenApiResourcePermission.api_key_id,
+                OpenApiResourcePermission.resource_key,
+                OpenApiResourcePermission.permissions,
+                OpenApiResourcePermission.is_custom,
+            )
+            .where(OpenApiResourcePermission.api_key_id.in_(key_ids))
+            .order_by(
+                OpenApiResourcePermission.api_key_id.asc(),
+                OpenApiResourcePermission.resource_key.asc(),
+            )
+        )
+        for row in result.all():
+            mapping.setdefault(row[0], []).append(
+                (
+                    row[1],
+                    self._as_permission_list(row[2]),
+                    self._as_is_custom(row[3]),
+                )
+            )
+        for rows in mapping.values():
+            rows.sort(key=lambda item: item[0])
+        return mapping
+
+    async def set_permissions(
+        self, key_id: str, rows: Iterable[tuple]
+    ) -> None:
+        """全量替换该 Key 的每资源权限：先删旧 → 再写新。在事务内调用。
+
+        支持 ``(resource_key, permissions, is_custom)`` 三元组（兼容旧二元组，
+        默认自定义）；``permissions`` 按传入顺序去重；空/缺失 ``resource_key``
+        直接拒绝（避免违反非空 CHECK 约束）；重复资源行按首次出现保留。
+        """
+        normalized: list[tuple[str, list[str], bool]] = []
+        seen_keys: set[str] = set()
+        for row in rows:
+            if len(row) == 3:
+                resource_key, permissions, is_custom = row
+            else:
+                resource_key, permissions = row
+                is_custom = True
+            if not isinstance(resource_key, str) or not resource_key.strip():
+                raise InvalidParameterError("资源键 resource_key 不能为空")
+            if resource_key in seen_keys:
+                continue
+            seen_keys.add(resource_key)
+            codes = list(dict.fromkeys(permissions or []))
+            normalized.append((resource_key, codes, bool(is_custom)))
+        await self.session.execute(
+            delete(OpenApiResourcePermission).where(
+                OpenApiResourcePermission.api_key_id == key_id
+            )
+        )
+        for resource_key, permissions, is_custom in normalized:
+            self.session.add(
+                OpenApiResourcePermission(
+                    api_key_id=key_id,
+                    resource_key=resource_key,
+                    permissions=permissions,
+                    is_custom=is_custom,
+                )
+            )
+        await self.session.flush()
+
+    async def delete_permissions(self, key_id: str) -> int:
+        """删除某 Key 的全部每资源权限行；返回删除行数。"""
+        result = await self.session.execute(
+            delete(OpenApiResourcePermission).where(
+                OpenApiResourcePermission.api_key_id == key_id
+            )
+        )
+        await self.session.flush()
+        return int(result.rowcount or 0)
+
+    async def count_rows(self, key_id: str) -> int:
+        """统计某 Key 的每资源权限行数（上限校验/测试用）。"""
+        result = await self.session.execute(
+            select(func.count(OpenApiResourcePermission.resource_key)).where(
+                OpenApiResourcePermission.api_key_id == key_id
+            )
+        )
+        return int(result.scalar() or 0)
+
+
 class OpenApiOperationRepository:
     """对外异步任务凭据仓储（主键 ``operation_id``，无软删除）。"""
 
@@ -543,14 +822,23 @@ class OpenApiOperationRepository:
         internal_task_id: str | None = None,
         document_id: str | None = None,
         finished_at: datetime | None = None,
+        expected_version: int | None = None,
     ) -> bool:
-        """更新任务状态与可选字段；只写显式传入的字段。返回是否命中行。"""
+        """推进任务状态与可选字段；终态不可覆盖，成功时 ``state_version`` +1。
+
+        ``expected_version`` 可选：传入时要求当前版本严格相等（乐观并发控制）。
+        返回是否命中并更新了行。
+        """
         if status not in OpenApiOperation.STATUSES:
             raise InvalidParameterError(
                 f"无效的任务状态: {status!r}，"
                 f"必须为 {sorted(OpenApiOperation.STATUSES)} 之一"
             )
-        values: dict = {"status": status, "updated_at": datetime.now(timezone.utc)}
+        values: dict = {
+            "status": status,
+            "updated_at": datetime.now(timezone.utc),
+            "state_version": OpenApiOperation.state_version + 1,
+        }
         for name, val in (
             ("progress", progress),
             ("result_json", result_json),
@@ -562,10 +850,16 @@ class OpenApiOperationRepository:
         ):
             if val is not None:
                 values[name] = val
+        conditions = [
+            OpenApiOperation.operation_id == operation_id,
+            OpenApiOperation.status.notin_(
+                tuple(sorted(OpenApiOperation.TERMINAL_STATUSES))
+            ),
+        ]
+        if expected_version is not None:
+            conditions.append(OpenApiOperation.state_version == expected_version)
         result = await self.session.execute(
-            update(OpenApiOperation)
-            .where(OpenApiOperation.operation_id == operation_id)
-            .values(**values)
+            update(OpenApiOperation).where(*conditions).values(**values)
         )
         await self.session.flush()
         return result.rowcount > 0

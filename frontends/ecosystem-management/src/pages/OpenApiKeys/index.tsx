@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
   Button,
@@ -33,11 +34,11 @@ import {
   type OpenApiKeyQuota,
   type OpenApiKeyStatus,
 } from '@/api/openApiKeys';
-import { listSpaces } from '@/api/spaces';
-import OpenApiKeyDrawer from './OpenApiKeyDrawer';
-import OpenApiKeyDetailDrawer from './OpenApiKeyDetailDrawer';
 import OpenApiKeyReviewDrawer from './OpenApiKeyReviewDrawer';
 import OpenApiKeySuccessModal from './OpenApiKeySuccessModal';
+import QuickCreateModal from './QuickCreateModal';
+import type { OpenApiKeyBasicDraft } from './types';
+import { findQuotaBlock } from './quotaGuard';
 import './index.css';
 
 const STATUS_META: Record<OpenApiKeyStatus, { color: string; label: string }> = {
@@ -50,37 +51,29 @@ const STATUS_META: Record<OpenApiKeyStatus, { color: string; label: string }> = 
 type OpenApiKeyFilters = {
   keyword?: string;
   status?: string;
-  space_id?: string;
 };
 
-type DrawerState = {
-  open: boolean;
-  mode: 'create' | 'edit';
-  record: OpenApiKeyItem | null;
-  /** 创建时的归属领域空间（自动决定，不在抽屉里展示） */
-  spaceId?: string;
-};
-
-const CLOSED_DRAWER: DrawerState = { open: false, mode: 'create', record: null };
+/** 知识库授权按库去重计数：同一库可挂在多个服务下，行数不等于库数 */
+const countDistinctKbs = (key: OpenApiKeyItem) =>
+  new Set(key.kb_grants.map((grant) => grant.knowledge_base_id)).size;
 
 export default function OpenApiKeys() {
   const { t } = useTranslation();
+  const navigate = useNavigate();
   const { permissions } = usePermission();
   const tableRef = useRef<CommonTableRef>(null);
   const canView = permissions.includes('openapi:key:view');
   const canManage = permissions.includes('openapi:key:manage');
   const canGrant = permissions.includes('openapi:key:grant');
 
+  /** 当前领域空间：唯一来源是 Shell 顶部全局空间（列表随空间隔离） */
+  const [spaceId, setSpaceId] = useState<string | null>(() => readPersistedSpaceId());
   const [quota, setQuota] = useState<OpenApiKeyQuota | null>(null);
-  /** 领域空间筛选选项与 id→名称映射（本地筛选，接口来源 /knowledge-base/spaces） */
-  const [spaceOptions, setSpaceOptions] = useState<{ label: string; value: string }[]>([]);
-  const [spaceNameById, setSpaceNameById] = useState<Record<string, string>>({});
-  /** CommonTable 把 fetch 存在 ref 里、闭包不随重渲染更新，滤镜里只能读 ref */
-  const spaceNameRef = useRef<Record<string, string>>({});
+  /** 点击创建时的实时配额校验中（防止重复点击） */
+  const [checkingQuota, setCheckingQuota] = useState(false);
+  const [quickOpen, setQuickOpen] = useState(false);
   const [totalCount, setTotalCount] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [drawer, setDrawer] = useState<DrawerState>(CLOSED_DRAWER);
-  const [detail, setDetail] = useState<OpenApiKeyItem | null>(null);
   const [review, setReview] = useState<OpenApiKeyItem | null>(null);
   const [success, setSuccess] = useState<{
     open: boolean;
@@ -91,43 +84,28 @@ export default function OpenApiKeys() {
 
   const refresh = () => tableRef.current?.refresh();
 
-  /** 空间下拉选项：失败静默，仅剩「全部空间」 */
-  useEffect(() => {
-    listSpaces()
-      .then((list) => {
-        const nameById = Object.fromEntries(list.map((s) => [s.id, s.name ?? s.id]));
-        spaceNameRef.current = nameById;
-        setSpaceNameById(nameById);
-        setSpaceOptions(list.map((s) => ({ label: s.name ?? s.id, value: s.id })));
-      })
-      .catch(() => {
-        spaceNameRef.current = {};
-        setSpaceOptions([]);
-        setSpaceNameById({});
-      });
-  }, []);
-
   const fetchRows = useCallback(
-    async ({ keyword, status, space_id }: TableQueryParams<OpenApiKeyFilters>) => {
+    async ({ keyword, status }: TableQueryParams<OpenApiKeyFilters>) => {
       if (!canView) return { list: [], total: 0 };
+      // 未选空间不发请求：列表按当前空间强制隔离，避免闪现其他空间的 Key
+      if (!spaceId) {
+        setTotalCount(0);
+        setError(null);
+        return { list: [], total: 0 };
+      }
       const query = (keyword ?? '').trim().toLowerCase();
       try {
-        const response = await listOpenApiKeys();
+        // space_id 只做交集收敛：后端再按调用方可见空间收一次，无法借此扩大范围
+        const response = await listOpenApiKeys({ space_id: spaceId });
         const all = response.items || [];
         setQuota(response.quota ?? null);
         setTotalCount(all.length);
         setError(null);
-        // 空间收敛由后端按身份完成；这里只做本地「领域空间」筛选（接口无空间参数）
         const rows = all.filter((key) => {
-          const spaceName = key.space_id ? (spaceNameRef.current[key.space_id] ?? '') : '';
-          if (
-            query &&
-            !`${key.name} ${key.key_prefix} ${spaceName}`.toLowerCase().includes(query)
-          ) {
+          if (query && !`${key.name} ${key.key_prefix}`.toLowerCase().includes(query)) {
             return false;
           }
           if (status && key.status !== status) return false;
-          if (space_id && key.space_id !== space_id) return false;
           return true;
         });
         return { list: rows, total: rows.length };
@@ -136,7 +114,7 @@ export default function OpenApiKeys() {
         throw err;
       }
     },
-    [canView, t],
+    [canView, spaceId, t],
   );
 
   const filters = useMemo<FilterConfig[]>(
@@ -159,36 +137,76 @@ export default function OpenApiKeys() {
           { value: 'revoked', label: t('openApiKeys.statusRevoked') },
         ],
       },
-      {
-        key: 'space_id',
-        label: t('openApiKeys.colSpace'),
-        type: 'select',
-        placeholder: t('openApiKeys.allSpaces'),
-        options: spaceOptions,
-      },
     ],
-    [t, spaceOptions],
+    [t],
   );
 
   const quotaReached = !!quota && quota.limit > 0 && quota.used >= quota.limit;
 
-  /** 创建态跟随全局空间切换（与 MCP Key 抽屉同一规则），编辑态不跟随 */
+  /** 跟随 Shell 顶部全局空间切换：列表按新空间重取 */
   useEffect(() => {
-    return onSpaceChanged((spaceId) => {
-      setDrawer((prev) =>
-        prev.open && prev.mode === 'create' ? { ...prev, spaceId: spaceId ?? undefined } : prev,
-      );
+    return onSpaceChanged((next) => {
+      setQuickOpen(false);
+      setSpaceId(next ?? null);
     });
   }, []);
 
-  /** 创建 Key 归属全局当前空间（壳应用空间切换器），空间隔离由后端按身份收敛 */
-  const openCreateDrawer = () => {
-    const spaceId = readPersistedSpaceId();
+  // 空间切换后重取：spaceId 不在 CommonTable 的观测范围内，需页面显式 refresh。
+  // 首次挂载跳过 —— CommonTable 自己会取一次。
+  const spaceEffectMounted = useRef(false);
+  useEffect(() => {
+    if (!spaceEffectMounted.current) {
+      spaceEffectMounted.current = true;
+      return;
+    }
+    // 错误态下 CommonTable 已卸载（ref 为 null）：清掉 error 让它重挂载并自动取数
+    setError(null);
+    setTotalCount(null);
+    tableRef.current?.refresh({ resetPage: true });
+  }, [spaceId]);
+
+  /**
+   * 创建入口：归属全局当前空间（壳应用空间切换器），空间隔离由后端按身份收敛。
+   * 点击时先实时校验租户与领域空间两级配额，任一超限则提示并阻止进入编辑页；
+   * 后端创建接口仍会兜底校验，这里只是把失败提前到点击瞬间。
+   */
+  const openCreatePage = async () => {
     if (!spaceId) {
       message.warning(t('openApiKeys.noSpaceSelected'));
       return;
     }
-    setDrawer({ open: true, mode: 'create', record: null, spaceId });
+    setCheckingQuota(true);
+    try {
+      const block = await findQuotaBlock(spaceId);
+      if (block) {
+        message.warning(
+          block.scope === 'tenant'
+            ? t('openApiKeys.quotaTenantReached', { used: block.used, limit: block.limit })
+            : t('openApiKeys.quotaSpaceReached', { used: block.used, limit: block.limit }),
+        );
+        return;
+      }
+      setQuickOpen(true);
+    } catch (err: unknown) {
+      message.error(err instanceof Error ? err.message : t('openApiKeys.operationFailed'));
+    } finally {
+      setCheckingQuota(false);
+    }
+  };
+
+  const handleQuickCreated = (result: OpenApiKeyCreateResult) => {
+    setQuickOpen(false);
+    setSuccess({
+      open: true,
+      title: t('openApiKeys.createSuccessTitle'),
+      plaintext: result.plaintext,
+      idempotent: result.idempotent,
+    });
+  };
+
+  const handleFineGrant = (draft: OpenApiKeyBasicDraft) => {
+    setQuickOpen(false);
+    navigate('/open-api-keys/new', { state: { basicInfo: draft } });
   };
 
   const handleToggle = async (record: OpenApiKeyItem) => {
@@ -254,19 +272,6 @@ export default function OpenApiKeys() {
     });
   };
 
-  const handleSaved = (result?: OpenApiKeyCreateResult) => {
-    setDrawer(CLOSED_DRAWER);
-    refresh();
-    if (result) {
-      setSuccess({
-        open: true,
-        title: t('openApiKeys.createSuccessTitle'),
-        plaintext: result.plaintext,
-        idempotent: result.idempotent,
-      });
-    }
-  };
-
   const renderActions = (record: OpenApiKeyItem) => {
     const manageable = record.can_manage !== false;
     const items: MenuProps['items'] = [];
@@ -300,7 +305,7 @@ export default function OpenApiKeys() {
       items.push({
         key: 'edit',
         label: t('openApiKeys.editBtn'),
-        onClick: () => setDrawer({ open: true, mode: 'edit', record }),
+        onClick: () => navigate(`/open-api-keys/${record.id}/edit`),
       });
     }
     if (record.status === 'active' && manageable && canManage) {
@@ -331,7 +336,11 @@ export default function OpenApiKeys() {
     }
     return (
       <Space size={4}>
-        <Button type="link" size="small" onClick={() => setDetail(record)}>
+        <Button
+          type="link"
+          size="small"
+          onClick={() => navigate(`/open-api-keys/${record.id}`)}
+        >
           {t('openApiKeys.viewBtn')}
         </Button>
         {items.length > 0 && (
@@ -348,41 +357,61 @@ export default function OpenApiKeys() {
       title: t('openApiKeys.colName'),
       dataIndex: 'name',
       key: 'name',
-      render: (value: string) => value || t('openApiKeys.unnamed'),
+      width: 220,
+      // 名称较长时截断，避免把后面的列挤变形；完整名称用 antd Tooltip 展示
+      ellipsis: { showTitle: false },
+      render: (value: string) => {
+        const text = value || t('openApiKeys.unnamed');
+        return (
+          <Tooltip title={text} placement="topLeft">
+            <span>{text}</span>
+          </Tooltip>
+        );
+      },
     },
     {
       title: t('openApiKeys.colPrefix'),
       dataIndex: 'key_prefix',
       key: 'key_prefix',
+      width: 150,
       render: (value: string) => <Typography.Text code>{value}••••••••</Typography.Text>,
-    },
-    {
-      title: t('openApiKeys.colSpace'),
-      dataIndex: 'space_id',
-      key: 'space_id',
-      // 后端 Key 只带 space_id；名称取空间列表映射，空间已删/不可见时回落 id
-      render: (value: string | null) =>
-        value ? (spaceNameById[value] ?? value) : '-',
     },
     {
       title: t('openApiKeys.colScope'),
       key: 'scope',
+      width: 170,
+      ellipsis: true,
       render: (_: unknown, record) =>
         `${t('openApiKeys.scopeServices', { count: record.service_permissions.length })} / ${t(
           'openApiKeys.scopeKbs',
-          { count: record.kb_grants.length },
+          { count: countDistinctKbs(record) },
         )}`,
+    },
+    {
+      title: t('openApiKeys.colPermissions'),
+      key: 'permissions',
+      width: 150,
+      render: (_: unknown, record) => (
+        <Space size={4} wrap>
+          <span>{t('openApiKeys.permissions.count', { count: record.permissions?.length ?? 0 })}</span>
+          {record.permissions_initialized === false && (
+            <Tag color="warning">{t('openApiKeys.permissions.compatTag')}</Tag>
+          )}
+        </Space>
+      ),
     },
     {
       title: t('openApiKeys.colExpiry'),
       dataIndex: 'expires_at',
       key: 'expires_at',
+      width: 110,
       render: (value: string | null) =>
         value ? value.slice(0, 10) : t('openApiKeys.expiryForever'),
     },
     {
       title: t('openApiKeys.colStatus'),
       key: 'status',
+      width: 150,
       render: (_: unknown, record) => {
         const meta = STATUS_META[record.status];
         return (
@@ -399,6 +428,7 @@ export default function OpenApiKeys() {
       title: t('openApiKeys.colCreatedAt'),
       dataIndex: 'created_at',
       key: 'created_at',
+      width: 110,
       render: (value: string | null) => (value ? value.slice(0, 10) : '-'),
     },
     {
@@ -443,9 +473,17 @@ export default function OpenApiKeys() {
             columns={columns}
             fetch={fetchRows}
             pagination={false}
-            actions={{ refresh: false, reset: false }}
+            // 名称列固定宽度并省略；整表给定横向基准宽度，窄屏时横向滚动而不是挤压列
+            scroll={{ x: 1170 }}
+            // 保留内置刷新；重置按钮由页面筛选区自己处理
+            actions={{ reset: false }}
             emptyText={
-              totalCount === 0 ? (
+              !spaceId ? (
+                <Empty
+                  image={Empty.PRESENTED_IMAGE_SIMPLE}
+                  description={t('openApiKeys.noSpaceSelected')}
+                />
+              ) : totalCount === 0 ? (
                 <Empty
                   image={Empty.PRESENTED_IMAGE_SIMPLE}
                   description={t('openApiKeys.emptyText')}
@@ -459,21 +497,15 @@ export default function OpenApiKeys() {
             }
             toolbar={
               <Space size={12}>
-                {quota && (
-                  <Typography.Text type="secondary">
-                    {quota.limit > 0
-                      ? t('openApiKeys.quotaUsed', { used: quota.used, limit: quota.limit })
-                      : t('openApiKeys.quotaUnlimited')}
-                  </Typography.Text>
-                )}
                 <Tooltip title={quotaReached ? t('openApiKeys.quotaReached') : undefined}>
                   <PermButton
                     type="primary"
                     icon={<PlusOutlined />}
                     permissions={permissions}
                     requiredPerm="openapi:key:manage"
-                    disabled={!canGrant || quotaReached}
-                    onClick={openCreateDrawer}
+                    loading={checkingQuota}
+                    disabled={!canGrant}
+                    onClick={openCreatePage}
                   >
                     {t('openApiKeys.createBtn')}
                   </PermButton>
@@ -484,15 +516,6 @@ export default function OpenApiKeys() {
         )}
       </PageContent>
 
-      <OpenApiKeyDrawer
-        open={drawer.open}
-        mode={drawer.mode}
-        record={drawer.record}
-        spaceId={drawer.spaceId}
-        onClose={() => setDrawer(CLOSED_DRAWER)}
-        onSaved={handleSaved}
-      />
-      <OpenApiKeyDetailDrawer open={!!detail} record={detail} onClose={() => setDetail(null)} />
       <OpenApiKeyReviewDrawer
         open={!!review}
         record={review}
@@ -502,12 +525,22 @@ export default function OpenApiKeys() {
           refresh();
         }}
       />
+      <QuickCreateModal
+        open={quickOpen}
+        spaceId={spaceId}
+        onClose={() => setQuickOpen(false)}
+        onCreated={handleQuickCreated}
+        onFineGrant={handleFineGrant}
+      />
       <OpenApiKeySuccessModal
         open={success.open}
         title={success.title}
         plaintext={success.plaintext}
         idempotent={success.idempotent}
-        onClose={() => setSuccess({ open: false, title: '', plaintext: null, idempotent: false })}
+        onClose={() => {
+          setSuccess({ open: false, title: '', plaintext: null, idempotent: false });
+          refresh();
+        }}
       />
     </>
   );

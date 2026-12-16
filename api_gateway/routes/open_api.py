@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import os
+import re
 import time
 from typing import Any
 from uuid import uuid4
@@ -28,31 +28,78 @@ from fastapi.responses import JSONResponse
 from starlette.datastructures import UploadFile
 
 from jonex_core.common import get_config, get_logger, transmit_locale_header
+from jonex_core.common.env_config import env_float, env_int
 from jonex_core.common.i18n import translate
-from jonex_core.common.object_storage import build_staging_key, get_object_storage
+from jonex_core.common.object_storage import (
+    build_staging_key,
+    discard_staging,
+    get_object_storage,
+)
 from jonex_core.common.open_api_contract import (
+    ARCHIVE_DOCUMENT_PATH,
+    ASK_DATA_PATH,
+    DATA_SOURCES_PATH,
+    DATA_SOURCE_SYNC_PATH,
+    DOCUMENT_DETAIL_PATH,
+    COMPILE_KNOWLEDGE_PATH,
+    DOCUMENT_RESULT_PATH,
     GET_OPERATION_PATH,
     LIST_KNOWLEDGE_BASES_PATH,
+    MANAGE_DATA_SOURCE_PATH,
+    MANAGE_KNOWLEDGE_BASE_PATH,
+    MANAGE_SERVICE_PATH,
+    ONTOLOGY_ACTION_EXECUTE_PATH,
+    ONTOLOGY_INSTANCES_PATH,
+    ONTOLOGY_MODEL_PATH,
+    ONTOLOGY_PATH,
+    ONTOLOGY_REASONING_PATH,
+    PARSE_DOCUMENT_PATH,
     REQUEST_UPLOAD_PATH,
+    RESTORE_DOCUMENT_PATH,
     SEARCH_PATH,
+    SERVICE_DETAIL_PATH,
     SUBMIT_DOCUMENT_PATH,
+    TASK_EXECUTE_PATH,
+    TASK_READ_PATH,
+    capability_for_runtime_action,
+    runtime_action_spec,
     with_prefix,
 )
 from jonex_core.common.open_api_errors import error_body, map_internal_code
+from jonex_core.common.open_api_intent import HEADER_NAME as INTENT_HEADER_NAME
 
 logger = get_logger("api_gateway.open_api")
 
 router = APIRouter()
 
-CAPABILITY_ID = "business.knowledge_base.v1"
-
 #: 单文件上限（base64 后仍是内存里的一次拷贝；默认与能力侧 50 MiB 对齐）。
-_MAX_UPLOAD_BYTES = int(os.getenv("OPEN_API_MAX_UPLOAD_BYTES", str(50 * 1024 * 1024)))
+#: 缺失/空串/非法/``<=0`` 回落默认 50 MiB（``<=0`` 会把所有上传挡死，属误配置）。
+_MAX_UPLOAD_BYTES = env_int(
+    "OPEN_API_MAX_UPLOAD_BYTES",
+    50 * 1024 * 1024,
+    min_value=1,
+    allow_zero=False,
+    fail_closed=True,
+)
 
-#: 网关按 IP 的粗限流（每分钟请求数；<=0 关闭）。只做「挡住随机 Key 探测」，
-#: 不是业务配额 —— 每 Key 的精确限流在 Sidecar。
-_IP_RATE_LIMIT = int(os.getenv("OPEN_API_IP_RATE_LIMIT_PER_MINUTE", "120"))
+#: 网关按 IP 的粗限流（每分钟请求数）。只做「挡住随机 Key 探测」，不是业务配额
+#: —— 每 Key 的精确限流在 Sidecar。
+#: 语义：``0`` = 显式关闭（启动 warning，fail-open）；``<0`` = 非法，回落默认 120。
+#: 安全开关方向：非法值绝不回落到 0（关闭防护）。
+_IP_RATE_LIMIT = env_int(
+    "OPEN_API_IP_RATE_LIMIT_PER_MINUTE",
+    120,
+    min_value=0,
+    allow_zero=True,
+    fail_closed=True,
+)
 _IP_RATE_WINDOW_SECONDS = 60
+
+if _IP_RATE_LIMIT == 0:
+    logger.warning(
+        "OPEN_API_IP_RATE_LIMIT_PER_MINUTE=0，网关按 IP 的粗限流已显式关闭；"
+        "未认证随机 Key 探测将失去这一层保护，仅应在受信任入口（如独立内网）配置"
+    )
 
 
 class _OpenApiError(Exception):
@@ -64,6 +111,7 @@ class _OpenApiError(Exception):
         code: str,
         message: str,
         headers: dict[str, str] | None = None,
+        details: dict | None = None,
     ):
         super().__init__(message)
         self.status = status
@@ -71,6 +119,8 @@ class _OpenApiError(Exception):
         self.message = message
         #: 需要原样带给调用方的响应头（目前只有限流场景的 ``Retry-After``）。
         self.headers = headers or {}
+        #: 可选结构化错误详情（如 IntentToken 的 ``reason``）。
+        self.details = details if isinstance(details, dict) and details else None
 
 
 class _IpRateLimiter:
@@ -124,10 +174,11 @@ def _error_response(
     message: str,
     request_id: str = "",
     headers: dict[str, str] | None = None,
+    details: dict | None = None,
 ) -> JSONResponse:
     return JSONResponse(
         status_code=status,
-        content=error_body(code, message, request_id),
+        content=error_body(code, message, request_id, details=details),
         headers=headers or None,
     )
 
@@ -137,8 +188,9 @@ def _raise_gateway_error(
     code: str,
     message: str,
     headers: dict[str, str] | None = None,
+    details: dict | None = None,
 ) -> None:
-    raise _OpenApiError(status, code, message, headers)
+    raise _OpenApiError(status, code, message, headers, details=details)
 
 
 async def _enforce_rate_limit(request: Request) -> None:
@@ -163,8 +215,13 @@ async def _enforce_rate_limit(request: Request) -> None:
 
 
 def _sidecar_timeout(action: str) -> float:
-    default = "60" if action in ("open_api_get_operation", "open_api_list_knowledge_bases") else "300"
-    return float(os.getenv("OPEN_API_SIDECAR_TIMEOUT", default))
+    """Sidecar 调用超时（秒）：查询类默认 60，其余 300；非法值回落对应默认。"""
+    default = (
+        60.0
+        if action in ("open_api_get_operation", "open_api_list_knowledge_bases")
+        else 300.0
+    )
+    return env_float("OPEN_API_SIDECAR_TIMEOUT", default, min_value=0.1)
 
 
 async def _invoke(request: Request, action: str, data: dict[str, Any]) -> dict[str, Any]:
@@ -184,8 +241,19 @@ async def _invoke(request: Request, action: str, data: dict[str, Any]) -> dict[s
     # 只透传 X-Lang：message 的本地化在能力侧完成。
     transmit_locale_header(headers)
 
+    try:
+        capability_id = capability_for_runtime_action(action)
+    except KeyError:
+        # 网关只调用契约登记过的动作；未登记属于部署/代码不一致，fail-closed。
+        logger.error("开放 API 动作未在契约登记: %s", action)
+        raise _OpenApiError(
+            500,
+            "INTERNAL_ERROR",
+            translate("err.open_api.upstream_error", fallback="服务处理失败"),
+        )
+
     payload = {
-        "capability_id": CAPABILITY_ID,
+        "capability_id": capability_id,
         "payload": {"action": action, "data": data},
     }
     try:
@@ -224,11 +292,13 @@ async def _invoke(request: Request, action: str, data: dict[str, Any]) -> dict[s
         )
         # 限流等响应头要原样带给调用方，否则 429 没有 Retry-After。
         retry_after = response.headers.get("Retry-After")
+        raw_details = body.get("details") if isinstance(body, dict) else None
         _raise_gateway_error(
             status,
             code,
             str(message),
             headers={"Retry-After": retry_after} if retry_after else None,
+            details=raw_details if isinstance(raw_details, dict) else None,
         )
 
     return body.get("data") or {}
@@ -241,6 +311,7 @@ def _error_for(exc: _OpenApiError, request: Request) -> JSONResponse:
         exc.message,
         request_id=_request_id(request),
         headers=exc.headers,
+        details=exc.details,
     )
 
 
@@ -260,15 +331,30 @@ async def open_api_search(request: Request, service_id: str):
         try:
             body = await request.json()
         except (json.JSONDecodeError, UnicodeDecodeError):
-            return _json_error(request, "请求体必须是合法 JSON")
+            return _json_error(
+                request,
+                translate(
+                    "err.open_api.invalid_json_body",
+                    fallback="请求体必须是合法 JSON",
+                ),
+            )
         if not isinstance(body, dict):
-            return _json_error(request, "请求体必须是 JSON 对象")
+            return _json_error(
+                request,
+                translate(
+                    "err.open_api.json_object_required",
+                    fallback="请求体必须是 JSON 对象",
+                ),
+            )
 
         data: dict[str, Any] = {
             "service_id": service_id,
             "query": body.get("query"),
             "top_k": body.get("top_k", 10),
             "with_answer": body.get("with_answer", False),
+            # 能力层拿不到请求 Host：由网关把公开基址带下去，供出口投影把
+            # 平台图片短链换成绝对地址（能力侧 env 可覆盖）。
+            "public_base_url": str(request.base_url).rstrip("/"),
         }
         if body.get("knowledge_base_ids") is not None:
             data["knowledge_base_ids"] = body.get("knowledge_base_ids")
@@ -329,14 +415,6 @@ async def _stage_upload(
     }
 
 
-async def _discard_staging(staging_key: str) -> None:
-    """丢弃暂存对象；失败只告警 —— 孤儿由对象存储生命周期规则兜底清理。"""
-    try:
-        await get_object_storage().delete(staging_key)
-    except Exception as exc:  # noqa: BLE001 - 清理失败不能影响对外响应
-        logger.warning("删除暂存对象失败 key=%s: %s", staging_key, exc)
-
-
 async def _submit_staged_document(
     request: Request, service_id: str
 ) -> JSONResponse:
@@ -349,9 +427,21 @@ async def _submit_staged_document(
     try:
         body = await request.json()
     except Exception:  # noqa: BLE001 - 非 JSON 属于调用方错误
-        return _json_error(request, "请求必须是 JSON 对象")
+        return _json_error(
+            request,
+            translate(
+                "err.open_api.request_json_object_required",
+                fallback="请求必须是 JSON 对象",
+            ),
+        )
     if not isinstance(body, dict):
-        return _json_error(request, "请求体必须是 JSON 对象")
+        return _json_error(
+            request,
+            translate(
+                "err.open_api.json_object_required",
+                fallback="请求体必须是 JSON 对象",
+            ),
+        )
 
     data: dict[str, Any] = {"service_id": service_id}
     for key in (
@@ -388,9 +478,21 @@ async def open_api_request_upload(request: Request, service_id: str):
         try:
             body = await request.json()
         except Exception:  # noqa: BLE001 - 非 JSON 属于调用方错误
-            return _json_error(request, "请求必须是 application/json")
+            return _json_error(
+                request,
+                translate(
+                    "err.open_api.json_content_type_required",
+                    fallback="请求必须是 application/json",
+                ),
+            )
         if not isinstance(body, dict):
-            return _json_error(request, "请求体必须是 JSON 对象")
+            return _json_error(
+                request,
+                translate(
+                    "err.open_api.json_object_required",
+                    fallback="请求体必须是 JSON 对象",
+                ),
+            )
 
         data: dict[str, Any] = {"service_id": service_id}
         for key in ("knowledge_base_id", "file_name", "file_size", "mime_type"):
@@ -404,7 +506,10 @@ async def open_api_request_upload(request: Request, service_id: str):
             return _error_response(
                 501,
                 "UPLOAD_MODE_UNSUPPORTED",
-                "当前部署未启用对象存储直传，请改用 multipart 上传",
+                translate(
+                    "err.open_api.upload_mode_unsupported",
+                    fallback="当前部署未启用对象存储直传，请改用 multipart 上传",
+                ),
                 request_id=_request_id(request),
             )
         return JSONResponse(status_code=200, content=result)
@@ -441,22 +546,48 @@ async def open_api_submit_document(request: Request, service_id: str):
         try:
             form = await request.form()
         except Exception:  # noqa: BLE001 - 非法 multipart 属于调用方错误
-            return _json_error(request, "请求必须是 multipart/form-data")
+            return _json_error(
+                request,
+                translate(
+                    "err.open_api.multipart_required",
+                    fallback="请求必须是 multipart/form-data",
+                ),
+            )
 
         upload = form.get("file")
         if not isinstance(upload, UploadFile):
-            return _json_error(request, "缺少文件字段 file")
+            return _json_error(
+                request,
+                translate(
+                    "err.open_api.file_field_required",
+                    fallback="缺少文件字段 file",
+                ),
+            )
         knowledge_base_id = str(form.get("knowledge_base_id") or "").strip()
         if not knowledge_base_id:
-            return _json_error(request, "缺少 knowledge_base_id")
+            return _json_error(
+                request,
+                translate(
+                    "err.open_api.kb_id_required",
+                    fallback="缺少 knowledge_base_id",
+                ),
+            )
 
         file_name = upload.filename or "unnamed"
         mime_type = form.get("mime_type") or upload.content_type
         staged = await _stage_upload(upload, file_name, mime_type)
         if staged is None:
-            return _json_error(request, "上传文件不能为空")
+            return _json_error(
+                request,
+                translate(
+                    "err.open_api.empty_file",
+                    fallback="上传文件不能为空",
+                ),
+            )
         if staged["file_size"] > _MAX_UPLOAD_BYTES:
-            await _discard_staging(staged["staging_key"])
+            await discard_staging(
+                staged["staging_key"], storage=get_object_storage(),
+            )
             return _error_response(
                 413,
                 "PAYLOAD_TOO_LARGE",
@@ -492,7 +623,9 @@ async def open_api_submit_document(request: Request, service_id: str):
         )
     except _OpenApiError as exc:
         if staged_key:
-            await _discard_staging(staged_key)
+            await discard_staging(
+                staged_key, storage=get_object_storage(),
+            )
         return _error_for(exc, request)
 
 
@@ -522,6 +655,177 @@ async def open_api_list_knowledge_bases(request: Request, service_id: str):
         return JSONResponse(status_code=200, content=result)
     except _OpenApiError as exc:
         return _error_for(exc, request)
+
+
+async def _read_json_object(request: Request) -> dict[str, Any] | None:
+    """读取 JSON 对象请求体；非法 JSON 或非对象返回 ``None``（由调用方回 400）。"""
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001 - 非 JSON 属于调用方错误
+        return None
+    return body if isinstance(body, dict) else None
+
+
+@router.post(ARCHIVE_DOCUMENT_PATH, summary="开放 API 归档文档")
+async def open_api_archive_document(
+    request: Request, service_id: str, document_id: str
+):
+    try:
+        await _enforce_rate_limit(request)
+        body = await _read_json_object(request)
+        if body is None:
+            return _json_error(
+                request,
+                translate(
+                    "err.open_api.json_object_required",
+                    fallback="请求体必须是 JSON 对象",
+                ),
+            )
+        data: dict[str, Any] = {
+            "service_id": service_id,
+            "document_id": document_id,
+        }
+        if body.get("knowledge_base_id") is not None:
+            data["knowledge_base_id"] = body.get("knowledge_base_id")
+        result = await _invoke(request, "open_api_archive_document", data)
+        return JSONResponse(status_code=200, content=result)
+    except _OpenApiError as exc:
+        return _error_for(exc, request)
+
+
+@router.post(RESTORE_DOCUMENT_PATH, summary="开放 API 恢复已归档文档")
+async def open_api_restore_document(
+    request: Request, service_id: str, document_id: str
+):
+    try:
+        await _enforce_rate_limit(request)
+        body = await _read_json_object(request)
+        if body is None:
+            return _json_error(
+                request,
+                translate(
+                    "err.open_api.json_object_required",
+                    fallback="请求体必须是 JSON 对象",
+                ),
+            )
+        data: dict[str, Any] = {
+            "service_id": service_id,
+            "document_id": document_id,
+        }
+        if body.get("knowledge_base_id") is not None:
+            data["knowledge_base_id"] = body.get("knowledge_base_id")
+        idempotency_key = request.headers.get("Idempotency-Key")
+        if idempotency_key:
+            data["idempotency_key"] = idempotency_key
+        result = await _invoke(request, "open_api_restore_document", data)
+        operation_id = result.get("operation_id") or ""
+        return JSONResponse(
+            status_code=202,
+            content=result,
+            headers={
+                "Operation-Location": with_prefix(f"/operations/{operation_id}"),
+                "Retry-After": "5",
+            },
+        )
+    except _OpenApiError as exc:
+        return _error_for(exc, request)
+
+
+# ---------------------------------------------------------------------------
+# 扩展端点（表驱动；业务校验与授权都在能力层完成）
+# ---------------------------------------------------------------------------
+_PATH_PARAM_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _json_object_error(request: Request) -> JSONResponse:
+    return _json_error(
+        request,
+        translate(
+            "err.open_api.json_object_required",
+            fallback="请求体必须是 JSON 对象",
+        ),
+    )
+
+
+def _make_route_handler(action: str, method: str, path: str):
+    path_params = tuple(_PATH_PARAM_RE.findall(path))
+
+    async def _handler(request: Request):
+        try:
+            await _enforce_rate_limit(request)
+            data: dict[str, Any] = {}
+            if method == "GET":
+                for name in path_params:
+                    data[name] = request.path_params.get(name)
+                for key, value in request.query_params.items():
+                    data.setdefault(key, value)
+                intent_token = request.headers.get(INTENT_HEADER_NAME)
+                if intent_token and not data.get("intent_token"):
+                    data["intent_token"] = intent_token
+            else:
+                body = await _read_json_object(request)
+                if body is None:
+                    return _json_object_error(request)
+                data.update(body)
+                # 路径参数是资源的权威定位，不允许 body 覆盖。
+                for name in path_params:
+                    data[name] = request.path_params.get(name)
+                idempotency_key = request.headers.get("Idempotency-Key")
+                if idempotency_key and not data.get("idempotency_key"):
+                    data["idempotency_key"] = idempotency_key
+                intent_token = request.headers.get(INTENT_HEADER_NAME)
+                if intent_token and not data.get("intent_token"):
+                    data["intent_token"] = intent_token
+
+            result = await _invoke(request, action, data)
+            if runtime_action_spec(action).async_operation:
+                operation_id = result.get("operation_id") or ""
+                return JSONResponse(
+                    status_code=202,
+                    content=result,
+                    headers={
+                        "Operation-Location": with_prefix(
+                            f"/operations/{operation_id}"
+                        ),
+                        "Retry-After": "5",
+                    },
+                )
+            return JSONResponse(status_code=200, content=result)
+        except _OpenApiError as exc:
+            return _error_for(exc, request)
+
+    _handler.__name__ = f"open_api_route_{action}"
+    return _handler
+
+
+_EXTENDED_ROUTES: tuple[tuple[str, str, str], ...] = (
+    ("open_api_get_document", "GET", DOCUMENT_DETAIL_PATH),
+    ("open_api_parse_document", "POST", PARSE_DOCUMENT_PATH),
+    ("open_api_get_document_result", "GET", DOCUMENT_RESULT_PATH),
+    ("open_api_manage_knowledge_base", "POST", MANAGE_KNOWLEDGE_BASE_PATH),
+    ("open_api_read_ontology", "GET", ONTOLOGY_PATH),
+    ("open_api_manage_ontology_model", "POST", ONTOLOGY_MODEL_PATH),
+    ("open_api_manage_ontology_instance", "POST", ONTOLOGY_INSTANCES_PATH),
+    ("open_api_ontology_reasoning", "POST", ONTOLOGY_REASONING_PATH),
+    ("open_api_execute_ontology_action", "POST", ONTOLOGY_ACTION_EXECUTE_PATH),
+    ("open_api_list_data_sources", "GET", DATA_SOURCES_PATH),
+    ("open_api_manage_data_source", "POST", MANAGE_DATA_SOURCE_PATH),
+    ("open_api_sync_data_source", "POST", DATA_SOURCE_SYNC_PATH),
+    ("open_api_get_service", "GET", SERVICE_DETAIL_PATH),
+    ("open_api_manage_service", "POST", MANAGE_SERVICE_PATH),
+    ("open_api_ask_data", "POST", ASK_DATA_PATH),
+    ("open_api_compile_knowledge", "POST", COMPILE_KNOWLEDGE_PATH),
+    ("open_api_task_read", "GET", TASK_READ_PATH),
+    ("open_api_task_execute", "POST", TASK_EXECUTE_PATH),
+)
+
+for _action, _method, _path in _EXTENDED_ROUTES:
+    router.add_api_route(
+        _path,
+        _make_route_handler(_action, _method, _path),
+        methods=[_method],
+        summary=f"开放 API {_action}",
+    )
 
 
 __all__ = ["router"]

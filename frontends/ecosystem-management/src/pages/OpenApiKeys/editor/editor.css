@@ -1,0 +1,395 @@
+/* ── 创建 / 编辑整页 ── */
+.open-api-key-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.open-api-key-editor-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 48px 0;
+}
+
+.open-api-key-editor-basic-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 16px;
+}
+
+.open-api-key-editor-expiry-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 32px;
+}
+
+.open-api-key-editor-expiry-hint {
+  color: var(--yx-text-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+/* ── 两栏工作区 ── */
+.open-api-key-editor-panels {
+  display: flex;
+  align-items: stretch;
+  gap: 16px;
+}
+
+.open-api-key-editor-panels > .open-api-key-grant-stack {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.open-api-key-editor-panel {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-width: 0;
+}
+
+/* 面板主体撑满卡片，让列表吃掉剩余高度 */
+.open-api-key-editor-panel .yx-section-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+}
+
+.open-api-key-editor-hint {
+  font-size: 12px;
+}
+
+.open-api-key-editor-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.open-api-key-editor-toolbar .ant-input-affix-wrapper {
+  flex: 1 1 200px;
+  min-width: 160px;
+}
+
+/* 列表：限高滚动，边框与常显滚动条提示可滚动 */
+.open-api-key-editor-list {
+  flex: 1 1 auto;
+  min-height: 300px;
+  max-height: 48vh;
+  padding: 0 10px;
+  border: 1px solid var(--yx-border-light);
+  border-radius: var(--yx-card-radius);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: var(--yx-border-hover) transparent;
+}
+
+.open-api-key-editor-list::-webkit-scrollbar {
+  width: 6px;
+}
+
+.open-api-key-editor-list::-webkit-scrollbar-thumb {
+  border-radius: 3px;
+  background: var(--yx-border-hover);
+}
+
+.open-api-key-editor-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* ── 列表行 ── */
+.open-api-key-editor-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 2px;
+  border-bottom: 1px solid var(--yx-border-light);
+}
+
+.open-api-key-editor-row:last-child {
+  border-bottom: 0;
+}
+
+.open-api-key-editor-chevron {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+}
+
+.open-api-key-editor-row-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--yx-text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.open-api-key-editor-tag {
+  margin-inline-start: 8px;
+}
+
+.open-api-key-editor-count {
+  color: var(--yx-text-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.open-api-key-editor-items {
+  padding: 0 0 4px 32px;
+}
+
+.open-api-key-editor-item {
+  display: flex;
+  align-items: center;
+  padding: 6px 0;
+  border-bottom: 1px dashed var(--yx-border-light);
+}
+
+.open-api-key-editor-item:last-child {
+  border-bottom: 0;
+}
+
+.open-api-key-editor-kb-list {
+  padding: 0 0 6px 28px;
+}
+
+.open-api-key-editor-kb-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+  border-bottom: 1px dashed var(--yx-border-light);
+}
+
+.open-api-key-editor-kb-row:last-child {
+  border-bottom: 0;
+}
+
+.open-api-key-editor-empty {
+  padding: 24px 8px;
+  color: var(--yx-text-muted);
+  font-size: 12px;
+  text-align: center;
+}
+
+/* ── 底部操作栏 ── */
+.open-api-key-editor-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 16px;
+  border: 1px solid var(--yx-border-light);
+  border-radius: var(--yx-card-radius);
+  background: var(--yx-bg-card);
+  box-shadow: 0 -2px 10px rgba(15, 43, 92, 0.06);
+}
+
+.open-api-key-editor-summary {
+  color: var(--yx-text-muted);
+  font-size: 12px;
+}
+
+@media (max-width: 1200px) {
+  .open-api-key-editor-panels {
+    flex-direction: column;
+  }
+
+  .open-api-key-editor-basic-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.open-api-key-editor-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.open-api-key-confirm-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.open-api-key-confirm-writable {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.open-api-key-confirm-writable-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+}
+
+.open-api-key-editor-kb-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.open-api-key-resource-permission-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 4px 0;
+}
+
+.open-api-key-resource-permission-name {
+  color: var(--yx-text-primary);
+  font-size: 14px;
+  font-weight: 600;
+  word-break: break-word;
+}
+
+.open-api-key-resource-permission-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.open-api-key-resource-permission-mode {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.open-api-key-resource-permission-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.open-api-key-resource-permission-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.open-api-key-editor-permission-text {
+  display: inline-block;
+  max-width: 220px;
+  overflow: hidden;
+  color: var(--yx-text-muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.open-api-key-resource-full-grant {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.open-api-key-resource-full-grant p {
+  margin: 0;
+}
+
+.open-api-key-editor-kb-permissions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px 12px;
+}
+
+.open-api-key-editor-permission-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.open-api-key-editor-permission-label {
+  color: var(--yx-text-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+/* ── 快速创建弹窗 ── */
+.open-api-key-quick-hint {
+  display: block;
+  margin-bottom: 12px;
+  font-size: 12px;
+}
+
+.open-api-key-quick-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.open-api-key-quick-summary-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+}
+
+.open-api-key-quick-ack {
+  margin-top: 4px;
+}
+
+.open-api-key-quick-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.open-api-key-node-permission-capsule {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--yx-border-light);
+  border-radius: 11px;
+  background: var(--yx-bg-subtle);
+  color: var(--yx-text-secondary);
+  font-size: 12px;
+  line-height: 20px;
+  white-space: nowrap;
+}
+
+.open-api-key-node-permission-capsule.is-custom {
+  border-color: #91caff;
+  background: #e6f4ff;
+  color: #1677ff;
+}
+
+.open-api-key-node-permission-capsule.is-empty {
+  border-style: dashed;
+  color: var(--yx-text-muted);
+}
+
+.open-api-key-node-permission-capsule-icon {
+  font-size: 10px;
+}
+
+/* 弹窗内基础信息改为单列：避免有效期"至 ... 到期"提示在双列窄栏中溢出 */
+.open-api-key-quick-modal .open-api-key-editor-basic-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.open-api-key-quick-modal .open-api-key-editor-expiry-row {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}

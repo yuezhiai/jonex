@@ -1,0 +1,193 @@
+/* ── API 接入文档 ── */
+.open-api-docs {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.open-api-docs-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.open-api-docs-section-title,
+.open-api-docs-subtitle {
+  margin: 0 !important;
+}
+
+.open-api-docs-subtitle {
+  margin-top: 8px !important;
+  font-size: 14px !important;
+}
+
+.open-api-docs-description {
+  margin-bottom: 0 !important;
+  font-size: 13px;
+}
+
+.open-api-docs-divider {
+  margin: 0 !important;
+}
+
+.open-api-docs-code {
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--yx-border-light);
+  border-radius: var(--yx-card-radius);
+  background: var(--yx-bg-subtle);
+  color: var(--yx-text-primary);
+  font-family: var(--yx-font-mono);
+  font-size: 12px;
+  line-height: 1.7;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.open-api-docs-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.open-api-docs-method {
+  margin-inline-end: 0;
+  font-family: var(--yx-font-mono);
+  font-weight: 600;
+}
+
+.open-api-docs-item-name {
+  color: var(--yx-text-primary);
+  font-weight: 600;
+}
+
+.open-api-docs-path {
+  color: var(--yx-text-secondary);
+  font-family: var(--yx-font-mono);
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.open-api-docs-endpoint {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.open-api-docs-requirement {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  color: var(--yx-text-secondary);
+  font-size: 13px;
+}
+
+.open-api-docs-requirement-label {
+  color: var(--yx-text-primary);
+  font-weight: 600;
+}
+
+.open-api-docs-requirement-text {
+  line-height: 1.6;
+}
+
+.open-api-docs-status-hint {
+  margin-inline-start: 8px;
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.open-api-docs-note {
+  margin: 4px 0 0 !important;
+  padding: 8px 12px;
+  border-inline-start: 3px solid var(--yx-warning-text);
+  background: var(--yx-warning-bg);
+  font-size: 13px;
+}
+
+.open-api-docs-service-endpoints {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.open-api-docs-service-endpoint-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.open-api-docs-service-endpoint-method {
+  flex: 0 0 auto;
+  margin-inline-end: 0;
+}
+
+.open-api-docs-service-endpoint-path {
+  min-width: 0;
+  word-break: break-all;
+}
+
+.open-api-docs-checks {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  color: var(--yx-text-secondary);
+  font-size: 12px;
+  line-height: 20px;
+}
+
+.open-api-docs-checks code {
+  margin-right: 4px;
+}
+
+.open-api-docs-type-tag {
+  margin-inline-start: 8px;
+  font-weight: 400;
+}
+
+.open-api-docs-response + .open-api-docs-response {
+  margin-top: 12px;
+}
+
+.open-api-docs-response-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.open-api-docs-response-desc {
+  color: var(--yx-text-secondary);
+  font-size: 12px;
+}
+
+.open-api-docs-notes {
+  margin-top: 12px;
+  color: var(--yx-text-secondary);
+  font-size: 12px;
+}
+
+.open-api-docs-request-mode {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.open-api-docs-request-mode + .open-api-docs-request-mode {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--yx-border-light);
+}
+
+.open-api-docs-request-mode-head {
+  display: flex;
+  align-items: center;
+}
+
+.open-api-docs-request-mode-head .open-api-docs-type-tag {
+  margin-inline-start: 0;
+}

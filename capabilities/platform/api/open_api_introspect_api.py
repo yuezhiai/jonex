@@ -69,9 +69,13 @@ async def introspect_open_api_key(
     req: OpenApiKeyIntrospectRequest,
     db: AsyncSession = Depends(get_db),
 ):
-    """按哈希返回 Key 判定结果与授权摘要（不含哈希、明文与授权明细全文）。"""
+    """按哈希返回 Key 判定结果、所属空间与授权摘要。
+
+    active 结果含 ``space_id``（Key 所属领域空间），供 Sidecar 做运行时空间隔离；
+    响应不含哈希、明文与授权明细全文。
+    """
     data = await introspect_api_key(db, req.key_hash)
-    # 顺带刷新最近使用时间/IP。缓存命中时不会调用本端点（最多每 30s 一次），
+    # 顺带刷新最近使用时间/IP。缓存命中时不会调用本端点（默认每 5s 才可能一次，`OPEN_API_KEY_CACHE_TTL` 可配），
     # 这个粒度足够；写失败不能影响认证判定 —— Sidecar 侧是 fail-closed 的，
     # 这里抛错会把一次正常的 Key 调用变成 503。
     if data.get("status") == "active" and data.get("key_id"):

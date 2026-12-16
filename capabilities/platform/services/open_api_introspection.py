@@ -16,7 +16,8 @@ Sidecar 收到 ``Authorization: Bearer yxa_...`` 后没有数据库连接，必�
 约束：
 * **只按 ``key_hash`` 唯一索引单点查询**，不做任何前缀 / 模糊 / 全表匹配；
 * 返回值只含判定所需摘要，**不返回哈希、不返回明文、不返回授权明细全文**；
-* 不做缓存 —— 30s Redis 缓存、负结果短 TTL、自省失败 fail-closed 都在 Sidecar 侧。
+  active 结果含 ``space_id``（Key 所属领域空间），供 Sidecar 做运行时空间隔离；
+* 不做缓存 —— Redis 缓存（默认 5s，`OPEN_API_KEY_CACHE_TTL` 可配）、负结果短 TTL、自省失败 fail-closed 都在 Sidecar 侧。
 
 """
 
@@ -31,7 +32,18 @@ from capabilities.platform.models.open_api_key import OpenApiKey
 from capabilities.platform.repository.open_api_key_repository import (
     OpenApiKbGrantRepository,
     OpenApiKeyRepository,
+    OpenApiPermissionRepository,
+    OpenApiResourcePermissionRepository,
     OpenApiServiceGrantRepository,
+)
+from capabilities.platform.services.open_api_resource_permissions import (
+    MODEL_RESOURCE,
+    add_custom_flags,
+    rows_to_snapshot,
+)
+from jonex_core.common.open_api_permissions import (
+    RUNTIME_COMPAT_PERMISSION_CODES,
+    order_permission_codes,
 )
 
 #: 判定结果码（Sidecar 按这些值映射外部错误码，不要改名）
@@ -58,22 +70,47 @@ def _denied(status: str) -> dict:
 
 
 def _build_grants(
-    services: list[tuple[str, str]], kb_grants: list[tuple[str, str, int]]
+    services: list[tuple[str, str]],
+    kb_grants: list[tuple[str, str, int]],
+    permissions: Optional[list[str]] = None,
+    permissions_initialized: bool = True,
+    permission_model: str = "legacy",
+    resource_permissions: Optional[list[dict]] = None,
 ) -> dict:
-    """授权摘要：服务档位 + 按服务分组的「知识库 → 是否可写」。
+    """授权摘要：服务档位 + 按服务分组的「知识库 → 是否可写」+ 接口权限。
 
     按服务分组而不是压平成 ``{kb: can_write}``：同一个 KB 可以在多个服务下
     出现且可写性不同，压平会让第 8 步资源级判定拿错档位。
+
+    ``permissions`` 为有效接口权限集合（按目录顺序稳定排列）；缺省时按运行时
+    兼容集合兜底。Sidecar 整块透传 ``grants``，因此新增字段无需改 Sidecar 代码。
+
+    legacy 模型的输出形状保持不变（旧运行时按旧三字段判定）；resource 模型
+    追加 ``permission_model`` 与完整 ``resource_permissions`` 快照（含派生
+    ``custom``）。
     """
     knowledge_bases: dict[str, dict[str, dict]] = {}
     for service_id, kb_id, can_write in kb_grants:
         knowledge_bases.setdefault(service_id, {})[kb_id] = {
             "can_write": bool(can_write)
         }
-    return {
+    resolved_permissions = (
+        list(RUNTIME_COMPAT_PERMISSION_CODES)
+        if permissions is None
+        else order_permission_codes(permissions)
+    )
+    payload = {
         "services": {service_id: level for service_id, level in services},
         "knowledge_bases": knowledge_bases,
+        "permissions": resolved_permissions,
+        "permissions_initialized": bool(permissions_initialized),
     }
+    if permission_model == MODEL_RESOURCE:
+        payload["permission_model"] = MODEL_RESOURCE
+        payload["resource_permissions"] = add_custom_flags(
+            resource_permissions or [], resolved_permissions
+        )
+    return payload
 
 
 async def introspect_api_key(session: AsyncSession, key_hash: Optional[str]) -> dict:
@@ -100,11 +137,37 @@ async def introspect_api_key(session: AsyncSession, key_hash: Optional[str]) -> 
 
     services = await OpenApiServiceGrantRepository(session).get_grants(key.id)
     kb_grants = await OpenApiKbGrantRepository(session).get_grants(key.id)
+    stored_permissions = await OpenApiPermissionRepository(session).get_permissions(
+        key.id
+    )
+    initialized = bool(getattr(key, "permissions_initialized", False))
+    effective = (
+        order_permission_codes(stored_permissions)
+        if initialized
+        else list(RUNTIME_COMPAT_PERMISSION_CODES)
+    )
+    permission_model = getattr(key, "permission_model", None) or "legacy"
+    resource_snapshot: Optional[list[dict]] = None
+    if permission_model == MODEL_RESOURCE:
+        resource_rows = await OpenApiResourcePermissionRepository(
+            session
+        ).get_permissions(key.id)
+        resource_snapshot = rows_to_snapshot(resource_rows)
     return {
         "key_id": key.id,
         "tenant_id": key.tenant_id,
+        # Key 所属领域空间：Sidecar 据此在运行时与资源当前空间比对，
+        # 资源被迁出 Key 空间后授权快照即失效。
+        "space_id": key.space_id,
         "status": STATUS_ACTIVE,
-        "grants": _build_grants(services, kb_grants),
+        "grants": _build_grants(
+            services,
+            kb_grants,
+            effective,
+            initialized,
+            permission_model=permission_model,
+            resource_permissions=resource_snapshot,
+        ),
     }
 
 

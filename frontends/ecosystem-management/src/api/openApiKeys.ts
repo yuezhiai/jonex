@@ -5,6 +5,8 @@ import apiClient from './request';
 export type OpenApiKeyStatus = 'active' | 'disabled' | 'expired' | 'revoked';
 export type OpenApiReviewStatus = 'normal' | 'needs_review';
 export type OpenApiPermissionLevel = 'call' | 'view';
+export type OpenApiPermissionModel = 'legacy' | 'resource';
+export type OpenApiResourceType = 'service' | 'knowledge_base' | 'service_kb';
 
 export interface OpenApiServiceGrant {
   service_id: string;
@@ -16,6 +18,24 @@ export interface OpenApiKbGrant {
   knowledge_base_id: string;
   /** 1 = 允许写入；0 = 只读 */
   can_write: 0 | 1;
+}
+
+export interface OpenApiResourcePermission {
+  resource_type: OpenApiResourceType;
+  service_id: string | null;
+  knowledge_base_id: string | null;
+  /** 当前生效权限（按目录顺序稳定排序）；继承节点也返回推导结果 */
+  permissions: string[];
+  /** false = 沿用默认权限；true = 自定义 */
+  custom: boolean;
+}
+
+export interface OpenApiResourcePermissionInput {
+  resource_type: OpenApiResourceType;
+  service_id: string | null;
+  knowledge_base_id: string | null;
+  permissions: string[];
+  custom: boolean;
 }
 
 export interface OpenApiKeyQuota {
@@ -38,6 +58,8 @@ export interface OpenApiKeyItem {
   review_status: OpenApiReviewStatus;
   client_request_id: string | null;
   created_by: string | null;
+  /** 创建人展示名（display_name 优先）；查无此人时为 null，回落到 created_by */
+  created_by_name: string | null;
   created_at: string | null;
   expires_at: string | null;
   disabled_at: string | null;
@@ -46,12 +68,26 @@ export interface OpenApiKeyItem {
   last_used_at: string | null;
   last_used_ip: string | null;
   can_manage?: boolean | null;
+  /** 已授权的接口权限码（按目录顺序稳定排序；空数组表示显式无权限） */
+  permissions: string[];
+  /** 为 false 表示历史未初始化行，permissions 按兼容集合解析 */
+  permissions_initialized: boolean;
+  /** legacy=旧三字段语义；resource=每资源权限快照 */
+  permission_model: OpenApiPermissionModel;
+  /** 每资源有效权限视图（legacy 为读时展开，resource 为落库快照） */
+  resource_permissions: OpenApiResourcePermission[];
 }
 
 export interface OpenApiKeyListResponse {
   items: OpenApiKeyItem[];
   total: number;
   quota?: OpenApiKeyQuota;
+}
+
+/** 两级配额快照：租户级 + 当前领域空间级（未传 space_id 时 space 为 null） */
+export interface OpenApiKeyQuotaSummary {
+  tenant: OpenApiKeyQuota;
+  space: OpenApiKeyQuota | null;
 }
 
 export interface OpenApiKeyCreateResult extends OpenApiKeyItem {
@@ -65,10 +101,20 @@ export interface OpenApiKeyCreateInput {
   name: string;
   note: string | null;
   space_id: string;
-  service_permissions: OpenApiServiceGrant[];
-  kb_grants: OpenApiKbGrant[];
+  /** legacy 模型必填；resource 模型不要传 */
+  service_permissions?: OpenApiServiceGrant[];
+  /** legacy 模型必填；resource 模型不要传 */
+  kb_grants?: OpenApiKbGrant[];
   expires_at: string | null;
   client_request_id: string;
+  /** 授权来源，仅进审计：manual=逐项手选，full=按空间全量展开 */
+  grant_source?: 'manual' | 'full' | 'full_readonly' | 'full_with_write_confirm';
+  /** 接口权限码（6 类 23 项）；创建时始终显式提交，含空数组 */
+  permissions: string[];
+  /** 每资源权限完整快照；显式提交即创建为 resource 模型 */
+  resource_permissions?: OpenApiResourcePermissionInput[];
+  confirm_high_risk?: boolean;
+  confirm_write?: boolean;
 }
 
 export interface OpenApiKeyUpdateInput {
@@ -77,6 +123,12 @@ export interface OpenApiKeyUpdateInput {
   service_permissions?: OpenApiServiceGrant[];
   kb_grants?: OpenApiKbGrant[];
   expires_at?: string | null;
+  grant_source?: 'manual' | 'full' | 'full_readonly' | 'full_with_write_confirm';
+  permissions?: string[];
+  /** 每资源权限完整快照；显式提交才升级/保持 resource 模型，不修改请省略 */
+  resource_permissions?: OpenApiResourcePermissionInput[];
+  confirm_high_risk?: boolean;
+  confirm_write?: boolean;
 }
 
 export interface OpenApiKeyRecreateInput {
@@ -86,8 +138,13 @@ export interface OpenApiKeyRecreateInput {
 
 export interface OpenApiKeyReviewInput {
   decision: 'keep' | 'narrow';
+  /** legacy 模型使用；resource 模型不要传 */
   service_permissions?: OpenApiServiceGrant[];
+  /** legacy 模型使用；resource 模型不要传 */
   kb_grants?: OpenApiKbGrant[];
+  permissions?: string[];
+  /** resource 模型收窄必须提交的完整快照（只减不增） */
+  resource_permissions?: OpenApiResourcePermissionInput[];
 }
 
 export interface AuthorizedKeySummary {
@@ -100,8 +157,22 @@ export async function createOpenApiKey(input: OpenApiKeyCreateInput): Promise<Op
   return apiClient.post<OpenApiKeyCreateResult>('/platform/open-api-keys', input);
 }
 
-export async function listOpenApiKeys(): Promise<OpenApiKeyListResponse> {
-  return apiClient.get<OpenApiKeyListResponse>('/platform/open-api-keys');
+/** 列出 Key；space_id 由服务端与可见空间求交集收敛，不能扩大可见范围 */
+export async function listOpenApiKeys(params?: {
+  space_id?: string;
+}): Promise<OpenApiKeyListResponse> {
+  return apiClient.get<OpenApiKeyListResponse>('/platform/open-api-keys', {
+    params: params?.space_id ? { space_id: params.space_id } : undefined,
+  });
+}
+
+/** 创建前校验用：租户与领域空间两级配额快照（实时查询） */
+export async function getOpenApiKeyQuota(
+  spaceId?: string,
+): Promise<OpenApiKeyQuotaSummary> {
+  return apiClient.get<OpenApiKeyQuotaSummary>('/platform/open-api-keys/quota', {
+    params: spaceId ? { space_id: spaceId } : undefined,
+  });
 }
 
 export async function getOpenApiKey(keyId: string): Promise<OpenApiKeyItem> {
