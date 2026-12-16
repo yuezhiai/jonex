@@ -49,13 +49,7 @@ class VersionStatus(str, Enum):
 
 
 class TriggerStatus(str, Enum):
-    """触发状态（§3.3）。删除走状态位，不真删（§3.1）。
-
-    `paused` 的语义是「**不被调度循环扫到**」（扫描条件带 `status='active'`）——
-    暂停的是「自动到点」，**不是「禁止手动」**：`paused` 的触发器照样能 `trig.fire`（§4.3）。
-    触发器**只等于定时**（`manual` 类型已砍，`trigger_type` 列已删），所以这一列的语义
-    现在很纯粹：`pause` 就是「定时那一路先别自动跑」，而临时补跑一次照旧不受影响。
-    """
+    """触发状态取值（保留的数据库设计；当前无 cron 触发运行时）。"""
 
     ACTIVE = "active"
     PAUSED = "paused"
@@ -63,14 +57,7 @@ class TriggerStatus(str, Enum):
 
 
 class MisfirePolicy(str, Enum):
-    """错过了触发点怎么办（§3.3.2 ④、§7.5 ⓪）。
-
-    「错过」的判据是 **`现在 - next_fire_at > 这条触发器自己的一个周期`**（也就是
-    「下一次该跑的时刻 − 这一次该跑的时刻」，**不是调度循环的心跳**；正常抖动不算错过）：
-
-    - `skip`：**不补跑**，只把 `next_fire_at` 推到下一个点（常规场景：昨天没跑成就算了）；
-    - `catch_up`：**补跑一次**，`next_fire_at` 同样推到下一个点（**只补一次，不按错过次数补**）。
-    """
+    """错过触发点的处置取值（保留的数据库设计；当前无 cron 触发运行时）。"""
 
     SKIP = "skip"
     CATCH_UP = "catch_up"
@@ -110,17 +97,12 @@ class AttemptStatus(str, Enum):
 class SubtaskStatus(str, Enum):
     """子任务状态（§6.4 状态流转）。
 
-    **2026-11-18 起七个取值**：新增 `skipped`（节点重试耗尽后按
-    `on_retry_exhausted="skip"` 跳过并继续）。
-
     `stopped` 是**管理方置的终态**（用户停整条任务时判给还没开始的那些步骤，或停某一步时
     按 `downstream_on_stop` 连带判给下游），运行方报不了它（见 `RUNTIME_REPORTABLE_STATUSES`）。
     它**不进「失败」那一族**（`SUBTASK_FAILED_STATUSES`）：进去的话任务收尾会把
     「被人停的」算成「跑失败的」，任务状态又回到 `failed`。
 
-    `skipped` 同样是**管理方置的终态**，运行方报不了。它**进「依赖已满足」**那一族
-    （`SUBTASK_SATISFIED_STATUSES`）—— 否则下游永远等不到依赖、`skip` 等于没实现；
-    它**不进「失败」那一族**，所以任务不会因为跳过一个节点而判 `failed`。
+    重试耗尽一律终止流程（`on_retry_exhausted` 只支持 `terminate`），不再有 `skipped` 终态。
     """
 
     PENDING = "pending"
@@ -129,15 +111,14 @@ class SubtaskStatus(str, Enum):
     FAILED = "failed"
     TIMEOUT = "timeout"
     STOPPED = "stopped"
-    SKIPPED = "skipped"
 
 
 class SubtaskAttemptStatus(str, Enum):
     """子任务单次尝试的状态（诞生时先插一条 pending）。
 
-    取值与 `SubtaskStatus` **逐字对齐**（含 `stopped` / `skipped`）：子任务那一行被置停
-    或跳过的同一时刻，它本次尝试的历史行收成同一个终态（§7.2），两边不对齐就会出现
-    「子任务说已跳过、它的第 N 次尝试说已失败」。
+    取值与 `SubtaskStatus` **逐字对齐**（含 `stopped`）：子任务那一行被置停的同一时刻，
+    它本次尝试的历史行收成同一个终态（§7.2），两边不对齐就会出现
+    「子任务说已停止、它的第 N 次尝试说已失败」。
     """
 
     PENDING = "pending"
@@ -146,30 +127,23 @@ class SubtaskAttemptStatus(str, Enum):
     FAILED = "failed"
     TIMEOUT = "timeout"
     STOPPED = "stopped"
-    SKIPPED = "skipped"
 
 
 # 「结束态」判定用（§7.2：结束状态一旦写入就改不回去）。
-# `stopped` / `skipped` 都在这里（它们确实是终态：不会再被派活、也不许再改），
-# 但**都不在下面的失败集合里** —— 三件事别混。
+# `stopped` 在这里（它确实是终态：不会再被派活、也不许再改），
+# 但**不在下面的失败集合里** —— 两件事别混。
 SUBTASK_TERMINAL_STATUSES = frozenset(
     {
         SubtaskStatus.SUCCESS.value,
         SubtaskStatus.FAILED.value,
         SubtaskStatus.TIMEOUT.value,
         SubtaskStatus.STOPPED.value,
-        SubtaskStatus.SKIPPED.value,
     }
 )
 # 「依赖已满足」判定用（§6.3：依赖里每个节点都 success 才算就绪）。
 # **`stopped` 不算满足**：被停掉的那一步没有产出，下游拿不到入参，也就跑不起来 ——
 # 这正是「停一步、下游跟着停」那条联动的判据基础。
-# **`skipped` 算满足**（2026-11-18）：这是「跳过并继续」成立的前提 —— 不算满足的话
-# 下游永远等不到依赖，策略等于没实现。代价是被跳过节点的产出为空，下游引用它时
-# 会拿到空值（已在发版校验与前端提示）。
-SUBTASK_SATISFIED_STATUSES = frozenset(
-    {SubtaskStatus.SUCCESS.value, SubtaskStatus.SKIPPED.value}
-)
+SUBTASK_SATISFIED_STATUSES = frozenset({SubtaskStatus.SUCCESS.value})
 # 任务终态推导里算「失败」的集合（§7.2 收尾表：timeout 算失败、一样是「没跑成」）。
 # ⚠️ **`stopped` 刻意不进这里**：这是本轮最容易写反的一处 —— 加进去之后，收尾表会把
 # 「被人停的」判成「跑失败的」，任务状态又变回 `failed`，整个「已停止」需求当场白做。

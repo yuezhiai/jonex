@@ -29,7 +29,7 @@ class TaskConsoleItem(BaseModel):
     trigger_type: Optional[str] = Field(
         default=None,
         description=(
-            "触发方式（派生）：scheduled=定时触发（trigger_id 非空）/ "
+            "触发方式（派生，兼容历史数据）：scheduled=历史定时任务（trigger_id 非空）/ "
             "api=运行方提交（task_source 非空）/ manual=任务中心手动或内部触发"
         ),
     )
@@ -67,7 +67,7 @@ class TaskConsoleItem(BaseModel):
         default=None,
         description=(
             "任务来源（∈ 协议层 `TASK_SOURCES`，如 `knowledge_base.file.manual_upload`）。"
-            "**空 = 不是运行方提交的**（平台侧自己建的任务：定时触发 / 人工立即触发），"
+            "**空 = 不是运行方提交的**（平台侧自己建的任务：人工立即触发 / 内部调用），"
             "或这列诞生之前的存量行。⚠️ **存的是码、不是文案** —— 中文名由前端按码映射。"
             "与列表的 `task_source` 筛选参数同名同值。"
             "⚠️ 它是**逐个列出来的**：本 DTO 的 `extra=\"ignore\"` 会把 `tasks.to_dict()` "
@@ -96,6 +96,10 @@ class TaskConsoleItem(BaseModel):
             "⚠️ 不要拿上面的 `started_at` 相减：那是**首次**开始时间，"
             "重跑后会跨轮（把第一次运行与中间空档一起算进去）。"
         ),
+    )
+    duration_ms: Optional[int] = Field(
+        default=None,
+        description="耗时毫秒数；不足 1 秒时前端优先展示毫秒",
     )
 
     class Config:
@@ -184,6 +188,9 @@ class SubtaskConsoleItem(BaseModel):
     finished_at: Optional[str] = Field(default=None, description="结束时间（ISO 8601）")
     duration_seconds: Optional[int] = Field(
         default=None, description="耗时整秒数；**还没结束就是空**"
+    )
+    duration_ms: Optional[int] = Field(
+        default=None, description="耗时毫秒数；不足 1 秒时前端优先展示毫秒"
     )
 
     class Config:

@@ -288,7 +288,7 @@ ON CONFLICT DO NOTHING;
 
 -- 只推进版本号；`status` 由第 2 节的首次回填负责（重跑不得重置用户的停用状态）。
 UPDATE task_center.task_definitions
-   SET current_version_no = 3,
+   SET current_version_no = GREATEST(COALESCE(current_version_no, 3), 3),
        updated_at = CURRENT_TIMESTAMP
  WHERE id = 'definition-kb-document-parse-compile';
 

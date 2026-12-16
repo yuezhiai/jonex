@@ -1,12 +1,11 @@
 #!/usr/bin/python3
 # -*- coding:utf-8 -*-
-"""后台循环：扫到点的定时触发器并起任务 + 扫能跑的子任务派活 + 消化上报 + 拉式对账 + 超时巡检 + 补收口（§7.4、§7.5）。
+"""后台循环：扫能跑的子任务派活 + 消化上报 + 拉式对账 + 超时巡检 + 补收口（§7.4、§7.5）。
 
 设计出处：`docs/superpowers/specs/2026-09-09-task-center-design.md` §7.4、§7.5、§十第 7 步。
 
-每轮干**六件事**（§7.5，顺序固定，见 `run_once`）：
+每轮干**五件事**（顺序固定，见 `run_once`）：
 
-- **⓪ 触发抢占**：扫「到点了、还开着」的 `cron` 触发器 → CAS 抢占 → `trig.fire`；
 - **① 派活**：扫还能跑的任务（`tasks.status` 是 `pending` / `running`）→ 看它下面能跑的子
   任务 → 抢占 → 派活。**没够着运行方时在出站那一段里同步重发**（§4.1 ①，最多 3 次，
   `_dispatch_with_retry`）。**同一趟里还带上「防僵尸」**（就绪的 `pending` 卡太久 → 置
@@ -23,9 +22,7 @@
 - **③ 拉式对账**（2026-10-11 加，`_query_pass`）：主动去问运行方「这一步现在什么情况」
   （§4.1 ④ `query_step_status`），把问到终态的结果**当一条上报塞进收件箱**、走 ② 的消化
   路径 —— 专兜「运行方既没回执也没上报」的那些**沉默**子任务；日常仍靠 ② 的推式上报，
-  这一趟只是兜底（问到 `unknown` 时**不改状态**，交给超时巡检兜）。⚠️ **这一趟是 2026-10-11
-  新加的，下面前四条 ⓪①② 之外的编号据此重排** —— 设计文档 §7.5 的圈号尚未同步（那边仍是
-  「③ 超时巡检 / ④ 补收口」），以本文件的 `run_once` 顺序为准；
+  这一趟只是兜底（问到 `unknown` 时**不改状态**，交给超时巡检兜）；
 - **④ 超时巡检**：跑着超过 `timeout_seconds` 的子任务置 `timeout` 收口；
 - **⑤ 补收口**（2026-09-29 加）：把「当次运行早跑完、任务快照却没收到口」的任务补成终态
   （`_settle_pass`）—— 那一格从前只能人工改库。
@@ -34,13 +31,12 @@
 
 **一、不选主。** 每个副本都跑自己的循环，扫描本身没有互斥，多个副本必然扫到同一批活。
 互斥分三层落下来（§7.2 ②）：**先 Redis 任务锁**（`task_center:lock:task:{task_id}`，
-同一条任务同一时刻只有一个副本在动）→ **再 CAS** —— 触发抢占靠 `next_fire_at` 的 CAS
-（§7.5 ⓪）、派活靠 `claim_pending` 的 CAS（§7.5 ①）、判超时靠 `running → timeout` 的
-CAS（§7.5 ③）。**锁和 CAS 任一层拦住，都算本轮跳过**：锁没抢到就跳过这条看下一条
+同一条任务同一时刻只有一个副本在动）→ **再 CAS** —— 派活靠 `claim_pending` 的 CAS
+（§7.5 ①）、判超时靠 `running → timeout` 的 CAS（§7.5 ③）。**锁和 CAS 任一层拦住，都算本轮跳过**：锁没抢到就跳过这条看下一条
 （扫描类调用的固定处置），CAS 命中 0 行同理。任何一个副本挂了都不影响其余副本。
 
 > **锁的边界写死**（§7.2「锁不跨出站调用」）：**没出站的动作**（防僵尸等）拿锁盖住
-> 整段「读—改—写」就完事；**要出站的**（派活、以及 ③ 超时巡检判死前那一问）一律把
+> 整段「读—改—写」就完事；**要出站的**（派活、以及 ④ 超时巡检判死前那一问）一律把
 > 出站排在**拿锁之前** —— 调运行方那一段**不持锁、不占事务**（见 `_dispatch_one` /
 > `_patrol_pass`）。**唯一例外**是超时后的「先收口再重派」：它必须持锁到通知 + 二次
 > 确认完成，用 `lease_time=-1` 自动续期（见 `_timeout_one`）。
@@ -49,12 +45,7 @@ CAS（§7.5 ③）。**锁和 CAS 任一层拦住，都算本轮跳过**：锁�
 每个 id 再单开一个会话重新取行、单独提交。这样一个子任务出问题只回滚它自己，
 不会把同一轮的其它活一起拖下水——扫描里读到的 ORM 行也不会因为别处的回滚而被过期掉。
 
-**三、触发抢占跟 `trig.fire` 也必须分成两个事务。** 抢占那一步要**先提交**：抢占成功时
-`next_fire_at` 已经推到下一次，所以即使紧接着的 `trig.fire` 失败，也**不会同一时刻反复重
-触发**（漏了就等下一个点，§7.5 ⓪ 的 P3）。两者放进同一个事务的话，`fire` 一抛异常就把
-抢占一起回滚，下一轮又扫到同一个点 —— 跟这条保证正好相反。
-
-**每轮上限**：`TASK_CENTER_SCHEDULER_BATCH`（默认 10）。**⓪ ① ② 各自用这个上限、各算各的
+**每轮上限**：`TASK_CENTER_SCHEDULER_BATCH`（默认 10）。**① ② 各自用这个上限、各算各的
 10 条**（不是几边加起来 10 条）。
 
 **不受它约束的有三处**，各有各的道理：
@@ -73,6 +64,7 @@ CAS（§7.5 ③）。**锁和 CAS 任一层拦住，都算本轮跳过**：锁�
 
 import asyncio
 import logging
+import time
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Optional
@@ -95,7 +87,6 @@ from jonex_core.task_protocol.results import (
 )
 
 from ..flows.runner_adapter import RunnerAdapter, call_with_retry
-from ..models import MisfirePolicy
 from jonex_core.task_protocol.models import (
     STEP_STATUS_PENDING_DISPATCH,
     STEP_STATUS_RUNNING,
@@ -108,11 +99,8 @@ from jonex_core.task_protocol.models import (
 )
 from ..repository.execution_repository import SubtaskRepository, TaskRepository
 from ..repository.report_repository import SubtaskReportRepository
-from ..repository.trigger_repository import TaskTriggerRepository
-from .cron import CronExprError, compute_next_fire_at
 from .task_lock import TaskLockBusy, task_lock
 from .task_service import TaskService, send_stopped_notifications
-from .task_trigger_service import TaskTriggerService
 
 logger = logging.getLogger(__name__)
 
@@ -245,7 +233,7 @@ def _within_running_grace(
 
 
 class TaskScheduler:
-    """任务中心后台循环：一轮一轮地扫「到点的触发器」「能跑的子任务」「跑超时的子任务」。"""
+    """任务中心后台循环：一轮一轮地扫「能跑的子任务」「跑超时的子任务」。"""
 
     def __init__(
         self,
@@ -278,6 +266,15 @@ class TaskScheduler:
         # 适配器在整个循环生命周期里只建一份，连接池复用；停循环时一起关掉。
         self._adapter = RunnerAdapter()
         self._task: Optional[asyncio.Task] = None
+        # 超时巡检游标：每轮从上次看过的下一条开始，避免队头被反复跳过的候选饿死。
+        self._patrol_after: Optional[tuple[datetime, str]] = None
+        # 事件唤醒：任务创建 / 子任务上报落地后主动叫醒循环，
+        # `_interval` 退化成兜底轮询（事件丢失、跨副本、重启都不怕）。
+        self._wakeup = asyncio.Event()
+
+    def wake(self) -> None:
+        """叫醒调度循环。可从同一事件循环的任意协程里调用。"""
+        self._wakeup.set()
 
     # ── 生命周期 ──────────────────────────────────────────
 
@@ -311,14 +308,22 @@ class TaskScheduler:
         """循环外壳：定时跑 `run_once`。
 
         ⚠️ 这里这一层**只是兜底**（循环不能死）—— 真正的逐趟兜异常在 `run_once` 里。
-        从前六趟是一条直线、只有这一层兜，于是「一趟炸 = 后面几趟全跳过」；现在
+        从前这几趟是一条直线、只有这一层兜，于是「一趟炸 = 后面几趟全跳过」；现在
         `run_once` 自己把每一趟都包住了，能冒到这里的只剩循环壳本身的问题（如取配置失败）。
         """
         first_run = True
         while True:
             try:
                 if not first_run:
-                    await asyncio.sleep(self._interval)
+                    # 事件唤醒 + 兜底轮询：上报落地/任务创建会 set 事件，
+                    # 下一轮几乎立即开始；没有事件时最多等 `_interval`。
+                    try:
+                        await asyncio.wait_for(
+                            self._wakeup.wait(), timeout=self._interval,
+                        )
+                    except asyncio.TimeoutError:
+                        pass
+                    self._wakeup.clear()
                 first_run = False
                 await self.run_once()
             except asyncio.CancelledError:
@@ -327,7 +332,7 @@ class TaskScheduler:
                 logger.warning("[TaskCenter] 后台循环本轮出错，跳过本轮：%s", exc)
 
     async def run_once(self) -> None:
-        """跑一轮：触发抢占 → 派活（含防僵尸）→ 消化上报 → **对账（拉）** → 超时巡检 → 补收口。
+        """跑一轮：派活（含防僵尸）→ 消化上报 → **对账（拉）** → 超时巡检 → 补收口。
         单测直接调这个方法，不必等定时器。
 
         ⚠️ **每趟各兜各的异常**（2026-10-14 修）：从前这里是一条直线，任何一趟抛出异常都会
@@ -335,12 +340,12 @@ class TaskScheduler:
         一律不跑**。生产上实测到的样子：
 
         > 16:20:38 某一趟抛了异常，此后 **39 分钟内一次库写入都没有**
-        > （`16:20:38 → 16:59:39`）：卡在 `running` 的子任务没人判死（超时巡检是第 5 趟）、
+        > （`16:20:38 → 16:59:39`）：卡在 `running` 的子任务没人判死（超时巡检是第 4 趟）、
         > 上报没人消化、任务中心整体停摆 —— 而现场**只留一条 warning**，
         > 看上去像「这一轮只是空跑」。
 
         现在逐趟兜：一趟炸只损失它自己这一轮的工作，其余照跑。**绝不让某一趟的失败决定
-        别的趟次能不能跑** —— 六趟本来就是各扫各的表，彼此之间没有「前一趟成功才有意义」
+        别的趟次能不能跑** —— 五趟本来就是各扫各的表，彼此之间没有「前一趟成功才有意义」
         的依赖（只有 `_query_pass` → 下一轮 `_report_pass` 那种**跨轮**的顺序约定）。
 
         `CancelledError` **照旧穿透**：它是「停循环」的信号，不是业务错误。
@@ -348,7 +353,6 @@ class TaskScheduler:
         # 顺序固定、不许调：对账（拉）排在「消化上报」**之后** —— 它塞进收件箱的那些，
         # 下一轮由 `_report_pass` 消化，走的是与上报**完全相同**的一条路（§4.1 ④）。
         passes = (
-            ("触发抢占", self._fire_pass),
             ("派活", self._dispatch_pass),
             ("消化上报", self._report_pass),
             ("对账（拉）", self._query_pass),
@@ -366,209 +370,6 @@ class TaskScheduler:
                     pass_name,
                     exc,
                 )
-
-    # ── 触发抢占（§7.5 ⓪）─────────────────────────────────
-
-    async def _fire_pass(self) -> None:
-        """扫「到点了、还开着」的触发器，逐个抢占 + 起任务（§7.5 ⓪）。
-
-        扫描条件就是 §7.5 ⓪ 那条 SQL（`status='active'` + `next_fire_at <= 现在`，
-        按 `next_fire_at` 升序、`LIMIT :batch`）——**带 `status='active'`，所以
-        `paused` 的不会被扫到**（P1 / P6）。从前谓词里还有 `trigger_type='cron'`，
-        那一列已随「触发器只等于定时」删掉。
-
-        **`list_due_cron` 是跨租户的**，扫到的每行自带 `tenant_id`，后面的动作按行内的
-        租户显式走（后台循环没有租户上下文）。
-        """
-        now = datetime.now()
-        async with get_db_session() as session:
-            due = await TaskTriggerRepository(session).list_due_cron(now, self._batch)
-            # 扫描事务只取"要处理哪几条"（连同算抢占条件要用的原值），取完就结束。
-            targets = [
-                (row.tenant_id, row.id, row.next_fire_at, row.cron_expr, row.misfire_policy)
-                for row in due
-            ]
-        for tenant_id, trigger_id, expect_next_fire_at, cron_expr, misfire_policy in targets:
-            # **逐条兜异常**（与派活 / 消化上报 / 超时巡检三趟同构）。
-            # 这一趟跑在六趟的**最前面**，异常一旦冲出去，同一轮的另外五趟**一趟都不会跑**
-            # （`_loop` 只按「轮」兜异常，兜完就跳过整轮）—— 一行毒触发器 + 每轮必现，
-            # 任务中心就整体停摆：子任务卡在 `running`、上报积压、超时巡检不再判死。
-            try:
-                await self._fire_one(
-                    tenant_id=tenant_id,
-                    trigger_id=trigger_id,
-                    expect_next_fire_at=expect_next_fire_at,
-                    cron_expr=cron_expr,
-                    misfire_policy=misfire_policy,
-                    now=now,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "[TaskCenter] 触发抢占出错 trigger=%s tenant=%s：%s",
-                    trigger_id,
-                    tenant_id,
-                    exc,
-                )
-
-    async def _fire_one(
-        self,
-        *,
-        tenant_id: str,
-        trigger_id: str,
-        expect_next_fire_at: datetime,
-        cron_expr: Optional[str],
-        misfire_policy: Optional[str],
-        now: datetime,
-    ) -> None:
-        """处理一条到点的触发器：算下一次 → 抢占 → 按 `misfire_policy` 决定起不起任务。
-
-        三步（§7.5 ⓪ 的表，第 3 步已合并进第 1 步）：
-
-        1. **先算 `:新值`** —— 算不出来（理论上不可达，§3.3.2 ⑤）就走兜底：**记一条告警
-           日志 + 把它置 `paused`**（`next_fire_at` 不动、`last_fired_at` 也不刷，因为这一轮
-           根本没触发任何东西），然后跳过这条。**绝不能写 `next_fire_at = NULL`** ——
-           这一列是 `NOT NULL`、会拒（从前那条按类型分流的 `ck_tc_trig_cron` 已随
-           `trigger_type` 列一起删除，现在由列约束直接表达；附录 B.2 第 5 条）；
-        2. **CAS 抢占**（**独立事务、先提交**）：`UPDATE ... SET next_fire_at=:新值,
-           last_fired_at=:现在, state_version=state_version+1 WHERE id=:id AND
-           next_fire_at=:原值 AND status='active'` —— **命中 0 行 = 别的副本刚抢走 → 本轮
-           跳过这条**；
-        3. **按 `misfire_policy` 决定起不起任务**：先判「真的错过了吗」（`now - 原值 >
-           **这条触发器自己的一个周期**`，晚得没超过它自己的一个周期就算正常抖动、照常
-           触发）；真的错过了且策略是 `skip` → **不起任务**（`next_fire_at` 已经推到下一个
-           点了）；`catch_up` 或没真的错过 → 调 `trig.fire` 补跑一次（**只补一次，不按
-           错过次数补**）。⚠️ **尺子是触发器自己的周期、不是调度循环的心跳** —— 理由见
-           下面第 ③ 步的注释。
-
-        **`trig.fire` 本身不拿任务锁**：新任务还没有 `id`，「同一条触发器只被触发一次」已经
-        由第 2 步的 CAS 保证了（§7.5 ⓪ 第 2 步）。
-        """
-        # ① 先算下一次——抢占要跟它一次写入（"先算好新值再抢"是这套设计的关键）。
-        try:
-            next_value = compute_next_fire_at(cron_expr, after=now) if cron_expr else None
-        except CronExprError as exc:
-            logger.warning(
-                "[TaskCenter] 触发器 %s 的 cron_expr 解析失败，跳过本轮：%s", trigger_id, exc
-            )
-            next_value = None
-        if next_value is None:
-            # 兜底（§3.3.2 ⑤ ①）：告警 + 置 paused，等人来改 cron_expr 再 resume。
-            async with get_db_session() as session:
-                await TaskTriggerRepository(session).pause_on_cron_failure(
-                    tenant_id, trigger_id
-                )
-            logger.warning(
-                "[TaskCenter] 触发器 %s 算不出下一次触发时刻（cron_expr=%s），已置 paused",
-                trigger_id,
-                cron_expr,
-            )
-            return
-
-        # ② CAS 抢占：推 next_fire_at + 记 last_fired_at + 版本号 +1，一次写。
-        #    **单独事务、先提交** —— 抢到就把点推走了，后面 fire 失败也不会同时刻重触发。
-        async with get_db_session() as session:
-            claimed = await TaskTriggerRepository(session).claim_fire(
-                tenant_id,
-                trigger_id,
-                expect_next_fire_at=expect_next_fire_at,
-                next_fire_at=next_value,
-                fired_at=now,
-            )
-        if not claimed:
-            return  # 别的副本刚抢走，本轮跳过这条
-
-        # ③ 正常抖动不算错过：**迟到不超过它自己的一个调度周期**就照常触发（§7.5 ⓪ 的判据）。
-        #
-        # ⚠️ 这里量的必须是**这条触发器自己的周期**（下一次该跑的时刻 − 这一次该跑的时刻），
-        # **不是调度循环的心跳**。从前用的是后者 —— 门槛成了 `TASK_CENTER_SCHEDULER_INTERVAL`
-        # （默认 3 秒），于是「一圈没扫到」就够判成错过，两条路都会踩到：
-        #   ① ⓪ 趟每轮最多处理 `TASK_CENTER_SCHEDULER_BATCH`（默认 10）条 —— 同时到点的
-        #      触发器一挤，排在后面的要等下一轮（约 6 秒后）才被扫到 → 迟到 3 秒多 →
-        #      **被判成「真错过」**；
-        #   ② 循环某一轮自己跑慢几秒（那一轮同时在派活、消化上报），这一轮里到点的触发器
-        #      全都中。
-        # 对「每分钟」的触发器，晚 3 秒根本不算错过（离下一个点还有 57 秒）。而判成错过、
-        # 策略又是 `skip` 时，只留一条 `logger.info` —— 等于**静默丢点**。
-        # 换成它自己的周期之后，「每分钟」容忍 60 秒、「每小时」容忍 3600 秒：**迟到超过
-        # 一整个自己的周期**，才说明后台真的漏过了一整个调度窗口。
-        #
-        # 尺子 = **`cron_expr` 的间隔本身**：从「**这一次该跑的时刻**」往后算一格
-        # （`compute_next_fire_at` 的 `after` 传 `expect_next_fire_at`，**不是 `now`**）。
-        # ⚠️ 从 `now` 算出来的那一格**总是 ≥ 迟到量**（往后找的第一格必然晚于 `now`），
-        # 拿它当尺子会让判据**恒为「没错过」** —— `skip` 就成了永不跳过的空策略，
-        # 正好是这段阈值本来要防的那件事。从原定时刻算，得到的才是「这个 cron 多久跑
-        # 一次」：`*/5 * * * *` 恒为 300 秒，跟迟到多久无关。
-        # 算不出来那种情况在 ① 已经 `return` 过（同一个表达式、同一类失败），这里只做
-        # 兜底：真算不出就按「抖动」处理 —— 宁可照常跑一次，也不静默丢点。
-        try:
-            # ⚠️ **算出来的可能是 `None`**（`compute_next_fire_at` 的契约：语法非法抛
-            # `CronExprError`、**算不出返回 `None`**）—— 直接相减会抛 `TypeError`。
-            # 这一支实际到不了（从 `expect` 往后搜必然搜得到一个 ≥ 从 `now` 往后那个解），
-            # 但兜底不能因此写成「接错异常类型」：只 `except CronExprError` 的话，真出现
-            # `None` 就是一条 `TypeError` 冒到 `_fire_pass` 的逐条 except —— 而那时**抢占
-            # CAS 已经提交、点已经推走**，这一次到点就静默不触发了。
-            next_from_expect = compute_next_fire_at(cron_expr, after=expect_next_fire_at)
-            own_period = (
-                None
-                if next_from_expect is None
-                else next_from_expect - expect_next_fire_at
-            )
-        except CronExprError:
-            own_period = None
-        missed = own_period is not None and (now - expect_next_fire_at) > own_period
-        if missed and misfire_policy == MisfirePolicy.SKIP.value:
-            logger.info(
-                "[TaskCenter] 触发器 %s 错过了 %s（策略 skip），本次不补跑，下次 %s",
-                trigger_id,
-                expect_next_fire_at,
-                next_value,
-            )
-            return
-
-        # 起任务：跟人点「立即触发」走的是同一个方法，只是 `origin` 标成 cron。
-        try:
-            async with get_db_session() as session:
-                await TaskTriggerService(session).fire_trigger(
-                    trigger_id, tenant_id, origin="cron"
-                )
-        except Exception as exc:
-            # 抢占已经提交、点也推走了 —— 这条就认"漏一次"，等下一个点（§7.5 ⓪ 的 P3）。
-            #
-            # ⚠️ **但"配置/数据类"的失败不能只记一条 log 就完事**（2026-10-09 补）：
-            # `fire` 里那些「定义还没发过版」「版本查不到」「入参缺必填」是**永远不会自己
-            # 好**的（其中「先把触发器配好、定义随后发版」还是刻意允许的顺序）。只记日志
-            # 的后果是这个触发器**每个点都空响一次、一条任务都不产** —— 而 `last_fired_at`
-            # 照常刷新，页面上"上次触发时间"一直在动，用户根本看不出来（`trig.runs` 才是空的）。
-            # 处置接**现成**的那套熔断（与「算不出下一次」同一处 `pause_on_cron_failure`）：
-            # 置 `paused` + 记一条 ERROR，等人改好配置再 resume。
-            #
-            # 判据取「异常码 ∈ {1001 参数, 1002 找不到}」= 配置/数据类。
-            # **其它异常按瞬态处置、不暂停** —— 暂停一个健康触发器要人来救，代价更大。
-            # **刻意不做「连续 N 次才暂停」**：本表没有失败计数器列，加列 + 迁移的代价
-            # 远大于收益，而按「配置类」判已经精确命中这一档、且不会误伤瞬态。
-            # ⚠️ **取异常常量、不写字面量**（2026-10-13 改）：从前这里写死 `(1001, 1002)`，
-            # 而模块内别处（`task_lock.py` / `results.py`）一律取 `SomeError.code` ——
-            # 哪天那两个异常的码变了，这里会**静默失配**（配置类失败不再触发熔断，
-            # 退化成「每个点空响一次」）。
-            code = getattr(exc, "code", None)
-            if code in (InvalidParameterError.code, ResourceNotFoundError.code):
-                async with get_db_session() as session:
-                    await TaskTriggerRepository(session).pause_on_cron_failure(
-                        tenant_id, trigger_id
-                    )
-                logger.error(
-                    "[TaskCenter] 触发器 %s 到点起任务失败，且是**配置/数据类**（code=%s，"
-                    "重试无用）→ 已置 paused，改好配置后 resume：%s",
-                    trigger_id,
-                    code,
-                    exc,
-                )
-                return
-            logger.error(
-                "[TaskCenter] 触发器 %s 到点但起任务失败（按瞬态处置，不暂停）：%s",
-                trigger_id,
-                exc,
-            )
 
     # ── 派活（§7.5 ①）─────────────────────────────────────
 
@@ -1168,6 +969,9 @@ class TaskScheduler:
                             session, runner_adapter=self._adapter
                         ).absorb_report(report)
                         await reports.mark_consumed(report.tenant_id, report_id)
+                # 上报落库提交后立即叫醒下一轮：下一步如果在等派发，
+                # 不必再睡满兜底间隔。
+                self.wake()
             except TaskLockBusy:
                 # ⚠️ **这条分支刻意不走 `_record_report_failure`**（它是唯一这样的一条）：
                 # 锁竞争是**正常现象**、不是这条上报有问题，而 `_record_report_failure`
@@ -1370,17 +1174,14 @@ class TaskScheduler:
         后到的命中 0 行被拒（§7.5 ③）。终态落定后**按编排的 `max_retries` 自动重试**
         （与运行方上报超时同一条路，2026-12-01 用户口径：由任务中心统一决定）。
 
-        **这一趟不受 `BATCH` 约束**（`limit` 不传，仓储层默认不设上限）—— 跟同一趟
-        循环里的防僵尸（`list_stuck_pending`）一个口径。两条都是「兜底判死」，凭什么
-        一个不受限、一个受限：
-
-        - 设计文档点「单轮上限（10 条）」时只点了 ⓪ 触发抢占 / ① 派活 / ② 消化上报
-          **三趟**，巡检**不在那三条里**；
-        - 判死一条就离开候选集，所以卡 `BATCH` 的话积压 N 条要 `ceil(N / BATCH)` 轮
-          × `interval` 秒才消化完，而且**没有上限** —— 积压越大拖越久。运行方整体
-          重启一次，几十上百条子任务一起堆进来是真实场景；
-        - 而这一趟原来**完全不出站**（拿锁 + 一个事务，见 `_timeout_one`），比派活便宜
-          得多，一轮多判几条不构成负担。
+        **这一趟按「处理条数 + 时间预算」限流**（`TASK_CENTER_PATROL_MAX_ITEMS` /
+        `TASK_CENTER_PATROL_BUDGET_SEC`，2026-12-14 加；<=0 = 不限）：
+        候选扫描本身不设上限（`list_timed_out_for_patrol` 不传 limit），但这一趟
+        **判死之前要先出站问运行方**（`_query_one`，单次最长 `TASK_CENTER_RUNNER_TIMEOUT`
+        = 30 秒）。运行方卡慢时积压 N 条 = N × 30 秒串行出站，整轮调度循环
+        （派活 / 消化上报 / 对账 / 补收口）都会跟着停摆 —— 所以必须设闸；超了就停下，
+        剩余候选留给下一轮（按 `started_at` 升序，最老的先处理）。
+        原来「巡检完全不出站、不设上限」的理由在 2026-10-16 加了「先问后判」后已不成立。
 
         ⚠️ **2026-10-16 起这一趟会先出站问一次**（下面那段）：判死之前先问运行方
         「这一步现在什么情况」—— 为的是接住「**运行方早就干完了、只是上报没送到**」那种情形。
@@ -1392,8 +1193,14 @@ class TaskScheduler:
         判死不是判错：真卡住的任务早收口一分钟，用户早一分钟能重试 / 重传。
         """
         now = datetime.now()
+        after = getattr(self, "_patrol_after", None)
         async with get_db_session() as session:
-            running = await SubtaskRepository(session).list_timed_out_for_patrol(now)
+            repo = SubtaskRepository(session)
+            running = await repo.list_timed_out_for_patrol(now, after=after)
+            if not running and after is not None:
+                # 游标扫到队尾：下一轮从头开始，保证新老候选都能轮到。
+                self._patrol_after = None
+                running = await repo.list_timed_out_for_patrol(now)
             # ⚠️ **把「问」要用的字段一并抄出来**：下面要出站，而这段会话一关这些 ORM 行
             # 就 detached（同 `_StepSnapshot` 那条纪律），出站之后再读它们的属性会炸。
             # 所以这里不留 id 列表，直接抄成标量元组。
@@ -1412,6 +1219,12 @@ class TaskScheduler:
                 )
                 for row in running
             ]
+        cfg = get_config()
+        max_items = int(getattr(cfg, "TASK_CENTER_PATROL_MAX_ITEMS", 10) or 0)
+        budget_sec = float(getattr(cfg, "TASK_CENTER_PATROL_BUDGET_SEC", 10.0) or 0)
+        pass_started = time.monotonic()
+        processed = 0
+        last_seen: Optional[tuple[datetime, str]] = None
         for (
             subtask_id,
             tenant_id,
@@ -1424,6 +1237,21 @@ class TaskScheduler:
             started_at,
             timeout_seconds,
         ) in pending:
+            if max_items > 0 and processed >= max_items:
+                logger.info(
+                    "[TaskCenter] 超时巡检本轮已处理 %d 条（上限），剩余 %d 条留到下一轮",
+                    processed, len(pending) - processed,
+                )
+                break
+            elapsed = time.monotonic() - pass_started
+            if budget_sec > 0 and elapsed >= budget_sec:
+                logger.info(
+                    "[TaskCenter] 超时巡检本轮已用 %.1fs（预算 %.1fs），"
+                    "剩余 %d 条留到下一轮",
+                    elapsed, budget_sec, len(pending) - processed,
+                )
+                break
+            last_seen = (started_at, subtask_id)
             # ⚠️ 逐条隔离（2026-11-19 审计）：这一趟是僵尸 running 的唯一出口，
             # 一条候选抛异常不能把本轮其余候选一起吞掉（原来只有整趟的 except）。
             try:
@@ -1451,6 +1279,7 @@ class TaskScheduler:
                             execution_id,
                         )
                         continue
+                processed += 1
                 answer = (
                     await self._query_one(
                         subtask_id,
@@ -1488,6 +1317,8 @@ class TaskScheduler:
                     subtask_id, task_id,
                 )
                 continue
+        if last_seen is not None:
+            self._patrol_after = last_seen
 
     # ── 防僵尸（§7.5 D2b）─────────────────────────────────
 
@@ -1735,7 +1566,7 @@ def get_scheduler() -> TaskScheduler:
 
 
 async def start_scheduler() -> None:
-    """起后台循环。**恒开、不设开关** —— 这**六趟**是任务中心的心脏，没有「关掉」这个状态。"""
+    """起后台循环。**恒开、不设开关** —— 这**五趟**是任务中心的心脏，没有「关掉」这个状态。"""
     await get_scheduler().start()
 
 
@@ -1748,9 +1579,16 @@ async def stop_scheduler() -> None:
     _scheduler = None
 
 
+def wake_scheduler() -> None:
+    """主动叫醒调度循环；未启动时 no-op（首次启动本来就会立即跑一轮）。"""
+    if _scheduler is not None:
+        _scheduler.wake()
+
+
 __all__ = [
     "TaskScheduler",
     "get_scheduler",
     "start_scheduler",
     "stop_scheduler",
+    "wake_scheduler",
 ]

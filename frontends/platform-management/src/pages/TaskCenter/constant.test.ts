@@ -28,13 +28,16 @@ import {
 const t = (key: string) => key;
 
 describe('TASK_SOURCE_VALUES', () => {
-  it('正好是协议层那五个码，顺序也钉死', () => {
+  it('正好是协议层那七个码，顺序也钉死', () => {
     expect(TASK_SOURCE_VALUES).toEqual([
       'knowledge_base.file.manual_upload',
       'knowledge_base.file.api_pull',
       'knowledge_base.file.api_push',
       'knowledge_base.file.storage_upload',
+      'knowledge_base.semantic.publish',
+      'knowledge_base.semantic.managed',
       'task_center.task.manual_run',
+      'open_api.task.execute',
     ]);
   });
 });
@@ -115,25 +118,10 @@ describe('「已停止」状态（stopped）', () => {
   });
 });
 
-/**
- * 「已跳过」（skipped）是 2026-11-18 新增的子任务终态：节点重试耗尽后按
- * `on_retry_exhausted=skip` 放过、下游继续。它**不是失败**，配色与卡片动作都要跟着分。
- */
-describe('「已跳过」子任务状态（skipped）', () => {
-  it('四张映射表都覆盖 skipped', () => {
-    expect(SUBTASK_STATUS_LABEL_KEY.skipped).toBe('taskCenter.subtaskStatus.skipped');
-    expect(SUBTASK_STATUS_COLORS.skipped).toBe('default');
-    expect(SUBTASK_STATUS_DOT_COLORS.skipped).toBe('gray');
-  });
-
-  it('它是终态，任务收口后可以重跑', () => {
-    expect(isSubtaskTerminal('skipped')).toBe(true);
-    expect(subtaskAction('completed', 'skipped')).toBe('retry');
-  });
-
-  it('文案在 zh / en 两份里都在', () => {
-    for (const locale of [zh, en]) {
-      expect(locale.taskCenter.subtaskStatus.skipped).toBeTruthy();
-    }
+describe('子任务状态映射已移除 skipped', () => {
+  it('枚举里不再有 skipped 档', () => {
+    expect('skipped' in SUBTASK_STATUS_LABEL_KEY).toBe(false);
+    expect('skipped' in SUBTASK_STATUS_COLORS).toBe(false);
+    expect('skipped' in SUBTASK_STATUS_DOT_COLORS).toBe(false);
   });
 });

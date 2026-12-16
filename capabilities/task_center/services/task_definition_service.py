@@ -57,7 +57,6 @@ from ..repository.definition_repository import (
 from ..repository.execution_repository import TaskRepository
 from ..repository.kb_document_repository import document_usage
 from ..repository.runner_repository import RunnerDefinitionRepository
-from ..repository.trigger_repository import TaskTriggerRepository
 from ..repository.user_repository import user_names_by_ids
 from .flow_validator import validate_flow_config
 from .space_guard import (
@@ -68,7 +67,7 @@ from .space_guard import (
 from .task_lock import definition_lock
 
 #: 「这个参数根本没传」的哨兵：与 `None`（显式清空）区分开，用在 `update_definition`
-#: 这类 PATCH 语义的方法上。同 `task_trigger_service` 的既定口径。
+#: 这类 PATCH 语义的方法上。
 _UNSET: Any = object()
 
 
@@ -142,6 +141,38 @@ def _require_version_no(value: Any, field: str = "version_no") -> int:
     return value
 
 
+def _scopes_for_config_steps(
+    scopes: Optional[list], config: Dict[str, Any]
+) -> Optional[list]:
+    """只保留本编排实际存在的步骤的 scope（只服务 `run_definition` 的自动推导）。
+
+    `def.run` 按知识库类型自动推导并发范围（jonex_wiki → compile 串行），而用户选的
+    自定义编排可能根本没有 compile 步骤；原样交给 `TaskService.fire` 会被
+    `_validate_concurrency_scopes` 当成非法参数整单拒掉（1001）。
+    自动推导不是调用方手填的配置：编排里没有这一步时它不生效，直接裁掉。
+    形态不合法的项（非对象 / step_code 不是非空字符串）原样保留，仍由 fire 的严格
+    校验报 1001，不在这里静默吞掉。
+    """
+    if not scopes:
+        return scopes
+    step_codes = {
+        step.get("step_code")
+        for step in (config.get("steps") or [])
+        if isinstance(step, dict)
+    }
+    kept = []
+    for item in scopes:
+        if (
+            isinstance(item, dict)
+            and isinstance(item.get("step_code"), str)
+            and item["step_code"].strip()
+            and item["step_code"] not in step_codes
+        ):
+            continue
+        kept.append(item)
+    return kept
+
+
 class TaskDefinitionService:
     """任务定义与版本服务。"""
 
@@ -151,7 +182,6 @@ class TaskDefinitionService:
         self._versions = TaskDefinitionVersionRepository(session)
         self._catalog_steps = TaskCatalogStepRepository(session)
         self._runners = RunnerDefinitionRepository(session)
-        self._triggers = TaskTriggerRepository(session)
 
     # ========================================================
     # 内置步骤清单（§4.3 def.catalog_steps）
@@ -167,6 +197,24 @@ class TaskDefinitionService:
             TaskCatalogStepItem(**row.to_dict())
             for row in await self._catalog_steps.list_all()
         ]
+
+    async def get_catalog_step(self, step_code: str) -> TaskCatalogStepItem:
+        """按 `step_code` 取一个内置步骤（运行方查默认超时用）。
+
+        运行方在历史行 / 旧链路没有下发超时值时，通过 `catalog.step_get` 动作回落到
+        这里注册的默认值 —— 仍然由任务中心定义，运行方不读任务中心的库。
+        """
+        for row in await self._catalog_steps.list_all():
+            if row.step_code == step_code:
+                return TaskCatalogStepItem(**row.to_dict())
+        raise ResourceNotFoundError(
+            message=translate(
+                "err.task_center.catalog.step_not_found",
+                params={"step_code": step_code},
+                fallback=f"内置步骤 {step_code} 不存在",
+            ),
+            details={"step_code": step_code},
+        )
 
     # ========================================================
     # 定义（§4.3 def.create / def.list / def.get / def.delete）
@@ -378,7 +426,7 @@ class TaskDefinitionService:
     ) -> TaskDefinitionDetail:
         """编辑定义的名称/描述（需求 5）：名称判重**排除自己**；不改状态与空间。
 
-        `description` 用哨兵区分三态（PATCH 惯例，与 `trig.update` 同口径）：
+        `description` 用哨兵区分三态（PATCH 惯例）：
         - **没传**（`_UNSET`）→ 保持原值不动；
         - 显式 `null` → 清空；
         - 字符串 → 覆盖。
@@ -509,7 +557,7 @@ class TaskDefinitionService:
 
         - 状态闸：`published` → 1003（先停用）；
         - 实例闸：定义下还有 `pending` / `running` → 1003（先等实例跑完 / 删实例）；
-        - 通过后：定义 → 版本 → 触发器一整摊软删，`tasks` 保留（历史）。
+        - 通过后：定义 → 版本软删，`tasks` 保留（历史）。
 
         全程持定义锁（需求 8/12：删除与编排修改互斥）。
         """
@@ -524,7 +572,7 @@ class TaskDefinitionService:
             # 锁内重读：别的副本可能刚发布/刚删。
             # ⚠️ 先 `expire_all()`：同一 Session 的身份映射会直接返回锁外那次读到的
             # 旧对象（2026-11-19 审计：并发 publish 后 delete 仍看到 draft，把刚发布的
-            # 定义连同触发器一起删掉）。过期后重读才会真的 SELECT 库上最新状态。
+            # 定义误删掉）。过期后重读才会真的 SELECT 库上最新状态。
             self.session.expire_all()
             definition = await self._writable_definition(definition_id, tenant_id)
             self._require_deletable_status(definition)
@@ -541,8 +589,7 @@ class TaskDefinitionService:
                     details={"definition_id": definition_id, "unfinished": pending},
                 )
 
-            # 定义 → 版本 → 触发器一整摊一起下线（§4.3）：版本自己不可单独删，`is_deleted`
-            # 只由这里带出来；触发器走状态位 `deleted`，已产生的实例全部保留（历史）。
+            # 定义 → 版本一起下线：版本自己不可单独删，`is_deleted` 只由这里带出来。
             deleted = await self._definitions.mark_deleted(definition.id)
             if not deleted:
                 await self.session.rollback()
@@ -557,9 +604,6 @@ class TaskDefinitionService:
                     details={"definition_id": definition_id},
                 )
             await self._versions.mark_deleted_by_definition(definition_id)
-            await self._triggers.mark_deleted_by_definition(
-                definition.tenant_id, definition_id
-            )
             # 定义锁覆盖到提交（审计发现：锁先释放、提交后到，并发 save 可对已删定义
             # 写入孤儿版本）。锁块内显式提交。
             await self.session.commit()
@@ -829,6 +873,7 @@ class TaskDefinitionService:
         tenant_id: Optional[str] = None,
         user_id: Optional[str] = None,
         name: Optional[str] = None,
+        concurrency_scopes: Optional[list] = None,
     ):
         """执行定义（需求 6）：**必须先发布**，空间取定义自带的空间。
 
@@ -878,6 +923,9 @@ class TaskDefinitionService:
         version_config = upgrade_flow_config((version.config if version else {}) or {})
         doc_ref, knowledge_ref = self._extract_file_refs(version_config, inputs or {})
         await self._check_document_usage(definition, doc_ref, knowledge_ref)
+        # 自动推导的并发范围可能指向本编排没有的步骤（例如 jonex_wiki 的 compile，
+        # 但用户选的是只解析的自定义编排）；裁掉不存在的步骤，避免整单被 1001 拒掉。
+        concurrency_scopes = _scopes_for_config_steps(concurrency_scopes, version_config)
         from .task_service import TaskService
 
         return await TaskService(self.session).fire(
@@ -889,8 +937,9 @@ class TaskDefinitionService:
             name=name,
             operator_id=user_id,
             # 来源码（契约层在 `TASK_SOURCES`）：控制台「执行」= 平台发起的任务，
-            # 与定时触发/内部调用（留空）区分开，任务列表可按来源筛。
+            # 与内部调用（留空）区分开，任务列表可按来源筛。
             task_source=TASK_SOURCE_MANUAL_RUN,
+            concurrency_scopes=concurrency_scopes,
         )
 
     async def get_run_bindings(
@@ -1030,10 +1079,12 @@ class TaskDefinitionService:
         """从当前版本的 parse 节点绑定里反推「这次要处理的文档 / 知识库」。
 
         `bind_inputs` 的目标键是内置步骤的固定键（`document` / `knowledge_id`），
-        值是来源表达式（`@task.inputs.<用户自定义变量名>` 或常量）。这样即使用户把
-        开始变量命名成 `file` / `kb`，执行前校验也能拿到真实引用（审计发现：硬编码
-        键名会让校验整段静默跳过）。
+        值是来源表达式（`@task.inputs.<用户自定义变量名>` 或常量）。复用统一的表达式
+        解析器，支持 `@task.inputs.file.document_id` 这类嵌套路径；上游产出在本阶段
+        不可解析时返回 None，交给运行前/运行方校验。
         """
+        from .expressions import MISSING, ExpressionError, parse_binding, resolver_from_sources
+
         steps = config.get("steps") if isinstance(config, dict) else None
         parse = next(
             (
@@ -1044,25 +1095,31 @@ class TaskDefinitionService:
             None,
         )
         bind = (parse or {}).get("bind_inputs") or {}
+        source_inputs = inputs if isinstance(inputs, dict) else {}
+        resolver = resolver_from_sources(source_inputs, {})
 
-        def _resolve(keys: tuple[str, str]):
+        def _resolve(keys: tuple[str, ...]):
             for key in keys:
                 expr = bind.get(key)
-                if isinstance(expr, str):
-                    if expr.startswith("@task.inputs."):
-                        return inputs.get(expr[len("@task.inputs.") :])
-                    if expr and not expr.startswith("@"):
-                        return expr
-                elif expr is not None:
-                    return expr
+                if expr is None:
+                    continue
+                try:
+                    binding = parse_binding(key, expr)
+                except ExpressionError:
+                    continue
+                value = binding.resolve(
+                    resolver, sort_key=lambda _ref: 0, merge_as_list=False
+                )
+                if value is not MISSING and value is not None:
+                    return value
             return None
 
         doc_ref = _resolve(("document", "document_id"))
         if doc_ref is None:
-            doc_ref = inputs.get("document") or inputs.get("document_id")
+            doc_ref = source_inputs.get("document") or source_inputs.get("document_id")
         knowledge_ref = _resolve(("knowledge_id", "knowledge_base_id"))
         if knowledge_ref is None:
-            knowledge_ref = inputs.get("knowledge_id") or inputs.get(
+            knowledge_ref = source_inputs.get("knowledge_id") or source_inputs.get(
                 "knowledge_base_id"
             )
         return doc_ref, knowledge_ref
@@ -1460,8 +1517,7 @@ class TaskDefinitionService:
     ) -> TaskDefinitionDetail:
         """停用定义（需求 14）：已发布 → 已停用。
 
-        触发器**不改行**：在 `TaskService.fire` 的统一闸与调度扫描处跳过
-        （见设计文档 §4.10 —— 改行状态后无法区分「人工暂停」与「因停用暂停」）。
+        停用只影响后续执行，已有任务继续跑（快照），重试/停止不受影响。
         """
         definition = await self._writable_definition(definition_id, tenant_id)
         if definition.scope == DefinitionScope.SPACE.value:

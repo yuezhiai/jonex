@@ -44,7 +44,6 @@ export const SUBTASK_STATUS_LABEL_KEY: Record<SubtaskStatus, string> = {
   failed: 'taskCenter.subtaskStatus.failed',
   timeout: 'taskCenter.subtaskStatus.timeout',
   stopped: 'taskCenter.subtaskStatus.stopped',
-  skipped: 'taskCenter.subtaskStatus.skipped',
 };
 
 export const SUBTASK_STATUS_COLORS: Record<SubtaskStatus, string> = {
@@ -54,8 +53,6 @@ export const SUBTASK_STATUS_COLORS: Record<SubtaskStatus, string> = {
   failed: 'error',
   timeout: 'warning',
   stopped: 'warning',
-  // 跳过不是失败：它是「重试耗尽后按配置放过」，用中性色，不抢失败的红色
-  skipped: 'default',
 };
 
 /**
@@ -79,8 +76,6 @@ export const SUBTASK_STATUS_DOT_COLORS: Record<SubtaskStatus, string> = {
   timeout: 'red',
   // 「已停止」用中性灰：它既不是成功也不是失败，红蓝两档都读错了意思
   stopped: 'gray',
-  // 「已跳过」同理：重试耗尽后主动放过，不是异常结局
-  skipped: 'gray',
 };
 
 /**
@@ -118,8 +113,7 @@ export function subtaskAction(taskStatus: TaskStatus, subtaskStatus: SubtaskStat
   return subtaskStatus === 'success' ||
     subtaskStatus === 'failed' ||
     subtaskStatus === 'timeout' ||
-    subtaskStatus === 'stopped' ||
-    subtaskStatus === 'skipped'
+    subtaskStatus === 'stopped'
     ? 'retry'
     : null;
 }
@@ -136,8 +130,7 @@ export function isSubtaskTerminal(status: SubtaskStatus): boolean {
     status === 'success' ||
     status === 'failed' ||
     status === 'timeout' ||
-    status === 'stopped' ||
-    status === 'skipped'
+    status === 'stopped'
   );
 }
 
@@ -163,9 +156,9 @@ export function backoffPollInterval(current: number): number {
  */
 
 /**
- * 列表筛选与详情共用的四个码，顺序与后端一致。
+ * 列表筛选与详情共用的来源码，顺序与后端一致。
  *
- * 只列这四个：筛选是**单值精确匹配**，多给一个后端不认的选项只会筛出空结果。
+ * 只列这些：筛选是**单值精确匹配**，多给一个后端不认的选项只会筛出空结果。
  * 后端加了新运行方时，这里和下面那张表一起补。
  */
 export const TASK_SOURCE_VALUES: readonly string[] = [
@@ -173,8 +166,12 @@ export const TASK_SOURCE_VALUES: readonly string[] = [
   'knowledge_base.file.api_pull',
   'knowledge_base.file.api_push',
   'knowledge_base.file.storage_upload',
+  'knowledge_base.semantic.publish',
+  'knowledge_base.semantic.managed',
   // 平台侧入口（任务中心控制台点「执行」）——2026-11-24 加，不是运行方发起的
   'task_center.task.manual_run',
+  // 开放 API Key 按开放任务模板发起
+  'open_api.task.execute',
 ];
 
 /**
@@ -190,7 +187,10 @@ export const TASK_SOURCE_LABEL_KEY: Record<string, string> = {
   'knowledge_base.file.api_pull': 'dataSource.apiAccess',
   'knowledge_base.file.api_push': 'dataSource.apiPushAccess',
   'knowledge_base.file.storage_upload': 'dataSource.storageAccess',
+  'knowledge_base.semantic.publish': 'taskCenter.source.semanticPublish',
+  'knowledge_base.semantic.managed': 'taskCenter.source.semanticManaged',
   'task_center.task.manual_run': 'taskCenter.source.manualRun',
+  'open_api.task.execute': 'taskCenter.source.openApiExecute',
 };
 
 /**

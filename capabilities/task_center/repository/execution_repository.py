@@ -31,7 +31,8 @@
 from datetime import datetime, timedelta
 from typing import Tuple
 
-from sqlalchemy import exists, func, literal, or_, select, text, update
+from sqlalchemy import and_, exists, func, literal, or_, select, text, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -46,6 +47,7 @@ from ..models import (
     SubtaskStatus,
     Task,
     TaskAttempt,
+    TaskCatalogStep,
     TaskStatus,
 )
 
@@ -582,7 +584,8 @@ class TaskRepository(BaseRepository[Task]):
         return result.rowcount > 0
 
     async def reset_for_task_retry(
-        self, tenant_id: str, task_id: str, expect_version: int, current_attempt: int
+        self, tenant_id: str, task_id: str, expect_version: int, current_attempt: int,
+        *, operator_id: str | None = None,
     ) -> bool:
         """任务重跑：快照回「待执行」并指向新的那次运行（§4.3 `task.retry`）。
 
@@ -591,18 +594,23 @@ class TaskRepository(BaseRepository[Task]):
         - `started_at`（首次开始时间）**不动**；
         - `tasks.inputs` / `definition_version_no` 都不动（复用同一次编排）。
         """
+        values = {
+            "current_attempt": current_attempt,
+            "status": TaskStatus.PENDING.value,
+            # 重跑 = 把「上一轮为什么失败」整组清掉：**三个一起清**。只清 `error_message`
+            # 的话，读接口按 `error_code` 渲染会把上一轮的原因又渲染回来。
+            "error_message": None,
+            "error_code": None,
+            "error_params": None,
+            "finished_at": None,
+        }
+        if operator_id:
+            values["updated_by"] = operator_id
         return await self.update_snapshot_cas(
             tenant_id,
             task_id,
             expect_version,
-            current_attempt=current_attempt,
-            status=TaskStatus.PENDING.value,
-            # 重跑 = 把「上一轮为什么失败」整组清掉：**三个一起清**。只清 `error_message`
-            # 的话，读接口按 `error_code` 渲染会把上一轮的原因又渲染回来。
-            error_message=None,
-            error_code=None,
-            error_params=None,
-            finished_at=None,
+            **values,
         )
 
     async def reset_for_subtask_retry(
@@ -1053,6 +1061,33 @@ class TaskAttemptRepository(BaseRepository[TaskAttempt]):
         await self.session.flush()
         return result.rowcount > 0
 
+    async def recover_failed_as_completed(
+        self,
+        tenant_id: str,
+        task_attempt_id: str,
+        finished_at: datetime | None = None,
+    ) -> bool:
+        """把「超时判死时已收成 failed」的运行改回 `completed`。
+
+        只用于超时重试二次确认发现运行方真实成功的误判修复：调用方持任务锁，且该行是
+        本轮超时巡检刚刚写成 `failed` 的。正常收口路径绝不走这里，也不接受其他前驱状态。
+        """
+        stmt = (
+            update(TaskAttempt)
+            .where(
+                TaskAttempt.id == task_attempt_id,
+                TaskAttempt.tenant_id == tenant_id,
+                TaskAttempt.status == AttemptStatus.FAILED.value,
+            )
+            .values(
+                status=AttemptStatus.COMPLETED.value,
+                finished_at=finished_at or datetime.now(),
+            )
+        )
+        result = await self.session.execute(stmt)
+        await self.session.flush()
+        return result.rowcount > 0
+
 
 class SubtaskRepository(BaseRepository[Subtask]):
     """子任务仓储：一行存「该子任务最新一次尝试」。"""
@@ -1247,6 +1282,9 @@ class SubtaskRepository(BaseRepository[Subtask]):
         expect_version: int,
         execution_id: str,
         started_at: datetime | None = None,
+        *,
+        concurrency_key: str | None = None,
+        concurrency_key_values: list | None = None,
     ) -> bool:
         """派活抢占：`pending → running`，**同一条 UPDATE 里**回填 `execution_id` 并
         `state_version + 1`（§7.5 ①）。
@@ -1257,18 +1295,31 @@ class SubtaskRepository(BaseRepository[Subtask]):
         `started_at` 由调用方一次算好并传入——它要与同一次尝试在
         `subtask_attempts.started_at` 里的值**完全相同**（§7.2），所以不能让两侧
         各取一次 `datetime.now()`。不传则本方法兜一个当前时刻。
+
+        `concurrency_key` / `concurrency_key_values`：任务级 `concurrency_scopes`
+        解析出的运行时互斥键。唯一索引
+        `uq_tc_subtask_concurrency_running` 保证同一 `(tenant, step_code, key)`
+        同时最多一行 `running`；撞索引时回滚 savepoint、返回 `False`、**不判失败**，
+        调用方按「本轮跳过」处理。
         """
-        return await self.transition_cas(
-            tenant_id,
-            subtask_id,
-            expect_statuses=[SubtaskStatus.PENDING.value],
-            next_status=SubtaskStatus.RUNNING.value,
-            expect_version=expect_version,
-            execution_id=execution_id,
-            started_at=started_at or datetime.now(),
-            # 父任务已假删时不许再派活（见 `transition_cas` 里那段）。
-            require_task_alive=True,
-        )
+        try:
+            # 唯一索引冲突只应回滚这一条抢占，不能把外层事务一起打挂。
+            async with self.session.begin_nested():
+                return await self.transition_cas(
+                    tenant_id,
+                    subtask_id,
+                    expect_statuses=[SubtaskStatus.PENDING.value],
+                    next_status=SubtaskStatus.RUNNING.value,
+                    expect_version=expect_version,
+                    execution_id=execution_id,
+                    started_at=started_at or datetime.now(),
+                    concurrency_key=concurrency_key,
+                    concurrency_key_values=concurrency_key_values,
+                    # 父任务已假删时不许再派活（见 `transition_cas` 里那段）。
+                    require_task_alive=True,
+                )
+        except IntegrityError:
+            return False
 
     async def reset_for_retry(
         self,
@@ -1347,7 +1398,7 @@ class SubtaskRepository(BaseRepository[Subtask]):
         if reset_auto_retries:
             # 人工重试（retry_subtask / retry_subtasks）：用户主动重来视为**新预算**
             # （设计 §9.1）。不重置的话，一个已经耗尽 max_retries 的节点被人工重跑后，
-            # 再失败一次会立刻按 skip/terminate 收口，一次自动重试都不给。
+            # 再失败一次会立刻按 terminate 收口，一次自动重试都不给。
             values["auto_retries_used"] = 0
         return await self.transition_cas(
             tenant_id,
@@ -1360,9 +1411,6 @@ class SubtaskRepository(BaseRepository[Subtask]):
                 # 「把这一步重新排队」—— 与重跑一个失败步骤没有任何区别。
                 # 少了它，用户停错一步就再也点不动「重跑」（CAS 命中 0 行 → 报状态冲突）。
                 SubtaskStatus.STOPPED.value,
-                # `skipped` 同理（2026-11-18）：被跳过的节点可能事后需要单独重跑，
-                # 不收它的话「重试子任务」对这一行永远报状态冲突。
-                SubtaskStatus.SKIPPED.value,
                 # `pending`（2026-11-18 审计补）：**批量重跑**会把「失败上游 hold 住的
                 # 下游」一起带进名单（预检就允许 pending），而它们本来就在队列里。
                 # 旧前驱集合不含 pending → 逐行 reset 命中 0 → 整次重试报 1003，
@@ -1440,6 +1488,24 @@ class SubtaskRepository(BaseRepository[Subtask]):
             )
             .exists()
         )
+        # 「同 key 已有 running」的等待行直接从候选集里排除：否则一个库的积压
+        # （串行下每轮只能跑 1 条）会占满派活扫描窗，排在后面的其它任务永远轮不到。
+        # 判据与唯一索引 `uq_tc_subtask_concurrency_running` 的约束一致。
+        running_peer = aliased(Subtask)
+        blocked_by_running_key = (
+            select(literal(1))
+            .select_from(running_peer)
+            .where(
+                running_peer.tenant_id == Subtask.tenant_id,
+                running_peer.step_code == Subtask.step_code,
+                running_peer.concurrency_key == Subtask.concurrency_key,
+                running_peer.status == SubtaskStatus.RUNNING.value,
+                running_peer.is_deleted == 0,
+                Subtask.concurrency_key.isnot(None),
+            )
+            .correlate(Subtask)
+            .exists()
+        )
         return (
             select(Subtask)
             .join(Task, Task.id == Subtask.task_id)
@@ -1456,6 +1522,7 @@ class SubtaskRepository(BaseRepository[Subtask]):
                 Task.status.in_(list(TASK_ACTIVE_STATUSES)),
                 Subtask.task_attempt_id == _current_task_attempt_id_subquery(),
                 ~has_unsatisfied_dep,
+                ~blocked_by_running_key,
             )
         )
 
@@ -1482,7 +1549,7 @@ class SubtaskRepository(BaseRepository[Subtask]):
         **默认不设上限**（`limit=None`）—— 这是文档钉死的（附录 A.4 D2b）：「D2b 自己清退」
         是队列排空的第二条路，它每轮会把「过了自己阈值」的就绪 `pending` **一次全置
         `timeout`**，而且**这个清退不受 `BATCH` 限制**。`BATCH` 只管派活那条路
-        （§7.5 的"单轮上限 10 条"点的是 ⓪ 触发抢占和 ① 派活）。
+        （§7.5 的"单轮上限"点的是 ① 派活）。
         **卡到 `BATCH` 会把 D2b 的兜底能力直接砍掉** —— 积压远大于 `BATCH` 时，
         每一轮只清掉队头那几条，剩下的僵尸要排很多轮才轮得到，正是它要防的场景。
         **保留 `limit` 参数**是给单测和将来可能的限流留口子，生产调用不传。
@@ -1569,7 +1636,11 @@ class SubtaskRepository(BaseRepository[Subtask]):
         await self.session.execute(
             update(Subtask)
             .where(Subtask.id == subtask_id)
-            .values(last_queried_at=at or datetime.now())
+            .values(
+                last_queried_at=at or datetime.now(),
+                # 对账只记查询痕迹，不能顺带刷新防僵尸/排序用的 updated_at。
+                updated_at=Subtask.updated_at,
+            )
         )
         await self.session.flush()
 
@@ -1589,13 +1660,21 @@ class SubtaskRepository(BaseRepository[Subtask]):
         **`limit` 是「一轮扫几条候选」，不等于「一轮派出去几条」**：调用方
         （`TaskScheduler._dispatch_pass`）传的是
         `TASK_CENTER_SCHEDULER_BATCH × TASK_CENTER_SCHEDULER_SCAN_FACTOR` ——
-        **故意比 `BATCH` 宽**。因为被 `max_concurrency` 挡下的候选一个字都不写库、
-        连排序键都没动，下一轮还在这批候选的原位上；扫描面若就等于 `BATCH`，队头那几条
-        一旦全卡在同一个瓶颈上就会**每轮吃满名额**，把后面配额空着的活饿死。
-        排出去的条数由调用方自己数，到 `BATCH` 就停 —— **本方法不管那个数**。
+        候选窗口只在还有容量的步骤间分配，避免排队的同类任务挡住另一类步骤。
+        这个快照只用于选取候选，派发时仍在任务锁内复核并发。
         """
+        full_steps = (
+            self._running_steps()
+            .join(TaskCatalogStep, TaskCatalogStep.step_code == Subtask.step_code)
+            .where(TaskCatalogStep.max_concurrency > 0)
+            .group_by(Subtask.step_code, TaskCatalogStep.max_concurrency)
+            .having(func.count() >= TaskCatalogStep.max_concurrency)
+            .with_only_columns(Subtask.step_code)
+            .correlate(None)
+        )
         stmt = (
             self._runnable_pending_stmt()
+            .where(Subtask.step_code.not_in(full_steps))
             .order_by(
                 TaskAttempt.created_at.asc(),
                 SubtaskAttempt.created_at.asc().nulls_last(),
@@ -1604,6 +1683,15 @@ class SubtaskRepository(BaseRepository[Subtask]):
         )
         result = await self.session.execute(stmt)
         return list(result.scalars())
+
+    @staticmethod
+    def _running_steps():
+        return (
+            select(func.count())
+            .select_from(Subtask)
+            .join(Task, Task.id == Subtask.task_id)
+            .where(Subtask.status == SubtaskStatus.RUNNING.value, Subtask.is_deleted == 0, Task.is_deleted == 0)
+        )
 
     async def count_running_by_step(self, step_code: str) -> int:
         """数「**同一个步骤**」当前有多少个在跑（并发上限判定用，§6.3）。
@@ -1632,19 +1720,87 @@ class SubtaskRepository(BaseRepository[Subtask]):
         `tasks` 且要求未假删），那行就再没有任何出口。**动 `delete_task` 的级联之前
         先回来看这里。**
         """
+        stmt = self._running_steps().where(Subtask.step_code == step_code)
+        result = await self.session.execute(stmt)
+        return result.scalar_one()
+
+    async def has_running_concurrency_key(
+        self, tenant_id: str, step_code: str, concurrency_key: str
+    ) -> bool:
+        """同租户、同步骤、同 key 是否已有 `running`。
+
+        防僵尸用：串行等待的 `pending` 不是卡死，不能按普通僵尸判 timeout。
+        """
         stmt = (
             select(func.count())
             .select_from(Subtask)
-            .join(Task, Task.id == Subtask.task_id)
             .where(
+                Subtask.tenant_id == tenant_id,
                 Subtask.step_code == step_code,
+                Subtask.concurrency_key == concurrency_key,
                 Subtask.status == SubtaskStatus.RUNNING.value,
                 Subtask.is_deleted == 0,
-                Task.is_deleted == 0,
             )
         )
-        result = await self.session.execute(stmt)
-        return result.scalar_one()
+        return (await self.session.execute(stmt)).scalar_one() > 0
+
+    async def set_pending_concurrency_key(
+        self,
+        tenant_id: str,
+        subtask_id: str,
+        concurrency_key: str,
+        concurrency_key_values: list | None,
+    ) -> None:
+        """把运行时互斥键补写到仍为 `pending` 的行上（不参与唯一索引）。
+
+        历史行/没经过 `_fill_inputs` 的行键是 NULL；扫描要按「同 key 已有 running」
+        下推排除，先把键补上，下一次扫描就绕开它、不再占扫描窗。
+        只动 `pending` 且未删的行；不改 `updated_at`（不重置防僵尸计时）。
+        """
+        stmt = (
+            update(Subtask)
+            .where(
+                Subtask.tenant_id == tenant_id,
+                Subtask.id == subtask_id,
+                Subtask.status == SubtaskStatus.PENDING.value,
+                Subtask.is_deleted == 0,
+            )
+            .values(
+                concurrency_key=concurrency_key,
+                concurrency_key_values=concurrency_key_values,
+                # 显式写回自身，压过 TimestampMixin 的 onupdate，避免重置防僵尸计时。
+                updated_at=Subtask.updated_at,
+            )
+        )
+        await self.session.execute(stmt)
+
+    async def concurrency_key_released_at(
+        self, tenant_id: str, step_code: str, concurrency_key: str
+    ) -> datetime | None:
+        """同租户、同步骤、同 key 最近一次进入终态的时刻（没有就 None）。
+
+        防僵尸用：持有者刚结束、同一轮的派活又还没轮到这条 `pending`（扫描窗/
+        全局并发名额/任务锁）时，要按「释放时刻」重新给一个完整宽限期；否则拿它
+        进队列时的旧 `updated_at` 判，会把只是合法排队的行直接判成 timeout。
+        取 `COALESCE(finished_at, updated_at)`：正常终态都有 `finished_at`，历史行
+        缺值时退到 `updated_at`（宁可多给宽限，不误杀）。
+        """
+        stmt = (
+            select(func.max(func.coalesce(Subtask.finished_at, Subtask.updated_at)))
+            .where(
+                Subtask.tenant_id == tenant_id,
+                Subtask.step_code == step_code,
+                Subtask.concurrency_key == concurrency_key,
+                Subtask.status.notin_(
+                    [
+                        SubtaskStatus.PENDING.value,
+                        SubtaskStatus.RUNNING.value,
+                    ]
+                ),
+                Subtask.is_deleted == 0,
+            )
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
 
     async def count_unfinished_by_task(
         self, tenant_id: str, task_id: str
@@ -1680,7 +1836,11 @@ class SubtaskRepository(BaseRepository[Subtask]):
         )
 
     async def list_timed_out_for_patrol(
-        self, now: datetime | None = None, *, limit: int | None = None
+        self,
+        now: datetime | None = None,
+        *,
+        limit: int | None = None,
+        after: tuple[datetime, str] | None = None,
     ) -> list[Subtask]:
         """扫「跑着且已超时」的子任务（跨租户，后台循环用，§7.4）。
 
@@ -1728,7 +1888,7 @@ class SubtaskRepository(BaseRepository[Subtask]):
         本来就数不进并发名额，不必再判）。
 
         **默认不设上限**（`limit=None`）—— 跟同族的 `list_stuck_pending` 一个口径。
-        设计文档点「单轮上限（10 条）」时只点了 ⓪ 触发抢占 / ① 派活 / ② 消化上报
+        设计文档点「单轮上限」时只点了 ① 派活 / ② 消化上报
         **三趟**，巡检不在那三条里；而且判死一条就离开候选集，卡 `BATCH` 的话积压 N 条
         要 `ceil(N / BATCH)` 轮 × `interval` 秒才消化完、**且没有上限**（运行方整体重启
         会让几十上百条一起堆进来）。这一趟**完全不出站**，比派活便宜得多。
@@ -1762,8 +1922,19 @@ class SubtaskRepository(BaseRepository[Subtask]):
                 deadline <= now,
                 ~pending_report,
             )
-            .order_by(Subtask.started_at)
+            .order_by(Subtask.started_at, Subtask.id)
         )
+        if after is not None:
+            after_started, after_id = after
+            stmt = stmt.where(
+                or_(
+                    Subtask.started_at > after_started,
+                    and_(
+                        Subtask.started_at == after_started,
+                        Subtask.id > after_id,
+                    ),
+                )
+            )
         if limit is not None:
             stmt = stmt.limit(limit)
         result = await self.session.execute(stmt)

@@ -16,7 +16,7 @@
   空间（`capability.py` 的必填字段表）。**根子在模型上：这套模型里没有「用户属于哪个
   空间」这个事实**（用户只属于租户），所以「这是哪个空间在调用」压根判不出来。空间在
   任务中心是**必须前后一致的数据维度、不是权限维度**（「能不能引用它跑任务」那一侧是
-  按空间判的 —— 触发器按自己那一行的 `space_id` 判、`task.fire` 按 A13 判，但那是调用方
+  按空间判的 —— 定义按自己的 `space_id` 判，但那是调用方
   必须先「说出」空间，与「判权」是两件事）。要真按空间收权，得先给这几个动作加上来源空间。
 
 
@@ -262,9 +262,8 @@ class TaskDefinitionRepository(BaseRepository[TaskDefinition]):
     async def mark_deleted(self, definition_id: str) -> bool:
         """假删定义（`def.delete` 用，§4.3）。
 
-        只标 `is_deleted=1`，不真删——已产生的 `tasks` 保留（历史），版本与触发器
-        由调用方分别级联处置（见本文件 `mark_deleted_by_definition` 与
-        `TaskTriggerRepository.mark_deleted_by_definition`）。同样只按主键定位。
+        只标 `is_deleted=1`，不真删——已产生的 `tasks` 保留（历史），版本
+        由调用方分别级联处置（见本文件 `mark_deleted_by_definition`）。同样只按主键定位。
         """
         stmt = (
             update(TaskDefinition)

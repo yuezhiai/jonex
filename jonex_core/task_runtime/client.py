@@ -55,9 +55,14 @@ class LegacyControlPlaneAdapter:
         operator_id: Optional[str] = None,
         task_id: Optional[str] = None,
         task_source: Optional[str] = None,
+        concurrency_scopes: Optional[List[Dict[str, Any]]] = None,
     ) -> ApiResponse[TaskItemResponse]:
         """起一条新任务（§4.2 ②）。原样转发 —— 返回的 `data` 是不是模型由调用方解析，
-        见 `TaskRuntime.submit` 里那句 `TaskRef.from_payload`。"""
+        见 `TaskRuntime.submit` 里那句 `TaskRef.from_payload`。
+
+        `concurrency_scopes` 同样原样转发：不接住它会让 `TaskRuntime.submit` 的调用
+        直接 `TypeError`（适配器是默认控制面，漏一个参数等于所有运行方提交都断）。
+        """
         return await self._client.init_task(
             tenant_id,
             definition_id,
@@ -68,6 +73,7 @@ class LegacyControlPlaneAdapter:
             operator_id=operator_id,
             task_id=task_id,
             task_source=task_source,
+            concurrency_scopes=concurrency_scopes,
         )
 
     async def report_status(

@@ -15,8 +15,6 @@ export type TaskStatus = 'pending' | 'running' | 'completed' | 'failed' | 'stopp
  *
  * `stopped` 是**管理方置的终态**（2026-10-15）：用户停整条任务时判给还没开始的那些步骤，
  * 或停某一步时按 `downstream_on_stop` 连带判给下游 —— 运行方报不了它。
- * `skipped`（2026-11-18）同样是管理方置的终态：节点重试耗尽后按
- * `on_retry_exhausted=skip` 跳过并继续，下游把它当「依赖已满足」。
  */
 export type SubtaskStatus =
   | 'pending'
@@ -24,8 +22,7 @@ export type SubtaskStatus =
   | 'success'
   | 'failed'
   | 'timeout'
-  | 'stopped'
-  | 'skipped';
+  | 'stopped';
 
 export interface TaskConsoleItem {
   id: string;
@@ -52,6 +49,8 @@ export interface TaskConsoleItem {
   finished_at: string | null;
   /** 耗时整秒数；还没跑完就是空。 */
   duration_seconds: number | null;
+  /** 耗时毫秒数；不足 1 秒时优先展示。 */
+  duration_ms?: number | null;
 }
 
 export interface TaskConsolePage {
@@ -97,6 +96,8 @@ export interface SubtaskConsoleItem {
   started_at: string | null;
   finished_at: string | null;
   duration_seconds: number | null;
+  /** 耗时毫秒数；不足 1 秒时优先展示。 */
+  duration_ms?: number | null;
   /**
    * 输入「**从哪儿来**」的引用（2026-10-16 加，与 `output_refs` 对称）。
    *

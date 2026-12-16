@@ -84,9 +84,15 @@ interface StepState {
   stepCode: string;
   timeoutSeconds: number;
   maxRetries: number;
-  onRetryExhausted: 'terminate' | 'skip';
-  /** catalog 字段名 → 绑定表达式（`@task.inputs.x` / `@node.outputs.y`）；空 = 未绑定 */
-  bindings: Record<string, string>;
+  onRetryExhausted: 'terminate';
+  downstreamOnRetry: boolean;
+  downstreamOnStop: boolean;
+  /**
+   * catalog 字段名 → 绑定值。
+   * 常见形态是字符串表达式（`@task.inputs.x` / `@node.outputs.y`），但后端契约
+   * 也允许 JSON 常量与多来源数组；这些原值必须原样保留，不能因编辑器只认字符串而丢。
+   */
+  bindings: Record<string, unknown>;
 }
 
 const TASK_INPUT_PREFIX = '@task.inputs.';
@@ -134,6 +140,97 @@ const sameType = (left: string | undefined, right: string | undefined): boolean 
 
 const isNotFound = (e: unknown): boolean => (e as { status?: number } | undefined)?.status === 404;
 
+const isBindingEmpty = (value: unknown): boolean =>
+  value === undefined || value === null || (typeof value === 'string' && value.trim() === '');
+
+const formatBindingValue = (value: unknown): string => {
+  if (value === undefined || value === null) return '—';
+  if (typeof value === 'string') return value || '—';
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+};
+
+const REMOVED_BINDING = Symbol('removed-binding');
+
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** 递归改写绑定中的字符串引用（覆盖数组 / 对象内的嵌套表达式）。 */
+function mapBindingStrings(value: unknown, replace: (text: string) => string): unknown {
+  if (typeof value === 'string') return replace(value);
+  if (Array.isArray(value)) return value.map((item) => mapBindingStrings(item, replace));
+  if (isPlainRecord(value)) {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [key, mapBindingStrings(item, replace)]),
+    );
+  }
+  return value;
+}
+
+/** 递归移除以 `shouldRemove` 命中的引用；仅当容器因此被删空时整体移除。 */
+function filterBindingStrings(
+  value: unknown,
+  shouldRemove: (text: string) => boolean,
+): unknown | typeof REMOVED_BINDING {
+  if (typeof value === 'string') return shouldRemove(value) ? REMOVED_BINDING : value;
+  if (Array.isArray(value)) {
+    const next: unknown[] = [];
+    let changed = false;
+    for (const item of value) {
+      const mapped = filterBindingStrings(item, shouldRemove);
+      if (mapped === REMOVED_BINDING) {
+        changed = true;
+        continue;
+      }
+      if (mapped !== item) changed = true;
+      next.push(mapped);
+    }
+    if (!changed) return value;
+    return next.length === 0 ? REMOVED_BINDING : next;
+  }
+  if (isPlainRecord(value)) {
+    const entries: [string, unknown][] = [];
+    let changed = false;
+    for (const [key, item] of Object.entries(value)) {
+      const mapped = filterBindingStrings(item, shouldRemove);
+      if (mapped === REMOVED_BINDING) {
+        changed = true;
+        continue;
+      }
+      if (mapped !== item) changed = true;
+      entries.push([key, mapped]);
+    }
+    if (!changed) return value;
+    return entries.length === 0 ? REMOVED_BINDING : Object.fromEntries(entries);
+  }
+  return value;
+}
+
+function mapStepBindings(
+  bindings: Record<string, unknown>,
+  transform: (value: unknown) => unknown | typeof REMOVED_BINDING,
+): Record<string, unknown> {
+  const entries: [string, unknown][] = [];
+  for (const [field, value] of Object.entries(bindings)) {
+    const mapped = transform(value);
+    if (mapped !== REMOVED_BINDING) entries.push([field, mapped]);
+  }
+  return Object.fromEntries(entries);
+}
+
+const isNodeOutputRefTo = (text: string, removedIds: Set<string>): boolean => {
+  const match = /^@([^.]+)\.outputs(?:\.|$)/.exec(text);
+  return Boolean(match && removedIds.has(match[1]));
+};
+
+const isTaskInputRefTo = (text: string, name: string): boolean => {
+  const ref = `${TASK_INPUT_PREFIX}${name}`;
+  return text === ref || text.startsWith(`${ref}.`);
+};
+
 /** 保存被拒时后端把校验问题放在 `error_details.issues`，逐条展示比一句「保存失败」有用。 */
 function saveErrorMessage(e: unknown, fallback: string): string {
   const issues = (e as ApiError).errorDetails?.issues;
@@ -148,17 +245,18 @@ function saveErrorMessage(e: unknown, fallback: string): string {
  * `knowledge_id` 沿用解析那一步的来源（通常就是流程入参）。展示、校验、保存都用这份
  * 推导结果，解析节点改来源时编译自动跟着变，不会出现两处不一致。
  */
-function bindingsFor(steps: StepState[], step: StepState): Record<string, string> {
+function bindingsFor(steps: StepState[], step: StepState): Record<string, unknown> {
   if (step.stepCode !== 'compile') return step.bindings;
   const parseStep = steps.find((item) => item.stepCode === 'parse');
   if (!parseStep) return step.bindings;
+  const knowledgeBinding =
+    parseStep.bindings.knowledge_id ?? parseStep.bindings.knowledge_base_id;
   return {
     chunks: `@${parseStep.nodeId}.outputs.chunks`,
     document_id: `@${parseStep.nodeId}.outputs.document_id`,
     // 旧契约里知识库入参叫 knowledge_base_id，运行时由 `_fill_inputs` 归一化；
     // 编译沿用解析那一步的来源，两种键名都认
-    knowledge_id:
-      parseStep.bindings.knowledge_id ?? parseStep.bindings.knowledge_base_id ?? '',
+    knowledge_id: typeof knowledgeBinding === 'string' ? knowledgeBinding : '',
   };
 }
 
@@ -182,8 +280,10 @@ function serializeConfig(
     timeout_seconds: step.timeoutSeconds,
     max_retries: step.maxRetries,
     on_retry_exhausted: step.onRetryExhausted,
+    downstream_on_retry: step.downstreamOnRetry,
+    downstream_on_stop: step.downstreamOnStop,
     bind_inputs: Object.fromEntries(
-      Object.entries(bindingsFor(steps, step)).filter(([, value]) => value && value.trim()),
+      Object.entries(bindingsFor(steps, step)).filter(([, value]) => !isBindingEmpty(value)),
     ),
   }));
 
@@ -258,11 +358,11 @@ export default function TaskEditor() {
         stepCode: step.step_code,
         timeoutSeconds: step.timeout_seconds,
         maxRetries: step.max_retries ?? 0,
-        // 老配置里可能是 skip（继续执行）：界面已不再提供，载入时按终止流程展示
-        onRetryExhausted: step.on_retry_exhausted === 'skip' ? 'terminate' : (step.on_retry_exhausted ?? 'terminate'),
-        bindings: Object.fromEntries(
-          Object.entries(step.bind_inputs ?? {}).filter(([, value]) => typeof value === 'string'),
-        ) as Record<string, string>,
+        onRetryExhausted: 'terminate',
+        downstreamOnRetry: step.downstream_on_retry !== false,
+        downstreamOnStop: step.downstream_on_stop !== false,
+        // 非字符串常量/多来源数组也原样保留，保存时不能静默丢掉。
+        bindings: Object.fromEntries(Object.entries(step.bind_inputs ?? {})),
       }));
     const nextEnd = Object.entries(config?.end?.outputs ?? {}).map(([name, spec]) => ({ name, spec }));
     setVersionStatus(version?.status ?? null);
@@ -405,6 +505,8 @@ export default function TaskEditor() {
       timeoutSeconds: catalogStep.timeout_seconds,
       maxRetries: 0,
       onRetryExhausted: 'terminate',
+      downstreamOnRetry: true,
+      downstreamOnStop: true,
       bindings: suggestBindings(stepCode, steps, startInputs),
     };
     setSteps((prev) => [...prev, node]);
@@ -423,12 +525,9 @@ export default function TaskEditor() {
         .filter((step) => !removedIds.has(step.nodeId))
         .map((step) => ({
           ...step,
-          bindings: Object.fromEntries(
-            Object.entries(step.bindings).filter(([, value]) => {
-              // 绑定指向被删节点时一并清掉：留着就是一条永远解析不了的引用
-              const match = /^@([^.]+)\.outputs\./.exec(value);
-              return !match || !removedIds.has(match[1]);
-            }),
+          bindings: mapStepBindings(step.bindings, (value) =>
+            // 绑定（含数组/对象内嵌套项）指向被删节点时一并清掉：留着就是悬空引用
+            filterBindingStrings(value, (text) => isNodeOutputRefTo(text, removedIds)),
           ),
         })),
     );
@@ -450,8 +549,13 @@ export default function TaskEditor() {
     setSteps((prev) =>
       prev.map((step) => ({
         ...step,
-        bindings: Object.fromEntries(
-          Object.entries(step.bindings).map(([field, value]) => [field, value === oldRef ? nextRef : value]),
+        bindings: mapStepBindings(step.bindings, (value) =>
+          mapBindingStrings(value, (text) => {
+            if (text === oldRef) return nextRef;
+            // 嵌套引用如 `@task.inputs.file.document_id` 同步改名
+            if (text.startsWith(`${oldRef}.`)) return nextRef + text.slice(oldRef.length);
+            return text;
+          }),
         ),
       })),
     );
@@ -472,12 +576,12 @@ export default function TaskEditor() {
     const removed = startInputs[index];
     setStartInputs((prev) => prev.filter((_, i) => i !== index));
     if (!removed?.name) return;
-    const removedRef = `${TASK_INPUT_PREFIX}${removed.name}`;
+    const removedName = removed.name;
     setSteps((prev) =>
       prev.map((step) => ({
         ...step,
-        bindings: Object.fromEntries(
-          Object.entries(step.bindings).filter(([, value]) => value !== removedRef),
+        bindings: mapStepBindings(step.bindings, (value) =>
+          filterBindingStrings(value, (text) => isTaskInputRefTo(text, removedName)),
         ),
       })),
     );
@@ -519,7 +623,7 @@ export default function TaskEditor() {
       const schema = catalogByCode[step.stepCode]?.input_schema ?? {};
       const bindings = bindingsFor(steps, step);
       const missing = Object.entries(schema).find(
-        ([field, spec]) => spec.required && !bindings[field]?.trim(),
+        ([field, spec]) => spec.required && isBindingEmpty(bindings[field]),
       );
       if (missing) {
         // 提示用「步骤名 + 字段名」而不是 node_id：画布上看到的是步骤名，node_id 只存在于数据里；
@@ -869,8 +973,9 @@ export default function TaskEditor() {
     const derived = step.stepCode === 'compile';
     const bindings = bindingsFor(steps, step);
     const outputEntries = Object.entries(outputSchema);
-    const describeBinding = (value: string): string => {
-      if (!value) return '—';
+    const describeBinding = (value: unknown): string => {
+      if (value === undefined || value === null || value === '') return '—';
+      if (typeof value !== 'string') return formatBindingValue(value);
       if (value.startsWith(TASK_INPUT_PREFIX)) {
         return `${t('taskCenter.editor.section.input')} · ${value.slice(TASK_INPUT_PREFIX.length)}`;
       }
@@ -916,16 +1021,44 @@ export default function TaskEditor() {
                   type="secondary"
                   style={{ fontSize: 12 }}
                   ellipsis
-                  title={bindings[field] ? describeBinding(bindings[field]) : undefined}
+                  title={!isBindingEmpty(bindings[field]) ? describeBinding(bindings[field]) : undefined}
                 >
-                  {describeBinding(bindings[field] ?? '')}
+                  {describeBinding(bindings[field])}
                 </Typography.Text>
+              ) : typeof bindings[field] !== 'string' && !isBindingEmpty(bindings[field]) ? (
+                // 常量或多来源数组等非表达式绑定：展示但原样保留，不能被下拉覆盖丢值；
+                // 提供清除入口，避免 N8b/N12 拒绝时用户无法移除该字段绑定。
+                <div style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+                  <Typography.Text
+                    type="secondary"
+                    style={{ fontSize: 12 }}
+                    ellipsis
+                    title={formatBindingValue(bindings[field])}
+                  >
+                    {formatBindingValue(bindings[field])}
+                  </Typography.Text>
+                  <Button
+                    size="small"
+                    type="link"
+                    danger
+                    disabled={locked}
+                    onClick={() =>
+                      updateStep(step.nodeId, {
+                        bindings: mapStepBindings(step.bindings, (value) =>
+                          value === bindings[field] ? REMOVED_BINDING : value,
+                        ),
+                      })
+                    }
+                  >
+                    {t('taskCenter.editor.action.clearBinding')}
+                  </Button>
+                </div>
               ) : (
                 <Select
                   size="small"
                   allowClear
                   disabled={locked}
-                  status={spec.required && !bindings[field] ? 'error' : undefined}
+                  status={spec.required && isBindingEmpty(bindings[field]) ? 'error' : undefined}
                   placeholder={t('taskCenter.editor.field.upstreamPlaceholder')}
                   // 空列表只放一句「无匹配项」保持下拉可见；完整说明在表头图标的 Tooltip 上
                   notFoundContent={
@@ -933,7 +1066,7 @@ export default function TaskEditor() {
                       {t('taskCenter.editor.field.noMatch')}
                     </Typography.Text>
                   }
-                  value={bindings[field] || undefined}
+                  value={typeof bindings[field] === 'string' && bindings[field] ? bindings[field] : undefined}
                   onChange={(value) =>
                     updateStep(step.nodeId, {
                       bindings: { ...step.bindings, [field]: (value as string | undefined) ?? '' },
@@ -1022,8 +1155,8 @@ export default function TaskEditor() {
               disabled={locked}
               style={{ flex: 1 }}
               value={step.onRetryExhausted}
-              onChange={(value) => updateStep(step.nodeId, { onRetryExhausted: value })}
-              // 只剩「终止流程」：继续执行（skip）不再作为可选项提供
+              onChange={() => updateStep(step.nodeId, { onRetryExhausted: 'terminate' })}
+              // 重试耗尽策略只保留「终止流程」（skip 已移除）
               options={[
                 { value: 'terminate', label: t('taskCenter.editor.options.stopFlow') },
               ]}

@@ -26,6 +26,8 @@ ALTER TABLE task_center.tasks
                 'knowledge_base.file.api_pull'::character varying,
                 'knowledge_base.file.api_push'::character varying,
                 'knowledge_base.file.storage_upload'::character varying,
+                'knowledge_base.semantic.publish'::character varying,
+                'knowledge_base.semantic.managed'::character varying,
                 'task_center.task.manual_run'::character varying
             ])::text[]
         )

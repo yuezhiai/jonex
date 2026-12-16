@@ -120,7 +120,7 @@ class FlowStep(BaseModel):
       的入参形状是一样的，见 §3.5 / §4.1 ①）。
 
     **自动重试（2026-11-18 加，需求 19）**：`max_retries`（0~3）+ `on_retry_exhausted`
-    （`terminate` 终止流程 / `skip` 跳过并继续）。执行超时复用已有的
+    （只支持 `terminate` 终止流程；`skip` 已移除）。执行超时复用已有的
     `timeout_seconds`，不另加字段。
     """
 
@@ -152,8 +152,8 @@ class FlowStep(BaseModel):
     on_retry_exhausted: StrictStr = Field(
         default="terminate",
         description=(
-            "重试耗尽后的策略：terminate（终止流程，下游 hold）/ "
-            "skip（跳过并继续，下游把这一步当依赖已满足）"
+            "重试耗尽后的策略：只支持 terminate（终止流程，下游 hold）；"
+            "skip（跳过并继续）已移除，发版校验 N18 会拒绝"
         ),
     )
     bind_inputs: Dict[StrictStr, Any] = Field(
@@ -274,8 +274,8 @@ class FlowConfig(BaseModel):
     **空草稿骨架**：
     `{"start": {"node_id": "start", "inputs": {}}, "steps": [], "end": {"node_id": "end", "outputs": {}}}`。
 
-    **没有 `fail_policy`**：失败 / 超时默认 hold；节点级可用 `max_retries` +
-    `on_retry_exhausted` 声明自动重试与「跳过并继续」。
+    **没有 `fail_policy`**：失败 / 超时默认 hold；节点级可用 `max_retries` 声明自动重试，
+    `on_retry_exhausted` 仅支持 `terminate`（重试耗尽后终止流程）。
 
     ── 与旧结构的兼容（必须保留） ──
 

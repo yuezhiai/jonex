@@ -169,7 +169,7 @@ class SubtaskItemResponse(BaseModel):
     subtask_name: Optional[str] = Field(default=None, description="给人看的名字")
     status: str = Field(
         default="pending",
-        description="pending / running / success / failed / timeout（一期没有 skipped：失败一律 hold）",
+        description="pending / running / success / failed / timeout / stopped",
     )
     depends_on: List[str] = Field(default_factory=list, description="它依赖哪些节点（node_id）")
     next_steps: List[str] = Field(default_factory=list, description="成功后激活哪些节点（node_id）")
@@ -219,7 +219,7 @@ class SubtaskAttemptItem(BaseModel):
     attempt: int = Field(description="第几次尝试（从 1 起）")
     execution_id: Optional[str] = Field(default=None, description="这次尝试的受理凭证")
     status: str = Field(
-        description="pending / running / success / failed / timeout（一期没有 skipped）"
+        description="pending / running / success / failed / timeout / stopped"
     )
     error_message: Optional[str] = Field(default=None, description="这次尝试的失败原因")
     inputs: Dict[str, Any] = Field(

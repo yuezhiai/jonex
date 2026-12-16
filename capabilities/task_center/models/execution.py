@@ -42,7 +42,7 @@ class Task(Base, TimestampMixin, AuditMixin):
 
     `created_by` / `updated_by` 存的是 **`user_id`（不是用户名）**，空值合法：
 
-    - **创建人**只在任务诞生那一刻写一次，之后不再变。触发器自动触发、内部系统调用
+    - **创建人**只在任务诞生那一刻写一次，之后不再变。内部系统调用
       这类「不是人点的」任务留空 —— 不是「没记上」，本来就没有人。
     - **更新人**只被「用户主动写这条任务」的操作写（如 `task.stop`）。**系统自己推进
       状态绝不写它**（派活抢占 / 消化上报 / 超时巡检都是后台循环干的），否则最后一次
@@ -80,7 +80,8 @@ class Task(Base, TimestampMixin, AuditMixin):
         CheckConstraint(
             "task_source IN ('knowledge_base.file.manual_upload','knowledge_base.file.api_pull',"
             "'knowledge_base.file.api_push','knowledge_base.file.storage_upload',"
-            "'task_center.task.manual_run')",
+            "'knowledge_base.semantic.publish','knowledge_base.semantic.managed',"
+            "'task_center.task.manual_run','open_api.task.execute')",
             name="ck_tc_task_source",
         ),
         {"schema": "task_center"},
@@ -106,24 +107,30 @@ class Task(Base, TimestampMixin, AuditMixin):
     space_id = Column(String(64), nullable=False)
     # 任务实例名：调用方在 `init_task` / `fire` 传了 `name` 就用它，没传（或只给空白）退回定义名 `task_definitions.name`
     task_name = Column(String(256), nullable=True)
-    # 是哪个触发触发的；只有直接 fire 不挂触发器时才为 NULL
+    # 原触发器关联字段；当前保留列定义以兼容历史数据
     trigger_id = Column(String(64), nullable=True)
     # **任务来源**（2026-10-13 加）：这条任务是哪个入口来的。取值是**协议层写死的枚举**
     # （`jonex_core.task_protocol.models.TASK_SOURCES`，格式 `{运行方 code}.{对象}.{通道}`，
     # 如 `knowledge_base.file.manual_upload`）—— 运行方填、这里存**原码**、前端按码映射文案。
     #
     # ⚠️ **可空，而且空是有意义的**（不是漏记，也**不要**给它加 NOT NULL）：
-    #   · 平台侧自己建的任务（定时触发 `fire_trigger`、人点「立即触发」）不是运行方发起的，
+    #   · 平台侧自己建的任务（历史 trigger_id 关联或人工触发）不是运行方发起的，
     #     本来就没有「来源入口」这个概念，留空是对的；
     #   · 这列诞生之前的存量任务行也没值。回填不了、也不该编一个。
     # 「必传」只落在 `init_task` 那条路上 —— 由 `TaskService.init_task` 用协议层的
     # `check_task_source` 判（非法值 1001），`fire` 本身不强制（`task.fire` 那条内部
     # 触发路径不传）。
     task_source = Column(String(64), nullable=True)
+    # 开放任务所有者 Key：只有开放 API 发起的任务有值，普通/内部任务为空。
+    open_api_key_id = Column(String(64), nullable=True)
     # 这次运行的任务级入参（按 config.input_schema 收口后的实值）。
     # 必须落库：编排里的 `@task.inputs.<key>` 在「下游某步依赖齐了、轮到填它的值」时才求值，
     # 那一刻离 fire 已经过去很久，只有这一列能给出任务级入参（§6.2）。
     inputs = Column(JSONB, nullable=True)
+    # 运行时「同一 key 并发 = 1」的任务级范围（2026-12-14）。
+    # 由前端执行接口按知识库类型检测后写入；调度器只读它，不查知识库。
+    # 形状：[{"step_code": "...", "key_inputs": ["..."]}]
+    concurrency_scopes = Column(JSONB, nullable=True)
     # 这条任务**实际用到哪些运行方**（创建时算好快照下来的 capability_id 列表，去重）。
     #
     # 为什么要在创建时钉死、而不是删任务时现查：`task.delete` 要逐个请运行方清掉自己侧
@@ -161,7 +168,9 @@ class Task(Base, TimestampMixin, AuditMixin):
             "task_name": self.task_name,
             "trigger_id": self.trigger_id,
             "task_source": self.task_source,
+            "open_api_key_id": self.open_api_key_id,
             "inputs": self.inputs or {},
+            "concurrency_scopes": self.concurrency_scopes or [],
             "current_attempt": self.current_attempt,
             "status": self.status,
             "error_message": self.error_message,
@@ -211,6 +220,10 @@ class TaskAttempt(Base):
     #: initial=任务首次运行 / task_retry=整条任务重试 / subtask_retry=子任务重试
     #: （控制台或知识库按钮）/ auto_retry=失败或超时后的自动重试
     start_reason = Column(String(32), nullable=False, default="initial")
+    #: 本次运行是由哪些节点的重试触发的（`subtask_retry` / `auto_retry`）。
+    #: 显式幂等凭据：响应丢失后重发时据此判断「这一步是否已在本次运行里重试过」，
+    #: 不靠 current_attempt/started_at 猜。
+    retry_nodes = Column(JSONB, nullable=True)
     error_message = Column(Text, nullable=True)
     # 失败原因的**代号 + 参数**（2026-10-10 加）：可翻译的那半。管理方存代号，
     # **读的时候**按请求的 `X-Lang` 现场渲染 —— 写它的多半是后台循环（超时 / 防僵尸 /
@@ -269,12 +282,23 @@ class Subtask(Base, TimestampMixin):
         Index("idx_tc_subtask_status", "status"),
         Index("idx_tc_subtask_tenant", "tenant_id"),
         Index("idx_tc_subtask_task", "task_id"),
+        # 2026-12-14：运行时「同一 key 并发 = 1」的硬约束。
+        Index(
+            "uq_tc_subtask_concurrency_running",
+            "tenant_id",
+            "step_code",
+            "concurrency_key",
+            unique=True,
+            postgresql_where=text(
+                "status = 'running' AND concurrency_key IS NOT NULL AND is_deleted = 0"
+            ),
+        ),
         # ⚠️ 本类同样**不走 `TenantMixin` / `SoftDeleteMixin`** —— 原因、以及
         # `ix_task_center_subtasks_tenant_id` / `ix_task_center_subtasks_is_deleted`
         # 那两条为什么不建，见 `Task.__table_args__` 那段（同一条规矩）。
-        # 下面这条 CHECK 同样出自 DDL（2026-11-18 加 `skipped`）。
+        # 下面这条 CHECK 同样出自 DDL（2026-12-14 移除 `skipped`）。
         CheckConstraint(
-            "status IN ('pending','running','success','failed','timeout','stopped','skipped')",
+            "status IN ('pending','running','success','failed','timeout','stopped')",
             name="ck_tc_sub_status",
         ),
         {"schema": "task_center"},
@@ -317,6 +341,11 @@ class Subtask(Base, TimestampMixin):
     )
     # bind_inputs 解析填值后的真实入参
     inputs = Column(JSONB, nullable=True)
+    # 派活时按任务级 `concurrency_scopes` 解析出的键（2026-12-14）。
+    # `concurrency_key` 是稳定编码后的比较值（唯一索引用它）；
+    # `concurrency_key_values` 是原值列表，供控制台/排查。
+    concurrency_key = Column(String(512), nullable=True)
+    concurrency_key_values = Column(JSONB, nullable=True)
     outputs = Column(JSONB, nullable=True)
     # 产出「去哪儿看」的引用（展示用，**不参与下游取参**）：运行方终态上报时带的数组，
     # 控制台读接口原样回给前端，前端据此调运行方自己的接口看详情（权限归运行方那侧判）。
@@ -375,6 +404,8 @@ class Subtask(Base, TimestampMixin):
             "auto_retries_used": self.auto_retries_used or 0,
             "on_retry_exhausted": self.on_retry_exhausted or "terminate",
             "inputs": self.inputs or {},
+            "concurrency_key": self.concurrency_key,
+            "concurrency_key_values": self.concurrency_key_values,
             "outputs": self.outputs,
             "output_refs": self.output_refs,
             "input_refs": self.input_refs,
@@ -415,7 +446,7 @@ class SubtaskAttempt(Base):
         Index("idx_tc_sa_created", "created_at"),
         # 同 `Task`：出处是 DDL，重复一份只为让 `create_all` 跟它对齐
         CheckConstraint(
-            "status IN ('pending','running','success','failed','timeout','stopped','skipped')",
+            "status IN ('pending','running','success','failed','timeout','stopped')",
             name="ck_tc_sa_status",
         ),
         {"schema": "task_center"},

@@ -52,8 +52,13 @@ class ControlPlaneClient(Protocol):
         operator_id: Optional[str] = None,
         task_id: Optional[str] = None,
         task_source: Optional[str] = None,
+        concurrency_scopes: Optional[List[Dict[str, Any]]] = None,
     ) -> ApiResponse[Dict[str, Any]]:
         """起一条新任务（§4.2 ②）。
+
+        `concurrency_scopes`（运行时「同一 key 并发 = 1」范围）：`TaskRuntime.submit`
+        每次都会以关键字传它（没配就是 `[]`），端口与适配器必须一并接住，否则提交
+        在适配器层就 `TypeError`。
 
         ── `task_source`（2026-10-13 加，**只做加法**：排在末尾、不影响任何已有参数）──
 

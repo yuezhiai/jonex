@@ -12,8 +12,8 @@
   `get_task`），走的是能力注册中心的 `execute`，落到本文件的
   `task.init_task` / `task.report_status` / `task.subtask_retry` /
   `task.subtask_retry_batch` / `task.subtask_get` / `task.get`；
-- **后台循环**自己去出站（§7.5：⓪ 触发抢占、① 派活、② 消化上报、③ 超时巡检 —— 这三趟会
-  出站，其中 ③ 是 2026-10-16 起「**判死之前先问一次运行方**」；④ 补收口不出站），由
+- **后台循环**自己去出站（① 派活、② 消化上报、③ 对账、④ 超时巡检 —— 其中 ④ 是
+  2026-10-16 起「**判死之前先问一次运行方**」；⑤ 补收口不出站），由
   `scheduler_service` 负责；派活走 §4.1 ① 的 `execute`；
 - **前端任务页面**（§4.4）经 Gateway → Sidecar `/invoke` 调**八个**接口：`task.console_page` /
   `task.console_subtask_list` 两个列表 + `task.console_detail` / `task.console_subtask_detail`
@@ -24,7 +24,7 @@
   **删除 / 详情这些写操作仍然一概不开** —— 加新的前端接口之前先回设计文档确认 §4.4 的边界；
   加**写**接口还要同步登记 `_ACTION_PERMISSIONS`，漏了就是「悄悄放行」。
 
-下面 `_build_dispatch` 里那三组（`def.*` / `trig.*` / `runner.*` 以及 §4.3 的 `task.*`）
+下面 `_build_dispatch` 里那几组（`def.*` / `runner.*` 以及 §4.3 的 `task.*`）
 是**对内的函数集**：由任务中心自己的后台循环、管理端调用方使用，**不经过
 `TaskCenterClient`**（那个 client 里只有 §4.1 **三个** + §4.2 **四个** + §4.3 的**两个读**
 （`get_subtask` / `get_task`），再加一个纯内部
@@ -57,6 +57,7 @@ from datetime import datetime
 from typing import Any, Callable, Dict, Optional
 
 from redis.exceptions import RedisError
+from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 try:  # pydantic>=1.10 的 v1 兼容命名空间优先（与各 DTO 的引入口径一致）
@@ -84,17 +85,51 @@ from jonex_core.common.exceptions import (
     ServiceUnavailableError,
     TenantIsolationError,
 )
+from jonex_core.common.audit import open_api_audit_context
 from jonex_core.common.i18n import translate
 from jonex_core.common.tenant import require_tenant
 
 from .dtos.definition import TaskDefinitionCreate, TaskDefinitionUpdate
 from .dtos.execution import ReportStatusRequest
-from .dtos.trigger import TaskTriggerCreate, TaskTriggerUpdate
 from .flows.registry import RunnerRegistry
 from .flows.runner_adapter import RunnerAdapter
-from .services import TaskDefinitionService, TaskService, TaskTriggerService
+from .services import TaskDefinitionService, TaskService
+from .services.open_task_service import OpenTaskService
 
 logger = logging.getLogger(__name__)
+
+
+async def derive_concurrency_scopes(session, tenant_id: str, kb_id: Optional[str]) -> list:
+    """前端执行接口内部：按知识库类型决定「同一 key 并发 = 1」的范围。
+
+    只在前端可见的执行接口（`def.run`）里调用；任务中心内核只消费结果、不查知识库。
+    查询失败按「不限制」降级，不阻断执行。
+    """
+    if not kb_id:
+        return []
+    try:
+        # 旁路查询包在保存点里：PostgreSQL 中一条 SQL 失败会把整个事务打成 aborted，
+        # 只 catch 异常不回滚的话，同一 session 上后续的建任务查询会全部被拒 ——
+        # 「降级为不限制」就会变成整个 def.run 失败。回滚保存点后主事务仍然可用。
+        async with session.begin_nested():
+            row = (
+                await session.execute(
+                    text(
+                        "SELECT kb_type FROM knowledge_base.knowledge_info "
+                        "WHERE tenant_id = :tenant_id AND id = :kb_id AND is_deleted = 0"
+                    ),
+                    {"tenant_id": tenant_id, "kb_id": kb_id},
+                )
+            ).first()
+    except Exception:  # noqa: BLE001 —— 旁路查询失败不能让执行失败
+        logger.warning(
+            "concurrency_scopes: knowledge_info 查询失败，按不限制降级 tenant=%s kb=%s",
+            tenant_id, kb_id, exc_info=True,
+        )
+        return []
+    if row is not None and str(row[0]) == "jonex_wiki":
+        return [{"step_code": "compile", "key_inputs": ["knowledge_id"]}]
+    return []
 
 
 #: `action` → 需要的权限码。**§4.4 开给前端的所有口全部登记**（2026-10-08 定、
@@ -103,7 +138,7 @@ logger = logging.getLogger(__name__)
 #: 与前端一致：`shell/src/utils/taskCenterEntry.ts` 的菜单码是 `task_center:read`，
 #: `pages/TaskCenter/index.tsx` 的 `canRead` / `canStop` 分别按这两个码收敛。
 #:
-#: 内部函数集（`def.*` / `trig.*` / `runner.*` 以及 `task.*` 里那几个）**不登记**：
+#: 内部函数集（`def.*` / `runner.*` 以及 `task.*` 里那几个）**不登记**：
 #: 它们由后台循环、管理端调用方与运行方调用，本来就没有 `user_id`，
 #: 而 `_check_action_permission` 的口径是「无 `user_id` 即放行」——写进来也命中不到。
 #:
@@ -143,6 +178,10 @@ _ACTION_PERMISSIONS: Dict[str, str] = {
     # 两个只读接口（租户内只读视图）
     "task.console_page": "task_center:read",
     "task.console_subtask_list": "task_center:read",
+    # 运行历史两个只读口（2026-12-14 补）：此前漏登记 = 登录即可读别空间运行记录，
+    # 与详情同口径补 `:read`（空间可见性在 service 层判）。
+    "task.attempt_list": "task_center:read",
+    "task.subtask_attempt_list": "task_center:read",
     # 详情两个（2026-10-13 加）：返回体与各自的**列表行完全一致**，所以同样只需读码。
     "task.console_detail": "task_center:read",
     "task.console_subtask_detail": "task_center:read",
@@ -160,8 +199,13 @@ _ACTION_PERMISSIONS: Dict[str, str] = {
     # 「只允许内部调用」的闸，见 `_force_param`。
     "task.delete": "task_center:write",
     "task.delete_batch": "task_center:write",
+    # 开放任务模板/绑定管理面（管理员调用，task_center 权限码 + 空间管理者双闸）。
+    "open_task.template_create": "task_center:write",
+    "open_task.template_update": "task_center:write",
+    "open_task.template_list": "task_center:read",
+    "open_task.binding_create": "task_center:write",
+    "open_task.binding_list": "task_center:read",
 }
-
 
 def _strict_bool(value, name: str) -> bool:
     """只接受真正的 `bool`（`None` = 没传 = False）。
@@ -214,10 +258,14 @@ async def _check_action_permission(request) -> None:
     调用方会判成「明确拒绝、不重发」（这正是想要的：没权限重发一万次还是没权限）。
     """
     action = request.payload.get("action")
+    if not request.user_id:
+        return
+    # 内部契约动作（task.init_task/report_status/subtask_retry 等）也会携带
+    # user_id —— 那是运行方转交的用户身份，用于 created_by / updated_by 记账，
+    # 不能把它当成「用户 JWT 直连」。用户 JWT 直连 Sidecar 的动作边界由
+    # sidecar.main._assert_user_jwt_dispatch 在入口按 auth_type 拦截。
     code = _ACTION_PERMISSIONS.get(action)
     if not code:
-        return
-    if not request.user_id:
         return
     from jonex_core.security.permission import has_permission
 
@@ -232,7 +280,7 @@ async def _check_action_permission(request) -> None:
 
 
 class TaskCenterCapability(BaseCapability):
-    """任务中心能力：编排定义 / 触发 / 任务执行 三条线的对内函数集。"""
+    """任务中心能力：编排定义 / 任务执行两条线的对内函数集。"""
 
     # 平台专用操作：**允许不带租户调用**（其余操作在入口一律先过 `require_tenant`）。
     #
@@ -263,13 +311,7 @@ class TaskCenterCapability(BaseCapability):
     # 定义的入参 schema。入口重复一遍等于把同一套规则写两处，早晚分叉。
     #
     # ⚠️ **新增操作时顺手补这一行**。漏补不会出错（只是那个操作漏参数时又回到
-    # 「执行失败」），但补上才叫一致。`trig.create` 那几个必填项同时也写在
-    # `TaskTriggerCreate` 里 —— 这张表先命中，所以调用方看到的是这条更直白的文案。
-    #
-    # `trig.create` 的 `cron_expr` / `misfire_policy` **刻意不列在这一行**：它们是
-    # 「触发器只等于定时」下的必填项，但"缺哪个"由服务层的 `cron_fields_incomplete`
-    # 报 —— 那句会说清「缺了它就没法决定到点发现错过了怎么办」，比在这里列一个
-    # 「缺少必填参数 cron_expr」有用得多。
+    # 「执行失败」），但补上才叫一致。
     _REQUIRED_KEYS: Dict[str, tuple] = {
         # ── 定义 def.* ──
         # `def.create`（需求 4）：只钉死 name。`space_id` **不在这里无条件必填** ——
@@ -277,6 +319,8 @@ class TaskCenterCapability(BaseCapability):
         # scope=system 则本来就不该有它。挡在入口会把平台内部建系统定义的路径打死
         # （`_PLATFORM_ACTIONS` 名单与 Sidecar 白名单都还保留着那条路径）。
         "def.create": ("name",),
+        # 运行方查单步默认超时：按 step_code 定位
+        "catalog.step_get": ("step_code",),
         # `def.list`（2026-11-27）：空间必填 —— 列表按空间收口，统计（执行次数 /
         # 最近执行）也按空间聚合；不给空间等于跨空间混算，直接挡在入口（1001）。
         "def.list": ("space_id",),
@@ -295,15 +339,6 @@ class TaskCenterCapability(BaseCapability):
         "def.version_get": ("definition_id", "version_no"),
         "def.version_publish": ("definition_id", "version_no"),
         "def.delete": ("definition_id",),
-        # ── 触发 trig.* ──
-        "trig.create": ("space_id", "definition_id", "trigger_key", "name"),
-        "trig.get": ("trigger_id",),
-        "trig.update": ("trigger_id",),
-        "trig.fire": ("trigger_id",),
-        "trig.pause": ("trigger_id",),
-        "trig.resume": ("trigger_id",),
-        "trig.delete": ("trigger_id",),
-        "trig.runs": ("trigger_id",),
         # ── 运行方 runner.* ──
         "runner.get": ("code",),
         # ── 执行 task.* ──
@@ -348,6 +383,14 @@ class TaskCenterCapability(BaseCapability):
         "task.console_subtask_stop": ("task_id", "node_id"),
         "task.console_task_retry": ("task_id",),
         "task.console_subtask_retry": ("task_id", "node_id"),
+        # ── 开放任务（open_api 运行时与模板/绑定管理面）──
+        "open_api_task_read": ("space_id",),
+        "open_api_task_execute": ("space_id", "action"),
+        "open_task.template_create": ("space_id", "name", "definition_id", "resource_manifest"),
+        "open_task.template_update": ("template_id",),
+        "open_task.template_list": ("space_id",),
+        "open_task.binding_create": ("key_id", "template_id"),
+        "open_task.binding_list": ("key_id",),
     }
 
     def __init__(self):
@@ -360,7 +403,7 @@ class TaskCenterCapability(BaseCapability):
     # ── 生命周期 ──────────────────────────────────────────
 
     async def initialize(self) -> None:
-        """起后台循环（触发抢占 → 派活 → 消化上报 → 超时巡检 → 补收口，§7.4、§7.5）。
+        """起后台循环（派活 → 消化上报 → 对账 → 超时巡检 → 补收口，§7.4、§7.5）。
 
         **恒开、不设开关**：这五趟是这个服务的心脏，没有「关掉」这个状态；
         多副本下不选主、靠 CAS 抢占，所以每一份都跑。
@@ -390,7 +433,7 @@ class TaskCenterCapability(BaseCapability):
             capability_name="任务中心",
             capability_type=CapabilityType.BUSINESS,
             version="v1",
-            description="任务编排（定义 / 版本 / 发版）、触发、任务执行与子任务调度",
+            description="任务编排（定义 / 版本 / 发版）、任务执行与子任务调度",
             author="jonex",
             input_schema={
                 "type": "object",
@@ -474,7 +517,8 @@ class TaskCenterCapability(BaseCapability):
             # 未登记的 action 不判权（内部函数集与运行方路径没有 `user_id`，本就命中不到）；
             # `PermissionDeniedError` 由下面的 `except JonexException` 兜住、按 3006 回给调用方。
             await _check_action_permission(request)
-            result = await handler(request, data)
+            with open_api_audit_context(request):
+                result = await handler(request, data)
             return CapabilityResponse.ok(request.request_id, result)
         except TenantIsolationError as exc:
             return CapabilityResponse.error(request.request_id, exc.code, exc.message)
@@ -573,15 +617,7 @@ class TaskCenterCapability(BaseCapability):
                 )
             ),
             "def.update": lambda r, d: self._update_definition_action(r, d),
-            "def.run": lambda r, d: self._execute(
-                lambda s: TaskDefinitionService(s).run_definition(
-                    d["definition_id"],
-                    d.get("inputs") or {},
-                    tenant_id=r.tenant_id,
-                    user_id=r.user_id,
-                    name=d.get("name"),
-                )
-            ),
+            "def.run": lambda r, d: self._run_definition_action(r, d),
             "def.copy": lambda r, d: self._execute(
                 lambda s: TaskDefinitionService(s).copy_definition(
                     d["definition_id"],
@@ -619,6 +655,9 @@ class TaskCenterCapability(BaseCapability):
             ),
             "def.steps": lambda r, d: self._execute(
                 lambda s: TaskDefinitionService(s).list_catalog_steps()
+            ),
+            "catalog.step_get": lambda r, d: self._execute(
+                lambda s: TaskDefinitionService(s).get_catalog_step(d["step_code"])
             ),
             "def.version_create": lambda r, d: self._execute(
                 lambda s: TaskDefinitionService(s).create_version(
@@ -660,59 +699,6 @@ class TaskCenterCapability(BaseCapability):
                     d["definition_id"], r.tenant_id, user_id=r.user_id
                 )
             ),
-            # ── 触发 trig.* ──
-            "trig.create": lambda r, d: self._execute(
-                lambda s: TaskTriggerService(s).create_trigger(
-                    r.tenant_id, d["space_id"], _from_request(TaskTriggerCreate, d)
-                )
-            ),
-            "trig.list": lambda r, d: self._execute(
-                # ⚠️ 这里**一律关键字传参**：`trigger_type` 那个筛选项已随「触发器只等于
-                # 定时」一并删除，而 `**` 展开**不会**替位置实参报「参数错位」——
-                # 少一个位置实参时，`page` / `page_size` 会安静地对到别的形参上去。
-                lambda s: TaskTriggerService(s).list_triggers(
-                    r.tenant_id,
-                    space_id=d.get("space_id"),
-                    definition_id=d.get("definition_id"),
-                    status=d.get("status"),
-                    **_page_params(d),
-                )
-            ),
-            "trig.get": lambda r, d: self._execute(
-                lambda s: TaskTriggerService(s).get_trigger(d["trigger_id"], r.tenant_id)
-            ),
-            "trig.update": lambda r, d: self._execute(
-                lambda s: TaskTriggerService(s).update_trigger(
-                    d["trigger_id"],
-                    r.tenant_id,
-                    # 先过一遍 DTO：可改字段白名单在它那儿（`space_id` 按 §4.3 压根改不了），
-                    # 同时把 `tenant_id` 这类"调用上下文"从报文里摘掉——带着它进 `**fields`
-                    # 会撞上 `update_trigger` 的 `tenant_id` 形参，直接 TypeError。
-                    # `exclude_unset` 保住「没给的不动」这个语义。
-                    # ⚠️ 它还额外保住了**「键在不在」这个信息**，服务层的 `fixed_version`
-                    # 就靠它区分「没传」（不动）与「显式传 null」（清空、切回最新已发布版）——
-                    # 别把这行改成手拼 `{k: d.get(k) for k in ...}`，那会把两者折叠成一支。
-                    # `_from_request` 让 pydantic 的字段校验失败也回 1001（见它的注释）。
-                    **_from_request(TaskTriggerUpdate, d).dict(exclude_unset=True),
-                )
-            ),
-            "trig.fire": lambda r, d: self._execute(
-                lambda s: TaskTriggerService(s).fire_trigger(d["trigger_id"], r.tenant_id)
-            ),
-            "trig.pause": lambda r, d: self._execute(
-                lambda s: TaskTriggerService(s).pause_trigger(d["trigger_id"], r.tenant_id)
-            ),
-            "trig.resume": lambda r, d: self._execute(
-                lambda s: TaskTriggerService(s).resume_trigger(d["trigger_id"], r.tenant_id)
-            ),
-            "trig.delete": lambda r, d: self._execute(
-                lambda s: TaskTriggerService(s).delete_trigger(d["trigger_id"], r.tenant_id)
-            ),
-            "trig.runs": lambda r, d: self._execute(
-                lambda s: TaskTriggerService(s).list_trigger_runs(
-                    d["trigger_id"], **_page_params(d), tenant_id=r.tenant_id
-                )
-            ),
             # ── 运行方 runner.* ──
             "runner.list": lambda r, d: self._execute(
                 lambda s: RunnerRegistry(s).list_runners()
@@ -728,16 +714,7 @@ class TaskCenterCapability(BaseCapability):
                     d["space_id"],
                     d.get("inputs") or {},
                     version_no=d.get("version_no"),
-                    # **刻意不传 `trigger_id`**：`task.fire` 是「不经触发器」那条路，
-                    # 报文里的 `trigger_id` 一律不收（§4.3 `task.fire` 的「前置条件」：「因此它**没有
-                    # `trigger_id` 参数** —— 走这条路生成的任务，`tasks.trigger_id`
-                    # 一律为 NULL」）。以前在这里透传 `d.get("trigger_id")`，等于让调用方
-                    # 能凭空给任务挂一个触发器 ID，把「两条路各自记什么」的界限抹掉了。
-                    # 要给 `tasks.trigger_id` 赋值只有一条路：`trig.fire`（它传 `row.id`）。
-                    #
-                    # `origin` 是**日志标签**（「这次是谁扣的扳机」），一个字节都不落库：
-                    # 裸字面量 `"manual"` 只是它的默认值，**跟触发器类型无关** ——
-                    # `TriggerType` 这个枚举已经随「触发器只等于定时」整个删掉了。
+                    # 报文里的 `trigger_id` 一律不收；任务由 `task.fire` 直接发起。
                     origin=d.get("origin", "manual"),
                     # 调用方自带的 id（可选）：给了就用它当主键，撞了已有任务抛
                     # `ResourceAlreadyExistsError`（1006）。**这一档要在文档里说清是
@@ -748,8 +725,10 @@ class TaskCenterCapability(BaseCapability):
                     task_id=d.get("task_id") or None,
                     # **`name` 刻意不透传**：`task.fire` 这条路的实例名一律取定义名
                     # （`fire` 里「没给就退回 `task_definitions.name`」那一段）。
-                    # 注意 `fire()` 的 `name` 参数**不能删** —— `task.init_task` 和
-                    # `fire_trigger` 都共用它，运行方 SDK 明确在传。
+                    # 注意 `fire()` 的 `name` 参数**不能删** —— `task.init_task`
+                    # 等入口共用它，运行方 SDK 明确在传。
+                    # 运行时“同一 key 并发 = 1”范围；不传 = 不限制。
+                    concurrency_scopes=d.get("concurrency_scopes") or [],
                 )
             ),
             "task.list": lambda r, d: self._execute(
@@ -777,7 +756,11 @@ class TaskCenterCapability(BaseCapability):
             ),
             "task.attempt_list": lambda r, d: self._execute(
                 lambda s: self._task_service(s).list_task_attempts(
-                    d["task_id"], **_page_params(d), tenant_id=r.tenant_id
+                    d["task_id"],
+                    **_page_params(d),
+                    tenant_id=r.tenant_id,
+                    # 与 console 读接口同一口径：服务层要按任务空间判可见性。
+                    user_id=r.user_id,
                 )
             ),
             "task.subtask_attempt_list": lambda r, d: self._execute(
@@ -787,6 +770,7 @@ class TaskCenterCapability(BaseCapability):
                     **_page_params(d),
                     attempt=_attempt_param(d),
                     tenant_id=r.tenant_id,
+                    user_id=r.user_id,
                 )
             ),
             "task.retry": lambda r, d: self._execute(
@@ -845,9 +829,9 @@ class TaskCenterCapability(BaseCapability):
             ),
             # ── 发起任务 init_task（§4.2 ②，运行方调的口子）──
             # `operator_id` 取 `r.user_id`：运行方是把请求上下文里的
-            # `user_id` 一起带上来的，落 `tasks.created_by`。拿不到就是空 —— 触发器
+            # `user_id` 一起带上来的，落 `tasks.created_by`。拿不到就是空 —— 内部
             # 和内部系统调用本来就没人，留空是对的，不是漏记。
-            "task.init_task": lambda r, d: self._execute(
+            "task.init_task": lambda r, d: self._execute_and_wake(
                 lambda s: self._task_service(s).init_task(
                     r.tenant_id,
                     d["definition_id"],
@@ -863,6 +847,8 @@ class TaskCenterCapability(BaseCapability):
                     # 任务来源（**必传**，已在 `_REQUIRED_KEYS` 里查过「键在不在」；
                     # 取值合不合法由 service 判，非法 1001）。
                     task_source=d.get("task_source"),
+                    # 运行时“同一 key 并发 = 1”范围；不传 = 不限制。
+                    concurrency_scopes=d.get("concurrency_scopes") or [],
                 )
             ),
             # ── 运行方上报（§4.2 ①，运行方改子任务状态的唯一入口）──
@@ -964,6 +950,46 @@ class TaskCenterCapability(BaseCapability):
                     user_id=r.user_id,
                 )
             ),
+            # ── 开放任务（2026-12-16）──
+            "open_api_task_read": lambda r, d: self._execute(
+                lambda s: OpenTaskService(s).read_tasks(r, d)
+            ),
+            "open_api_task_execute": lambda r, d: self._execute_and_wake(
+                lambda s: OpenTaskService(s).execute_task(
+                    r, d, task_service=self._task_service(s)
+                )
+            ),
+            "open_task.template_create": lambda r, d: self._execute(
+                lambda s: OpenTaskService(s).create_template(
+                    r.tenant_id,
+                    d["space_id"],
+                    user_id=r.user_id,
+                    data=d,
+                )
+            ),
+            "open_task.template_update": lambda r, d: self._execute(
+                lambda s: OpenTaskService(s).update_template(
+                    r.tenant_id,
+                    d["template_id"],
+                    user_id=r.user_id,
+                    data=d,
+                )
+            ),
+            "open_task.template_list": lambda r, d: self._execute(
+                lambda s: OpenTaskService(s).list_templates(
+                    r.tenant_id, d.get("space_id")
+                )
+            ),
+            "open_task.binding_create": lambda r, d: self._execute(
+                lambda s: OpenTaskService(s).bind_key(
+                    r.tenant_id, user_id=r.user_id, data=d
+                )
+            ),
+            "open_task.binding_list": lambda r, d: self._execute(
+                lambda s: OpenTaskService(s).list_bindings(
+                    r.tenant_id, d["key_id"]
+                )
+            ),
         }
 
     # ── 会话与返回值 ──────────────────────────────────────
@@ -987,6 +1013,40 @@ class TaskCenterCapability(BaseCapability):
         async with get_db_session() as session:
             result = await factory(session)
         return _plain(result)
+
+    async def _execute_and_wake(self, factory: Callable[[Any], Any]) -> Optional[Dict[str, Any]]:
+        """提交事务后叫醒调度循环（新任务不用等满一个兜底间隔）。"""
+        result = await self._execute(factory)
+        from .services.scheduler_service import wake_scheduler
+
+        wake_scheduler()
+        return result
+
+    async def _run_definition_action(
+        self, request: CapabilityRequest, data: Dict[str, Any]
+    ) -> Any:
+        """前端「执行定义」接口：在这里检测知识库类型，不塞进 SDK 方法。
+
+        知识库 id 由网关从 `def.run_bindings` 带过来；查不到就退回开始入参里的
+        `knowledge_id` / `knowledge_base_id`。检测结果只决定并发范围，不决定能否执行。
+        """
+
+        async def work(session):
+            kb_id = data.get("knowledge_id")
+            if not kb_id:
+                inputs = data.get("inputs") or {}
+                kb_id = inputs.get("knowledge_id") or inputs.get("knowledge_base_id")
+            scopes = await derive_concurrency_scopes(session, request.tenant_id, kb_id)
+            return await TaskDefinitionService(session).run_definition(
+                data["definition_id"],
+                data.get("inputs") or {},
+                tenant_id=request.tenant_id,
+                user_id=request.user_id,
+                name=data.get("name"),
+                concurrency_scopes=scopes,
+            )
+
+        return await self._execute(work)
 
     async def _create_definition_action(
         self, request: CapabilityRequest, data: Dict[str, Any]
@@ -1174,7 +1234,7 @@ def _internal_error_code(exc: Exception) -> int:
 def _from_request(model: Any, data: Dict[str, Any]) -> Any:
     """用**请求报文**构造 DTO —— 校验不通过就是「参数非法」，不是「执行失败」。
 
-    `trig.create` / `trig.update` 的参数要先过一遍各自的 DTO（字段白名单在那边）。
+    `def.*` 等带 DTO 的参数要先过一遍各自的 DTO（字段白名单在那边）。
     pydantic 校验不过抛的是 `ValidationError`，**它不是 `JonexException`** ——
     会一路漏到 `execute` 的兜底 `except`，回一句「执行失败」+ 一个按类型给的码
     （4xxx / 5xxx / 1000，见 `_internal_error_code`），而正确答案是 **1001 参数非法**
@@ -1225,9 +1285,9 @@ def _plain(value: Any) -> Any:
 def _page_params(data: Dict[str, Any]) -> Dict[str, int]:
     """解析并校验分页参数（§4.0）：`page` 从 1 起、`page_size` 必须是正整数。
 
-    七个"列一批"的 action 共用这一处（`def.list` / `trig.list` / `trig.runs` /
-    `task.list` / `task.attempt_list` / `task.subtask_attempt_list` /
-    `task.console_page`），口径才不会各写各的。
+    多个"列一批"的 action 共用这一处（`def.list` / `task.list` /
+    `task.attempt_list` / `task.subtask_attempt_list` / `task.console_page`），
+    口径才不会各写各的。
 
     **`page_size` 在这一层不设上限**：想一次全拉出来就传大一点（比如 1000），能力入口
     不拦也不报错——这是设计文档明写的，不是漏了。但 0 / 负数 / 非整数一律当「参数非法」

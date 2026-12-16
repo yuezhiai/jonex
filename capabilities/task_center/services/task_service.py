@@ -40,11 +40,12 @@
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, NamedTuple, Optional
 from uuid import uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -63,7 +64,11 @@ from jonex_core.common.i18n import translate
 from jonex_core.common.tenant import require_tenant
 from jonex_core.task_protocol.models import (
     TASK_SOURCES,
+    STEP_STATUS_FAILED,
+    STEP_STATUS_PENDING_DISPATCH,
     STEP_STATUS_RUNNING,
+    STEP_STATUS_SUCCEEDED,
+    STEP_STATUS_UNKNOWN,
     ExecutionEnvelope,
     check_error_reason,
     check_input_refs,
@@ -290,6 +295,15 @@ def _duration_seconds(
     if started is None or finished is None:
         return None
     return int((finished - started).total_seconds())
+
+
+def _duration_ms(
+    started: Optional[datetime], finished: Optional[datetime]
+) -> Optional[int]:
+    """耗时（毫秒），给不足 1 秒的任务展示用。"""
+    if started is None or finished is None:
+        return None
+    return int((finished - started).total_seconds() * 1000)
 
 
 def _normalize_status_filter(statuses: Optional[List[str]]) -> Optional[List[str]]:
@@ -579,7 +593,7 @@ def _check_task_source(task_source: Optional[str]) -> None:
     `_check_output_refs` / `_check_error_reason` 完全同一条理由。
 
     ⚠️ **`None` 在这里是不通过**：这条路（运行方发起）必传。平台侧自己建的任务
-    （定时触发 / 人工立即触发）走的是 `fire`，**不经过这里**，它们的 `task_source`
+    （人工立即触发 / 内部调用）走的是 `fire`，**不经过这里**，它们的 `task_source`
     留空是合法的（见 `Task.task_source` 列注释）。
     """
     problem = check_task_source(task_source)
@@ -731,7 +745,25 @@ class PreparedDispatch:
     node_id: str
     execution_id: str
     capability_id: str
+    #: 子任务被抢占为 running 的时刻。任务快照的 started_at 用它，
+    #: 而不是出站返回后的 now —— 同步执行的 handler（如 publish）会在
+    #: 出站里把活干完，用返回时刻会让任务时长恒为 0。
+    started_at: datetime
     dispatch: ExecutionDispatch
+
+
+class _TimeoutSettlement(NamedTuple):
+    """超时重试二次确认的结论（`_timeout_settled_in_runner` 的返回）。
+
+    - `settled=True`：旧执行确认已经结束、且没有可挽回的成功结果 → 可以新开一轮重试；
+    - `settled=False`：仍答 running / 问不到 / 状态不明 → 不能重试；
+    - `status=succeeded`：运行方其实已经成功（`report` 是它带回的完整上报报文）——
+      必须按成功收口，**绝不能**当「旧执行放开了」去重跑。
+    """
+
+    settled: bool
+    status: Optional[str] = None
+    report: Optional[dict] = None
 
 
 class TaskService:
@@ -774,6 +806,8 @@ class TaskService:
         operator_id: Optional[str] = None,
         task_id: Optional[str] = None,
         task_source: Optional[str] = None,
+        concurrency_scopes: Optional[list] = None,
+        open_api_key_id: Optional[str] = None,
     ) -> TaskItemResponse:
         """按锁定版本生成任务（`pending`）+ 首次运行 + 一套子任务（§4.3 `task.fire`）。
 
@@ -792,7 +826,7 @@ class TaskService:
         时间」，等第一个子任务真被派出去、任务转 `running` 时才写（§7.2）。
 
         **`operator_id` 是建这条任务的人**（`user_id`，落 `tasks.created_by`，只写这一次）：
-        不填就是「不是人点的」——触发器自动触发、内部系统调用都是这个情形，留空是**对的**，
+        不填就是「不是人点的」——内部系统调用都是这个情形，留空是**对的**，
         不是漏记。它纯记账，不参与任何校验或权限判定。
 
         **`task_id` 是调用方自己生成的 id**（可选）：给了就用它当主键，不传由模型默认值
@@ -801,7 +835,7 @@ class TaskService:
         **`task_source` 是本条任务的来源**（可选，2026-10-13 加）：原样落
         `tasks.task_source`，取值 ∈ 协议层 `TASK_SOURCES`。**这一层不判「必传」也不校验
         取值** —— 只有 `init_task` 那条对外路要求必传且合法（它在进来之前就判完了）；
-        内部触发路径（`fire_trigger` 的定时 / 人工立即触发）**不传**，落 NULL 是对的。
+        运行方 / 平台内部调用默认不传，落 NULL。
         """
         tenant_id = require_tenant(tenant_id)
         space_id = require_tenant(space_id)
@@ -848,12 +882,9 @@ class TaskService:
                 details={"definition_id": definition_id},
             )
         # 统一闸（需求 6/13/14）：草稿 / 已停用的定义不能起任务。
-        # 所有 fire 入口（task.fire / init_task / trig.fire / 调度）都汇聚到这里；
-        # 调度扫描另有一条「停用定义不扫」的 SQL 闸（见 trigger_repository.list_due_cron）。
+        # 所有 fire 入口（task.fire / init_task 等）都汇聚到这里。
         if definition.status != DefinitionStatus.PUBLISHED.value:
-            # 用 **1003（冲突）而不是 1001**：调度器把 1001/1002 当「配置类失败」
-            # 去 `pause_on_cron_failure` **永久暂停**触发器；而「定义刚被停用」是
-            # 可恢复的状态变化（重新发布即可），不该触发熔断（审计发现）。
+            # 用 1003（冲突）而不是 1001：定义刚被停用是可恢复的状态变化（重新发布即可）。
             raise ResourceConflictError(
                 message=translate(
                     "err.task_center.def.not_runnable",
@@ -927,9 +958,27 @@ class TaskService:
                 details={"definition_id": definition_id, "issues": issues},
             )
 
+        # 所有步骤能解析到的目标资源都必须在任务空间内（防自定义编排跨空间操作 KB）。
+        from .resource_scope_guard import validate_step_target_scope
+
+        await validate_step_target_scope(
+            self.session, tenant_id, task_space_id, config, normalized
+        )
+
+        # 统一并发范围推导：所有 fire 入口（def.run / task.fire / init_task）都在这里补默认
+        # 互斥范围；显式传入的同 step_code 配置优先。
+        from .resource_scope_guard import derive_auto_concurrency_scopes
+
+        auto_scopes = await derive_auto_concurrency_scopes(
+            self.session, tenant_id, config, normalized
+        )
+        concurrency_scopes = _merge_concurrency_scopes(
+            concurrency_scopes, auto_scopes
+        )
+
         # 任务实例名：调用方给了就用它（只给空白当没给），没给退回定义名。
         # `name` 不是字符串（JSON 里传了数字 / 对象）也当没给 —— 它只是给人看的标签，
-        # 不为它单开一个错误码，但也绝不让一个显示用的字段把整次调用炸掉。
+        # 不为它单开一个错误码，却也绝不让一个显示用的字段把整次调用炸掉。
         given_name = name.strip() if isinstance(name, str) else ""
         task_name = given_name or definition.name
 
@@ -951,7 +1000,10 @@ class TaskService:
             "trigger_id": trigger_id,
             # 来源原样落库（`None` = 平台侧自己发起的任务 / 老行，见列注释）
             "task_source": task_source,
+            "open_api_key_id": open_api_key_id,
             "inputs": normalized,
+            # 任务级“运行时同一 key 并发 = 1”范围；显式值 + 入口统一推导结果已合并。
+            "concurrency_scopes": concurrency_scopes or [],
             "runner_capability_ids": runner_capability_ids,
             "current_attempt": 1,
             "status": TaskStatus.PENDING.value,
@@ -979,6 +1031,7 @@ class TaskService:
             attempt=attempt,
             config=config,
         )
+        _validate_concurrency_scopes(concurrency_scopes, config, ctx.catalog_steps)
         # 入口步骤的依赖天然满足，诞生时就把它们的值填好，后台循环下一轮即可派活。
         for subtask in ctx.subtasks:
             if ctx.deps_satisfied(subtask):
@@ -1042,6 +1095,7 @@ class TaskService:
         operator_id: Optional[str] = None,
         task_id: Optional[str] = None,
         task_source: Optional[str] = None,
+        concurrency_scopes: Optional[list] = None,
     ) -> TaskItemResponse:
         """**运行方发起一条新任务**（§4.2 ②）—— 典型场景：知识库传完文件，要起一条文档处理任务。
 
@@ -1050,7 +1104,7 @@ class TaskService:
         改内部不该影响对外契约；对外只留 `init_task` 一个口子，将来要给「运行方发起的任务」
         加名额 / 频率限制也只改它。
 
-        **不经过触发器**：`trigger_id` 为 NULL、`origin` 是 `manual`（§3.5 `tasks.trigger_id`）。
+        `trigger_id` 为 NULL、`origin` 是 `manual`（§3.5 `tasks.trigger_id`）。
 
         **`name` 是这次任务的名字**（落 `tasks.task_name`，可选）：给了就用，**没给、或只给
         空白，退回定义名 `task_definitions.name`**。它只是给人看的标签，不参与校验也不影响
@@ -1086,7 +1140,7 @@ class TaskService:
         调的是同一个函数（这里相当于再守一道门，因为 `task.init_task` 这个 action 也能
         被直接调到）。
         ⚠️ **它只是记账标签**：不进 `inputs`、不决定跑哪条编排、不参与任何判定。
-        平台侧自己发的任务（定时触发 / 人工立即触发）走 `fire`、不传它，落 NULL 是**对的**。
+        平台侧自己发的任务（人工立即触发 / 内部调用）走 `fire`、不传它，落 NULL 是**对的**。
 
         调用完就不用管了 —— 后台调度循环会自动接手（扫到、抢占、派给运行方 `execute`）。
         """
@@ -1103,6 +1157,7 @@ class TaskService:
             operator_id=operator_id,
             task_id=task_id,
             task_source=task_source,
+            concurrency_scopes=concurrency_scopes,
         )
 
     # ========================================================
@@ -1475,13 +1530,10 @@ class TaskService:
             values["error_code"] = error_code
             values["error_params"] = error_params
 
-        # 2026-11-18（需求 19）：预算耗尽且策略是 skip 时，终态直接写 `skipped`。
-        # 预算还有的不用在这里改 —— 先按原终态收口，收口后再 re-arm（见下面的分支），
-        # 这样本次失败的尝试历史是完整的。
         # 运行方上报的「超时」按 `timeout` 终态收口（2026-11-27）：运行方只能报
         # success/failed，超时是失败的一种；原因码属于超时时归到和巡检判死同一个终态，
-        # 下游汇总、重试、skip 的语义就自然一致了。
-        final_status = _final_status_for_report(status, error_code, subtask)
+        # 下游汇总、重试的语义就自然一致了。重试耗尽一律终止流程，不再有 skipped。
+        final_status = _final_status_for_report(status, error_code)
 
         changed = await self._subtasks.transition_cas(
             subtask.tenant_id,
@@ -1515,7 +1567,6 @@ class TaskService:
                 in (
                     SubtaskStatus.FAILED.value,
                     SubtaskStatus.TIMEOUT.value,
-                    SubtaskStatus.SKIPPED.value,
                 )
                 else None
             ),
@@ -1527,7 +1578,6 @@ class TaskService:
                 in (
                     SubtaskStatus.FAILED.value,
                     SubtaskStatus.TIMEOUT.value,
-                    SubtaskStatus.SKIPPED.value,
                 )
                 else None
             ),
@@ -1537,7 +1587,6 @@ class TaskService:
                 in (
                     SubtaskStatus.FAILED.value,
                     SubtaskStatus.TIMEOUT.value,
-                    SubtaskStatus.SKIPPED.value,
                 )
                 else None
             ),
@@ -1549,10 +1598,7 @@ class TaskService:
             finished_at=now,
         )
 
-        if final_status in (
-            SubtaskStatus.SUCCESS.value,
-            SubtaskStatus.SKIPPED.value,
-        ):
+        if final_status == SubtaskStatus.SUCCESS.value:
             # ⓪ **旧运行不填下游**（判据与 `_aggregate` 开头那道闸同一句：本行运行是不是
             #    当前运行）。`_fill_downstream` 写的是**这一整套**子任务的 `inputs` —— 旧运行
             #    那一套是冻结的历史，往里写等于事后改掉「当时这条下游到底拿什么跑的」。
@@ -1560,9 +1606,6 @@ class TaskService:
             #    的报文不拒」，`_absorb` 放行、只收它自己那一行）。
             #    本行自己的 CAS 照做（上面那段）—— 被闸住的只有**跨行**的这两处写入
             #    （下游 inputs 与任务快照），任务快照那处由 `_aggregate` 自己挡。
-            #
-            #    `skipped` 与 `success` 同一支：跳过意味着「本步没有产出、但下游继续跑」，
-            #    所以也要给下游填值（下游引用的产出为空，按缺值走 default / 空值）。
             if ctx.attempt.attempt == ctx.task.current_attempt:
                 await self._fill_downstream(ctx, subtask)
             else:
@@ -1634,7 +1677,7 @@ class TaskService:
            静默忽略会让调用方以为筛了、实际拿到全部空间的任务；
         ② **顶层 `space_id` 传了值 → 校验归属**：不能拿别的租户的空间 ID 当查询条件
            （§4.0 那条通用规则点名了 `task.list`，见该节「`space_id` 也校验归属」
-           一段；实现与 `fire` / `trig.create` / `trig.list` / `def.create` 共用
+           一段；实现与 `fire` / `def.create` 共用
            `space_guard.require_owned_space`）；
         ③ **`status` 传了值 → 必须是合法任务状态**，非法直接拒（1001）；
         ④ **`task_source` 传了值 → 必须 ∈ 协议层 `TASK_SOURCES`**（写死枚举，2026-10-13 加），
@@ -1888,6 +1931,7 @@ class TaskService:
                         attempt.started_at if attempt is not None else row.started_at,
                         attempt.finished_at if attempt is not None else row.finished_at,
                     ),
+                    duration_ms=_duration_ms(row.started_at, row.finished_at),
                     trigger_type=trigger_type,
                     operator_name=names.get(getattr(row, "created_by", None) or ""),
                     total_tokens=tokens.get(row.id),
@@ -1938,6 +1982,7 @@ class TaskService:
             SubtaskConsoleItem(
                 **_localized_console_row(row),
                 duration_seconds=_duration_seconds(row.started_at, row.finished_at),
+                duration_ms=_duration_ms(row.started_at, row.finished_at),
             )
             for row in rows
         ]
@@ -1995,6 +2040,7 @@ class TaskService:
                 attempt.started_at if attempt is not None else row.started_at,
                 attempt.finished_at if attempt is not None else row.finished_at,
             ),
+            duration_ms=_duration_ms(row.started_at, row.finished_at),
             trigger_type=trigger_type,
             operator_name=names.get(getattr(row, "created_by", None) or ""),
             total_tokens=total_tokens,
@@ -2131,6 +2177,7 @@ class TaskService:
         return SubtaskConsoleItem(
             **_localized_console_row(row),
             duration_seconds=_duration_seconds(row.started_at, row.finished_at),
+            duration_ms=_duration_ms(row.started_at, row.finished_at),
         )
 
     async def get_subtask(
@@ -2160,14 +2207,21 @@ class TaskService:
         page: int = 1,
         page_size: int = 20,
         tenant_id: Optional[str] = None,
+        *,
+        user_id: Optional[str] = None,
     ) -> TaskAttemptList:
         """分页列某任务的运行历史（每次运行一条，只追加；查历史用它）。
 
         分页按 §4.0 的统一约定：`page` 从 1 起、`page_size` 不设上限，返回里带 `total`，
         **不做静默截断**。
+
+        两道闸与 `list_subtasks_console` / `get_task_console` 一致：`_require_task`
+        （租户归属）+ `require_space_visible`（当前用户能否看任务所在空间；内部调用
+        无 `user_id` 时按既有口径放行）。
         """
         tenant_id = require_tenant(tenant_id)
-        await self._require_task(tenant_id, task_id)
+        task = await self._require_task(tenant_id, task_id)
+        await require_space_visible(self.session, tenant_id, task.space_id, user_id)
         rows = await self._attempts.list_by_task(
             tenant_id, task_id, max(page - 1, 0) * page_size, page_size
         )
@@ -2187,6 +2241,8 @@ class TaskService:
         page_size: int = 20,
         attempt: Optional[int] = None,
         tenant_id: Optional[str] = None,
+        *,
+        user_id: Optional[str] = None,
     ) -> SubtaskAttemptList:
         """分页列某节点子任务的尝试历史（每次尝试一条，只追加；查历史用它，§4.3）。
 
@@ -2195,10 +2251,12 @@ class TaskService:
         「这个节点试了几次」看的正是这里 —— 别拿 `subtasks.current_attempt` 当历史，
         那只是个指针。
 
-        分页按 §4.0 的统一约定，跟同组的 `task.attempt_list` 一致。
+        分页按 §4.0 的统一约定，跟同组的 `task.attempt_list` 一致；
+        空间可见性校验同 `list_task_attempts`。
         """
         tenant_id = require_tenant(tenant_id)
         task = await self._require_task(tenant_id, task_id)
+        await require_space_visible(self.session, tenant_id, task.space_id, user_id)
         task_attempt = await self._attempt_of(tenant_id, task, attempt)
         subtask = await self._subtasks.get_subtask(tenant_id, task_attempt.id, node_id)
         self._require_subtask_row(subtask, task_id, node_id)
@@ -2241,6 +2299,7 @@ class TaskService:
         tenant_id: Optional[str] = None,
         *,
         user_id: Optional[str] = None,
+        open_api_key_id: Optional[str] = None,
     ) -> TaskItemResponse:
         """重跑整个任务（§4.3 `task.retry`）—— 先拿任务锁，再走 `_do_retry_task`。
 
@@ -2255,13 +2314,21 @@ class TaskService:
         """
         tenant_id = require_tenant(tenant_id)
         task = await self._require_task(tenant_id, task_id)
-        await require_space_visible(self.session, tenant_id, task.space_id, user_id)
+        if open_api_key_id is not None:
+            if getattr(task, "open_api_key_id", None) != open_api_key_id:
+                raise ResourceNotFoundError(message="任务不存在")
+        else:
+            await require_space_visible(self.session, tenant_id, task.space_id, user_id)
         async with task_lock(task_id, patient=True):
-            result = await self._do_retry_task(tenant_id, task_id)
+            result = await self._do_retry_task(
+                tenant_id, task_id, operator_id=user_id,
+            )
             await self._commit_locked_write()
             return result
 
-    async def _do_retry_task(self, tenant_id: str, task_id: str) -> TaskItemResponse:
+    async def _do_retry_task(
+        self, tenant_id: str, task_id: str, *, operator_id: Optional[str] = None,
+    ) -> TaskItemResponse:
         """`retry_task` 的锁内部分：插一条新运行、为它生成一套全新子任务、快照重置。
 
         **只对已终态（`completed` / `failed` / `stopped`）的任务开放**（`pending` / `running` 得先等它
@@ -2300,7 +2367,8 @@ class TaskService:
         # （连点 / 并发下不会插出两套运行；入库顺序与文档 §4.3 的 ①② 相反，但同在一个
         #  事务里，外面看不到中间态，效果等价且不必依赖唯一索引报错来兜）。
         reset = await self._tasks.reset_for_task_retry(
-            tenant_id, task.id, task.state_version, new_attempt_no
+            tenant_id, task.id, task.state_version, new_attempt_no,
+            operator_id=operator_id,
         )
         if not reset:
             raise ResourceConflictError(
@@ -2572,6 +2640,7 @@ class TaskService:
         added_next: Optional[Dict[str, List[str]]] = None,
         auto_retries_used: Optional[Dict[str, int]] = None,
         start_reason: str = "subtask_retry",
+        operator_id: Optional[str] = None,
     ) -> RunContext:
         """子任务重试：**新开一次运行**（attempt+1），旧运行原样保留为历史的一行。
 
@@ -2586,7 +2655,8 @@ class TaskService:
         """
         new_no = await self._attempts.next_attempt_no(task.id)
         reset = await self._tasks.reset_for_task_retry(
-            tenant_id, task.id, task.state_version, new_no
+            tenant_id, task.id, task.state_version, new_no,
+            operator_id=operator_id,
         )
         if not reset:
             raise ResourceConflictError(
@@ -2613,6 +2683,7 @@ class TaskService:
             attempt=new_no,
             status=AttemptStatus.PENDING.value,
             start_reason=start_reason,
+            retry_nodes=sorted(str(node) for node in retry_nodes),
             created_at=datetime.now(),
         )
         ctx = await self._build_context(
@@ -2640,6 +2711,9 @@ class TaskService:
                 continue
             row.status = old.status
             row.inputs = old.inputs
+            row.input_refs = old.input_refs
+            row.concurrency_key = old.concurrency_key
+            row.concurrency_key_values = old.concurrency_key_values
             row.outputs = old.outputs
             row.output_refs = old.output_refs
             row.error_message = old.error_message
@@ -2648,6 +2722,24 @@ class TaskService:
             row.started_at = old.started_at
             row.finished_at = old.finished_at
             row.auto_retries_used = old.auto_retries_used
+            # 结转节点的历史尝试行与 subtasks 主行保持一致：_build_context 刚给
+            # 新运行插的是 pending 行，不镜像就会出现「主行 success、历史行 pending」。
+            await self._subtask_attempts.set_status_cas(
+                row.tenant_id,
+                row.id,
+                row.current_attempt,
+                expect_statuses=[SubtaskAttemptStatus.PENDING.value],
+                next_status=row.status,
+                inputs=row.inputs,
+                input_refs=row.input_refs,
+                outputs=row.outputs,
+                output_refs=row.output_refs,
+                error_message=row.error_message,
+                error_code=row.error_code,
+                error_params=row.error_params,
+                started_at=row.started_at,
+                finished_at=row.finished_at,
+            )
         await self.session.flush()
         # 重试节点的入参按「结转后的上游产出」重算；批内后置步骤的上游还没跑完，
         # `deps_satisfied` 为假就等 `_fill_downstream` 补（与首次运行同一机制）。
@@ -2816,7 +2908,8 @@ class TaskService:
 
         # ① 新开一次运行（attempt+1）：上游沿用旧结果，只有这一步重新排队。
         fresh = await self._start_retry_attempt(
-            tenant_id, task, task_attempt, retry_nodes={node_id}
+            tenant_id, task, task_attempt, retry_nodes={node_id},
+            operator_id=operator_id,
         )
         row = fresh.by_key.get(node_id)
         if row is None:  # pragma: no cover —— 编排快照里一定有这个节点
@@ -2902,7 +2995,9 @@ class TaskService:
         # 上一次若真的落库了，任务已经被它拉回 `running`，正是前提①要拒的状态。
         if task.status not in TASK_TERMINAL_STATUSES:
             in_flight = _batch_in_flight_snapshots(
-                rows, task_current_attempt=task.current_attempt
+                rows,
+                retried_nodes=getattr(task_attempt, "retry_nodes", None) or [],
+                start_reason=getattr(task_attempt, "start_reason", None),
             )
             if in_flight is not None:
                 logger.info(
@@ -3012,6 +3107,7 @@ class TaskService:
             retry_nodes=set(ordered),
             added_deps=added,
             added_next=added_next,
+            operator_id=operator_id,
         )
         final = {
             node_id: fresh.by_key[node_id]
@@ -3034,6 +3130,7 @@ class TaskService:
         operator_id: Optional[str] = None,
         *,
         user_id: Optional[str] = None,
+        open_api_key_id: Optional[str] = None,
     ) -> TaskItemResponse:
         """停止任务（`task.stop`）—— 先拿任务锁，再走 `_do_stop_task`。
 
@@ -3051,7 +3148,12 @@ class TaskService:
         """
         tenant_id = require_tenant(tenant_id)
         task = await self._require_task(tenant_id, task_id)
-        await require_space_visible(self.session, tenant_id, task.space_id, user_id)
+        if open_api_key_id is not None:
+            # 开放任务路径：只认任务所有者 Key（显式校验，不依赖 user_id=None 放行分支）。
+            if getattr(task, "open_api_key_id", None) != open_api_key_id:
+                raise ResourceNotFoundError(message="任务不存在")
+        else:
+            await require_space_visible(self.session, tenant_id, task.space_id, user_id)
         async with task_lock(task_id, patient=True):
             result = await self._do_stop_task(tenant_id, task_id, operator_id)
             # 运行方名单**在锁内取**（纯读库、不出站）：出了锁这一段就提交了，而发通知要用它。
@@ -3651,7 +3753,7 @@ class TaskService:
         5. 释放锁 → 返回成功。
 
         `task_attempts` / `subtask_attempts` 历史原样保留（K4，供追溯）。**它不是幂等
-        成功**：重复调第二次按「找不到」处理（跟 `trig.delete` 不同）。
+        成功**：重复调第二次按「找不到」处理。
 
         **拿不到锁不清空跳过**：这是「调用方主动发起的写操作」，`patient=True` **有心等**（有界窗口 ≈3.15 秒，**不是死等** —— 窗口内拿不到照样抛 3007），
         仍拿不到就回可重试码让调用方自己重试（§7.2 ①）。
@@ -4108,6 +4210,26 @@ class TaskService:
             )
             return None
 
+        # 运行时互斥键：任务级 concurrency_scopes 里这一步对应的 scope。
+        # 键值从**步骤入参**取（已按 catalog input_schema 解析），不是任务入参。
+        concurrency_key, concurrency_key_values = _concurrency_key_for(
+            subtask.step_code, subtask.inputs, ctx.task.concurrency_scopes
+        )
+        if concurrency_key is not None and (
+            getattr(subtask, "concurrency_key", None) != concurrency_key
+            or getattr(subtask, "concurrency_key_values", None)
+            != concurrency_key_values
+        ):
+            # 历史行 / 没经过 `_fill_inputs` 的行：先把键补到 pending 行上，下一次扫描
+            # 才能按「同 key 已有 running」把它下推排除（不再占扫描窗）。抢占成功时
+            # `claim_pending` 会再写一遍同样的值；抢占撞互斥时这条补写仍会随事务提交。
+            await self._subtasks.set_pending_concurrency_key(
+                subtask.tenant_id,
+                subtask.id,
+                concurrency_key,
+                concurrency_key_values,
+            )
+
         # 先抢占再派活（§7.5 ①）：`execution_id` 在抢占前就生成好，抢占时一并落库。
         execution_id = str(uuid4())
         now = datetime.now()
@@ -4117,6 +4239,8 @@ class TaskService:
             subtask.state_version,
             execution_id,
             started_at=now,
+            concurrency_key=concurrency_key,
+            concurrency_key_values=concurrency_key_values,
         )
         if not claimed:
             return None  # 别的副本先抢到了，本轮跳过
@@ -4137,6 +4261,24 @@ class TaskService:
             started_at=now,
         )
 
+        open_api_authorization = None
+        if getattr(ctx.task, "open_api_key_id", None):
+            from .open_task_service import OpenTaskService
+
+            try:
+                open_api_authorization = await OpenTaskService(
+                    self.session
+                ).build_step_authorization(
+                    ctx.tenant_id, ctx.task, subtask, execution_id
+                )
+            except JonexException as exc:
+                await self._fail_subtask(
+                    ctx,
+                    subtask,
+                    str(exc.message or "开放任务步骤授权校验失败"),
+                )
+                return None
+
         return PreparedDispatch(
             tenant_id=ctx.tenant_id,
             task_id=ctx.task.id,
@@ -4144,6 +4286,7 @@ class TaskService:
             node_id=subtask.node_id,
             execution_id=execution_id,
             capability_id=capability_id,
+            started_at=now,
             dispatch=ExecutionDispatch(
                 tenant_id=ctx.tenant_id,
                 space_id=ctx.task.space_id,
@@ -4159,6 +4302,7 @@ class TaskService:
                 # 取自子任务行（建任务时已按 `steps[].timeout_seconds` 固化），
                 # 派活这里不反查版本表。
                 timeout_seconds=subtask.timeout_seconds,
+                open_api_authorization=open_api_authorization,
             ),
         )
 
@@ -4286,7 +4430,9 @@ class TaskService:
         now = datetime.now()
         if result.disposition is DispatchDisposition.ACCEPTED:
             # 有子任务真派出去了 → 任务（连同这次运行）转「跑着」（§7.2）。
-            await self._mark_run_started(ctx, now)
+            # 用抢占时刻而不是出站返回时刻：同步 handler 会在出站调用里把活干完，
+            # 用返回时刻会让任务耗时恒为 0s。
+            await self._mark_run_started(ctx, prepared.started_at)
             return True
 
         # `REJECTED`：**明确没派出去** —— 两种成因：
@@ -4364,14 +4510,8 @@ class TaskService:
         不再收 `operator_id`。那条路上的操作人由 `_do_stop_subtask` 自己带进 `_aggregate`。
         """
         now = datetime.now()
-        # 需求 19（2026-11-19 审计补齐）：派活失败与「上报失败 / 超时」走同一套收口语义。
-        # 原来这里无条件落 failed：配了 `max_retries` 一次都不用、配了
-        # `on_retry_exhausted=skip` 也不会跳——同一编排的配置语义随失败发生在哪一步而变。
-        next_status = (
-            SubtaskStatus.SKIPPED.value
-            if _skip_ready(subtask)
-            else SubtaskStatus.FAILED.value
-        )
+        # 派活失败与「上报失败 / 超时」走同一套收口语义：重试耗尽一律终止流程（failed）。
+        next_status = SubtaskStatus.FAILED.value
         failed = await self._close_subtask_row(
             subtask, error_message, error_code=error_code, error_params=error_params,
             now=now, next_status=next_status,
@@ -4386,13 +4526,10 @@ class TaskService:
             next_status,
             error_message,
         )
-        if next_status == SubtaskStatus.FAILED.value and _can_auto_retry(subtask):
+        if _can_auto_retry(subtask):
             # 还有预算 → 排回 pending，不下游 hold、不汇总。
             if await self._try_auto_retry(ctx, subtask, created_at=now):
                 return
-        if next_status == SubtaskStatus.SKIPPED.value:
-            # 跳过并继续：给下游填值（产出为空，按缺值走），再汇总。
-            await self._fill_downstream(ctx, subtask)
         # 下游 hold（**什么都不做**，§6.3）：直接汇总任务终态。
         await self._aggregate(ctx)
 
@@ -4581,12 +4718,8 @@ class TaskService:
             {"seconds": subtask.timeout_seconds},
             f"跑了超过 {subtask.timeout_seconds} 秒还没结果，判定超时",
         )
-        # 需求 19：预算耗尽且策略 skip → 终态写 skipped（下游当依赖已满足继续跑）
-        final_status = (
-            SubtaskStatus.SKIPPED.value
-            if _skip_ready(subtask)
-            else SubtaskStatus.TIMEOUT.value
-        )
+        # 重试耗尽一律终止流程：超时终态为 timeout（下游 hold）。
+        final_status = SubtaskStatus.TIMEOUT.value
         changed = await self._subtasks.transition_cas(
             subtask.tenant_id,
             subtask.id,
@@ -4632,10 +4765,7 @@ class TaskService:
         #     （§7.2）；**延迟重试那条路是例外** —— 必须先收口再重派，调度器会把通知留在
         #     锁内发完（见 `_timeout_one` 的注释）。
         #     没给（单测 / 直调）时**不发**，只记 warning（下面那段说明）。
-        if (
-            final_status == SubtaskStatus.TIMEOUT.value
-            and ctx.attempt.attempt == ctx.task.current_attempt
-        ):
+        if ctx.attempt.attempt == ctx.task.current_attempt:
             if notify_out is None:
                 # 直调（单测 / 脚本，没有提交后发通知的调用方）：**不发**。
                 # 能力名单要查 `runner_definitions`（快照为空的老任务），必须在判死事务
@@ -4674,7 +4804,7 @@ class TaskService:
         # 不会留下永远 running 的运行行），再把待重试节点交给 `deferred_out`；由调度器
         # 发完超时通知、确认运行方收口后调 `resume_timeout_retry`。不 defer（单测/直调）
         # 时保持旧口径立即重试。
-        if final_status == SubtaskStatus.TIMEOUT.value and _can_auto_retry(subtask):
+        if _can_auto_retry(subtask):
             if (
                 defer_retry
                 and deferred_out is not None
@@ -4686,6 +4816,9 @@ class TaskService:
                     ctx.attempt.id,
                     AttemptStatus.FAILED.value,
                     finished_at=now,
+                    error_message=subtask.error_message,
+                    error_code=subtask.error_code,
+                    error_params=subtask.error_params,
                 )
                 deferred_out.append(
                     {"subtask_id": subtask.id, "node_id": subtask.node_id}
@@ -4697,10 +4830,7 @@ class TaskService:
                 return True
             if await self._try_auto_retry(ctx, subtask, created_at=now):
                 return True
-        if final_status == SubtaskStatus.SKIPPED.value:
-            # 跳过并继续：给下游填值（产出为空，按缺值走），再汇总。
-            await self._fill_downstream(ctx, subtask)
-        # 终止策略下：下游 hold（§6.3 固定「保持原样」），直接汇总。
+        # 终止流程：下游 hold（§6.3 固定「保持原样」），直接汇总。
         await self._aggregate(ctx)
         return True
 
@@ -4742,6 +4872,28 @@ class TaskService:
         # 否则会出现「扫出来了、对不上话」或者反过来漏判。
         multiplier = get_config().TASK_CENTER_PENDING_STUCK_TIMEOUT
         stuck_after = subtask.timeout_seconds * multiplier
+
+        # 运行时互斥等待：同 key 已有 running 时，这条 pending 是在合法排队，
+        # 不按普通僵尸判 timeout。
+        waiting_key, _ = _concurrency_key_for(
+            subtask.step_code, subtask.inputs, ctx.task.concurrency_scopes
+        )
+        if waiting_key:
+            if await self._subtasks.has_running_concurrency_key(
+                subtask.tenant_id, subtask.step_code, waiting_key
+            ):
+                return False
+            # 持有者刚结束、这一轮派活还没轮到这条（扫描窗/全局名额/任务锁）时，
+            # 按「释放时刻」重新给一个完整宽限期；否则拿它进队列时的旧 updated_at
+            # 判，会把只是合法排队的行直接判 timeout。
+            released_at = await self._subtasks.concurrency_key_released_at(
+                subtask.tenant_id, subtask.step_code, waiting_key
+            )
+            if released_at is not None:
+                if released_at.tzinfo is not None:
+                    released_at = released_at.astimezone().replace(tzinfo=None)
+                if (now - released_at).total_seconds() < stuck_after:
+                    return False
         # 2026-11-19 第二轮审计：扫描→判死之间可能发生「派活失败 → 自动重试 re-arm」
         # （reset_for_retry + _fill_inputs 会把 updated_at 刷成现在）。旧快照不能再判死
         # 刚重新排队的行，否则派活失败自动重试对最长排队的节点完全失效。
@@ -4756,14 +4908,8 @@ class TaskService:
             {"seconds": stuck_after},
             f"就绪后超过 {stuck_after} 秒一直没派出去，判定超时",
         )
-        # 2026-11-18 审计：预算耗尽 + skip 策略时，卡死同样按「跳过并继续」收口 ——
-        # 否则同一节点「running 超时」会 skipped、而「排队卡死」会 timeout，
-        # 两条终态入口对同一种「没跑成」给出相反结论（任务 failed vs completed）。
-        final_status = (
-            SubtaskStatus.SKIPPED.value
-            if _skip_ready(subtask)
-            else SubtaskStatus.TIMEOUT.value
-        )
+        # 重试耗尽一律终止流程：卡死同样按 timeout 收口。
+        final_status = SubtaskStatus.TIMEOUT.value
         changed = await self._subtasks.transition_cas(
             subtask.tenant_id,
             subtask.id,
@@ -4806,10 +4952,6 @@ class TaskService:
             subtask.node_id,
             subtask.current_attempt,
         )
-
-        # 跳过并继续：给下游填值（产出为空，按缺值走），再收尾。
-        if final_status == SubtaskStatus.SKIPPED.value:
-            await self._fill_downstream(ctx, subtask)
 
         # 立刻重判一次收尾（D2b：`running` 分支回到 D2、`pending` 分支走 C7 —— 也就是
         # 「一到终态就走一次收尾」这条总则，跟它原本的触发原因无关）。
@@ -4979,6 +5121,11 @@ class TaskService:
         # 转换只发生在这一处（见 `flow_validator.coerce_file_values`）。
         subtask.inputs = coerce_file_values(
             getattr(catalog_step, "input_schema", None), inputs
+        )
+        # 运行时互斥键随入参一并落库（pending 阶段就写）：派活/防僵尸的扫描 SQL 要用它
+        # 把「同 key 已有 running」的等待行下推排除，避免它们占满扫描窗饿死其它任务。
+        subtask.concurrency_key, subtask.concurrency_key_values = _concurrency_key_for(
+            subtask.step_code, subtask.inputs, ctx.task.concurrency_scopes
         )
         # 显式推一次时间。`inputs` 算出来跟库里**完全相同**时（典型是两边都是 `{}`：该步
         # 既没有 `bind_inputs` 也不引用上游产出），SQLAlchemy 判定属性无变化、不会发
@@ -5698,6 +5845,9 @@ class TaskService:
             ctx.attempt.id,
             AttemptStatus.FAILED.value,
             finished_at=datetime.now(),
+            error_message=subtask.error_message,
+            error_code=subtask.error_code,
+            error_params=subtask.error_params,
         )
         try:
             fresh = await self._start_retry_attempt(
@@ -5756,14 +5906,31 @@ class TaskService:
         # **二次确认是最终依据**（2026-12-02）：回执 accepted 只说明请求被受理，运行方
         # 可能在收口失败时回成功；反过来回执丢了/超时也不代表没收拾干净。所以先问一次
         # 「旧执行还在不在跑」—— 确认已放开才重试；问不到、还答 running 都不重试。
-        confirmed = await self._timeout_settled_in_runner(
+        verdict = await self._timeout_settled_in_runner(
             ctx, row, receipt_settled=settled
         )
-        if not confirmed:
+        if isinstance(verdict, bool):
+            # 兼容测试/旧替身直接返回 bool
+            verdict = _TimeoutSettlement(settled=verdict)
+        if verdict.status == STEP_STATUS_SUCCEEDED:
+            # 运行方明确答「已经成功」：绝不能新开一轮重跑（重复执行 + 真实结果被终态闸丢）。
+            # 把带回的结果按成功收口；收不了（报文不合法/竞态）也按超时汇总，不重跑。
+            recovered = await self._recover_timeout_as_success(
+                ctx, row, verdict.report
+            )
+            if not recovered:
+                logger.error(
+                    "[TaskCenter] 超时二次确认答 succeeded，但结果无法按成功收口，"
+                    "按超时终态汇总（不重跑）task=%s node=%s",
+                    ctx.task.id, row.node_id,
+                )
+                await self._aggregate(ctx)
+            return False
+        if not verdict.settled:
             logger.warning(
                 "[TaskCenter] 超时自动重试跳过：二次确认未通过"
-                "（回执 accepted=%s）task=%s node=%s",
-                settled, ctx.task.id, row.node_id,
+                "（回执 accepted=%s status=%s）task=%s node=%s",
+                settled, verdict.status, ctx.task.id, row.node_id,
             )
             await self._aggregate(ctx)
             return False
@@ -5785,21 +5952,24 @@ class TaskService:
 
     async def _timeout_settled_in_runner(
         self, ctx: RunContext, subtask: Subtask, *, receipt_settled: bool
-    ) -> bool:
-        """开新运行前二次确认：运行方那边确实没有在跑的执行（2026-12-02）。
+    ) -> _TimeoutSettlement:
+        """开新运行前二次确认：运行方那边是什么状态（2026-12-02；2026-12-14 分档）。
 
         `task_stopped` 收到 `ACCEPTED` 只说明请求被受理，运行方仍可能在收口失败时
         回成功；反过来通知超时/回执丢失也不代表没收干净。所以这里用只读的
-        `query_step_status` 再问一次，**以它的结果为准**：
+        `query_step_status` 再问一次，**以它的结果为准**，并按状态分档：
 
-        - 有 REMOTE 运行方答 `running` → False；
-        - REMOTE 问不到（None）→ False，宁可不重试；
-        - 只要确认过 REMOTE（且都不在跑）→ True，**不看回执**（回执丢了也能重试）；
+        - `running` → 未收口，不能重试；
+        - 问不到（None）/ 不认识的取值 → 保守，不能重试；
+        - `succeeded` → 旧执行其实**已经成功**（`report` 是完整的成功上报）：
+          不能当「旧执行放开了」去重跑；交给 `_recover_timeout_as_success` 按成功收口；
+        - `failed` → 旧执行已经结束并失败：按原自动重试策略可以重试；
+        - `pending_dispatch` / `unknown` → 运行方确认没有在跑的执行：可以重试；
         - 全是 LOCAL / MOCK（没有查询通道）→ 只能退回 `receipt_settled`，
           否则本地部署的自动重试永远无法发生。
         """
         if not subtask.execution_id:
-            return True
+            return _TimeoutSettlement(settled=True)
         envelope = ExecutionEnvelope(
             tenant_id=ctx.task.tenant_id,
             space_id=ctx.task.space_id,
@@ -5816,8 +5986,9 @@ class TaskService:
                 "[TaskCenter] 超时重试二次确认失败：任务没有可查询的运行方 task=%s",
                 ctx.task.id,
             )
-            return False
+            return _TimeoutSettlement(settled=False)
         remote_checked = False
+        last_status: Optional[str] = None
         for capability_id in capabilities:
             try:
                 spec = get_locator().get_spec(capability_id)
@@ -5826,7 +5997,7 @@ class TaskService:
                     "[TaskCenter] 超时重试二次确认失败：运行方 %s 落地方式不可查 task=%s",
                     capability_id, ctx.task.id,
                 )
-                return False
+                return _TimeoutSettlement(settled=False)
             if spec.mode != CapabilityMode.REMOTE:
                 continue
             remote_checked = True
@@ -5837,18 +6008,157 @@ class TaskService:
                     "task=%s node=%s capability=%s",
                     ctx.task.id, subtask.node_id, capability_id,
                 )
-                return False
-            if answer.status == STEP_STATUS_RUNNING:
+                return _TimeoutSettlement(settled=False)
+            status = answer.status
+            last_status = status
+            if status == STEP_STATUS_RUNNING:
                 logger.warning(
                     "[TaskCenter] 超时重试二次确认：运行方仍答 running，放弃本次重试 "
                     "task=%s node=%s capability=%s execution=%s",
                     ctx.task.id, subtask.node_id, capability_id,
                     subtask.execution_id,
                 )
-                return False
+                return _TimeoutSettlement(settled=False, status=status)
+            if status == STEP_STATUS_SUCCEEDED:
+                logger.warning(
+                    "[TaskCenter] 超时重试二次确认：运行方答 succeeded（其实已成功），"
+                    "不重跑、按真实成功收口 task=%s node=%s execution=%s",
+                    ctx.task.id, subtask.node_id, subtask.execution_id,
+                )
+                return _TimeoutSettlement(
+                    settled=False, status=status, report=answer.report
+                )
+            if status in (STEP_STATUS_FAILED, STEP_STATUS_PENDING_DISPATCH, STEP_STATUS_UNKNOWN):
+                # 旧执行已结束（失败）或确认没在跑：可以按原重试策略新开一轮。
+                continue
+            # 不认识的取值：保守处理，不重试。
+            logger.warning(
+                "[TaskCenter] 超时重试二次确认遇到未知状态 %r，保守不重试 "
+                "task=%s node=%s capability=%s",
+                status, ctx.task.id, subtask.node_id, capability_id,
+            )
+            return _TimeoutSettlement(settled=False, status=status)
         if not remote_checked:
             # 没有可查询的 REMOTE 运行方（LOCAL / MOCK）：只能信通知回执。
-            return receipt_settled
+            return _TimeoutSettlement(settled=receipt_settled, status=last_status)
+        return _TimeoutSettlement(settled=True, status=last_status)
+
+    async def _recover_timeout_as_success(
+        self, ctx: RunContext, subtask: Subtask, report: Optional[dict]
+    ) -> bool:
+        """超时二次确认拿到 `succeeded`：把刚判成 `timeout` 的这一行改回真实成功。
+
+        这是唯一一处 `timeout → success` 的窄修正：调用方持任务锁，目标行是本轮
+        超时巡检刚写成 `timeout` 的当前运行（上游还没填、下游还没放行）。报告形状与
+        拉式对账 `_query_one` 同口径校验；不合法就返回 False（调用方按超时汇总，绝不重跑）。
+        """
+        if subtask.status != SubtaskStatus.TIMEOUT.value:
+            return False
+        if ctx.attempt.attempt != ctx.task.current_attempt:
+            return False
+        if not isinstance(report, dict):
+            logger.error(
+                "[TaskCenter] 超时二次确认答成功但没带结果报文，无法按成功收口 "
+                "task=%s node=%s",
+                ctx.task.id, subtask.node_id,
+            )
+            return False
+        payload = dict(report)
+        outputs = payload.get("outputs")
+        if not isinstance(outputs, dict):
+            logger.error(
+                "[TaskCenter] 超时二次确认答成功但 outputs 不是对象，无法按成功收口 "
+                "task=%s node=%s report=%r",
+                ctx.task.id, subtask.node_id, str(report)[:200],
+            )
+            return False
+        problem = check_error_reason(
+            payload.get("error_code"), payload.get("error_params")
+        )
+        if problem is None:
+            problem = check_output_refs(payload.get("output_refs"))
+        if problem is None:
+            problem = check_input_refs(payload.get("input_refs"))
+        if problem is not None:
+            logger.error(
+                "[TaskCenter] 超时二次确认答成功的报文没通过协议校验，无法按成功收口 "
+                "task=%s node=%s reason=%s",
+                ctx.task.id, subtask.node_id, problem[0],
+            )
+            return False
+
+        now = datetime.now()
+        values: Dict[str, Any] = {
+            "finished_at": now,
+            "outputs": outputs,
+            # 成功收口把超时那一次写下的失败原因三件套清掉
+            "error_message": None,
+            "error_code": None,
+            "error_params": None,
+        }
+        if payload.get("output_refs") is not None:
+            values["output_refs"] = payload.get("output_refs")
+        if payload.get("input_refs") is not None:
+            values["input_refs"] = payload.get("input_refs")
+        changed = await self._subtasks.transition_cas(
+            subtask.tenant_id,
+            subtask.id,
+            expect_statuses=[SubtaskStatus.TIMEOUT.value],
+            next_status=SubtaskStatus.SUCCESS.value,
+            expect_version=subtask.state_version,
+            expect_execution_id=subtask.execution_id,
+            **values,
+        )
+        if not changed:
+            logger.warning(
+                "[TaskCenter] 超时转成功修正 CAS 落空（状态已被别处改动）task=%s node=%s",
+                ctx.task.id, subtask.node_id,
+            )
+            return False
+        _apply_local(subtask, status=SubtaskStatus.SUCCESS.value, **values)
+        # 尝试历史行同步：timeout → success，并清掉超时原因
+        attempt_values: Dict[str, Any] = {
+            "finished_at": now,
+            "outputs": outputs,
+            "error_message": None,
+            "error_code": None,
+            "error_params": None,
+        }
+        if payload.get("output_refs") is not None:
+            attempt_values["output_refs"] = payload.get("output_refs")
+        if payload.get("input_refs") is not None:
+            attempt_values["input_refs"] = payload.get("input_refs")
+        synced = await self._subtask_attempts.set_status_cas(
+            subtask.tenant_id,
+            subtask.id,
+            subtask.current_attempt,
+            expect_statuses=[SubtaskAttemptStatus.TIMEOUT.value],
+            next_status=SubtaskAttemptStatus.SUCCESS.value,
+            **attempt_values,
+        )
+        if not synced:
+            logger.warning(
+                "[TaskCenter] 超时转成功：尝试历史行未同步（可能缺历史行）"
+                "task=%s node=%s attempt=%s",
+                ctx.task.id, subtask.node_id, subtask.current_attempt,
+            )
+        # 运行行在延迟重试第一阶段已被收成 failed；改回 completed（只允许 failed→completed）
+        repaired = await self._attempts.recover_failed_as_completed(
+            ctx.task.tenant_id, ctx.attempt.id, finished_at=now
+        )
+        if not repaired:
+            logger.info(
+                "[TaskCenter] 超时转成功：运行行未处于 failed（无需/无法修正）"
+                "task=%s attempt=%s",
+                ctx.task.id, ctx.attempt.attempt,
+            )
+        # 成功产出要照常喂给下游并结束任务；_aggregate 会重读子任务，看到 success。
+        await self._fill_downstream(ctx, subtask)
+        await self._aggregate(ctx)
+        logger.info(
+            "[TaskCenter] 超时二次确认改为按真实成功收口 task=%s node=%s",
+            ctx.task.id, subtask.node_id,
+        )
         return True
 
     async def _open_attempt_row(
@@ -5977,12 +6287,15 @@ class TaskService:
             return None
         if row.status not in (SubtaskStatus.PENDING.value, SubtaskStatus.RUNNING.value):
             return None
-        # 旧语义（同一次运行里重置）看的是「这一步被重置过」的指纹（per-node 计数 > 1）；
-        # 新语义（子任务重试**新开一次运行**）里新运行的计数是 1，指纹换成
-        # 「任务已经跑到第 2+ 次运行、这一步还在排队且**尚未派活**」。
-        if row.current_attempt <= 1 and not (
-            task.current_attempt > 1 and row.started_at is None
-        ):
+        # 只看当前运行的显式重试凭据：本次运行是不是由包含该节点的重试创建的。
+        # 不再用 started_at/current_attempt 猜 —— 步骤一旦被派活 started_at 非空，
+        # 旧判据会把已生效的重试误报成 1003；也会把未重试的 pending 节点误认成成功。
+        if getattr(attempt, "start_reason", None) != "subtask_retry":
+            return None
+        retried_nodes = getattr(attempt, "retry_nodes", None) or []
+        if not isinstance(retried_nodes, (list, tuple, set)):
+            return None
+        if node_id not in retried_nodes:
             return None
         logger.info(
             "[TaskCenter] 子任务重试判为重发（上一次已生效）：task=%s node=%s status=%s attempt=%s",
@@ -6192,7 +6505,13 @@ class TaskService:
 
     @staticmethod
     def _stop_targets(task: Task, subtasks: List[Subtask]) -> List[Subtask]:
-        """这次停止该置停哪些子任务；`running` 任务一个都判不了就抛冲突（`task.stop` 的核心判定）。
+        """这次停止该置停哪些子任务。
+
+        2026-12-03 起**允许只剩 running 子任务时停止**：任务快照收成
+        stopped，运行方收到 `task_stopped` 通知后做协作取消（发布任务会在
+        切 active 前检查取消标记并清理 shadow）。running 行本身仍不在这里
+        改状态，由它跑完上报；`_aggregate` 的终态闸保证任务不会被翻回去。
+
 
         **两个分支都只挑 `pending`，`running` 的一个都不碰**（用户口径）：正在跑的活
         杀不掉（运行方没有「停止」这个动作 —— 收口之后那条 `task_stopped` 是**通知**，
@@ -6205,8 +6524,8 @@ class TaskService:
 
         - **还有 `pending` 的**：置停这些还没开始的，正在跑的一个都不动。
         - **一个 `pending` 都没有、而底下确实有活**（任务已在 `running`，**或者**有子任务
-          `running`）→ **拒绝**：能停的只剩已经派出去的活，而它们杀不掉，收下这次停止
-          等于给调用方一个「停了」的假象。
+          `running`）→ **允许停止**：任务收成 `stopped`，运行方收到通知后协作取消；
+          正在跑的活仍不在这里改状态，跑完照常上报，但任务终态不会被翻回去。
         - **一个 `pending` 都没有、底下也没有活**（一行子任务都没有的空任务）→ **照收**：
           没有「没有可停的」这一说 —— 这种任务**没有任何子任务可派**，谁也推不动它，
           拒掉它就再没有别的办法能收掉它（会永远停在 `pending`）。
@@ -6238,18 +6557,10 @@ class TaskService:
         #    上面三扇门随即全开 —— **代价是等待，不是「只能人工改库」**。
         #    （想让它更快可以改这一支的判据、或改 `_require_deletable` ② 里那个 `pending`
         #    的口径，二者任一即可；但那只是缩短等待，不必为此加一条新路径。）
-        still_running = any(s.status == SubtaskStatus.RUNNING.value for s in subtasks)
-        if not targets and (
-            task.status == TaskStatus.RUNNING.value or still_running
-        ):
-            raise ResourceConflictError(
-                message=translate(
-                    "err.task_center.task.stop_no_pending_subtask",
-                    params={"task_id": task.id},
-                    fallback="不存在未开始的子任务，无法停止任务",
-                ),
-                details={"task_id": task.id, "status": task.status},
-            )
+        # 允许「只剩 running 子任务」时停止：任务快照先收成 stopped，
+        # 运行方收到 task_stopped 通知后做协作取消（如发布任务在切 active
+        # 前检查 cancel_requested）。running 子任务本身仍按约定不在这里改状态，
+        # 它跑完照常上报，但任务终态不会被翻回去。
         return targets
 
 
@@ -6267,9 +6578,9 @@ def _max_retries_of(step: Dict[str, Any]) -> int:
 
 
 def _on_retry_exhausted_of(step: Dict[str, Any]) -> str:
-    """重试耗尽策略：terminate（默认）/ skip。"""
+    """重试耗尽策略：仅支持 terminate（skip 已移除；历史值按 terminate 兜底）。"""
     value = step.get("on_retry_exhausted", "terminate")
-    return value if value in ("terminate", "skip") else "terminate"
+    return value if value == "terminate" else "terminate"
 
 
 #: 旧契约 → 新契约的字段名映射（2026-11-18 合并后的变量改名）。
@@ -6322,34 +6633,191 @@ def _can_auto_retry(subtask: Subtask) -> bool:
     return (subtask.auto_retries_used or 0) < (subtask.max_retries or 0)
 
 
-def _skip_ready(subtask: Subtask) -> bool:
-    """预算已耗尽、且策略是「跳过并继续」。"""
-    return (
-        (subtask.on_retry_exhausted or "terminate") == "skip"
-        and not _can_auto_retry(subtask)
-    )
-
-
-def _final_status_for_report(
-    status: str, error_code: Optional[str], subtask: Subtask
-) -> str:
+def _final_status_for_report(status: str, error_code: Optional[str]) -> str:
     """上报的 `status` → 子任务**落库终态**（2026-11-27 抽出来，便于单测钉住分叉）。
 
-    三档，顺序有讲究：
+    两档：
       1. 运行方只能报 success/failed；**原因码属于超时**的 failed 按 `timeout` 收口
          （与平台巡检判死同一语义，任务汇总走 `SUBTASK_FAILED_STATUSES`）；
-      2. 预算耗尽且策略 `skip` → 终态 `skipped`（失败/超时都适用；下游当依赖已满足）；
-      3. 其余原样（success / failed）。
+      2. 其余原样（success / failed）。
+    重试耗尽策略只剩 `terminate`，上报终态不再转换出 `skipped`。
     """
-    final = status
     if status == SubtaskStatus.FAILED.value and error_code in _TIMEOUT_ERROR_CODES:
-        final = SubtaskStatus.TIMEOUT.value
-    if (
-        final in (SubtaskStatus.FAILED.value, SubtaskStatus.TIMEOUT.value)
-        and _skip_ready(subtask)
-    ):
-        final = SubtaskStatus.SKIPPED.value
-    return final
+        return SubtaskStatus.TIMEOUT.value
+    return status
+
+
+def _scope_input_alias(key: str) -> Optional[str]:
+    """并发键字段的新旧别名（knowledge_id ↔ knowledge_base_id / document_id ↔ document）。"""
+    if key in _LEGACY_INPUT_ALIASES:
+        return _LEGACY_INPUT_ALIASES[key]
+    for old, new in _LEGACY_INPUT_ALIASES.items():
+        if new == key:
+            return old
+    return None
+
+
+def _merge_concurrency_scopes(
+    explicit: Optional[list], auto: Optional[list]
+) -> Optional[list]:
+    """合并显式范围与自动推导范围；None 视为空列表，非法形态留给严格校验。"""
+    if explicit is None:
+        return list(auto or [])
+    if not isinstance(explicit, list):
+        return explicit
+    merged = list(explicit)
+    existing = {
+        item.get("step_code")
+        for item in merged
+        if isinstance(item, dict) and isinstance(item.get("step_code"), str)
+    }
+    for item in auto or []:
+        code = item.get("step_code") if isinstance(item, dict) else None
+        if code and code not in existing:
+            merged.append(item)
+            existing.add(code)
+    return merged
+
+
+def _concurrency_key_for(
+    step_code: str, inputs: Optional[Dict[str, Any]], scopes: Optional[list]
+) -> tuple[Optional[str], Optional[list]]:
+    """按任务级 `concurrency_scopes` 解析某一步的运行时互斥键。
+
+    配了该步 scope 就始终生成键：key_inputs 缺值写 `null`（同缺值互相限制，不静默
+    退化成无限制）；序列化后超过 512 字符时改用 sha256 摘要，避免写库 DataError。
+    """
+    for item in scopes or []:
+        if not isinstance(item, dict) or item.get("step_code") != step_code:
+            continue
+        keys = [k for k in (item.get("key_inputs") or []) if isinstance(k, str)]
+        if not keys:
+            return None, None
+        input_map = inputs or {}
+        values = []
+        for key in keys:
+            if key in input_map:
+                values.append(input_map.get(key))
+            else:
+                alias = _scope_input_alias(key)
+                values.append(input_map.get(alias) if alias else None)
+        encoded = json.dumps(values, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded) > 512:
+            import hashlib as _hashlib
+
+            encoded = "sha256:" + _hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+        return encoded, values
+    return None, None
+
+
+def _validate_concurrency_scopes(
+    scopes: Optional[list], config: Dict[str, Any], catalog_steps: Dict[str, Any]
+) -> None:
+    """校验任务级 `concurrency_scopes`：步骤码、键字段、长度和实际绑定都必须对得上。"""
+    if not scopes:
+        return
+    if not isinstance(scopes, list):
+        raise InvalidParameterError(message="concurrency_scopes 必须是数组")
+    steps_by_code: Dict[str, list] = {}
+    for step in config.get("steps") or []:
+        if isinstance(step, dict) and isinstance(step.get("step_code"), str):
+            steps_by_code.setdefault(step["step_code"], []).append(step)
+    for item in scopes:
+        if not isinstance(item, dict):
+            raise InvalidParameterError(
+                message="concurrency_scopes 的每一项必须是对象"
+            )
+        unexpected = set(item) - {"step_code", "key_inputs"}
+        if unexpected:
+            raise InvalidParameterError(
+                message=f"concurrency_scopes 含未知字段：{sorted(unexpected)}",
+                details={"fields": sorted(unexpected)},
+            )
+        step_code = item.get("step_code")
+        key_inputs = item.get("key_inputs")
+        if not isinstance(step_code, str) or not step_code.strip():
+            raise InvalidParameterError(
+                message="concurrency_scopes 的 step_code 必填"
+            )
+        if len(step_code) > 64:
+            raise InvalidParameterError(
+                message="concurrency_scopes 的 step_code 不能超过 64 个字符",
+                details={"step_code_length": len(step_code)},
+            )
+        if step_code not in steps_by_code:
+            raise InvalidParameterError(
+                message=f"concurrency_scopes.step_code {step_code!r} 不在本编排的步骤里",
+                details={"step_code": step_code},
+            )
+        if (
+            not isinstance(key_inputs, list)
+            or not key_inputs
+            or len(key_inputs) > 16
+            or not all(
+                isinstance(k, str) and k.strip() and len(k) <= 64
+                for k in key_inputs
+            )
+        ):
+            raise InvalidParameterError(
+                message="concurrency_scopes.key_inputs 必须是不超过 16 个的非空字符串数组",
+                details={"step_code": step_code},
+            )
+        if len(set(key_inputs)) != len(key_inputs):
+            raise InvalidParameterError(
+                message="concurrency_scopes.key_inputs 不能包含重复字段",
+                details={"step_code": step_code, "key_inputs": key_inputs},
+            )
+        catalog_step = (catalog_steps or {}).get(step_code)
+        schema = (getattr(catalog_step, "input_schema", None) or {})
+        nodes = steps_by_code.get(step_code) or []
+        for key in key_inputs:
+            aliases = tuple(
+                a for a in (
+                    _scope_input_alias(key),
+                    *( _scope_input_alias(x) or "" for x in (_scope_input_alias(key) or "",) ),
+                ) if a
+            )
+            spec = schema.get(key)
+            schema_key = key
+            if not isinstance(spec, dict):
+                for alias in (_scope_input_alias(key),):
+                    if alias and isinstance(schema.get(alias), dict):
+                        spec = schema.get(alias)
+                        schema_key = alias
+                        break
+            if not isinstance(spec, dict):
+                raise InvalidParameterError(
+                    message=(
+                        f"concurrency_scopes.key_inputs 里的 {key!r} "
+                        f"不在步骤 {step_code!r} 的 input_schema 里"
+                    ),
+                    details={"step_code": step_code, "key_input": key},
+                )
+            if spec.get("type") not in ("string", "number", "boolean"):
+                raise InvalidParameterError(
+                    message=(
+                        f"concurrency_scopes.key_inputs 的 {key!r} 必须是标量字段"
+                    ),
+                    details={"step_code": step_code, "key_input": key},
+                )
+            for node in nodes:
+                bind = node.get("bind_inputs")
+                accepted = {key, schema_key}
+                alias = _scope_input_alias(key)
+                if alias:
+                    accepted.add(alias)
+                if not isinstance(bind, dict) or not (accepted & set(bind)):
+                    raise InvalidParameterError(
+                        message=(
+                            f"concurrency_scopes.key_inputs 的 {key!r} "
+                            f"在节点 {node.get('node_id', step_code)!r} 未绑定"
+                        ),
+                        details={
+                            "step_code": step_code,
+                            "node_id": node.get("node_id", step_code),
+                            "key_input": key,
+                        },
+                    )
 
 
 def _timeout_of(step: Dict[str, Any], catalog_step: Any) -> int:
@@ -6496,7 +6964,8 @@ def _require_batch_node_ids(task_id: str, node_ids: Any) -> List[str]:
 def _batch_in_flight_snapshots(
     rows: List[Subtask],
     *,
-    task_current_attempt: int = 1,
+    retried_nodes: Any = None,
+    start_reason: Any = None,
 ) -> Optional[List[SubtaskItemResponse]]:
     """这一批是不是**全都已经排上队了**（上一次其实成了、只是响应没回来）？
 
@@ -6514,13 +6983,15 @@ def _batch_in_flight_snapshots(
     ⚠️ 与单步那处同一句忠告：**它一个字都不改**，返回的是读来的快照。真正落库的那一次
     已经把该写的都写了；这里再写一遍就是把同一个重跑做第二次。
     """
+    if start_reason != "subtask_retry":
+        return None
+    retried = set(retried_nodes) if isinstance(retried_nodes, (list, tuple, set)) else set()
+    if not retried:
+        return None
     for row in rows:
         if row.status not in (SubtaskStatus.PENDING.value, SubtaskStatus.RUNNING.value):
             return None
-        # 与单步那档同口径：旧语义看 per-node 计数，新语义看「任务已第 2+ 次运行且尚未派活」。
-        if row.current_attempt <= 1 and not (
-            task_current_attempt > 1 and row.started_at is None
-        ):
+        if row.node_id not in retried:
             return None
     return [SubtaskItemResponse(**row.to_dict()) for row in rows]
 

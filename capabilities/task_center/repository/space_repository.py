@@ -42,7 +42,7 @@ class SpaceRepository:
     async def exists_for_tenant(self, tenant_id: str, space_id: str) -> bool:
         """这个空间是不是**当前租户名下**的、且没被删。
 
-        已软删的空间按「不属于」处理——空间删了就不该再往里面建触发器、起任务。
+        已软删的空间按「不属于」处理——空间删了就不该再往里面建定义、起任务。
         租户 / 空间任一为空都直接判否（`require_tenant` 会拦掉默认租户与非法字符）。
         """
         if not tenant_id or not space_id:

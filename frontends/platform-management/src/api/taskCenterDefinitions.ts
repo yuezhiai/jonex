@@ -45,7 +45,7 @@ export interface FlowStep {
   sort?: number;
   timeout_seconds: number;
   max_retries?: number;
-  on_retry_exhausted?: 'terminate' | 'skip';
+  on_retry_exhausted?: 'terminate';
   bind_inputs?: Record<string, unknown>;
   downstream_on_retry?: boolean;
   downstream_on_stop?: boolean;

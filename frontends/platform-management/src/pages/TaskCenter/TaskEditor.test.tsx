@@ -402,6 +402,42 @@ describe('TaskEditor 保存', () => {
     expect(config.end).toEqual({ node_id: 'end', outputs: {} });
   });
 
+  it('保存时原样保留非字符串/多来源绑定与下游联动开关', async () => {
+    getDefinitionVersion.mockResolvedValue({
+      ...VERSION,
+      config: {
+        ...VERSION.config,
+        steps: [
+          {
+            ...VERSION.config.steps[0],
+            downstream_on_retry: false,
+            downstream_on_stop: false,
+            bind_inputs: {
+              document: { const: 'doc.pdf' },
+              knowledge_id: '@task.inputs.knowledge_id',
+              multi_source: ['@task.inputs.document', '@task.inputs.knowledge_id'],
+            },
+          },
+          VERSION.config.steps[1],
+        ],
+      },
+    });
+    await renderEditor();
+    await makeDirty();
+    fireEvent.click(screen.getByText('common.save'));
+
+    await waitFor(() => expect(saveOrchestration).toHaveBeenCalledTimes(1));
+    const config = saveOrchestration.mock.calls[0][1];
+    const parseStep = config.steps[0];
+    expect(parseStep.bind_inputs.document).toEqual({ const: 'doc.pdf' });
+    expect(parseStep.bind_inputs.multi_source).toEqual([
+      '@task.inputs.document',
+      '@task.inputs.knowledge_id',
+    ]);
+    expect(parseStep.downstream_on_retry).toBe(false);
+    expect(parseStep.downstream_on_stop).toBe(false);
+  });
+
   it('发布：改过配置后同一个接口换 status，成功后重取定义', async () => {
     await renderEditor();
     await makeDirty();
@@ -425,6 +461,119 @@ describe('TaskEditor 保存', () => {
     const config = saveOrchestration.mock.calls[0][1];
     expect(Object.keys(config.start.inputs)).toEqual(['doc', 'knowledge_id']);
     expect(config.steps[0].bind_inputs.document).toBe('@task.inputs.doc');
+  });
+
+  it('改流程入参名时同步更新数组/对象内的嵌套引用', async () => {
+    getDefinitionVersion.mockResolvedValue({
+      ...VERSION,
+      config: {
+        ...VERSION.config,
+        steps: [
+          {
+            ...VERSION.config.steps[0],
+            bind_inputs: {
+              document: '@task.inputs.document',
+              knowledge_id: '@task.inputs.knowledge_id.meta',
+              multi_source: [
+                { nested: '@task.inputs.knowledge_id.owner' },
+                '@task.inputs.document',
+              ],
+            },
+          },
+          VERSION.config.steps[1],
+        ],
+      },
+    });
+    await renderEditor();
+    // 第二个开始入参是 knowledge_id；改名为 kid
+    fireEvent.change(screen.getAllByPlaceholderText('taskCenter.editor.field.varNamePlaceholder')[1], {
+      target: { value: 'kid' },
+    });
+
+    fireEvent.click(screen.getByText('common.save'));
+    await waitFor(() => expect(saveOrchestration).toHaveBeenCalledTimes(1));
+    const config = saveOrchestration.mock.calls[0][1];
+    expect(config.steps[0].bind_inputs.knowledge_id).toBe('@task.inputs.kid.meta');
+    expect(config.steps[0].bind_inputs.multi_source).toEqual([
+      { nested: '@task.inputs.kid.owner' },
+      '@task.inputs.document',
+    ]);
+    expect(config.steps[1].bind_inputs.knowledge_id).toBe('@task.inputs.kid.meta');
+  });
+
+  it('删除流程入参时递归清理数组/对象内引用，并移除被删空的容器', async () => {
+    listCatalogSteps.mockResolvedValue(
+      CATALOG.map((item) => ({
+        ...item,
+        input_schema: {
+          ...item.input_schema,
+          knowledge_id: { ...item.input_schema.knowledge_id, required: false },
+        },
+      })),
+    );
+    getDefinitionVersion.mockResolvedValue({
+      ...VERSION,
+      config: {
+        ...VERSION.config,
+        steps: [
+          {
+            ...VERSION.config.steps[0],
+            bind_inputs: {
+              document: '@task.inputs.document',
+              knowledge_id: ['@task.inputs.knowledge_id.a', '@task.inputs.knowledge_id.b'],
+              multi_source: ['@task.inputs.knowledge_id.x', '@task.inputs.document'],
+            },
+          },
+          VERSION.config.steps[1],
+        ],
+      },
+    });
+    await renderEditor();
+    fireEvent.click(screen.getAllByLabelText('taskCenter.editor.action.removeInput')[1]);
+    fireEvent.click(screen.getByText('common.save'));
+    await waitFor(() => expect(saveOrchestration).toHaveBeenCalledTimes(1));
+    const config = saveOrchestration.mock.calls[0][1];
+    expect(config.steps[0].bind_inputs.knowledge_id).toBeUndefined();
+    expect(config.steps[0].bind_inputs.multi_source).toEqual(['@task.inputs.document']);
+    expect(config.steps[0].bind_inputs.document).toBe('@task.inputs.document');
+  });
+
+  it('非字符串绑定可以清除，保存时不再下发', async () => {
+    listCatalogSteps.mockResolvedValue([
+      {
+        ...CATALOG[0],
+        input_schema: {
+          ...CATALOG[0].input_schema,
+          extra: { type: 'object', abstract: true, required: false },
+        },
+      },
+      CATALOG[1],
+    ]);
+    getDefinitionVersion.mockResolvedValue({
+      ...VERSION,
+      config: {
+        ...VERSION.config,
+        steps: [
+          {
+            ...VERSION.config.steps[0],
+            bind_inputs: {
+              document: '@task.inputs.document',
+              knowledge_id: '@task.inputs.knowledge_id',
+              extra: { const: 'x' },
+            },
+          },
+          VERSION.config.steps[1],
+        ],
+      },
+    });
+    await renderEditor();
+    fireEvent.click(screen.getByText('文件解析'));
+    fireEvent.click(screen.getByText('taskCenter.editor.action.clearBinding'));
+    fireEvent.click(screen.getByText('common.save'));
+    await waitFor(() => expect(saveOrchestration).toHaveBeenCalledTimes(1));
+    const config = saveOrchestration.mock.calls[0][1];
+    expect(config.steps[0].bind_inputs.extra).toBeUndefined();
+    expect(config.steps[0].bind_inputs.document).toBe('@task.inputs.document');
   });
 
   it('必填入参没绑来源时拦在保存前，不发请求', async () => {

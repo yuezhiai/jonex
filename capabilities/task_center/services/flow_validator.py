@@ -29,8 +29,9 @@
   N18 说明 `fail_policy` 已从编排里删掉、不再校验它，这条留给将来新增的枚举字段。
 
 **自动重试（2026-11-18 加，需求 19）**：节点级 `max_retries`（0~3，N19 查范围）与
-`on_retry_exhausted`（`terminate` / `skip`，N18 查枚举）。执行超时复用
-`timeout_seconds`，不新增字段。旧的 `on_timeout` / `on_failure` 仍不认。
+`on_retry_exhausted`（只支持 `terminate`，重试耗尽一律终止流程；N18 查枚举，
+`skip` 已移除）。执行超时复用 `timeout_seconds`，不新增字段。旧的 `on_timeout` /
+`on_failure` 仍不认。
 
 另外这里还提供两件运行期也要用的工具（校验和运行共用同一份 schema 语义，
 不许出现"发版时说行、跑起来说不通"）：
@@ -103,7 +104,7 @@ def validate_file_inputs(
 
     文件变量的值有两种合法形态：
 
-    - 对象 `{document_id, file_name}`（执行接口 / 触发器传进来的上传结果）；
+    - 对象 `{document_id, file_name}`（执行接口 / 运行方传进来的上传结果）；
     - 字符串（已经是文档 ID）。
 
     ⚠️ **缺 `document_id` 的对象当场拒**：不拒的话它会被原样派给运行方，
@@ -296,7 +297,7 @@ def normalize_by_schema(
     """按 schema 收口一份值：`required` 卡必填、`enum` 卡可选值、`default` 补默认值。
 
     返回 `(收口后的值, 问题列表)`。§3.3.1 的三条规则就在这里——
-    触发时校验 `task_triggers.inputs`、派活前收口步骤入参，走的是同一个函数。
+    派活前收口步骤入参走的是同一个函数。
     **两处对问题的处置不同**：触发侧（§3.3.1）把问题当拒绝理由；派活侧
     （`evaluate_bindings`）**只管填值、不看问题**（§6.2 末尾的填空规则）。
     """
@@ -627,9 +628,9 @@ def validate_flow_config(
 
         # ---- N18：重试耗尽策略枚举合法 ----
         on_exhausted = item.get("on_retry_exhausted", "terminate")
-        if on_exhausted not in ("terminate", "skip"):
+        if on_exhausted != "terminate":
             issues.append(
-                f"{where}.on_retry_exhausted 只能是 terminate / skip（N18）"
+                f"{where}.on_retry_exhausted 只能是 terminate（N18；skip 已移除）"
             )
 
         # ---- N11 / N12：bind_inputs 字段对得上、来源能解析、类型对得上 ----
@@ -739,6 +740,19 @@ def validate_flow_config(
                         f"但来源 {ref.text()} 是 {source_type}——"
                         "标量 / file / 数组的形态对不上（N12）"
                     )
+
+        # ---- 含 compile 的流程必须能拿到知识库 id  ----
+        # 运行时“同一 key 并发 = 1”的键取自 compile 步骤入参的 `knowledge_id`；
+        # 没绑定就只会在运行期静默变成“不限制”，所以在发版时拦掉。
+        if step_code == "compile":
+            knowledge_binding = bind_inputs.get("knowledge_id")
+            if not (
+                isinstance(knowledge_binding, str) and knowledge_binding.strip()
+            ):
+                issues.append(
+                    f"{where}.bind_inputs.knowledge_id 必须绑定"
+                    "（含 compile 的流程必须提供知识库 id）"
+                )
 
     # ---- N18：枚举合法 ----
     # 节点级枚举（`on_retry_exhausted`）已在上面逐个节点校验；`step_code` 的取值

@@ -671,6 +671,7 @@ class TaskRuntime:
                         task_id=submission.task_id,
                         # 任务来源（必传，上面已判过）。管理方原样落 `tasks.task_source`。
                         task_source=submission.task_source,
+                        concurrency_scopes=submission.concurrency_scopes,
                     )
                     disposition = submission_disposition(response.success, response.code)
 

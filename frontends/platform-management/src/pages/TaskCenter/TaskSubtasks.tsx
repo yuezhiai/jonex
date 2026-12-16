@@ -89,7 +89,7 @@ export default function TaskSubtasks({
                   <span>{item.subtask_name ?? '-'}</span>
                   <Tag color={SUBTASK_STATUS_COLORS[item.status]}>{t(SUBTASK_STATUS_LABEL_KEY[item.status])}</Tag>
                   <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    {fmtDuration(item.duration_seconds)}
+                    {fmtDuration(item.duration_seconds, item.duration_ms)}
                   </Typography.Text>
                   {/* 动作回调带的是 node_id（写接口的寻址键），不是 item.id */}
                   {action === 'stop' && (

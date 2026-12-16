@@ -2,19 +2,8 @@
 # -*- coding:utf-8 -*-
 """触发表 ORM（空间级：tenant_id + space_id）。
 
-设计出处：`docs/superpowers/specs/2026-09-09-task-center-design.md` §3.3。
-
-描述「什么时候、用什么参数把任务跑起来」。删除走状态位 `status='deleted'`，不真删。
-
-**触发器只等于定时**（§3.3）：曾经有 `manual`（手动点一下）和 `cron` 两种类型，
-现在 `manual` 已砍、`trigger_type` 这一列整个删掉 —— 因为**定时是触发器的唯一刚需**
-（`cron_expr` / `next_fire_at` 只有这张表能存），而「手动跑一次」走的是 `task.fire`，
-**不经触发器**（`tasks.trigger_id` 记 NULL）。所以 `cron_expr` / `next_fire_at` /
-`misfire_policy` 三列现在是**无条件必填**（`NOT NULL`），不再靠 `ck_tc_trig_cron`
-去按类型分流。
-
-`space_id` 是「这个触发器在哪个空间下引用定义」——它触发出来的任务就落那个空间，
-同时也是它能否引用某个定义（尤其 `scope=space` 的）的判据。
+此模型仅保留数据库设计（表结构、索引与约束），与迁移脚本 / schema parity 测试对齐；
+任务中心当前已移除 cron 触发运行时与触发 API，不再在此表上执行调度逻辑。
 """
 
 from uuid import uuid4

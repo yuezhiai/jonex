@@ -110,7 +110,7 @@ function SubtaskResultBody({
     })
     .join('\n');
   const outputText = [
-    `${t('taskCenter.execution.duration')}：${fmtDuration(item.duration_seconds)}`,
+    `${t('taskCenter.execution.duration')}：${fmtDuration(item.duration_seconds, item.duration_ms)}`,
     `${t('taskCenter.execution.artifactTypes')}：${
       outputs.length ? outputs.map(kindLabel).join(listSep) : notReported
     }`,
@@ -212,7 +212,7 @@ function SubtaskResultBody({
         >
           {/* 状态已经在标题行，这里不再重复一格；两格更宽，产物类型不至于被截成省略号 */}
           <div style={{ display: 'flex', gap: 8 }}>
-            <Metric label={t('taskCenter.execution.duration')}>{fmtDuration(item.duration_seconds)}</Metric>
+            <Metric label={t('taskCenter.execution.duration')}>{fmtDuration(item.duration_seconds, item.duration_ms)}</Metric>
             <Metric label={t('taskCenter.execution.artifactTypes')}>
               {outputs.length ? outputs.map(kindLabel).join(listSep) : <Muted>{notReported}</Muted>}
             </Metric>

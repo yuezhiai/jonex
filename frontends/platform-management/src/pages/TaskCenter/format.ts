@@ -9,7 +9,14 @@ import dayjs from 'dayjs';
  * 耗时格式化。接口给的是**整秒**且未结束时为空 —— 不在这里做「到现在为止」的推算，
  * 那是接口的职责（`duration_seconds` 的语义就是「没跑完就是空」）。
  */
-export const fmtDuration = (seconds: number | null | undefined): string => {
+export const fmtDuration = (
+  seconds: number | null | undefined,
+  durationMs?: number | null,
+): string => {
+  if (durationMs !== null && durationMs !== undefined) {
+    if (durationMs < 1000) return `${durationMs}ms`;
+    seconds = Math.floor(durationMs / 1000);
+  }
   if (seconds === null || seconds === undefined) return '-';
   if (seconds < 60) return `${seconds}s`;
   const minutes = Math.floor(seconds / 60);

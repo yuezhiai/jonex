@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Alert,
   Button,
   DatePicker,
   Descriptions,
@@ -38,7 +37,6 @@ import {
 import type { TaskConsoleItem, TaskStatus, TaskWriteResult } from '../../api/taskCenter';
 import TaskSubtasks from './TaskSubtasks';
 import type { SubtaskActionHandler } from './TaskSubtasks';
-import SubtaskResult from './SubtaskResult';
 import useSilentPolling from './useSilentPolling';
 import useTaskDetailPolling from './useTaskDetailPolling';
 import { fmtDateTime, fmtDuration, fmtTokenCount } from './format';
@@ -51,7 +49,6 @@ import {
   TASK_STATUS_ORDER,
   backoffPollInterval,
   isTaskTerminal,
-  subtaskAction,
   taskSourceLabel,
 } from '../../constants/taskCenter';
 import type { TaskFilters } from './types';
@@ -569,7 +566,7 @@ export default function TaskExecutionList() {
         // 「最近耗时」= 这条任务最新一次运行的耗时（重跑后是新那次）
         title: t('taskCenter.column.latestDuration'),
         key: 'duration',
-        render: (_, row) => fmtDuration(row.duration_seconds),
+        render: (_, row) => fmtDuration(row.duration_seconds, row.duration_ms),
       },
       {
         // 任务级 Token 合计（列表接口直给）
@@ -729,6 +726,9 @@ export default function TaskExecutionList() {
                 <Tag color={TASK_STATUS_COLORS[detailStatus ?? detail.status]}>
                   {t(TASK_STATUS_LABEL_KEY[detailStatus ?? detail.status])}
                 </Tag>
+              </Descriptions.Item>
+              <Descriptions.Item label={t('taskCenter.detail.totalDuration')}>
+                {fmtDuration(detail.duration_seconds, detail.duration_ms)}
               </Descriptions.Item>
               <Descriptions.Item label={t('taskCenter.detail.source')}>
                 {taskSourceLabel(t, detail.task_source ?? null)}

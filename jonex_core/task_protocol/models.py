@@ -67,6 +67,13 @@ class ExecutionEnvelope(BaseModel):
                     "指认。⚠️ 当不透明标识用：原样存、原样带回，别解析它的形状"
     )
     execution_id: str = Field(description="管理方生成的受理凭证，上报时原样带回")
+    #: 开放任务签名授权上下文（仅开放 API 任务携带，普通任务为空）。
+    open_api_authorization: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="开放任务签名执行上下文（execution_id/tenant_id/key_id/template_id/"
+                    "action/target_ids/authorized_permissions/manifest_digest/"
+                    "issued_at/expires_at/nonce/signature）",
+    )
 
     class Config:
         extra = "ignore"
@@ -94,14 +101,14 @@ class ExecutionDispatch(ExecutionEnvelope):
             "老运行方没有这个字段：按「有 compile 才是最后一步」回落，保持兼容。"
         ),
     )
-    #: `None` = 老任务中心没带这个字段（运行方回落本地硬超时阈值）。
-    timeout_seconds: Optional[int] = Field(
-        default=None,
+    #: 必填（2026-12-14 起）：任务中心是步骤超时的**唯一来源**，运行方不再有本地回落常数。
+    timeout_seconds: int = Field(
         description=(
             "这一步的超时秒数（2026-11-27 加，取自编排 `steps[].timeout_seconds`，"
             "建任务时已固化到子任务行）。运行方据此**自行判定超时**并在超时后照常上报；"
             "传相对秒数而不是绝对时刻：两边是两套进程时钟，绝对时间要跨时区/时钟换算。"
-            "老任务中心没有这个字段：运行方回落本地硬超时（兼容）。"
+            "2026-12-14 起必填：缺这个字段说明派活方与运行方协议版本不一致，"
+            "运行方应当拒绝派活而不是猜一个本地默认值。"
         ),
     )
 
@@ -612,12 +619,18 @@ TASK_SOURCES: Tuple[str, ...] = (
     "knowledge_base.file.api_pull",  # API 接入：**我方出站**拉第三方 REST
     "knowledge_base.file.api_push",  # API 开放：第三方**入站推送**
     "knowledge_base.file.storage_upload",  # 文件存储直连：从 MinIO / S3 出站拉
+    "knowledge_base.semantic.publish",  # 文件表格发布为 semantic 数据资产
+    "knowledge_base.semantic.managed",  # 外部 PostgreSQL 受管入湖刷新
     "task_center.task.manual_run",  # 任务中心控制台手动执行（平台发起，不是运行方）
+    "open_api.task.execute",  # 开放 API Key 按开放任务模板发起
 )
 
 #: 任务中心控制台手动执行的来源码。**唯一定义点**：
 #: `TaskDefinitionService.run_definition` 起任务时写它，测试与前端的映射表都对这条。
 TASK_SOURCE_MANUAL_RUN = "task_center.task.manual_run"
+
+#: 开放 API 开放任务执行来源码。
+TASK_SOURCE_OPEN_API_EXECUTE = "open_api.task.execute"
 
 #: 在册取值集合。**从 `TASK_SOURCES` 推导** —— 别再单独维护一份，两份必然漂移。
 TASK_SOURCE_VALUES = frozenset(TASK_SOURCES)
@@ -681,6 +694,13 @@ class TaskSubmission(BaseModel):
     inputs: Dict[str, Any] = Field(
         default_factory=dict, description="任务级入参；没有就是空对象"
     )
+    concurrency_scopes: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description=(
+            "运行时「同一 key 并发 = 1」的范围；形状 "
+            "[{step_code, key_inputs}]。不传 = 不限制。"
+        ),
+    )
     version_no: Optional[int] = Field(
         default=None, description="钉哪个版本；不传 = 该定义已发布的、版本号最大的那一版"
     )
@@ -719,6 +739,9 @@ class TaskItemResponse(BaseModel):
         description="任务来源（∈ `TASK_SOURCES`）。**空 = 平台侧自己建的任务**"
                     "（定时触发 / 人工立即触发），或这列诞生之前的存量行；"
                     "运行方发起的任务一律有值。文案由前端按码映射",
+    )
+    open_api_key_id: Optional[str] = Field(
+        default=None, description="开放 API 任务的所有者 Key ID（普通任务为空）"
     )
     inputs: Dict[str, Any] = Field(
         default_factory=dict, description="这次运行的任务级入参（收口后的实值）"
@@ -759,6 +782,8 @@ __all__ = [
     "STEP_STATUS_VALUES",
     "StepStatusQuery",
     "TASK_SOURCES",
+    "TASK_SOURCE_MANUAL_RUN",
+    "TASK_SOURCE_OPEN_API_EXECUTE",
     "TASK_SOURCE_VALUES",
     "TaskItemResponse",
     "TaskStoppedDispatch",

@@ -99,6 +99,14 @@ WIKI_KB_STAGE_SCENES = (
     "jonex_wiki_compile_organization_identity",
     "jonex_wiki_compile_repair",
     "jonex_wiki_compile_review",
+    # 2026-12-04：补上编译期直接产出页面/改页/分诊的调用，之前漏算。
+    # 都是编译窗口内、无 `doc_id` 的库级消耗：
+    # * `jonex_wiki_compile_pages`      —— `domain/engine/compile/repair/acceptance.py:466` 的整页生成；
+    # * `jonex_wiki_compile_page_edit`  —— 同文件 :317 / :393 的页面编辑（修复轮）；
+    # * `jonex_wiki_compile_triage`     —— :257 的修复分诊。
+    "jonex_wiki_compile_pages",
+    "jonex_wiki_compile_page_edit",
+    "jonex_wiki_compile_triage",
     "jonex_wiki_outline",
     "jonex_wiki_source_understanding",
 )
