@@ -22,6 +22,11 @@ from jonex_core.common.audit import schedule_emit
 from jonex_core.common.audit_enums import ResourceType
 from jonex_core.common.crypto import generate_view_token
 from jonex_core.common.database import get_db_session
+from jonex_core.common.document_archive import (
+    ARCHIVE_ORIGIN_INTERNAL,
+    ARCHIVE_ORIGIN_OPEN_API,
+    retention_exempt_for_origin,
+)
 from jonex_core.common.file_source_util import classify_media, parse_file_source
 from jonex_core.common.exceptions import (
     InternalError,
@@ -86,9 +91,18 @@ from ..dtos import (
 from .quota_service import QuotaService
 from .rag_storage_lookup import find_rag_doc_ids, find_rag_doc_ids_by_document
 from .source_spans import anchors_match, normalize_spans  # [jonex] 引用 bbox 定位纯函数
+from .wiki_source_changes import WIKI_SOURCE_CHANGE_MARKER, ensure_wiki_source_member_mutable
 from jonex_core.common.quota import classify_quota_category
 
 logger = logging.getLogger(__name__)
+
+
+def _require_original_available(doc) -> None:
+    if doc is None or getattr(doc, "status", None) == DocStatus.DELETING.value:
+        raise ResourceNotFoundError(
+            message=translate("err.doc.not_found", fallback="知识文档不存在"),
+            error_key="err.doc.not_found",
+        )
 
 
 def _audit_user_id(value: Optional[str]) -> Optional[int]:
@@ -695,6 +709,7 @@ class DocumentService:
         data = _payload(request)
         req = DocumentUploadRequest(**data)
         metadata = dict(req.metadata or {})
+        metadata.pop(WIKI_SOURCE_CHANGE_MARKER, None)
 
         # ── 安全加固：storage_key 租户段 fail-closed 校验 ──
         # 客户端 COS 直传确认会直接信任传入的 storage_key。此处校验 key 的租户/知识库段
@@ -789,6 +804,7 @@ class DocumentService:
                         "knowledge_base_id": req.knowledge_base_id,
                         "duplicate_document_id": dup.id,
                     },
+                    error_key="err.doc.duplicate",
                 )
 
         doc_id = req.doc_id or None  # 预生成 doc_id（COS 直传模式），None 则自动 UUID
@@ -797,6 +813,8 @@ class DocumentService:
             # [jonex] 配额：计数校验（单 KB 文档数 → 租户文档数 → 租户容量），
             # 与 INSERT 同事务 + advisory lock，校验通过即占额（D2-B）。
             await quota.check_upload_counts(session, tenant_id, req.knowledge_base_id, file_size)
+            version_repo = KnowledgeDocumentVersionRepository(session)
+            upload_seq = await version_repo.allocate_wiki_upload_seq(tenant_id, req.knowledge_base_id)
             doc = await repo.create(
                 KnowledgeDocument(
                     id=doc_id,
@@ -818,7 +836,7 @@ class DocumentService:
             )
             doc_id = doc.id
             # 文档版本链起点：首次上传即 v1（存量由迁移 019/070 回填）
-            await KnowledgeDocumentVersionRepository(session).create(
+            await version_repo.create(
                 KnowledgeDocumentVersion(
                     tenant_id=tenant_id,
                     document_id=doc.id,
@@ -831,6 +849,7 @@ class DocumentService:
                     content_hash=content_hash or None,
                     source="upload",
                     created_by=username or user_id,
+                    upload_seq=upload_seq,
                 )
             )
             doc_dict = doc.to_dict()
@@ -1097,6 +1116,24 @@ class DocumentService:
                     content_generation=gen,
                 )
             else:
+                # [阶段 0A] 表格入库模式：旧直连链同样按 KB 开关走
+                try:
+                    async with get_db_session() as session:
+                        _kb_row = await KnowledgeInfoRepository(session).get_by_id(
+                            req.knowledge_base_id, tenant_id,
+                        )
+                    _table_mode = (
+                        "structured"
+                        if _kb_row is not None
+                        and bool(getattr(_kb_row, "structured_enabled", False))
+                        else "document_safe"
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "upload read structured_enabled failed (kb=%s): %s",
+                        req.knowledge_base_id, exc,
+                    )
+                    _table_mode = "document_safe"
                 rag_result = await get_rag_client().insert(
                     file_path=file_path,
                     tenant_id=tenant_id,
@@ -1113,6 +1150,8 @@ class DocumentService:
                     kb_type=kb_type,                  # [jonex] llm-wiki 产物分支（openkb→content.md / jonex_wiki→content_list.json）
                     # [jonex] KB 级 VLM 覆盖（空 = 不带这个键，引擎用默认模型）
                     kb_vlm_override=vlm_override,
+                    # [阶段 0A] 表格入库模式
+                    table_ingestion_mode=_table_mode,
                 )
         except Exception as exc:
             logger.exception("Knowledge document ingestion failed: %s", doc_id)
@@ -1194,6 +1233,48 @@ class DocumentService:
     # ========================================================
     # [jonex] Ontology 库接入任务中心：上传只负责「登记 + 提交」
     # ========================================================
+
+    @staticmethod
+    async def _record_initial_upload_task(
+        session, owner: TaskCenterDocument, doc, *, kb_type: str, backend: str,
+        schema_version: int = 0,
+    ) -> None:
+        """Store task ownership and the upload's routing facts in the caller's transaction."""
+        await TaskCenterDocumentRepository(session).create(owner)
+        if doc is None:
+            return
+        if schema_version:
+            doc.ontology_target_schema_version = schema_version
+        doc.extra_metadata = task_intent.with_intent(
+            {**(doc.extra_metadata or {}), "ingest_backend": backend, "kb_type": kb_type},
+            task_intent.INTENT_UPLOAD,
+        )
+        if kb_type in LLM_WIKI_TYPES:
+            # Wiki parse has no ontology-extraction step. Do not create an extract event.
+            await KnowledgeDocumentRepository(session).set_ontology_status(
+                doc, OntologyStatus.READY, emit_task=False,
+            )
+
+    @classmethod
+    async def arm_confirmed_wiki_upload(
+        cls, session, doc, *, space_id: str, operator_id: str, change_id: str,
+    ) -> None:
+        """Arm an initial upload in the reserved-source transaction; the watchdog submits it."""
+        if doc.status != DocStatus.PENDING.value:
+            return
+        tasks = TaskCenterDocumentRepository(session)
+        if await tasks.read(doc.id, doc.tenant_id, for_update=True) is not None:
+            return
+        owner = TaskCenterDocument(
+            document_id=doc.id, tenant_id=doc.tenant_id, knowledge_base_id=doc.knowledge_base_id,
+            space_id=space_id, task_id=str(uuid4()), operator_id=operator_id,
+            state=TaskCenterDocState.SUBMITTING.value,
+        )
+        await cls._record_initial_upload_task(
+            session, owner, doc, kb_type="jonex_wiki", backend=ingest_backend.backend_for_document(doc),
+        )
+        doc.extra_metadata = {**doc.extra_metadata, WIKI_SOURCE_CHANGE_MARKER: change_id}
+        await KnowledgeDocumentRepository(session).set_status(doc, DocStatus.PARSING)
 
     async def _upload_via_task_center(
         self,
@@ -1292,7 +1373,9 @@ class DocumentService:
                     details={"knowledge_base_id": knowledge_base_id},
                 )
 
-            await TaskCenterDocumentRepository(session).create(
+            doc = await KnowledgeDocumentRepository(session).get_by_id(document_id, tenant_id)
+            await self._record_initial_upload_task(
+                session,
                 TaskCenterDocument(
                     document_id=document_id,
                     tenant_id=tenant_id,
@@ -1301,64 +1384,9 @@ class DocumentService:
                     task_id=task_id,
                     operator_id=operator_id,
                     state=TaskCenterDocState.SUBMITTING.value,
-                )
+                ),
+                doc, kb_type=kb_type, backend=backend, schema_version=schema_version,
             )
-            # ── 两件事实与接管行**同一次提交** ──
-            # 模型文件的模块 docstring 钉了同一条纪律（接管行与文档状态的写入必须在
-            # 同一个事务里）：分两次提交的话，中间崩一下就留下「任务已经被接管、
-            # 文档行却还看不出走的是哪条链」的残局 —— 而看门狗补交与 handler 都要读
-            # 这个值，读到空就只能按默认链走（把一份该走 jonex_anything 那条链的文档塞进另一条）。
-            #
-            #   ① 目标 schema 版本（P1-E 图写 fencing）：链的 `parse` 步从这列读它、
-            #      随 `insert` 传到 atomic-rag。与老路径同口径。
-            #   ② 走哪条编排的粘性值：运行方与看门狗都靠它分流（`backend_for_document`）。
-            #      ⚠ **整块替换** `extra_metadata`（SQLAlchemy 不追踪 JSONB 的就地修改，
-            #      老路径 `meta["ingest_backend"] = backend` 是同一条写法的另一处）。
-            #   ③ 这次是哪种操作的粘性值（`task_intent`）：此刻恒为 `upload` —— 写它是
-            #      为了让读取侧的回落（缺失 → `upload`）永远不成为承重结构：一份**重新
-            #      解析过**的文档也会带着 `reparse` 躺在那儿，靠回落去区分是不可能的。
-            #   ④ 库类型：运行方分派（`_prepare_step` 拿它进快照）、看门狗（`compile`
-            #      步按它决定看哪一列终态）、既有对账都读它。老路径在 `doc.extra_metadata`
-            #      里写的就是这个键（`…, "kb_type": kb_type}`），链条这条也照写 ——
-            #      否则每个读点都要回落成「再查一次 knowledge_info」。
-            repo = KnowledgeDocumentRepository(session)
-            doc = await repo.get_by_id(document_id, tenant_id)
-            if doc is not None:
-                if schema_version:
-                    doc.ontology_target_schema_version = schema_version
-                doc.extra_metadata = task_intent.with_intent(
-                    {
-                        **(doc.extra_metadata or {}),
-                        "ingest_backend": backend,
-                        "kb_type": kb_type,
-                    },
-                    task_intent.INTENT_UPLOAD,
-                )
-                # [jonex] **Wiki 类库不抽本体，任务中心这条路也要把它标成 READY。**
-                #
-                # 与老路径（本文件 `if kb_type in LLM_WIKI_TYPES: await repo.set_ontology_status(
-                # doc, OntologyStatus.READY)`）**同一个理由**，这里从前漏了 —— 代价是实测
-                # 7/7 份 openkb 文档全部停在 `ontology_status=failed`：
-                #
-                # 不标的话这一列会一直是 DB 默认的 `PENDING`，而看门狗在 `parse` 步收口时
-                # **只写 `status=READY`、一个字节都不碰这一列** → 于是产生
-                # 「**已 READY、但 ontology 仍 PENDING**」的窗口。本体对账的领取条件正好是
-                # 这个组合（`list_by_ontology_status_for_reconciliation`），而 `_retry_ontology_one`
-                # 的 docstring 明写它**没有** kb_type 守卫、理由是「完成时 `set_status(READY)`
-                # 与 `set_ontology_status(READY)` 在同一次 commit 里，没有这个窗口」——
-                # **那条假设对任务中心这条路不成立**（两列分别由看门狗与本体链写，
-                # 从来不在同一次 commit 里）。
-                #
-                # 后果链：对账给一个**不抽本体的 Wiki 库**去抽本体 → `get_compiled_schema(
-                # auto_compile=True)` 凭空造一份 schema（正是本文件上面那段拼命避免的副作用）
-                # → 投一个本体任务 → 最终落到 `FAILED`，前端显示误导性的「知识抽取失败」。
-                if kb_type in LLM_WIKI_TYPES:
-                    # `emit_task=False`：wiki 文档**没有本体抽取**，这次
-                    # PENDING→READY 不是一次真实的 extract 任务，不该凭空写一条
-                    # extract/success 埋点（每份上传都会多一条）。
-                    await repo.set_ontology_status(
-                        doc, OntologyStatus.READY, emit_task=False
-                    )
 
         # ── 提交（自带 task_id；失败只留痕、不抛，见 docstring 第 3 条）──
         try:
@@ -1487,6 +1515,7 @@ class DocumentService:
         async with get_db_session() as session:
             repo = KnowledgeDocumentRepository(session)
             doc = await repo.get_required(document_id, tenant_id)
+            _require_original_available(doc)
         if knowledge_base_id and doc.knowledge_base_id != knowledge_base_id:
             raise PermissionDeniedError(
                 message=f"文档 {document_id} 不属于知识库 {knowledge_base_id}",
@@ -1580,6 +1609,7 @@ class DocumentService:
         async with get_db_session() as session:
             repo = KnowledgeDocumentRepository(session)
             doc = await repo.get_required(document_id, tenant_id)
+            _require_original_available(doc)
         if knowledge_base_id and doc.knowledge_base_id != knowledge_base_id:
             raise PermissionDeniedError(
                 message=f"文档 {document_id} 不属于知识库 {knowledge_base_id}",
@@ -1626,6 +1656,7 @@ class DocumentService:
         async with get_db_session() as session:
             repo = KnowledgeDocumentRepository(session)
             doc = await repo.get_required(document_id, tenant_id)
+            _require_original_available(doc)
         if knowledge_base_id and doc.knowledge_base_id != knowledge_base_id:
             raise PermissionDeniedError(
                 message=f"文档 {document_id} 不属于知识库 {knowledge_base_id}",
@@ -1673,6 +1704,7 @@ class DocumentService:
         async with get_db_session() as session:
             repo = KnowledgeDocumentRepository(session)
             doc = await repo.get_required(document_id, tenant_id)
+            _require_original_available(doc)
         if knowledge_base_id and doc.knowledge_base_id != knowledge_base_id:
             raise PermissionDeniedError(
                 message=f"文档 {document_id} 不属于知识库 {knowledge_base_id}",
@@ -1732,6 +1764,7 @@ class DocumentService:
         async with get_db_session() as session:
             repo = KnowledgeDocumentRepository(session)
             doc = await repo.get_required(document_id, tenant_id)
+            _require_original_available(doc)
         if knowledge_base_id and doc.knowledge_base_id != knowledge_base_id:
             raise PermissionDeniedError(
                 message=f"文档 {document_id} 不属于知识库 {knowledge_base_id}",
@@ -2230,6 +2263,13 @@ class DocumentService:
             )
             probe_key = probe.storage_key
             probe_backend = (probe.storage_backend or "local").strip().lower()
+            probe_kb_id = probe.knowledge_base_id
+            try:
+                probe_tc_row = await TaskCenterDocumentRepository(session).read(
+                    document_id, tenant_id
+                )
+            except Exception:  # noqa: BLE001 — 预取失败只退回锁内前拒绝，不误伤探查
+                probe_tc_row = None
         if probe_backend in ("cos", "s3"):
             try:
                 exists = await get_object_storage().head_object(probe_key)
@@ -2257,9 +2297,77 @@ class DocumentService:
                     details={"storage_key": probe_key},
                 )
 
+        # 任务中心 compile 步状态是出站读；在拿 upload-window 锁**之前**预取，
+        # 避免持着同库互斥锁等网络。锁内只复核 task_id 快照（不一致就让用户重试）。
+        prefetched_tc_task_id = ""
+        prefetched_step_codes = None
+        probe_status = (
+            probe.status.value if hasattr(probe.status, "value") else probe.status
+        )
+        probe_locally_blocked = (
+            probe_status in (
+                DocStatus.PARSING.value,
+                DocStatus.INGESTING.value,
+                DocStatus.DELETING.value,
+                DocStatus.ARCHIVED.value,
+            )
+            or (probe_status == DocStatus.PENDING.value and not allow_pending)
+        )
+        if probe_tc_row is not None and not probe_locally_blocked:
+            from .task_runner_service import SUPPORTED_KB_TYPES, reparse_step_codes
+
+            probe_kb_type = await self._get_kb_type(tenant_id, probe_kb_id)
+            if probe_kb_type in SUPPORTED_KB_TYPES:
+                prefetched_tc_task_id = str(probe_tc_row.task_id or "")
+                try:
+                    prefetched_step_codes = await reparse_step_codes(
+                        tenant_id=tenant_id,
+                        task_id=prefetched_tc_task_id,
+                        document_id=document_id,
+                    )
+                except ResourceConflictError as exc:
+                    schedule_emit({
+                        "tenant_id": tenant_id,
+                        "user_id": _audit_user_id(user_id),
+                        "username": username,
+                        "ip": ip,
+                        "log_type": "TASK",
+                        "action": "reparse_document",
+                        "outcome": "FAILED",
+                        "service_name": "knowledge_base",
+                        "resource": ResourceType.DOCUMENT.value,
+                        "resource_id": str(document_id),
+                        "error_message": str(exc)[:1000],
+                        "request_params": {
+                            "reason": (
+                                (exc.details or {}).get("reason")
+                                or "compile_step_running"
+                            ),
+                        },
+                    })
+                    raise
+
         async with get_db_session() as session:
             repo = KnowledgeDocumentRepository(session)
             doc = await repo.get_required(document_id, tenant_id)
+            # Acquire the upload-window lock before taking the document row.
+            # Read its current state afterwards in case another writer won.
+            from ..models.knowledge_info import KnowledgeInfo
+
+            kb_id = doc.knowledge_base_id
+            kb_type = (await session.execute(select(KnowledgeInfo.kb_type).where(
+                KnowledgeInfo.tenant_id == tenant_id,
+                KnowledgeInfo.id == kb_id,
+                KnowledgeInfo.is_deleted == 0,
+            ))).scalar() or "lightrag"
+            if kb_type == "jonex_wiki":
+                await ensure_wiki_source_member_mutable(session, tenant_id, kb_id, document_id)
+                await session.refresh(doc, with_for_update=True)
+                if doc.is_deleted:
+                    raise ResourceNotFoundError(
+                        message=translate("err.doc.not_found", fallback="知识文档不存在"),
+                        error_key="err.doc.not_found",
+                    )
             # [jonex] P0-I 互斥：正在解析/入库中（PARSING/INGESTING）拒绝重复 reparse，
             # 避免两个 reparse 并发用不同 old_ids 快照互删、旧代次覆盖新代次。
             # `PENDING` 默认同样拒绝（排队待处理 = 已有人接手），只有恢复归档链路
@@ -2295,6 +2403,38 @@ class DocumentService:
                         fallback="该文档正在由任务中心处理，请等当前步骤结束后再重新解析",
                     )
                 )
+            if prefetched_tc_task_id:
+                # 预取与主事务之间可能被并发重编抢先（任务已进入 running）；在
+                # 任何文档重置/接管行改写之前再确认一次，读不到同样 fail-closed。
+                from .task_runner_service import require_task_terminal_for_reparse
+
+                try:
+                    await require_task_terminal_for_reparse(
+                        tenant_id=tenant_id,
+                        task_id=prefetched_tc_task_id,
+                        document_id=document_id,
+                    )
+                except ResourceConflictError as exc:
+                    schedule_emit({
+                        "tenant_id": tenant_id,
+                        "user_id": _audit_user_id(user_id),
+                        "username": username,
+                        "ip": ip,
+                        "log_type": "TASK",
+                        "action": "reparse_document",
+                        "outcome": "FAILED",
+                        "service_name": "knowledge_base",
+                        "resource": ResourceType.DOCUMENT.value,
+                        "resource_id": str(document_id),
+                        "error_message": str(exc)[:1000],
+                        "request_params": {
+                            "reason": (
+                                (exc.details or {}).get("reason")
+                                or "task_running"
+                            ),
+                        },
+                    })
+                    raise
             # [jonex] P1：检查是否已有 in-flight 的 RAG 解析任务，防止短时间内重复提交
             # 导致 old_ids 刚写入就被新 reparse 要求删除（cleanup ↔ index 竞争）。
             # 即使 KB 侧状态已是 READY/FAILED，只要 RAG 任务仍在跑就不允许新建第二个。
@@ -2330,7 +2470,6 @@ class DocumentService:
                         "P1 reparse idempotency check failed for doc=%s task=%s: %s",
                         document_id, doc.rag_task_id, exc,
                     )
-            kb_id = doc.knowledge_base_id
             file_path = doc.file_path
             storage_key = doc.storage_key
             storage_backend = (doc.storage_backend or "local").strip().lower()
@@ -2338,18 +2477,6 @@ class DocumentService:
             # reparse 走严格全量替换：快照旧 rag_doc_ids（权威 old_ids 之一，另一半由 atomic-rag 现查）
             old_rag_doc_ids = list(doc.rag_doc_ids or [])
 
-            # ── [jonex] kb_type 分流：openkb 只重解析产出 markdown，不入 LightRAG/不抽本体 ──
-            # 复用当前 session 直查 KnowledgeInfo（避免嵌套开 session）
-            from ..models.knowledge_info import KnowledgeInfo
-
-            _pt_row = await session.execute(
-                select(KnowledgeInfo.kb_type).where(
-                    KnowledgeInfo.tenant_id == tenant_id,
-                    KnowledgeInfo.id == kb_id,
-                    KnowledgeInfo.is_deleted == 0,
-                )
-            )
-            kb_type = _pt_row.scalar() or "lightrag"
             is_llm_wiki = kb_type in LLM_WIKI_TYPES
 
             # [jonex] R1-c：比对源文件内容 md5 + 解析配置指纹，两者都未变化才跳过。
@@ -2615,7 +2742,7 @@ class DocumentService:
                 reparse_step_codes,
             )
 
-            tc_plan: Optional[Dict[str, str]] = None
+            tc_plan: Optional[Dict[str, Any]] = None
             # 这次交出去的**名单**（任务中心把「顺序」当语义用，见 `retry_subtasks_for_steps`）。
             # 与 `tc_plan` 在同一处赋值 —— 下面那段用它，别再从这里猜节点名。
             tc_step_codes: Optional[Tuple[str, ...]] = None
@@ -2647,30 +2774,18 @@ class DocumentService:
                 # （`action="reparse_document"` + `outcome="FAILED"`），不自创字段。
                 # `schedule_emit` 是 fire-and-forget：即便随后整笔回滚（**它确实会回滚**），
                 # 审计行仍在 —— 用户确实点了、确实被拒了，这正是要记的。
-                try:
-                    tc_step_codes = await reparse_step_codes(
-                        tenant_id=tenant_id,
-                        task_id=tc_plan["task_id"],
-                        document_id=document_id,
+                if (
+                    prefetched_step_codes is None
+                    or prefetched_tc_task_id != tc_plan["task_id"]
+                ):
+                    raise ResourceConflictError(
+                        message=translate(
+                            "err.kb.task_center.rearm_conflict",
+                            fallback="这份文档的任务刚刚被别处改动，请稍后再试",
+                        ),
+                        details={"document_id": document_id},
                     )
-                except ResourceConflictError as exc:
-                    schedule_emit({
-                        "tenant_id": tenant_id,
-                        "user_id": _audit_user_id(user_id),
-                        "username": username,
-                        "ip": ip,
-                        "log_type": "TASK",
-                        "action": "reparse_document",
-                        "outcome": "FAILED",
-                        "service_name": "knowledge_base",
-                        "resource": ResourceType.DOCUMENT.value,
-                        "resource_id": str(document_id),
-                        "error_message": str(exc)[:1000],
-                        "request_params": {
-                            "reason": "compile_step_running",
-                        },
-                    })
-                    raise
+                tc_step_codes = prefetched_step_codes
                 # ⚠️ **jxa 不置 reparse intent** —— 这是本条件拆成两段的原因，别合并回去。
                 # `_handle_step` 按 intent 分派：置了 `INTENT_REPARSE` 会路由到
                 # `_submit_reparse`，而那个方法对 `backend != rag` **当场 raise**
@@ -2732,6 +2847,78 @@ class DocumentService:
                 retry_subtasks_for_steps,
             )
 
+            armed_updated_at = tc_plan.get("row_updated_at")
+
+            async def _compensate_failed_reparse(message: str) -> None:
+                """未受理/出站异常时的补偿：只在接管行仍是本次武装快照时回滚。
+
+                「响应丢失但任务中心其实已受理」时，运行方可能已经接手（接管行
+                `execution_id` 非空、或已被另一次武装改写）。所以释放接管行必须带
+                `only_if_idle` + `task_id` + `updated_at` 快照 CAS；只有释放成功且文档
+                仍停在本轮新代次 `PARSING` 状态时才回滚文档，绝不覆盖新执行。
+                """
+                async with get_db_session() as session:
+                    released = await TaskCenterDocumentRepository(session).mark_released(
+                        document_id,
+                        error_message=message[:2000],
+                        only_if_idle=True,
+                        expect_task_id=tc_plan["task_id"],
+                        expect_updated_at=armed_updated_at,
+                    )
+                    rolled = await KnowledgeDocumentRepository(session).get_by_id(
+                        document_id, tenant_id
+                    )
+                    restored = False
+                    if (
+                        released
+                        and rolled is not None
+                        and getattr(rolled, "content_generation", None) == new_generation
+                        and getattr(rolled, "rag_task_id", None) is None
+                        and getattr(rolled, "status", None) == DocStatus.PARSING.value
+                    ):
+                        for _col, _old in reparse_rollback.items():
+                            setattr(rolled, _col, _old)
+                        restored = True
+                    elif not released:
+                        logger.info(
+                            "重新解析失败补偿跳过文档回滚（接管行已被新执行接手或已变更）: "
+                            "doc=%s task=%s",
+                            document_id, tc_plan["task_id"],
+                        )
+                    # 本次预置的新代次 running 埋点要收口，但「新执行已用同一代次接手」
+                    # 除外：那条事件现在归新执行所有，这里写 failed 会和它的终态
+                    # success 抢同一行（后写覆盖）。代次已经变了（本次事件被甩在旧代次）
+                    # 或接管行确实由本补偿释放成功时，才由这里落 failed。
+                    owns_event = released or (
+                        rolled is None
+                        or getattr(rolled, "content_generation", None) != new_generation
+                    )
+                    if owns_event:
+                        await record_processing_task(
+                            session,
+                            tenant_id,
+                            asset_id=document_id,
+                            task_type=TASK_TYPE_PARSE,
+                            status=TASK_STATUS_FAILED,
+                            doc_id=document_id,
+                            kb_id=(
+                                rolled.knowledge_base_id if rolled is not None else kb_id
+                            ),
+                            content_generation=new_generation,
+                            error=message[:1000],
+                        )
+                    else:
+                        logger.info(
+                            "重新解析失败补偿跳过失败埋点（同代次已由新执行接手）: "
+                            "doc=%s task=%s gen=%s",
+                            document_id, tc_plan["task_id"], new_generation,
+                        )
+                    await session.commit()
+                    if restored:
+                        logger.info(
+                            "重新解析失败补偿已恢复文档状态: doc=%s", document_id,
+                        )
+
             if tc_step_codes is None:  # pragma: no cover
                 # 走不到：两者在同一处赋值（上面 `rearm_for_rerun` 那一段）。留这一道是因为
                 # 「名单为空 / 拿不到」如果被静默咽掉，用户看到的是「点了重新解析但什么都没
@@ -2751,36 +2938,10 @@ class DocumentService:
                     step_codes=tc_step_codes,
                     operator_id=user_id,
                 )
-            except Exception:
-                # **出站抛异常也要交还 + 回滚**：武装与文档改写已经提交了，不处理的话
-                # 用户被 `exists_active` / `parsing` 锁满 `TC_NO_DISPATCH_SEC`（30 分钟）。
-                async with get_db_session() as session:
-                    await TaskCenterDocumentRepository(session).mark_released(
-                        document_id,
-                        error_message="任务中心重跑请求发送失败",
-                        only_if_idle=True,
-                    )
-                    rolled = await KnowledgeDocumentRepository(session).get_by_id(
-                        document_id, tenant_id
-                    )
-                    if rolled is not None:
-                        for _col, _old in reparse_rollback.items():
-                            setattr(rolled, _col, _old)
-                        # **新代次的 running 埋点也要收口**：它在武装那次事务里
-                        # 已按 `new_generation` 落库，回滚文档不会回收它 —— 不收的话
-                        # `pipeline_task_stats.running` 永久多一行（与「未受理」分支同口径）。
-                        await record_processing_task(
-                            session,
-                            tenant_id,
-                            asset_id=document_id,
-                            task_type=TASK_TYPE_PARSE,
-                            status=TASK_STATUS_FAILED,
-                            doc_id=document_id,
-                            kb_id=rolled.knowledge_base_id,
-                            content_generation=new_generation,
-                            error="任务中心重跑请求发送失败",
-                        )
-                    await session.commit()
+            except BaseException:
+                # 出站抛异常 / 协程被取消（CancelledError 不是 Exception）也必须条件补偿，
+                # 否则会留下 managed 接管行 + parsing 文档 + running 埋点的半成品。
+                await _compensate_failed_reparse("任务中心重跑请求发送失败")
                 raise
             if not retry_accepted(retry_result):
                 err_msg = translate(
@@ -2788,52 +2949,9 @@ class DocumentService:
                     params={"reason": retry_result.message or ""},
                     fallback=f"任务中心未受理这次重新解析：{retry_result.message}",
                 )
-                # 没被受理 → **交还接管行 + 把文档行滚回去 + 显式报错**。
-                # 交还是必须的：留着那条在途行，用户会被「正在由任务中心处理」那道闸
-                # 一直挡住（文档还是 `parsing`，`patrol` 也救不了他），而看门狗要等满
-                # `TC_NO_DISPATCH_SEC`（默认 30 分钟）才放行。
-                # 报错也是必须的：用户点的是「重新解析」，不能显示成成功。
-                #
-                # ⚠️ **回滚文档行同样必须（2026-10-09 补）**：这次改写与接管行的武装是
-                # **同一次提交**、早就落库了。不回滚的话，一份本来 READY 的好文档会停在
-                # 「`parsing` 且没有 `rag_task_id`」上 —— 接管行已交还、这一行回到既有对账
-                # 手里，对账按「没有任务号」走 `_verify_chain(entry="null_task_id")`，
-                # 宽限过后若 storage 兜底也找不回旧切片，就连判 3 拍 → FAILED
-                # 「RAG 任务确认丢失…请重新上传」。用户看到的是「操作被拒」，
-                # 代价却是一份可用文档被标坏（重上传一遍）。
-                # 快照在**上面那次提交之前**取（`reparse_rollback`），这里按它写回。
-                async with get_db_session() as session:
-                    await TaskCenterDocumentRepository(session).mark_released(
-                        document_id,
-                        error_message=(
-                            f"任务中心未受理重新解析：{retry_result.message}"
-                        )[:2000],
-                    )
-                    rolled = await KnowledgeDocumentRepository(session).get_by_id(
-                        document_id, tenant_id
-                    )
-                    if rolled is not None:
-                        for _col, _old in reparse_rollback.items():
-                            setattr(rolled, _col, _old)
-                        # 埋点行一起收口：上面那次 `record_processing_task` 是按**新代次**
-                        # 落的一行 `running`，而本该收口它的解析管线不会再跑（任务中心
-                        # 没受理这一步）—— 不收它，数据运营的 KPI 上就留一个永久 running。
-                        await record_processing_task(
-                            session,
-                            tenant_id,
-                            asset_id=document_id,
-                            task_type=TASK_TYPE_PARSE,
-                            status=TASK_STATUS_FAILED,
-                            doc_id=document_id,
-                            kb_id=rolled.knowledge_base_id,
-                            content_generation=new_generation,
-                            error=err_msg[:1000],
-                        )
-                    else:
-                        logger.warning(
-                            "重新解析被拒后回滚时文档行已查不到（软删？）doc=%s",
-                            document_id,
-                        )
+                # 没被受理 → 条件交还接管行 + 条件回滚文档 + 显式报错。
+                # 条件 CAS 防止「回执丢了但任务中心已受理并派活」时把新执行拆掉。
+                await _compensate_failed_reparse(err_msg)
                 logger.warning(
                     "重新解析未被任务中心受理: doc=%s task=%s disposition=%s message=%s",
                     document_id, tc_plan["task_id"],
@@ -2902,6 +3020,25 @@ class DocumentService:
             vlm_override = await self._resolve_vlm_override(
                 tenant_id, kb_id, kb_type=kb_type
             )
+            # [阶段 0A] 表格入库模式：重解析也按 KB 开关走（读失败按
+            # document_safe 的安全方向降级）。
+            try:
+                async with get_db_session() as session:
+                    _kb_row = await KnowledgeInfoRepository(session).get_by_id(
+                        kb_id, tenant_id,
+                    )
+                _table_mode = (
+                    "structured"
+                    if _kb_row is not None
+                    and bool(getattr(_kb_row, "structured_enabled", False))
+                    else "document_safe"
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "reparse read structured_enabled failed (doc=%s): %s",
+                    document_id, exc,
+                )
+                _table_mode = "document_safe"
             # [jonex] R1：生成确定性幂等键（reparse 代次递增 → 天然是新键）
             idempotency_key = f"insert:{tenant_id}:{kb_id}:{document_id}:{new_generation}"
             rag_result = await get_rag_client().retry(
@@ -2923,6 +3060,8 @@ class DocumentService:
                 kb_type=kb_type,                  # [jonex] llm-wiki 产物分支（openkb→content.md / jonex_wiki→content_list.json）
                 # [jonex] KB 级 VLM 覆盖（空 = 不带这个键，引擎用默认模型）
                 kb_vlm_override=vlm_override,
+                # [阶段 0A] 表格入库模式
+                table_ingestion_mode=_table_mode,
             )
         except Exception as exc:
             logger.exception("Knowledge document reparse failed: %s", document_id)
@@ -3185,8 +3324,7 @@ class DocumentService:
             doc = await KnowledgeDocumentRepository(session).get_by_id(
                 document_id, tenant_id,
             )
-            if doc is None:
-                raise ResourceNotFoundError(message="文档不存在")
+            _require_original_available(doc)
             knowledge_base_id = doc.knowledge_base_id
 
         if not user_id or user_id == "anonymous":
@@ -3476,13 +3614,16 @@ class DocumentService:
         kb_type = await get_kb_type_or_none(tenant_id, req.knowledge_base_id)
         if not kb_type:
             raise ResourceNotFoundError(message="知识库不存在")
+        removed_semantic_publications: list = []
         async with get_db_session() as session:
+            if kb_type == "jonex_wiki" and not _resume_deleting:
+                await ensure_wiki_source_member_mutable(session, tenant_id, req.knowledge_base_id, document_id)
             repo = KnowledgeDocumentRepository(session)
             doc = await repo.get_by_id(document_id, tenant_id)
             if doc is None or doc.knowledge_base_id != req.knowledge_base_id:
                 raise ResourceNotFoundError(message=translate("err.doc.not_found", fallback="知识文档不存在")  )  # 原消息)
             if doc.status == DocStatus.DELETING.value and not _resume_deleting:
-                raise ResourceConflictError(message=translate("err.doc.deleting_in_progress", fallback="知识文档正在删除中")  )  # 原消息)
+                raise ResourceConflictError(message=translate("err.doc.deleting_in_progress", fallback="知识文档正在删除中"), error_key="err.doc.deleting_in_progress")  # 原消息)
             if _resume_deleting and (kb_type != "jonex_wiki" or doc.status != DocStatus.DELETING.value):
                 raise ResourceConflictError(message="文档已不处于可恢复的 Wiki 删除状态")
             # 2026-11-18：**`PENDING` 不再无条件拦**。
@@ -3495,12 +3636,12 @@ class DocumentService:
             # 真正「在途」的判据由下面 `exists_active` 兜住：`PENDING` 但有在途接管行
             # 的文档照样拦；`PARSING` / `INGESTING` 的引擎侧在途仍在这里无条件拦。
             if doc.status in (DocStatus.PARSING.value, DocStatus.INGESTING.value):
-                raise ResourceConflictError(message=translate("err.doc.parsing_cannot_delete", fallback="知识文档正在解析/入库中，请等待完成后再删除")  )  # 原消息)
+                raise ResourceConflictError(message=translate("err.doc.parsing_cannot_delete", fallback="知识文档正在解析/入库中，请等待完成后再删除"), error_key="err.doc.parsing_cannot_delete")  # 原消息)
             # `PENDING` + 有引擎任务号（`rag_task_id`）同样是引擎侧在途（典型：任务被
             # 停止后接管行已交还、但引擎那趟还没结束）—— 这种仍要拦。
             # `PENDING` + 无任务号 + 无在途接管行才是「upload-only 等人来执行」。
             if doc.status == DocStatus.PENDING.value and doc.rag_task_id:
-                raise ResourceConflictError(message=translate("err.doc.parsing_cannot_delete", fallback="知识文档正在解析/入库中，请等待完成后再删除")  )  # 原消息)
+                raise ResourceConflictError(message=translate("err.doc.parsing_cannot_delete", fallback="知识文档正在解析/入库中，请等待完成后再删除"), error_key="err.doc.parsing_cannot_delete")  # 原消息)
             # ── [jonex] 2026-09-30（用户拍板）：**还有任务在跑就不许删** ──
             #
             # 上面那两道闸只看 `doc.status`，而任务中心接管中的文档**恰恰常常是「看着能操作」
@@ -3548,6 +3689,29 @@ class DocumentService:
             file_name = doc.file_name or ""
             storage_key = doc.storage_key
             storage_backend = doc.storage_backend
+            # semantic 清理必须在删除外部索引/原件之前完成并与 DELETING 同事务：
+            # 清理失败时尚未破坏外部数据；若放到最后，DDL/锁失败会让文档卡在
+            # DELETING 而索引和原文已不可逆地删掉。
+            from .structured_data_asset_service import (
+                cleanup_document_publications,
+            )
+
+            cleanup_result = await cleanup_document_publications(
+                tenant_id, kb_id, document_id,
+                session=session, refresh_schema=False,
+            )
+            removed_semantic_publications = cleanup_result.get("removed") or []
+
+        if removed_semantic_publications:
+            try:
+                from .structured_data_asset_service import refresh_semantic_schema
+
+                await refresh_semantic_schema(tenant_id, kb_id)
+            except Exception:
+                logger.warning(
+                    "删除文档后刷新 semantic 编译 schema 失败 doc=%s",
+                    document_id, exc_info=True,
+                )
 
         try:
             if kb_type != "jonex_wiki":
@@ -3671,6 +3835,7 @@ class DocumentService:
             await safe_clear_document_similarity_state(
                 session, tenant_id, document_id,
             )
+
 
         audit_payload = {
             "tenant_id": tenant_id,
@@ -4343,6 +4508,9 @@ class DocumentService:
             # confirm_similar=true 重提（复用同一对象）。
             if not confirm_similar and ratio >= threshold and threshold > 0:
                 return {"needs_confirmation": True, **base}
+            if await version_repo.is_wiki_source(tenant_id, kb_id):
+                await ensure_wiki_source_member_mutable(session, tenant_id, kb_id, document_id)
+            upload_seq = await version_repo.allocate_wiki_upload_seq(tenant_id, kb_id, current_document=doc)
             if not existing:
                 # 防御性补 v1（迁移回填覆盖存量；此分支只针对异常缺行）
                 await version_repo.create(
@@ -4357,6 +4525,7 @@ class DocumentService:
                         storage_key=doc.storage_key,
                         content_hash=doc.content_hash,
                         source="backfill",
+                        created_at=doc.created_at,
                     )
                 )
             version_no = await version_repo.next_version_no(tenant_id, document_id)
@@ -4373,6 +4542,7 @@ class DocumentService:
                     content_hash=content_hash or None,
                     source="upload",
                     created_by=username or user_id,
+                    upload_seq=upload_seq,
                 )
             )
             version_dict = version.to_dict()
@@ -4530,12 +4700,19 @@ class DocumentService:
                 )
 
             version_repo = KnowledgeDocumentVersionRepository(session)
+            wiki_source = await version_repo.is_wiki_source(tenant_id, doc.knowledge_base_id)
+            if wiki_source:
+                await ensure_wiki_source_member_mutable(session, tenant_id, doc.knowledge_base_id, document_id)
+                await version_repo.lock_current_document(doc)
             target = await version_repo.get_version(
                 tenant_id, document_id, target_no,
             )
             if target is None:
                 raise ResourceNotFoundError(message="文档版本不存在")
 
+            upload_seq = target.upload_seq
+            if upload_seq is None and wiki_source:
+                upload_seq = await version_repo.original_upload_seq(tenant_id, document_id, target.storage_key)
             next_no = await version_repo.next_version_no(tenant_id, document_id)
             version = await version_repo.create(
                 KnowledgeDocumentVersion(
@@ -4550,6 +4727,7 @@ class DocumentService:
                     content_hash=target.content_hash,
                     source="rollback",
                     created_by=username or user_id,
+                    upload_seq=upload_seq,
                 )
             )
             version_dict = version.to_dict()
@@ -4635,9 +4813,10 @@ class DocumentService:
             raise InvalidParameterError(message="version_no 必须是正整数")
 
         async with get_db_session() as session:
-            await KnowledgeDocumentRepository(session).get_required(
+            doc = await KnowledgeDocumentRepository(session).get_required(
                 document_id, tenant_id,
             )
+            _require_original_available(doc)
             row = await KnowledgeDocumentVersionRepository(session).get_version(
                 tenant_id, document_id, version_int,
             )
@@ -4671,15 +4850,28 @@ class DocumentService:
         user_id: Optional[str] = None,
         username: Optional[str] = None,
         ip: Optional[str] = None,
+        archive_origin: str = ARCHIVE_ORIGIN_INTERNAL,
     ) -> dict:
         """归档文档：清检索索引，保留对象存储与文档行。
 
         归档是「可恢复的下线」—— 与删除的唯一区别就是**不删原始文件、不软删行**。
         幂等：已归档直接返回成功（调度器可能重复扫到同一篇）；该早退分支也会
         顺带清理相似建议/签名（幂等写操作，用于自愈存量残留）。
+
+        ``archive_origin`` 决定保留策略豁免：只有 ``open_api`` 置
+        ``retention_exempt=true``（永不自动 destroy），其余来源一律回落内部归档。
         """
         tenant_id = require_tenant(tenant_id)
+        if archive_origin not in (
+            ARCHIVE_ORIGIN_INTERNAL,
+            ARCHIVE_ORIGIN_OPEN_API,
+        ):
+            archive_origin = ARCHIVE_ORIGIN_INTERNAL
+        retention_exempt = retention_exempt_for_origin(archive_origin)
+        kb_type = await get_kb_type_or_none(tenant_id, knowledge_base_id)
         async with get_db_session() as session:
+            if kb_type == "jonex_wiki":
+                await ensure_wiki_source_member_mutable(session, tenant_id, knowledge_base_id, document_id)
             repo = KnowledgeDocumentRepository(session)
             doc = await repo.get_by_id(document_id, tenant_id)
             if doc is None or doc.knowledge_base_id != knowledge_base_id:
@@ -4688,6 +4880,14 @@ class DocumentService:
                 )
             if doc.status == DocStatus.ARCHIVED.value:
                 # 幂等早退：顺手清理存量残留（savepoint 兜底，失败不影响返回）
+                if archive_origin == ARCHIVE_ORIGIN_OPEN_API and (
+                    getattr(doc, "archive_origin", None) != ARCHIVE_ORIGIN_OPEN_API
+                    or not getattr(doc, "retention_exempt", False)
+                ):
+                    # 开放 API 幂等归档同样必须落地保留豁免（对已归档文档生效）
+                    doc.archive_origin = ARCHIVE_ORIGIN_OPEN_API
+                    doc.retention_exempt = True
+                    await session.flush()
                 await safe_clear_document_similarity_state(
                     session, tenant_id, document_id,
                 )
@@ -4735,7 +4935,20 @@ class DocumentService:
             kb_id = doc.knowledge_base_id or ""
             file_name = doc.file_name or ""
 
-        kb_type = await get_kb_type_or_none(tenant_id, kb_id)
+            if kb_type == "jonex_wiki":
+                # Hold the same lock as batch confirmation from the reservation
+                # check through remote removal and the local archive transition.
+                indexes_ok = await self._remove_document_indexes(
+                    tenant_id=tenant_id, document_id=document_id, kb_id=kb_id,
+                    file_name=file_name, rag_doc_ids=rag_doc_ids, kb_type=kb_type,
+                )
+                await self._finish_archiving(
+                    session, tenant_id, kb_id, document_id,
+                    from_status, reason, indexes_ok,
+                    archive_origin=archive_origin,
+                    retention_exempt=retention_exempt,
+                )
+
         if kb_type != "jonex_wiki":
             rag_doc_ids = await self._resolve_rag_doc_ids(
                 tenant_id=tenant_id,
@@ -4744,49 +4957,17 @@ class DocumentService:
                 file_name=file_name,
                 rag_doc_ids=rag_doc_ids,
             )
-        # ⚠️ 归档也要看清理结果（2026-11-19 审计）：清理失败却把 rag_doc_ids 清空，
-        # 残留切片既仍可被检索、又失去后续清理的锚点，补偿器也不会再碰它。
-        # 失败时保留 rag_doc_ids，交给 `IndexCleanupScheduler` / `purge_stale_chunks`
-        # 继续收口；归档本身照常落（下线意图优先，不因引擎抖动失败）。
-        indexes_ok = await self._remove_document_indexes(
-            tenant_id=tenant_id,
-            document_id=document_id,
-            kb_id=kb_id,
-            file_name=file_name,
-            rag_doc_ids=rag_doc_ids,
-            **({"kb_type": kb_type} if kb_type == "jonex_wiki" else {}),
-        )
-        if not indexes_ok:
-            logger.warning(
-                "归档时索引清理未全部成功，保留 rag_doc_ids 供后续重试: doc=%s kb=%s",
-                document_id, kb_id,
+            indexes_ok = await self._remove_document_indexes(
+                tenant_id=tenant_id, document_id=document_id, kb_id=kb_id,
+                file_name=file_name, rag_doc_ids=rag_doc_ids,
             )
-
-        async with get_db_session() as session:
-            repo = KnowledgeDocumentRepository(session)
-            moved = await repo.transition_status(
-                document_id,
-                tenant_id,
-                from_status=from_status,
-                to_status=DocStatus.ARCHIVED,
-                reason=reason,
-                archived_at=datetime.now(),
-                # `is not False`：`_remove_document_indexes` 的历史桩/异常路径会返回
-                # None，那种情况按「没明确失败」处理、保留原行为（审计 #43）。
-                clear_rag_doc_ids=(indexes_ok is not False),
-                kb_id=kb_id,
-            )
-            if not moved:
-                raise ResourceConflictError(
-                    message=translate(
-                        "err.doc.status_changed",
-                        fallback="文档状态已变化，请重试",
-                    ),
+            async with get_db_session() as session:
+                await self._finish_archiving(
+                    session, tenant_id, kb_id, document_id,
+                    from_status, reason, indexes_ok,
+                    archive_origin=archive_origin,
+                    retention_exempt=retention_exempt,
                 )
-            # 归档后清理相似建议/签名；savepoint 隔离，失败不影响归档主流程
-            await safe_clear_document_similarity_state(
-                session, tenant_id, document_id,
-            )
 
         schedule_emit({
             "tenant_id": tenant_id,
@@ -4802,12 +4983,47 @@ class DocumentService:
         })
         return {"id": document_id, "status": "archived", "archived": True}
 
+    async def _finish_archiving(
+        self,
+        session,
+        tenant_id,
+        kb_id,
+        document_id,
+        from_status,
+        reason,
+        indexes_ok,
+        *,
+        archive_origin: str = ARCHIVE_ORIGIN_INTERNAL,
+        retention_exempt: bool = False,
+    ):
+        if not indexes_ok:
+            logger.warning(
+                "归档时索引清理未全部成功，保留 rag_doc_ids 供后续重试: doc=%s kb=%s",
+                document_id, kb_id,
+            )
+        # A confirmed index failure must retain the retry inventory.
+        moved = await KnowledgeDocumentRepository(session).transition_status(
+            document_id, tenant_id, from_status=from_status, to_status=DocStatus.ARCHIVED,
+            reason=reason, archived_at=datetime.now(),
+            archive_origin=archive_origin,
+            retention_exempt=retention_exempt,
+            clear_rag_doc_ids=(indexes_ok is not False),
+            kb_id=kb_id,
+        )
+        if not moved:
+            raise ResourceConflictError(message=translate(
+                "err.doc.status_changed", fallback="文档状态已变化，请重试",
+            ))
+        await safe_clear_document_similarity_state(session, tenant_id, document_id)
+
     async def _revert_to_archived(
         self,
         tenant_id: str,
         document_id: str,
         *,
         archived_at: datetime | None = None,
+        archive_origin: Any = None,
+        retention_exempt: Any = None,
     ) -> None:
         """恢复失败的回滚：文档行回到归档态。
 
@@ -4823,6 +5039,8 @@ class DocumentService:
             )
             doc.error_message = None
             doc.archived_at = archived_at or datetime.now()
+            doc.archive_origin = archive_origin
+            doc.retention_exempt = bool(retention_exempt)
             await session.flush()
 
     async def restore_document(
@@ -4862,8 +5080,12 @@ class DocumentService:
                         fallback="仅已归档的文档可以恢复",
                     ),
                 )
-            # 失败回滚要保留的宽限时钟基准
+            # 失败回滚要保留的宽限时钟基准与归档豁免标记
             original_archived_at = doc.archived_at
+            original_archive_origin = getattr(doc, "archive_origin", None)
+            original_retention_exempt = bool(
+                getattr(doc, "retention_exempt", False)
+            )
             # 先做 `archived -> pending` 条件迁移：拿到「已受理」这个可观测点，
             # 也让下面 reparse 的互斥闸能凭 `allow_pending=True` 明确放行这一档。
             # 与 validation 同一个 session：不通过就从这里直接报 409。
@@ -4897,7 +5119,11 @@ class DocumentService:
         except Exception:
             try:
                 await self._revert_to_archived(
-                    tenant_id, document_id, archived_at=original_archived_at,
+                    tenant_id,
+                    document_id,
+                    archived_at=original_archived_at,
+                    archive_origin=original_archive_origin,
+                    retention_exempt=original_retention_exempt,
                 )
             except Exception:
                 logger.exception(
@@ -4921,7 +5147,11 @@ class DocumentService:
         if final_status == DocStatus.FAILED.value:
             try:
                 await self._revert_to_archived(
-                    tenant_id, document_id, archived_at=original_archived_at,
+                    tenant_id,
+                    document_id,
+                    archived_at=original_archived_at,
+                    archive_origin=original_archive_origin,
+                    retention_exempt=original_retention_exempt,
                 )
             except Exception:
                 logger.exception(
@@ -4946,11 +5176,13 @@ class DocumentService:
                 ),
             )
 
-        # 恢复成功：清归档时间（reparse 已把 status 推到 parsing/ready）
+        # 恢复成功：清归档时间与归档来源/保留豁免（reparse 已把 status 推到 parsing/ready）
         async with get_db_session() as session:
             repo = KnowledgeDocumentRepository(session)
             doc = await repo.get_required(document_id, tenant_id)
             doc.archived_at = None
+            doc.archive_origin = None
+            doc.retention_exempt = False
             await session.flush()
 
         schedule_emit({

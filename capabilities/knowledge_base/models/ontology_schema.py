@@ -80,6 +80,13 @@ class OntologyCompiledSchema(TenantMixin, TimestampMixin, Base):
     # 它也**不进 `to_dict()`**（API 契约不变）。
     evidence = Column(JSONB, nullable=False, default=dict)
     prompt_schema = Column(JSONB, nullable=False, default=dict)
+    # 阶段一：semantic 发布的 staged 编译 Schema。发布前只写 staged，
+    # active 字段保持不变；切 active 的同一事务里把 staged 复制到 active，
+    # 失败整体回滚，旧表和旧 Schema 一起保留。
+    staged_spec_hash = Column(String(64), nullable=True)
+    staged_entity_types = Column(JSONB, nullable=True)
+    staged_relation_types = Column(JSONB, nullable=True)
+    staged_at = Column(DateTime(timezone=True), nullable=True)
     status = Column(String(32), nullable=False, default="active")
     schema_mode = Column(String(32), nullable=False, default="template_seeded")
     sync_status = Column(String(32), nullable=False, default="synced")

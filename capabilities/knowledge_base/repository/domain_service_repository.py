@@ -13,6 +13,7 @@ from ..models.domain_service import (
 
 class DomainServiceRepository(BaseRepository[DomainService]):
     model = DomainService
+    resource_label = "err.entity.domain_service"
 
 
 class ServiceKnowledgeBaseRepository(BaseRepository[ServiceKnowledgeBase]):

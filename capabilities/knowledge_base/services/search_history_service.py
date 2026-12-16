@@ -57,6 +57,82 @@ def _history_kb_ids(history: Any) -> list[str]:
     return list(dict.fromkeys(str(value).strip() for value in values if value and str(value).strip()))
 
 
+def _compact_data_blocks(blocks: Any) -> list[dict[str, Any]]:
+    """落库前去掉与答案正文重复的渲染文本（只对有结构化表格的块）。
+
+    列表接口会带回 metadata；块里的 `text` 是整段 Markdown 表格，与 `answer`
+    重复，留着会让历史侧栏的列表响应白白翻倍。没有表格/回调块的块（错误提示、
+    候选 chips）保留 `text` —— 回放只能靠它渲染。
+    """
+    out: list[dict[str, Any]] = []
+    for block in blocks or []:
+        if not isinstance(block, dict):
+            continue
+        item = dict(block)
+        table = item.get("table")
+        has_table = isinstance(table, dict) and bool(table.get("columns"))
+        has_result_blocks = any(
+            isinstance(child, dict) and child.get("type") in ("table", "chart")
+            for child in (item.get("blocks") or [])
+        )
+        if has_table or has_result_blocks:
+            item.pop("text", None)
+        out.append(item)
+    return out
+
+
+def build_data_search_history_request(
+    *,
+    question: str,
+    kb_ids: list[str],
+    result: dict,
+    history_id: str = "",
+    mode: str = "data",
+    domain_space_id: Optional[str] = None,
+) -> SearchHistoryCreateRequest:
+    """数据检索（问数）结果 → 检索历史请求。
+
+    关键点是**带上 KB 归属**：列表读取侧的可见性过滤要求历史行至少关联一个
+    可核验的 KB（`_history_kb_ids`），此前数据链路不落历史、前端补存又不带
+    KB，行落库后一刷新列表就被隐藏。`history_id` 非空 = 「本体 + 数据」档更新
+    本体检索刚写的那一条；空 = 纯数据档新建。
+    """
+    answer = str(result.get("answer") or "")
+    references = result.get("references") or []
+    blocks = result.get("data_blocks") or []
+    scope = [str(k) for k in kb_ids if str(k or "").strip()]
+    timings = result.get("timings") if isinstance(result.get("timings"), dict) else {}
+    duration = timings.get("total_ms")
+    metadata: dict[str, Any] = {"knowledge_base_ids": scope}
+    if blocks:
+        metadata["data_blocks"] = _compact_data_blocks(blocks)
+    if result.get("data_references"):
+        metadata["data_references"] = result["data_references"]
+    if result.get("data_lineage"):
+        metadata["data_lineage"] = result["data_lineage"]
+    answer_blocks = [
+        block for block in blocks
+        if isinstance(block, dict) and block.get("kind") == "answer"
+    ]
+    return SearchHistoryCreateRequest(
+        history_id=(history_id or str(result.get("history_id") or "")) or None,
+        query=question,
+        knowledge_base_id=scope[0] if len(scope) == 1 else "",
+        domain_space_id=domain_space_id or None,
+        mode=mode,
+        status="done",
+        answer_preview=answer[:300],
+        answer=answer,
+        references=references,
+        reasoning=result.get("reasoning"),
+        reference_count=len(references),
+        # 侧栏「N 条结果」：纯数据档按成功块数；本体+数据档沿用引用数。
+        result_count=len(references) or len(answer_blocks) or len(blocks),
+        duration_ms=int(duration) if isinstance(duration, (int, float)) else None,
+        metadata=metadata,
+    )
+
+
 async def _accessible_history_kbs(session, tenant_id: str, user_id: str, kb_ids: list[str]) -> set[str]:
     """Check existing KB, active space, and membership or KB grant."""
     if not kb_ids:

@@ -250,9 +250,12 @@ class LandingRunService:
         ):
             raise ResourceNotFoundError(message=translate(
                 "err.common.resource_not_found",
-                params={"entity": "landing run", "id": run_id},
+                params={
+                    "entity": translate("err.entity.landing_run", fallback="落点运行"),
+                    "id": run_id,
+                },
                 fallback="落点运行不存在",
-            ))
+            ), error_key="err.common.resource_not_found")
 
         summary = (
             copy.deepcopy(row.summary) if isinstance(row.summary, dict) else {}
@@ -380,7 +383,7 @@ class LandingRunService:
                 summary = {
                     key: result[key]
                     for key in ("landings", "warnings", "schema_version",
-                                "coverage", "evidence_gap")
+                                "coverage", "evidence_gap", "diff")
                     if key in result
                 }
                 if alias_hints:

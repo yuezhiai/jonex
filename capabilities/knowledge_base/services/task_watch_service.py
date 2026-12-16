@@ -29,7 +29,7 @@
 | `state='submitting'`，次数用尽或超 `TC_SUBMIT_DEADLINE_SEC` | 判死：文档 FAILED + 接管行 `released` |
 | 无 `execution_id`，超 `TC_NO_DISPATCH_SEC` | 交还：任务中心一直没派活（含「两个按钮」武装好之后那次重跑没人派」） |
 | 有 `execution_id`、无 `rag_task_id`，超 `TC_NO_DOWNSTREAM_SEC` | 判死：这一步收了活却没发出下游 |
-| 有 `rag_task_id`，超 `TC_STEP_HARD_TIMEOUT_SEC` | 判死：整步硬超时 |
+| 有 `rag_task_id`，超任务中心下发的 `step_timeout_seconds` | 判死：整步超时 |
 | `compile` 步，`rag_task_id` 已写 | 看 `ontology_status`：`READY` → 成功；`FAILED` → 失败；其余等 |
 | 其余两步，`rag_task_id` 已写 | 问 atomic-rag：`completed` → 收口；`failed`/`cancelled` → 失败；`not_found`/取不到/在跑 → 等 |
 
@@ -123,7 +123,7 @@ from ..models.task_center import TaskCenterDocState
 from ..repository.document_repository import KnowledgeDocumentRepository
 from ..repository.task_center_repository import TaskCenterDocumentRepository
 from . import ingest_backend
-from .reconciliation_service import _fetch_task_status
+from .reconciliation_service import _fetch_task_status, catalog_step_timeout
 from .task_runner_service import (
     KB_DOCUMENT_DEFINITION_ID,
     REF_KIND_PREFIX,
@@ -180,10 +180,8 @@ TC_SUBMIT_DEADLINE_SEC = _env_int("TC_SUBMIT_DEADLINE_SEC", 1800)
 TC_NO_DISPATCH_SEC = _env_int("TC_NO_DISPATCH_SEC", 1800)
 #: 「收了活、却没发出下游」的容忍上限。正常的这个窗口只有一次 HTTP 调用的长度
 #: （毫秒级），10 分钟只可能是进程死在中间了。
+WIKI_SHEET_PREVIEW_WAIT_SEC = 180
 TC_NO_DOWNSTREAM_SEC = _env_int("TC_NO_DOWNSTREAM_SEC", 600)
-#: 单步硬超时，**必须小于编排里的 `timeout_seconds`（25200）**：让掌握真相的这方先下判断。
-TC_STEP_HARD_TIMEOUT_SEC = _env_int("TC_STEP_HARD_TIMEOUT_SEC", 21600)
-
 #: 管理方那边的「活跃态」：任务 / 步骤还在推进（未终态）。
 _ACTIVE_STATUSES = ("pending", "running")
 
@@ -517,19 +515,23 @@ class TaskWatchService:
             return True
 
     async def _master_dispatch_state(self, row: Dict[str, Any]) -> str:
-        """问管理方：这一步 / 这条任务现在是哪种状态？（`task.subtask_get` / `task.get`）
+        """问管理方：**整条任务**现在是哪种状态？（`task.get`）
 
-        四态（2026-12-02，用户口径）：
+        只给「等下一步派活」这一档用（`execution_id` 为空）。此时 `current_step` 是
+        上一步的残留 —— `mark_step_handled` 收口时不动它 —— 拿它去问 `subtask_get`
+        会把「上一步已成功」误读成「整条任务已终态」，从而在下一步正常排队时提前
+        交还接管行。所以这里只问整条任务，不看残留步骤。
 
-        - `"active"`：步骤或任务还是 `pending` / `running` —— 还在排队或在跑；
-        - `"settled"`：步骤或任务已是终态 —— 不会有派活了；
-        - `"deleted"`：任务在管理方那边**明确不存在**（`task.get` 回 1002）——
-          这一步永远不会再被派活，按失败收口；
-        - `"unknown"`：问不到（运行时没装配 / 连接失败 / 状态取值不认识）——
-          **继续等**（用户口径：临时抖动、永久不可达都等；不误杀排队文档）。
+        四态：
 
-        与 `_master_already_settled` 共用同一套查询，但这里必须保留「已删除 / 问不到」的
-        区分：前者能安全收口，后者不能（把「问不到」当终态就是原来 30 分钟误杀的另一种写法）。
+        - `"active"`：任务还是 `pending` / `running` —— 还在排队或在跑；
+        - `"settled"`：任务已是终态 —— 不会有派活了；
+        - `"deleted"`：任务在管理方那边**明确不存在**（`task.get` 回 1002）；
+        - `"unknown"`：问不到（运行时没装配 / 连接失败 / 状态不认识 / 装配错 1002）——
+          **继续等**（临时抖动、永久不可达都等；不误杀排队文档）。
+
+        与 `_master_already_settled` 的区别：后者的 `current_step` 属于**正在执行**的步骤，
+        可以按步骤问；这里等的是**尚未派活**的下一步，只能看整条任务的状态。
         """
         from jonex_core.common.exceptions import ResourceNotFoundError
         from jonex_core.task_runtime import get_task_runtime
@@ -540,30 +542,11 @@ class TaskWatchService:
             self._warn_probe_failed(row, exc)
             return "unknown"
 
-        step_status: Optional[str] = None
-        node_id = ""
-        try:
-            node_id = node_id_for_step(row["current_step"] or "")
-        except Exception as exc:  # noqa: BLE001
-            self._warn_probe_failed(row, exc)
-        if node_id:
-            try:
-                step = await runtime.get_subtask(
-                    row["tenant_id"], row["task_id"], node_id
-                )
-            except Exception as exc:  # noqa: BLE001
-                self._warn_probe_failed(row, exc)
-                step = None
-            if step is not None and step.success and isinstance(step.data, dict):
-                step_status = str(step.data.get("status") or "")
-                if step_status in SUBTASK_TERMINAL_STATUSES:
-                    return "settled"
-
         try:
             task = await runtime.get_task(row["tenant_id"], row["task_id"])
         except Exception as exc:  # noqa: BLE001
             self._warn_probe_failed(row, exc)
-            return "active" if step_status in _ACTIVE_STATUSES else "unknown"
+            return "unknown"
         if not task.success:
             # 明确「找不到」= 任务已删（1002）→ 可以收口；
             # 其余失败（超时 / 5xx / 未知）→ 问不到，继续等。
@@ -573,14 +556,14 @@ class TaskWatchService:
                 if self._task_center_1002_is_assembly_error():
                     return "unknown"
                 return "deleted"
-            return "active" if step_status in _ACTIVE_STATUSES else "unknown"
+            return "unknown"
         if isinstance(task.data, dict):
             task_status = str(task.data.get("status") or "")
             if task_status in TASK_TERMINAL_STATUSES:
                 return "settled"
             if task_status in _ACTIVE_STATUSES:
                 return "active"
-        return "active" if step_status in _ACTIVE_STATUSES else "unknown"
+        return "unknown"
 
     async def _kb_deleted(self, row: Dict[str, Any]) -> bool:
         """这个知识库是不是已经软删了。
@@ -691,7 +674,7 @@ class TaskWatchService:
         #   · `submitting` 不先拦的话，看门狗会继续给一个已删除的库补交任务 —— 那正是
         #     「删库后冒出新孤儿任务」的来源；
         #   · `managed` 不论哪一步都要收口。从前只处理 `compile`，`parse` / `ingest`
-        #     在删库后会一直跑到 `TC_STEP_HARD_TIMEOUT_SEC`（6 小时），期间任务中心
+        #     在删库后会一直跑到这一步的编排超时（`step_timeout_seconds`），期间任务中心
         #     那一步仍是 `running`，继续占着该目录的并发名额。
         if await self._kb_deleted(row):
             if row["state"] == TaskCenterDocState.SUBMITTING.value:
@@ -728,27 +711,23 @@ class TaskWatchService:
                 # 用户看到「上传失败」；等任务中心真正派活时再重新武装，窗口里用户可能
                 # 已经重传了。
                 #
-                # 处置（用户 2026-12-02 定）：
+                # 处置（用户 2026-12-02 定，2026-12-14 修正）：
                 #   · 管理方明确说「已终态」→ 交还（旧对账按既有路径收尾）；
-                #   · **任务已被删除** → 这一步永远不会再被派活 → 判失败并交还；
+                #   · **任务已被删除** → 这一步永远不会再被派活 → 中性交还接管行；
+                #          不要按残留的 current_step 去判文档 FAILED（parse 成功后
+                #          文档已 READY，残留步骤会把好文档误杀）；
                 #   · 还在排队/在跑、或**问不到**（临时抖动/永久不可达）→ 继续等。
                 state = await self._master_dispatch_state(row)
                 if state == "deleted":
-                    step_code = row["current_step"] or ""
-                    is_compile = step_code == "compile"
-                    await self._fail_step(
+                    # 与「未派活超时」同口径：本步还没派活/尚未执行，接管行交还后
+                    # 文档状态由既有对账按真实状态处理，这里不拿残留步骤猜。
+                    await self._abandon(
                         row,
                         **_kb_reason(
                             "err.kb.task_center.task_deleted",
                             {"task_id": row["task_id"]},
                             f"任务 {row['task_id']} 已被删除，这一步不会再被派活",
                         ),
-                        # 与超时判死同一口径：compile 失败不动文档整体状态，
-                        # 只落编译状态轴；parse 失败则文档整体 FAILED。
-                        fail_document=not is_compile,
-                        mark_compile_failed=is_compile,
-                        # 任务都没了，上报没意义（而且按 `execution_id` 也找不到落点）。
-                        report=False,
                     )
                     return "master_deleted"
                 if state == "settled":
@@ -799,20 +778,20 @@ class TaskWatchService:
         # 另两步相反：文档还停在 `PARSING`，这一步判死就意味着它永远不会变成可检索的，
         # 必须落 FAILED。
         fail_document = (row["current_step"] or "") != "compile"
-        # 判死阈值（2026-11-27）：**编排给的这一歩超时优先**，没带（老任务中心/老行）
-        # 才回落本地硬超时。两边各自判、运行方这边会先判死并照常上报，与任务中心
-        # 巡检的超时同语义（子任务终态 timeout、原因码带 step+seconds）。
-        step_limit = row.get("step_timeout_seconds") or TC_STEP_HARD_TIMEOUT_SEC
-        if elapsed > step_limit:
+        # 判死阈值（2026-11-27，2026-12-14 起唯一来源）：下发值优先；历史行 / 旧链路
+        # 没有值时回落到任务中心步骤清单注册的默认超时 —— 两条来源都在任务中心，
+        # 运行方不持有本地时间常数。
+        step_limit = row.get("step_timeout_seconds")
+        if step_limit is None:
+            step_limit = await catalog_step_timeout(
+                row.get("current_step") or "", row["tenant_id"]
+            )
+        if step_limit is not None and elapsed > int(step_limit):
             # 超时对**所有**在途形态一视同仁：只要这一步起了、超了上限，就收口。
             await self._fail_step(
                 row,
                 **_kb_reason(
-                    # 编排值用专门的代号（参数里 seconds 是编排值）；回落本地硬超时时
-                    # 沿用原代号，历史文案与统计口径不变。
-                    "err.kb.task_center.step_timeout"
-                    if row.get("step_timeout_seconds")
-                    else "err.kb.task_center.step_hard_timeout",
+                    "err.kb.task_center.step_timeout",
                     {
                         "step": row["current_step"],
                         "seconds": step_limit,
@@ -825,7 +804,7 @@ class TaskWatchService:
                 mark_compile_failed=not fail_document,
                 clear_doc_rag_task=True,
             )
-            return "step_timeout" if row.get("step_timeout_seconds") else "step_hard_timeout"
+            return "step_timeout"
 
         # ⚠️ **在长等之前先问一句管理方**（§4.3 `task.subtask_get`，2026-09-30 加）：
         #    我这一步是不是**已经被它判死了**？是的话就没必要再轮询 downstream ——
@@ -903,6 +882,11 @@ class TaskWatchService:
             task_id = doc.llm_wiki_task_id
             if status == "failed":
                 pass  # Missing artifacts/submission failures also have real terminal states.
+            elif status == "compiled":
+                # 平台按库串行派 compile 后，晚到的步骤可能面对一份**已编译完、任务号
+                # 已被清掉**的文档（前面的批次把它带编完了）。直接按真实终态收口，
+                # 不要因为没有 task_id 就空等到 7 小时超时。
+                pass
             elif not task_id:
                 return None
             else:
@@ -1030,7 +1014,36 @@ class TaskWatchService:
             return "waiting_status_unknown"
 
         rag_status = (status_info.get("status") or status_info.get("state") or "").lower()
-        if rag_status in ("processing", "pending", "queued", "running"):
+        running = rag_status in ("processing", "pending", "queued", "running")
+        meta = getattr(doc, "extra_metadata", None) or {}
+        if (step_code == "parse" and meta.get("kb_type") == "jonex_wiki"
+                and meta.get("ingest_backend") == "jonex_anything" and (running or rag_status in ("failed", "error"))):
+            from pathlib import Path
+            from .wiki_native_input import FORMATS, SHEETS
+            from .jonex_wiki_service import stage_jonex_wiki_ingest_source
+
+            suffix = Path(doc.file_name or "").suffix.lower()
+            message = str(status_info.get("error_message") or status_info.get("error") or "")
+            # Optional Office preview must not block a valid workbook. Other
+            # formats only fall back on an unavailable upstream, never on cancellation.
+            sheet = suffix in SHEETS and (not running or self._elapsed(
+                row["step_started_at"] or row["updated_at"]) >= WIKI_SHEET_PREVIEW_WAIT_SEC)
+            unavailable = (not running and suffix in FORMATS and "MinerU" in message
+                           and any(f"HTTP {code}" in message for code in (502, 503, 504)))
+            if sheet or unavailable:
+                try:
+                    path = await stage_jonex_wiki_ingest_source(
+                        doc.id, file_name=doc.file_name, storage_key=doc.storage_key,
+                        storage_backend=doc.storage_backend, file_path=doc.file_path,
+                        tenant_id=row["tenant_id"], kb_id=row["knowledge_base_id"],
+                        content_generation=doc.content_generation, use_original=True)
+                except Exception:
+                    logger.warning("Wiki native parse unavailable: doc=%s", doc.id, exc_info=True)
+                else:
+                    logger.info("Wiki native parse ready: doc=%s downstream=%s", doc.id, rag_status)
+                    return await self._finish_step(row, step_code, {"wiki_native_input": {
+                        "generation": doc.content_generation, "receipt": Path(path).parent.name}})
+        if running:
             return "waiting_running"
         if rag_status == "completed":
             return await self._finish_step(row, step_code, status_info)
@@ -1067,9 +1080,9 @@ class TaskWatchService:
            拿我们记的那个旧号去问，会在对账还在重抽时报「失败」，把一次正常的重抽
            判成终局。
 
-        OpenKB 巡检仍按既有墙钟门限处理。Jonex Wiki 提交成功后跟踪引擎终态；
-        巡检的 30 分钟门限只用于尚未绑定引擎任务的派发。任务中心仍有整步超时
-        `TC_STEP_HARD_TIMEOUT_SEC`（21600）。
+        OpenKB 巡检的超时门限也改为任务中心下发的编排值（2026-12-14 起）。
+        Jonex Wiki 提交成功后跟踪引擎终态；整步超时统一由编排
+        `steps[].timeout_seconds` 控制，运行方不再有本地回落常数。
         """
         async with get_db_session() as session:
             doc = await KnowledgeDocumentRepository(session).get_by_id(
@@ -1105,7 +1118,7 @@ class TaskWatchService:
         if not kb_type:
             # 两处都拿不到（文档行没快照 **且** 库表里查不到这个 KB —— 被删了 / 跨租户读）。
             # **不猜、也不判死**：猜错会把 wiki 判成假成功，判死会把一份可能好好的文档标坏。
-            # 保持「等」—— 由这一步的硬超时（`TC_STEP_HARD_TIMEOUT_SEC`）兜底，
+            # 保持「等」—— 由这一步的任务中心编排超时（`step_timeout_seconds`）兜底，
             # 期间库里那份记录被补回来/修好，下一轮就能正常判。
             logger.warning(
                 "[TaskCenter] 判不出文档 %s 属于哪类库（文档行无 kb_type 快照、库表里查不到 "
@@ -1261,7 +1274,11 @@ class TaskWatchService:
             )
 
         step_code = row.get("current_step") or (step or "")
-        limit = row.get("step_timeout_seconds") or TC_STEP_HARD_TIMEOUT_SEC
+        # 平台判定超时后发来的通知：阈值只用于文案，来源仍是任务中心
+        # （下发值优先，缺值时回落步骤清单注册的默认值）。
+        limit = row.get("step_timeout_seconds")
+        if limit is None:
+            limit = await catalog_step_timeout(step_code, row["tenant_id"])
         released = await self._fail_step(
             row,
             **_kb_reason(
@@ -1309,11 +1326,12 @@ class TaskWatchService:
         _ls = row.get("last_step")
         is_last = (_ls if _ls is not None else (step_code == "compile"))
 
-        # ── 收口前的超时复核（2026-11-27）──
+        # ── 收口前的超时复核（2026-11-27；2026-12-14 起只认下发值）──
         # 引擎报「完成」不等于这一步在时限内完成：可能它在截止点之后才收尾。这一刻
-        # 再算一次 `elapsed`，超过编排给的超时（NULL 回落本地硬超时）就**按超时收口**：
+        # 再算一次 `elapsed`，超过任务中心下发的 `step_timeout_seconds` 就**按超时收口**：
         # 不报成功、不写 READY、产物一律不采信。`_inspect` 那边每轮也会判，这里补的是
-        # 「引擎恰好跨过截止点才完成」这一格。
+        # 「引擎恰好跨过截止点才完成」这一格。缺值时回落步骤清单默认值，
+        # 接口也拿不到就按 3600 兜底判死。
         #
         # ⚠️ **这里刻意用「观测时刻」而不是引擎完成时刻**（2026-11-27 复核确认取舍）：
         # 引擎状态接口（atomic-rag v1/v2、jonex_anything）都不带 `completed_at`，运行方
@@ -1322,8 +1340,11 @@ class TaskWatchService:
         # 还会被终态闸拒收、两边不一致。
         step_started_at = row["step_started_at"] or row["updated_at"]
         elapsed = self._elapsed(step_started_at)
-        step_limit = row.get("step_timeout_seconds") or TC_STEP_HARD_TIMEOUT_SEC
-        if elapsed > step_limit:
+        step_limit = row.get("step_timeout_seconds")
+        if step_limit is None:
+            # 历史行 / 旧链路：回落到任务中心步骤清单注册的默认超时
+            step_limit = await catalog_step_timeout(step_code, row["tenant_id"])
+        if step_limit is not None and elapsed > int(step_limit):
             logger.warning(
                 "看门狗成功收口复核为超时，丢弃本次产出: doc=%s step=%s elapsed=%ss limit=%ss",
                 document_id, step_code, int(elapsed), int(step_limit),
@@ -1331,9 +1352,7 @@ class TaskWatchService:
             await self._fail_step(
                 row,
                 **_kb_reason(
-                    "err.kb.task_center.step_timeout"
-                    if row.get("step_timeout_seconds")
-                    else "err.kb.task_center.step_hard_timeout",
+                    "err.kb.task_center.step_timeout",
                     {"step": step_code, "seconds": step_limit},
                     f"步骤 {step_code} 超过 {step_limit} 秒未完成",
                 ),
@@ -1377,6 +1396,24 @@ class TaskWatchService:
         async with get_db_session() as session:
             tc_repo = TaskCenterDocumentRepository(session)
             doc_repo = KnowledgeDocumentRepository(session)
+
+            # 收口前重读一次接管行（锁行）：`task_stopped` 可能在本次 sweep 的快照
+            # 之后把 `last_step` 置 True（停止通知到达），用旧快照会漏掉这次交还，
+            # 让接管行继续挂在 managed 等 30 分钟兜底。
+            reader = getattr(tc_repo, "read", None)
+            if callable(reader):
+                try:
+                    fresh_row = await reader(
+                        document_id, row["tenant_id"], for_update=True,
+                    )
+                except TypeError:
+                    fresh_row = await reader(document_id, row["tenant_id"])
+                if (
+                    fresh_row is not None
+                    and str(getattr(fresh_row, "execution_id", "") or "") == execution_id
+                    and getattr(fresh_row, "last_step", None) is not None
+                ):
+                    is_last = bool(fresh_row.last_step)
 
             # ── 先收口接管行，**落空就不写文档**（2026-11-27 评审）──
             # 落空有两种：平台已判超时并交还了（`settle_timeout`），或另一次执行已经
@@ -1446,6 +1483,9 @@ class TaskWatchService:
                     #   · jonex_anything 的 `get_task_status` 给的是 `doc_ids`。
                     # 没有也不必补：删除侧有 `find_rag_doc_ids` 兜底，且注释明说这一列
                     # 「可能为空」（`document_service.py` 的删除段）。
+                    marker = status_info.get("wiki_native_input")
+                    if step_code == "parse" and marker and marker["generation"] == doc.content_generation:
+                        doc.extra_metadata = {**(doc.extra_metadata or {}), "wiki_native_input": marker}
                     doc_ids = (
                         status_info.get("lightrag_doc_ids")
                         or status_info.get("doc_ids")
@@ -1454,6 +1494,20 @@ class TaskWatchService:
                     await doc_repo.set_status(
                         doc, DocStatus.READY, rag_doc_ids=doc_ids or None,
                     )
+                    # [阶段 1.5] 自动发布 verified 简单单表（KB 开关默认开）。
+                    # 复杂/降级表不静默转换，留在「数据资产 → 发布文件表格」
+                    # 由管理员走转换预览确认。
+                    try:
+                        from .structured_data_asset_service import (
+                            schedule_auto_publish_document,
+                        )
+                        schedule_auto_publish_document(
+                            doc.tenant_id, doc.knowledge_base_id, doc.id,
+                        )
+                    except Exception:  # noqa: BLE001 — 触发失败不影响收口
+                        logger.warning(
+                            "触发自动发布失败 doc=%s", doc.id, exc_info=True,
+                        )
                     # ⚠️ **不要在解析收口时写 `ontology_status`**（2026-11-27 更正）：
                     # 这列表达的是「本体/知识编译」这条**独立**的阶段，只有 compile 步
                     # 真正抽出本体（或明确回报空本体）才会置 READY。

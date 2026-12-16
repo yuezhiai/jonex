@@ -77,11 +77,26 @@ class KnowledgeDataSource(TenantMixin, TimestampMixin, SoftDeleteMixin, Base):
 
     _SECRET_KEYS = SECRET_KEYS
 
+    def source_origin(self) -> str:
+        """数据源来源：系统自动创建 / 用户手动接入。
+
+        - `semantic_publish`：语义发布自动建的内部库；
+        - `system_upload`：建库时自动创建的「文件上传」默认源；
+        - `user_added`：用户手动接入的 API / 对象存储 / 外部数据库 / 入站推送。
+        """
+        cfg = self.config_json or {}
+        if cfg.get("semantic_store"):
+            return "semantic_publish"
+        if self.access_type == "file" and self.access_method_id == "dam_demo_file":
+            return "system_upload"
+        return "user_added"
+
     def to_dict(self, *, reveal: bool = False) -> dict:
         cfg = dict(self.config_json or {}) if reveal else mask_secrets(self.config_json)
         return {
             "id": self.id,
             "tenant_id": self.tenant_id,
+            "source_origin": self.source_origin(),
             "knowledge_base_id": self.knowledge_base_id,
             "access_method_id": self.access_method_id,
             "access_type": self.access_type,

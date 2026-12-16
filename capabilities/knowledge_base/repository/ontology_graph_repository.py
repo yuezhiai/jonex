@@ -2515,9 +2515,13 @@ class OntologyGraphRepository:
             per_node_fanout: 每个节点每层最多展开的邻居数（≥ 1）
 
         Returns:
-            ``{nodes, edges, truncated, returned_edges, returned_nodes,
-            depth_requested, depth_reached}``；节点/边均带 ``hop``，起点
-            ``hop=0``。起点不存在时返回空图（``depth_reached=0``）。
+            ``{nodes, edges, truncated, truncated_reason, fanout,
+            capped_nodes, returned_edges, returned_nodes, depth_requested,
+            depth_reached}``；节点/边均带 ``hop``，起点 ``hop=0``。
+            ``truncated_reason`` 取值 ``limit`` / ``fanout``（按此顺序），
+            ``fanout`` 是本次每节点每层的扇出上限，``capped_nodes`` 是命中
+            扇出的展开节点 ``type:name``。起点不存在时返回空图
+            （``depth_reached=0``）。
 
         Raises:
             InvalidParameterError: depth < 2 / limit < 1 / per_node_fanout < 1
@@ -2551,6 +2555,9 @@ class OntologyGraphRepository:
                 "nodes": [],
                 "edges": [],
                 "truncated": False,
+                "truncated_reason": [],
+                "fanout": int(per_node_fanout),
+                "capped_nodes": [],
                 "returned_edges": 0,
                 "returned_nodes": 0,
                 "depth_requested": depth,
@@ -2578,7 +2585,9 @@ class OntologyGraphRepository:
         ]
         edges: list[dict] = []
         edge_keys: set[tuple] = set()
-        truncated = False
+        fanout_hit = False
+        limit_hit = False
+        capped_nodes: set[str] = set()
         depth_reached = 0
 
         layer_cypher = (
@@ -2632,7 +2641,8 @@ class OntologyGraphRepository:
             next_frontier: list[dict] = []
             for row in rows:
                 if row.get("capped"):
-                    truncated = True
+                    fanout_hit = True
+                    capped_nodes.add(f"{row['src_type']}:{row['src_name']}")
                 edge_key = (
                     row["source_type"],
                     row["source"],
@@ -2677,8 +2687,15 @@ class OntologyGraphRepository:
             if len(edges) > limit:
                 edges.sort(key=_edge_sort_key)
                 edges = edges[:limit]
-                truncated = True
+                limit_hit = True
                 break
+
+        truncated = limit_hit or fanout_hit
+        truncated_reason: list[str] = []
+        if limit_hit:
+            truncated_reason.append("limit")
+        if fanout_hit:
+            truncated_reason.append("fanout")
 
         edges.sort(key=_edge_sort_key)
         nodes.sort(key=lambda n: (n["hop"], n["type"], n["name"]))
@@ -2695,6 +2712,9 @@ class OntologyGraphRepository:
             "nodes": nodes,
             "edges": edges,
             "truncated": truncated,
+            "truncated_reason": truncated_reason,
+            "fanout": int(per_node_fanout),
+            "capped_nodes": sorted(capped_nodes),
             "returned_edges": len(edges),
             "returned_nodes": len(nodes),
             "depth_requested": depth,

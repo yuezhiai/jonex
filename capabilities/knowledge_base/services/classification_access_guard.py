@@ -77,6 +77,9 @@ _KB_ACTIONS = frozenset({
     "get_wiki_page_graph",
     "get_wiki_graph_types", "search_wiki_nodes", "get_wiki_node",
     "get_wiki_neighbors", "get_wiki_graph_evidence", "get_wiki_media",
+    "query_wiki_resources",
+    # 表格预览属于 KB 文档派生产物读侧，不能绕过文档密级
+    "preview_structured_data_asset",
     "list_wiki_scenarios", "read_wiki_scenario_resources", "select_wiki_scenario_resources",
     "configure_wiki_scenario", "run_wiki_scenario", "review_wiki_scenario",
     "read_wiki_scenario_materials", "read_wiki_scenario_material", "annotate_wiki_scenario",
@@ -88,7 +91,11 @@ _KB_ACTIONS = frozenset({
     # Wiki 证据
     "resolve_wiki_evidence",
     # Wiki 编译状态 / 编辑器状态（KB 派生产物的读侧）
-    "get_wiki_compilation_state", "get_editor_state",
+    "get_wiki_compilation_state", "get_wiki_compile_history", "get_editor_state",
+    "get_wiki_source_change", "confirm_wiki_source_change",
+    "get_wiki_authored_workspace", "get_wiki_authored_article", "save_wiki_authored_article",
+    "save_wiki_authored_outline", "publish_wiki_authored", "restore_wiki_authored",
+    "upload_wiki_authored_asset", "get_wiki_authored_asset", "get_wiki_draft_asset",
     # schema（compiled / LLM-Wiki）：由 KB 内文档抽取而来
     "get_compiled_schema", "get_llm_wiki_schema",
     # 公理（T4）：引用与规则文本来自 KB schema/文档本体，按 KB 派生产物守卫。
@@ -164,7 +171,7 @@ async def _guard_single_document(
         _emit_document_denied(
             tenant_id, user_id, action, document_id, required_rank, user_rank,
         )
-        raise ResourceNotFoundError(message=_DOC_DENIED)
+        raise ResourceNotFoundError(message=_DOC_DENIED, error_key="err.doc.not_found")
     return data
 
 
@@ -313,5 +320,5 @@ async def _guard_single_kb(
             session, tenant_id, user_id, is_tenant_admin=False,
         )
     if user_rank is not None and max_ranks.get(kb_id, 0) > user_rank:
-        raise ResourceNotFoundError(message=_KB_DENIED)
+        raise ResourceNotFoundError(message=_KB_DENIED, error_key="err.kb.not_found")
     return data

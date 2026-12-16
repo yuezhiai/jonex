@@ -6,7 +6,7 @@ from datetime import datetime
 from enum import Enum
 from uuid import uuid4
 
-from sqlalchemy import BigInteger, Column, DateTime, Integer, String, Text
+from sqlalchemy import BigInteger, Boolean, Column, DateTime, Integer, String, Text
 from sqlalchemy.dialects.postgresql import JSONB
 
 from jonex_core.common.database import Base
@@ -70,6 +70,10 @@ class KnowledgeDocument(Base, TenantMixin, TimestampMixin, SoftDeleteMixin):
     status = Column(String(32), nullable=False, default=DocStatus.PENDING.value, index=True)
     # 归档时间（第 3 期生命周期宽限销毁判据；NULL = 未归档）
     archived_at = Column(DateTime, nullable=True)
+    # 归档来源（internal / open_api；NULL = 未归档或历史行）
+    archive_origin = Column(String(32), nullable=True)
+    # 保留策略豁免：开放 API 归档置 TRUE，永不进入自动 destroy 候选
+    retention_exempt = Column(Boolean, nullable=False, default=False)
     rag_task_id = Column(String(128), nullable=True, index=True)
     rag_doc_ids = Column(JSONB, nullable=False, default=list)
     error_message = Column(Text, nullable=True)
@@ -179,6 +183,7 @@ class KnowledgeDocumentVersion(TenantMixin, Base):
     source = Column(String(32), nullable=False, default="upload")
     created_by = Column(String(128), nullable=True)
     created_at = Column(DateTime, nullable=False, default=datetime.now)
+    upload_seq = Column(BigInteger, nullable=True)
 
     def to_dict(self):
         return {

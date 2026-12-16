@@ -23,9 +23,11 @@ import hashlib
 import inspect
 import json
 import logging
+import re
 import time
 import uuid
 from dataclasses import asdict
+from datetime import datetime, timezone
 from typing import NamedTuple, Optional
 
 from sqlalchemy import delete, func, insert, select
@@ -55,6 +57,9 @@ from ..repository.ontology_abstract_schema_repository import (
     OntologyAbstractSchemaRepository,
 )
 from ..repository.ontology_schema_repository import OntologySchemaRepository
+from ..repository.structured_data_asset_repository import (
+    KbSemanticPublicationRepository,
+)
 from .abstract_construct import (
     apply_alias_hints_to_entities,
     apply_llm_landings,
@@ -138,6 +143,12 @@ def _clamp_snapshot_limit(limit) -> int:
     return max(1, min(value, _SNAPSHOT_LIST_MAX))
 
 
+def _schema_fingerprint(schema: dict) -> str:
+    """归一化 schema 的稳定指纹（自动增量判断「这次是否真的变了」）。"""
+    blob = json.dumps(schema, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
 def _source_hash(source_entities: list[dict]) -> str:
     """各源 (ds, entity_name) 的指纹 —— 供界面判断「源变没变，要不要重生成」。
 
@@ -150,6 +161,444 @@ def _source_hash(source_entities: list[dict]) -> str:
     )
     blob = json.dumps(pairs, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _effective_source_rows(rows, ds_rows):
+    """只保留仍可被平台查询的源。
+
+    managed 外部源已经关闭实时查询，不能再作为抽象概念候选；受管表由内部
+    semantic store 承载。其它源（普通 database / semantic store）保持原行为。
+    """
+    live = {str(getattr(ds, "id", "") or ""): ds for ds in ds_rows}
+    out = []
+    for row in rows:
+        ds_id = str(getattr(row, "data_source_id", "") or "")
+        ds = live.get(ds_id)
+        if ds is None:
+            continue
+        mode = str((getattr(ds, "config_json", None) or {}).get("semantic_mode") or "")
+        if mode == "managed":
+            continue
+        out.append(row)
+    return out
+
+
+def _build_schema_diff(
+    existing_entities, final_entities, *,
+    landings_cleared: int = 0,
+    landings_kept: int = 0,
+    merged_incoming: int = 0,
+) -> dict:
+    """生成/落点重算后的概念差异摘要（只回给界面，不参与落库）。
+
+    「全部重来」与「增量补齐」都**不自动删概念**：源消失的概念保留下来、
+    落点置空，并单列进 `orphan_concepts`，由人确认后再删（拒绝即留在草稿里）。
+    这份摘要就是人工确认的依据，因此口径只认**最终 schema**：
+
+    - `kept_concepts`：结果中名字仍与旧概念一致的条数；
+    - `added_concepts`：结果中名字不在旧集合里的条数；
+    - `merged_concepts`：生成候选与旧概念同名、被合并的条数（不新建重复概念）；
+    - `landings_cleared`：本次摘除的失效落点/属性来源/关系背书条数；
+    - `landings_kept`：旧概念保留下来的有效落点条数；
+    - `landings_added`：最终落点总数 − 保留数（新概念 + 新判定写入的落点）；
+    - `orphan_concepts`：最终**无任何落点**的概念（概念保留、落点置空）。
+    """
+    existing_names = {
+        str(e.get("name") or "")
+        for e in _list_field(existing_entities)
+        if isinstance(e, dict) and str(e.get("name") or "").strip()
+    }
+    kept = 0
+    added = 0
+    total_sources = 0
+    orphans: list[dict] = []
+    for entity in _list_field(final_entities):
+        if not isinstance(entity, dict):
+            continue
+        name = str(entity.get("name") or "")
+        sources = _list_field(entity.get("sources"))
+        total_sources += len(sources)
+        if name in existing_names:
+            kept += 1
+        else:
+            added += 1
+        if not sources:
+            orphan: dict = {"name": name, "was_existing": name in existing_names}
+            if entity.get("display_name"):
+                orphan["display_name"] = entity["display_name"]
+            orphans.append(orphan)
+    landings_kept = max(0, int(landings_kept))
+    return {
+        "kept_concepts": kept,
+        "added_concepts": added,
+        "merged_concepts": max(0, int(merged_incoming)),
+        "landings_cleared": max(0, int(landings_cleared)),
+        "landings_kept": landings_kept,
+        "landings_added": max(0, total_sources - landings_kept),
+        "orphan_concepts": orphans,
+    }
+
+
+def _prune_invalid_landings(entities, relations, bundles: dict) -> tuple[list, list, int]:
+    """把源已不存在的落点/属性来源/关系背书摘掉，但**保留概念本身**。
+
+    这是「全部重来」的保守清理：源表/字段没了只清空对应落点，不自动删概念。
+    """
+    live_entities = {
+        ds: set((bundle.get("entities") or {}).keys())
+        for ds, bundle in (bundles or {}).items()
+    }
+    live_columns = {
+        (ds, entity): {
+            str(attr.get("name") or "").casefold()
+            for attr in ((bundle.get("entities") or {}).get(entity) or {}).get("attributes") or []
+            if isinstance(attr, dict) and attr.get("name")
+        }
+        for ds, bundle in (bundles or {}).items()
+        for entity in (bundle.get("entities") or {})
+    }
+    live_relations = {
+        (ds, str(rel.get("name") or ""))
+        for ds, bundle in (bundles or {}).items()
+        for rel in (bundle.get("relations") or [])
+        if isinstance(rel, dict) and rel.get("name")
+    }
+    dropped = 0
+
+    out_entities: list = []
+    for entity in _list_field(entities):
+        if not isinstance(entity, dict):
+            out_entities.append(entity)
+            continue
+        item = {**entity}
+        sources = []
+        for source in _list_field(item.get("sources")):
+            if not isinstance(source, dict):
+                continue
+            ds = str(source.get("data_source_id") or "")
+            name = str(source.get("entity_name") or "")
+            if ds and name and name in (live_entities.get(ds) or set()):
+                sources.append(source)
+            else:
+                dropped += 1
+        item["sources"] = sources
+        attributes = []
+        for attribute in _list_field(item.get("attributes")):
+            if not isinstance(attribute, dict):
+                continue
+            attr = {**attribute}
+            kept = []
+            for source in _list_field(attr.get("sources")):
+                if not isinstance(source, dict):
+                    continue
+                ds = str(source.get("data_source_id") or "")
+                entity_name = str(source.get("entity_name") or "")
+                column = str(source.get("attribute_name") or "").casefold()
+                if (
+                    ds and entity_name and entity_name in (live_entities.get(ds) or set())
+                    and (not column or column in (live_columns.get((ds, entity_name)) or set()))
+                ):
+                    kept.append(source)
+                else:
+                    dropped += 1
+            attr["sources"] = kept
+            attributes.append(attr)
+        item["attributes"] = attributes
+        out_entities.append(item)
+
+    out_relations: list = []
+    for relation in _list_field(relations):
+        if not isinstance(relation, dict):
+            out_relations.append(relation)
+            continue
+        item = {**relation}
+        backs = []
+        for backing in _list_field(item.get("backings")):
+            if not isinstance(backing, dict):
+                continue
+            ds = str(backing.get("data_source_id") or "")
+            name = str(backing.get("relation_name") or "")
+            if ds and name and (ds, name) in live_relations:
+                backs.append(backing)
+            elif (ds and str(backing.get("source_column") or "").strip()
+                  and str(backing.get("target_column") or "").strip()):
+                # 抽象关系落点：列级可验证（两端实体/列由投影阶段校验），
+                # 不要求编译关系名存在（皇虎等文件表源没有编译关系边）。
+                backs.append(backing)
+            else:
+                dropped += 1
+        item["backings"] = backs
+        out_relations.append(item)
+    return out_entities, out_relations, dropped
+
+
+def _publication_source_meta(rows, publications, ds_names: dict) -> dict:
+    """受管 semantic 表 → 外部源展示信息。
+
+    键是内部 `(data_source_id, entity_name)`（NL2SQL 实际落点身份），值只用于
+    生成候选的展示名和来源标签；不改变落点目标。
+    """
+    by_table: dict[str, object] = {}
+    for publication in publications or []:
+        if str(getattr(publication, "status", "") or "") != "active":
+            continue
+        if str(getattr(publication, "source_kind", "") or "") != "db_table":
+            continue
+        schema = str(getattr(publication, "semantic_schema", "") or "")
+        table = str(getattr(publication, "table_name", "") or "")
+        if schema and table:
+            by_table[f"{schema}.{table}"] = publication
+            by_table.setdefault(table, publication)
+    out: dict[tuple[str, str], dict] = {}
+    for row in rows or []:
+        ds_id = str(getattr(row, "data_source_id", "") or "")
+        for entity in getattr(row, "entity_types", None) or []:
+            if not isinstance(entity, dict):
+                continue
+            entity_name = str(entity.get("name") or "").strip()
+            if not entity_name:
+                continue
+            object_id = str(entity.get("source_object_id") or "").strip()
+            publication = by_table.get(object_id) or (
+                by_table.get(object_id.rsplit(".", 1)[-1]) if object_id else None
+            )
+            if publication is None:
+                continue
+            source_schema = str(getattr(publication, "source_schema", "") or "")
+            source_table = str(getattr(publication, "source_table", "") or "")
+            source_name = ds_names.get(
+                str(getattr(publication, "data_source_id", "") or ""), "")
+            out[(ds_id, entity_name)] = {
+                "source_name": source_name or "受管数据源",
+                "display_name": source_table or entity_name,
+                "source_table": (
+                    f"{source_schema}.{source_table}"
+                    if source_schema and source_table else source_table
+                ),
+            }
+    return out
+
+
+_ABSTRACT_EXPORT_FORMAT_VERSION = 1
+
+
+def _landing_key(value) -> str:
+    """落点标签归一：去分隔符/括号、折叠大小写，用于跨系统语义匹配。"""
+    return re.sub(r"[\s_\-./·（）()【】\[\]]+", "", str(value or "").casefold())
+
+
+def _label_score(reference: str, candidate: str) -> int:
+    a, b = _landing_key(reference), _landing_key(candidate)
+    if not a or not b:
+        return 0
+    if a == b:
+        return 3
+    if len(a) >= 3 and len(b) >= 3 and (a in b or b in a):
+        return 2
+    return 0
+
+
+def _entity_candidates(bundles: dict) -> list[tuple[str, str, dict]]:
+    out: list[tuple[str, str, dict]] = []
+    for ds, bundle in (bundles or {}).items():
+        for name, entity in (bundle.get("entities") or {}).items():
+            out.append((ds, name, entity))
+    return out
+
+
+def _match_entity_source(source: dict, entity: dict, bundles: dict):
+    """参考实体落点 → 当前系统的 (ds, entity_name)；匹配不到返回 None。"""
+    ds = str(source.get("data_source_id") or "")
+    name = str(source.get("entity_name") or "")
+    if ds and name and name in (bundles.get(ds, {}).get("entities") or {}):
+        return ds, name
+    references = [
+        source.get("entity_label"),
+        entity.get("display_name"),
+        entity.get("description"),
+        entity.get("name"),
+    ]
+    best = None
+    for cand_ds, cand_name, cand in _entity_candidates(bundles):
+        labels = [cand.get("display_name"), cand.get("description"), cand_name]
+        score = max(
+            (_label_score(ref, label) for ref in references for label in labels),
+            default=0,
+        )
+        if score and (best is None or score > best[0]):
+            best = (score, cand_ds, cand_name)
+    return (best[1], best[2]) if best else None
+
+
+def _match_column_source(attr: dict, source: dict, columns: dict):
+    """参考列落点 → 当前系统实体的物理列名；匹配不到返回 None。"""
+    name = str(source.get("attribute_name") or "")
+    if name in columns:
+        return name
+    references = [
+        source.get("attribute_label"),
+        attr.get("display_name"),
+        attr.get("name"),
+        attr.get("description"),
+    ]
+    best = None
+    for cand_name, cand in columns.items():
+        labels = [cand.get("description"), cand.get("name"), cand.get("display_name")]
+        score = max(
+            (_label_score(ref, label) for ref in references for label in labels),
+            default=0,
+        )
+        if score and (best is None or score > best[0]):
+            best = (score, cand_name)
+    return best[1] if best else None
+
+
+def _reconcile_landings(schema: dict, bundles: dict) -> tuple[dict, dict]:
+    """导入/保存时把「参考落点」修正到当前系统真实实体/列。
+
+    参考落点来自导出文件的 `entity_label` / `attribute_label`（或实体/属性自身的
+    display_name/description）：
+    1. 实体：先按 data_source_id+entity_name 精确命中，不中按标签语义匹配；
+    2. 列：先按 attribute_name 精确命中，不中按 attribute_label ↔ 列描述匹配；
+    3. 匹配不到 → 从 sources 移除并记入 unmatched（不静默丢弃）。
+    同系统导入时全部精确命中，reconciled=0、行为不变。
+    """
+    live_entities = {
+        ds: set((bundle.get("entities") or {}).keys())
+        for ds, bundle in (bundles or {}).items()
+    }
+    column_index = {
+        (ds, ent): {
+            str(a.get("name") or ""): a
+            for a in (bundle.get("entities") or {}).get(ent, {}).get("attributes") or []
+            if isinstance(a, dict)
+        }
+        for ds, bundle in (bundles or {}).items()
+        for ent in (bundle.get("entities") or {})
+    }
+    reconciled = 0
+    unmatched: list[dict] = []
+
+    def _identity(source: dict) -> tuple[str, str]:
+        return (
+            str(source.get("data_source_id") or ""),
+            str(source.get("entity_name") or ""),
+        )
+
+    for entity in (schema.get("entities") or []):
+        if not isinstance(entity, dict):
+            continue
+        target_entity: tuple[str, str] | None = None
+        new_sources = []
+        for source in entity.get("sources") or []:
+            if not isinstance(source, dict):
+                continue
+            ds, name = _identity(source)
+            if ds in live_entities and name in live_entities[ds]:
+                target_entity = (ds, name)
+                new_sources.append(source)
+                continue
+            matched = _match_entity_source(source, entity, bundles)
+            if matched:
+                ds, name = matched
+                target_entity = (ds, name)
+                new_sources.append({
+                    **source, "data_source_id": ds, "entity_name": name,
+                })
+                reconciled += 1
+            else:
+                unmatched.append({
+                    "entity": entity.get("name"),
+                    "attribute": "",
+                    "reference": source.get("entity_label") or name,
+                    "reason": "entity_not_found",
+                })
+        entity["sources"] = new_sources
+
+        for attr in entity.get("attributes") or []:
+            if not isinstance(attr, dict):
+                continue
+            new_attr_sources = []
+            for source in attr.get("sources") or []:
+                if not isinstance(source, dict):
+                    continue
+                ds, name = _identity(source)
+                if not (ds in live_entities and name in live_entities[ds]):
+                    ds, name = target_entity or (ds, name)
+                columns = column_index.get((ds, name))
+                matched = (
+                    _match_column_source(attr, source, columns)
+                    if columns is not None else None
+                )
+                if matched:
+                    if matched != source.get("attribute_name"):
+                        reconciled += 1
+                    new_attr_sources.append({
+                        **source,
+                        "data_source_id": ds,
+                        "entity_name": name,
+                        "attribute_name": matched,
+                    })
+                else:
+                    unmatched.append({
+                        "entity": entity.get("name"),
+                        "attribute": attr.get("name"),
+                        "reference": (
+                            source.get("attribute_label")
+                            or source.get("attribute_name")
+                        ),
+                        "reason": "column_not_found",
+                    })
+            attr["sources"] = new_attr_sources
+
+    return schema, {"reconciled": reconciled, "unmatched": unmatched}
+
+
+def _enrich_landing_labels(schema: dict, bundles: dict) -> dict:
+    """导出时给落点补语义标签（entity_label / attribute_label）。
+
+    标签是跨系统导入时唯一的匹配依据：目标系统表名/列名与导出方不同，但列描述
+    与文件表显示名通常一致。
+    """
+    enriched = copy.deepcopy(schema)
+    for entity in (enriched.get("entities") or []):
+        if not isinstance(entity, dict):
+            continue
+        for source in entity.get("sources") or []:
+            if not isinstance(source, dict):
+                continue
+            ds = str(source.get("data_source_id") or "")
+            name = str(source.get("entity_name") or "")
+            target = (bundles.get(ds, {}).get("entities") or {}).get(name)
+            if isinstance(target, dict):
+                source.setdefault(
+                    "entity_label",
+                    target.get("display_name")
+                    or target.get("description")
+                    or name,
+                )
+        for attr in entity.get("attributes") or []:
+            if not isinstance(attr, dict):
+                continue
+            for source in attr.get("sources") or []:
+                if not isinstance(source, dict):
+                    continue
+                ds = str(source.get("data_source_id") or "")
+                name = str(source.get("entity_name") or "")
+                target = (bundles.get(ds, {}).get("entities") or {}).get(name)
+                if not isinstance(target, dict):
+                    continue
+                col_name = str(source.get("attribute_name") or "")
+                for col in target.get("attributes") or []:
+                    if not isinstance(col, dict):
+                        continue
+                    if str(col.get("name") or "") == col_name:
+                        source.setdefault(
+                            "attribute_label",
+                            col.get("description") or col.get("name") or col_name,
+                        )
+                        break
+    return enriched
 
 
 def _count_attrs(entities) -> int:
@@ -727,7 +1176,9 @@ class AbstractSchemaService:
             ))
 
         rows, ds_names = await self._load_source_schemas(tenant_id, kb_id)
-        source_entities = self._source_entities(rows, ds_names)
+        source_meta = await self._load_publication_source_meta(
+            tenant_id, kb_id, rows, ds_names)
+        source_entities = self._source_entities(rows, ds_names, source_meta)
         if not source_entities:
             raise InvalidParameterError(message=translate(
                 "err.abstract_schema.no_source_schema",
@@ -766,12 +1217,22 @@ class AbstractSchemaService:
         seed_items = []
         for s in seeds:
             src = by_pair.get((s["data_source_id"], s["entity_name"]), {})
-            seed_items.append({**s, "source_name": src.get("source_name", ""),
-                               "description": src.get("description", "")})
+            seed_items.append({
+                **s,
+                "source_name": src.get("source_name", ""),
+                "description": src.get("description", ""),
+                "display_name": src.get("display_name", ""),
+                "source_table": src.get("source_table", ""),
+            })
         neighbor_items = []
         for n in neighbors:
             src = by_pair.get((n["data_source_id"], n["entity_name"]), {})
-            neighbor_items.append({**n, "source_name": src.get("source_name", "")})
+            neighbor_items.append({
+                **n,
+                "source_name": src.get("source_name", ""),
+                "display_name": src.get("display_name", ""),
+                "source_table": src.get("source_table", ""),
+            })
 
         warnings: list[str] = []
         if len(seeds) > FOCUS_SEED_SOFT_WARN:
@@ -817,6 +1278,9 @@ class AbstractSchemaService:
                         focus_seeds: Optional[list] = None,
                         alias_hints: str = "",
                         landing_mode: str = "",
+                        activate: bool = False,
+                        incremental_only: bool = False,
+                        skip_unchanged: bool = False,
                         progress_cb=None) -> dict:
         """补齐式构造：源结构 + 证据 → 完整草稿（`proposed`），返回构造摘要。
 
@@ -845,6 +1309,15 @@ class AbstractSchemaService:
                 "err.abstract_schema.invalid_mode",
                 fallback="mode 只能是 replace 或 append",
             ))
+        for flag, label in (
+            (activate, "activate"),
+            (incremental_only, "incremental_only"),
+            (skip_unchanged, "skip_unchanged"),
+        ):
+            if not isinstance(flag, bool):
+                raise InvalidParameterError(
+                    message=f"{label} 必须是布尔值",
+                )
         if focus_seeds is not None and not isinstance(focus_seeds, list):
             raise InvalidParameterError(message=translate(
                 "err.abstract_schema.focus_seeds_bad",
@@ -896,7 +1369,10 @@ class AbstractSchemaService:
                 tenant_id, kb_id, user_id, existing,
                 llm_names=llm_names, seed=seed, auto_landings=auto_landings,
                 mode=mode, focus_seeds=focus_seeds, alias_hints=alias_hints,
-                landing_mode=landing_mode, progress_cb=progress_cb,
+                landing_mode=landing_mode,
+                activate=activate, incremental_only=incremental_only,
+                skip_unchanged=skip_unchanged,
+                progress_cb=progress_cb,
             )
         finally:
             await _stop_guard_heartbeat(heartbeat)
@@ -965,6 +1441,9 @@ class AbstractSchemaService:
                                 focus_seeds: Optional[list] = None,
                                 alias_hints: str = "",
                                 landing_mode: str = "off",
+                                activate: bool = False,
+                                incremental_only: bool = False,
+                                skip_unchanged: bool = False,
                                 progress_cb=None) -> dict:
         """守卫已在手的构造主体（读取 → 补齐 → 名字档 → 一次 upsert → 摘要）。
 
@@ -995,7 +1474,9 @@ class AbstractSchemaService:
                 logger.warning("构造阶段进度回调失败: phase=%s err=%s", phase, exc)
 
         rows, ds_names = await self._load_source_schemas(tenant_id, kb_id)
-        all_source_entities = self._source_entities(rows, ds_names)
+        source_meta = await self._load_publication_source_meta(
+            tenant_id, kb_id, rows, ds_names)
+        all_source_entities = self._source_entities(rows, ds_names, source_meta)
         await emit("load_source", sources=len(all_source_entities))
         source_entities = all_source_entities
         focus_meta = None
@@ -1035,16 +1516,33 @@ class AbstractSchemaService:
         # 部分形状（测试桩也可能只带 status/version），缺 schema 按空基线处理。
         _raw_base = getattr(existing, "schema", None) if existing is not None else None
         base = _raw_base if isinstance(_raw_base, dict) else {}
-        if mode == "replace":
-            base_entities = []
-            base_relations = []
-            # 指标是人工登记物，重构造不清理（与旧 generate 同口径）。
-            base_metrics = _list_field(base.get("metrics"))
-        else:
-            base_entities = _list_field(base.get("entities"))
-            base_relations = _list_field(base.get("relations"))
-            base_metrics = _list_field(base.get("metrics"))
+        existing_entities = _list_field(base.get("entities"))
+        existing_relations = _list_field(base.get("relations"))
+        had_existing = bool(existing_entities)
+        # 全部重来也不清空人工/演化基线：只摘掉源已不存在的落点，概念本身保留。
+        base_entities, base_relations, pruned_landings = _prune_invalid_landings(
+            existing_entities, existing_relations, bundles,
+        )
+        base_metrics = _list_field(base.get("metrics"))
         warnings: list[str] = []
+        if pruned_landings:
+            warnings.append(
+                f"已清理 {pruned_landings} 条指向不存在源/字段的旧落点，概念保留"
+            )
+        # 差异摘要的基线：旧概念名（用于区分保留/新增）与 prune 后留下的有效落点数。
+        # 必须在文档种子 / 聚类候选并入 `base_entities` **之前**取，
+        # 否则它们自带的落点会被误算成「保留」。
+        existing_names = {
+            str(entity.get("name") or "")
+            for entity in existing_entities
+            if isinstance(entity, dict) and str(entity.get("name") or "").strip()
+        }
+        landings_kept = sum(
+            len(_list_field(entity.get("sources")))
+            for entity in base_entities
+            if isinstance(entity, dict)
+        )
+        incoming_merged = 0
 
         # 聚焦路径只处理选中的源实体，不再叠加整份文档种子（否则聚焦会被
         # 文档实体旁路）。seed=document 但带 focus_seeds 时按结构化路径处理。
@@ -1065,21 +1563,27 @@ class AbstractSchemaService:
             # 只增不删：已有草稿在前（先到者胜），文档种子追加；同名由 normalize 合并。
             base_entities = [*base_entities, *doc_entities]
             base_relations = [*base_relations, *doc_relations]
-            # 同一张表被两类文档各抽一遍（英文标识符 / 中文业务名）时，编译与
-            # normalize 都只按名字合并 —— 这里按身份键/别名做一次确定性聚类。
-            base_entities, base_relations, base_metrics, concept_merges = (
-                merge_duplicate_concepts(base_entities, base_relations, base_metrics)
+            incoming_merged += sum(
+                1 for entity in doc_entities
+                if isinstance(entity, dict)
+                and str(entity.get("name") or "") in existing_names
             )
-            if concept_merges:
-                warnings.append(
-                    "合并重复概念 %d 组：%s" % (
-                        len(concept_merges),
-                        "；".join(
-                            f"{merge['kept']}←{'/'.join(merge['merged'])}"
-                            for merge in concept_merges if merge.get("merged")
-                        ),
-                    )
+            if not had_existing:
+                # 没有人工/演化基线时，文档种子内部仍做一次确定性聚类；
+                # 有基线时跳过 —— 不能让模型候选反过来合并人已经确认的概念。
+                base_entities, base_relations, base_metrics, concept_merges = (
+                    merge_duplicate_concepts(base_entities, base_relations, base_metrics)
                 )
+                if concept_merges:
+                    warnings.append(
+                        "合并重复概念 %d 组：%s" % (
+                            len(concept_merges),
+                            "；".join(
+                                f"{merge['kept']}←{'/'.join(merge['merged'])}"
+                                for merge in concept_merges if merge.get("merged")
+                            ),
+                        )
+                    )
 
         # 可选的 LLM 自动落点：只用于「复用文档本体」模式；失败 fail-open
         # （保留确定性落点并回 warning），不阻断构造。
@@ -1118,6 +1622,23 @@ class AbstractSchemaService:
                          "也没有已生成 schema 的数据源，无法自动构造",
             ))
 
+        if incremental_only and base_entities:
+            # 严格增量：只把「尚未被任何既有概念覆盖」的源表送去聚类。
+            # 既有概念原样保留；新列仍会在后续 `merged_attributes_for_entity`
+            # 里补到既有实体上（bundles 仍是全量）。
+            covered = {
+                (str(source.get("data_source_id") or ""),
+                 str(source.get("entity_name") or ""))
+                for entity in base_entities
+                for source in _list_field(entity.get("sources"))
+                if isinstance(source, dict)
+            }
+            source_entities = [
+                item for item in source_entities
+                if (item.get("data_source_id"), item.get("entity_name")) not in covered
+            ]
+            await emit("incremental", new_sources=len(source_entities))
+
         if not base_entities:
             # 空行兜底：没有对齐先聚类（与 generate 同一条产线），再照常补齐。
             base_entities, dropped = await self._propose_entities(
@@ -1137,6 +1658,11 @@ class AbstractSchemaService:
             )
             await emit("cluster", clusters=len(structured_entities))
             base_entities = [*base_entities, *structured_entities]
+            incoming_merged += sum(
+                1 for entity in structured_entities
+                if isinstance(entity, dict)
+                and str(entity.get("name") or "") in existing_names
+            )
             dropped_total += max(dropped, 0)
             if dropped:
                 warnings.append(f"结构化补齐剔除 {dropped} 条无效源映射")
@@ -1153,7 +1679,12 @@ class AbstractSchemaService:
             # 只在「全部重新构造 + 复用了文档种子」时做：append 模式里 base 是
             # 人已有的东西（可能含合法的自环关系），不该被这条聚类规则动。
             alias_merges = []
-            if mode == "replace" and seed == "document" and not focus_seeds:
+            if (
+                mode == "replace"
+                and seed == "document"
+                and not focus_seeds
+                and not had_existing
+            ):
                 base_entities, base_relations, base_metrics, alias_merges = (
                     merge_duplicate_concepts(base_entities, base_relations, base_metrics)
                 )
@@ -1335,36 +1866,87 @@ class AbstractSchemaService:
             for attr in _list_field(ent.get("attributes"))
             if isinstance(attr, dict) and needs_display_name(attr)
         )
+        # 差异摘要（只回界面，不落库）：保留/新增/合并/落点清理/孤儿概念。
+        # 「全部重来」不删概念 —— 源消失的概念以孤儿身份留下（落点置空），
+        # 删除必须由人另行确认。
+        diff = _build_schema_diff(
+            existing_entities, schema["entities"],
+            landings_cleared=pruned_landings,
+            landings_kept=landings_kept,
+            merged_incoming=incoming_merged,
+        )
+        if diff["orphan_concepts"]:
+            warnings.append(
+                f"{len(diff['orphan_concepts'])} 个概念已无有效落点：概念与人工内容已保留、"
+                "落点置空，如需删除请人工确认"
+            )
+
+        # 自动增量：内容与当前 active 完全一致时不写库，避免空跑推进版本号。
+        if (
+            skip_unchanged
+            and existing is not None
+            and (existing.status or "") == "active"
+            and isinstance(getattr(existing, "schema", None), dict)
+        ):
+            comparable = normalize_schema(existing.schema)
+            if _schema_fingerprint(comparable) == _schema_fingerprint(schema):
+                await emit("save", entities=len(schema["entities"]),
+                           relations=len(schema["relations"]), skipped=True)
+                return {
+                    "skipped": True,
+                    "schema_version": existing.schema_version,
+                    "status": existing.status,
+                    "entities": len(comparable["entities"]),
+                    "warnings": [*warnings, "增量无变化，已跳过写入"],
+                }
 
         await emit("save", entities=len(schema["entities"]),
                    relations=len(schema["relations"]))
-        async with get_db_session() as session:
-            row = await OntologyAbstractSchemaRepository(session).upsert(
-                tenant_id=tenant_id,
-                knowledge_base_id=kb_id,
-                schema=schema,
-                status="proposed",
-                # 与 generate 同路：构造是「从源生成」，source_hash 描述
-                # 「这份 schema 是对着哪一版源做的」。
-                source_hash=_source_hash(all_source_entities),
-                edited_by=user_id or None,
-                # CAS = 构造开始时读到的那一版（期间真被别人改过才判 1003）。
+        if activate:
+            # 自动增量直接确认：走公开 save（同 CAS/版本/快照），source=auto，
+            # 保存历史里能看出这次是系统自动生成而不是人工保存。
+            saved_payload = await self.save(
+                tenant_id, kb_id, schema,
+                status="active",
+                edited_by="",
                 expected_version=(
-                    existing.schema_version if existing is not None else None
+                    existing.schema_version if existing is not None else 0
                 ),
+                snapshot_source="auto",
+                trusted_origins=True,
+                source_hash=_source_hash(all_source_entities),
             )
+            result = dict(saved_payload)
+            saved_version = saved_payload.get("schema_version")
+        else:
+            async with get_db_session() as session:
+                row = await OntologyAbstractSchemaRepository(session).upsert(
+                    tenant_id=tenant_id,
+                    knowledge_base_id=kb_id,
+                    schema=schema,
+                    status="proposed",
+                    # 与 generate 同路：构造是「从源生成」，source_hash 描述
+                    # 「这份 schema 是对着哪一版源做的」。
+                    source_hash=_source_hash(all_source_entities),
+                    edited_by=user_id or None,
+                    # CAS = 构造开始时读到的那一版（期间真被别人改过才判 1003）。
+                    expected_version=(
+                        existing.schema_version if existing is not None else None
+                    ),
+                )
+            result = row.to_dict()
+            saved_version = row.schema_version
 
         logger.info(
             "抽象 schema 自动构造: kb=%s entities=%d attrs+=%d rels+=%d sug=%d "
-            "lifted=%d unmapped=%d names=%d/%d probes=%d skipped=%d v=%s by=%s",
+            "lifted=%d unmapped=%d names=%d/%d probes=%d skipped=%d v=%s by=%s activate=%s",
             kb_id, len(schema["entities"]), attrs_added,
             max(0, len(schema["relations"]) - len(base_relations)),
             len(suggestions), lift_stats["lifted"], lift_stats["unmapped"],
             names_stats.get("patched", 0), remaining,
             edge_stats["queries"], edge_stats["skipped"],
-            row.schema_version, user_id or "-",
+            saved_version, user_id or "-", activate,
         )
-        result = row.to_dict()
         result.update({
             "entities": len(schema["entities"]),
             "attributes": {"added": attrs_added},
@@ -1390,7 +1972,9 @@ class AbstractSchemaService:
             "probes": {"queries": edge_stats["queries"], "skipped": edge_stats["skipped"]},
             "landings": landing_stats,
             "dropped_sources": max(dropped_total, 0),
-            "stale_count": 0,
+            "stale_count": result.get("stale_count", 0),
+            "activated": bool(activate),
+            "diff": diff,
             "warnings": warnings,
         })
         if focus_meta is not None:
@@ -1493,9 +2077,14 @@ class AbstractSchemaService:
             if stored is None:
                 raise ResourceNotFoundError(message=translate(
                     "err.common.resource_not_found",
-                    params={"entity": "abstract schema", "id": kb_id},
+                    params={
+                        "entity": translate(
+                            "err.entity.abstract_schema", fallback="抽象 schema"
+                        ),
+                        "id": kb_id,
+                    },
                     fallback="该知识库还没有抽象 schema 草稿，无法只跑落点",
-                ))
+                ), error_key="err.common.resource_not_found")
             # 已确认（active）是**只读基线**，而且已被镜像进 KB 级 compiled schema：
             # landings-only 改的是同一份 schema，写进去就等于绕过「先退回草稿」的
             # 人工确认。要求用户先转成草稿，避免「只补落点」静默改掉检索基线。
@@ -1514,13 +2103,79 @@ class AbstractSchemaService:
                 ))
             stored_schema = stored.schema
             # 只把 entities 当工作列表：runner/apply_decisions 会**原地**给它们写落点，
-            # 剩下的 relations/metrics/tools 原样带回（landings-only 不碰结构）。
-            entities = [
-                ent for ent in _list_field(stored_schema.get("entities"))
-                if isinstance(ent, dict)
-            ]
+            # 剩下的 relations/metrics/tools 原样带回。
             rows, ds_names = await self._load_source_schemas(tenant_id, kb_id)
+            source_meta = await self._load_publication_source_meta(
+                tenant_id, kb_id, rows, ds_names)
             bundles = build_source_bundles(rows, ds_names)
+            stored_entities = _list_field(stored_schema.get("entities"))
+            entities, relations, pruned = _prune_invalid_landings(
+                stored_entities,
+                _list_field(stored_schema.get("relations")),
+                bundles,
+            )
+            warnings: list[str] = []
+            if pruned:
+                warnings.append(
+                    f"已清理 {pruned} 条指向不存在源/字段的旧落点，概念保留")
+            existing_names = {
+                str(entity.get("name") or "")
+                for entity in stored_entities
+                if isinstance(entity, dict) and str(entity.get("name") or "").strip()
+            }
+            landings_kept = sum(
+                len(_list_field(entity.get("sources")))
+                for entity in entities if isinstance(entity, dict)
+            )
+            added_merged = 0
+            # 「不勾选全部重来」= 增量补齐：只对尚未被任何概念覆盖的新源表聚类，
+            # 已有的概念/关系原样保留；新概念补属性与关系，旧概念无落点也不删除。
+            covered = {
+                (str(source.get("data_source_id") or ""),
+                 str(source.get("entity_name") or ""))
+                for entity in entities
+                for source in _list_field(entity.get("sources"))
+                if isinstance(source, dict)
+            }
+            all_source_entities = self._source_entities(
+                rows, ds_names, source_meta)
+            new_source_entities = [
+                item for item in all_source_entities
+                if (item.get("data_source_id"), item.get("entity_name")) not in covered
+            ]
+            if new_source_entities:
+                try:
+                    new_entities, dropped = await self._propose_entities(
+                        tenant_id, kb_id, user_id, new_source_entities,
+                    )
+                except Exception as exc:  # noqa: BLE001 —— 新增概念失败不阻断旧落点刷新
+                    logger.warning(
+                        "增量补齐新增概念失败，继续刷新旧概念落点: kb=%s err=%s",
+                        kb_id, exc,
+                    )
+                    warnings.append(
+                        f"新增概念聚类失败（旧概念落点继续刷新）：{str(exc)[:200]}")
+                    new_entities, dropped = [], 0
+                if dropped:
+                    warnings.append(f"新增概念剔除 {dropped} 条无效源映射")
+                added_merged = sum(
+                    1 for entity in new_entities
+                    if isinstance(entity, dict)
+                    and str(entity.get("name") or "") in existing_names
+                )
+                for entity in new_entities:
+                    attrs = merged_attributes_for_entity(entity, bundles)
+                    if attrs:
+                        entity["attributes"] = attrs
+                entities.extend(new_entities)
+                if new_entities:
+                    landing_map = build_landing_map(entities)
+                    lifted, _lift_stats = lifted_relations(
+                        bundles, landing_map, reserved=relations)
+                    relations.extend(lifted)
+                    warnings.append(
+                        f"增量补齐新增 {len(new_entities)} 个概念、"
+                        f"{len(lifted)} 条关系")
             # 没有概念 / 没有源时**一个字节都不写**：空跑一次会 upsert 回原样并
             # 推进版本号，前端看到「成功 + 版本 +1」却什么都没变。与 construct
             # 的「跳过 + warning」同口径。
@@ -1529,8 +2184,15 @@ class AbstractSchemaService:
                     "landings": {},
                     "warnings": ["没有可判定的概念或数据源，落点 agent 已跳过"],
                     "schema_version": stored.schema_version,
+                    "diff": _build_schema_diff(
+                        stored_entities, entities,
+                        landings_cleared=pruned,
+                        landings_kept=landings_kept,
+                        merged_incoming=added_merged,
+                    ),
                 }
             probe_warnings: list[str] = []
+            probe_warnings.extend(warnings)
             result = await self._run_landing_agent(
                 tenant_id, kb_id, user_id, entities, bundles,
                 on_progress=_progress_cb_adapter(progress_cb),
@@ -1547,7 +2209,7 @@ class AbstractSchemaService:
                 tenant_id, kb_id,
                 {
                     "entities": entities,
-                    "relations": _list_field(stored_schema.get("relations")),
+                    "relations": relations,
                     "metrics": _list_field(stored_schema.get("metrics")),
                     "tools": _list_field(stored_schema.get("tools")),
                 },
@@ -1561,12 +2223,24 @@ class AbstractSchemaService:
             # 探针告警（某源无只读凭据等）由 `_make_probe` 写进 side list，必须
             # 并回结果，否则排障时完全看不到 probe 为什么不可用。
             warnings.extend(probe_warnings)
+            diff = _build_schema_diff(
+                stored_entities, entities,
+                landings_cleared=pruned,
+                landings_kept=landings_kept,
+                merged_incoming=added_merged,
+            )
+            if diff["orphan_concepts"]:
+                warnings.append(
+                    f"{len(diff['orphan_concepts'])} 个概念已无有效落点：概念与人工内容已保留、"
+                    "落点置空，如需删除请人工确认"
+                )
             return {
                 "landings": result.get("stats") or {},
                 "warnings": warnings,
                 "schema_version": updated.get("schema_version", stored.schema_version),
                 "coverage": result.get("coverage") or {},
                 "evidence_gap": bool(result.get("evidence_gap")),
+                "diff": diff,
             }
         finally:
             # 顺序固定：先停心跳（不再续期），再释放（比对的还是本次 lock_id）。
@@ -1599,16 +2273,12 @@ class AbstractSchemaService:
             )
             if row is None:
                 return None
-            rows = await OntologySchemaRepository(session).list_compiled_schemas(
-                tenant_id, kb_id,
-            )
-            ds_rows = await KnowledgeDataSourceRepository(session).list_by_kb(
-                tenant_id, kb_id, offset=0, limit=500,
-            )
 
+        rows, ds_names = await self._load_source_schemas(tenant_id, kb_id)
+        source_meta = await self._load_publication_source_meta(
+            tenant_id, kb_id, rows, ds_names)
         declared = self._declared_index(rows)
-        live_sources = {d.id for d in ds_rows}
-        ds_names = {d.id: d.name for d in ds_rows}
+        live_sources = set(ds_names)
         payload = row.to_dict()
         raw = payload.get("schema")
         if isinstance(raw, list):
@@ -1617,7 +2287,7 @@ class AbstractSchemaService:
             raw = migrate_v1_concepts(normalize_concepts(raw))
         annotated, stale_count = self._annotate_schema_staleness(
             raw if isinstance(raw, dict) else {"entities": [], "relations": []},
-            declared, live_sources, ds_names,
+            declared, live_sources, ds_names, source_meta,
         )
         base_metrics = _list_field(raw.get("metrics")) if isinstance(raw, dict) else []
         # `tools` 是**可选**覆盖块：只有非空时才并入 schema，空/缺一律不留键
@@ -1627,6 +2297,30 @@ class AbstractSchemaService:
         if base_tools:
             payload["schema"]["tools"] = base_tools
         payload["stale_count"] = stale_count
+        # 孤儿概念数（读时派生）：无任何有效落点、等待人工确认删除的概念。
+        # 单独计数而不是并进 stale_count —— 后者是「落点/来源/背书失效条数」，
+        # 两种数字的处置不同（孤儿要人决定删不删）。
+        payload["orphan_count"] = sum(
+            1 for e in annotated.get("entities") or []
+            if isinstance(e, dict) and e.get("orphan") is True
+        )
+        # 「源变没变」的读时检查：与生成/构造时落库的 source_hash 比。
+        # 只比较 (data_source_id, entity_name) 组合，和 _source_hash 的口径一致；
+        # 属性级变化由上方 stale_reason=attribute_gone 负责，新增属性不在此处判脏。
+        current_source_hash = _source_hash([
+            {
+                "data_source_id": str(getattr(item, "data_source_id", "") or ""),
+                "entity_name": str(entity.get("name") or ""),
+            }
+            for item in rows
+            if getattr(item, "data_source_id", None)
+            for entity in (getattr(item, "entity_types", None) or [])
+            if isinstance(entity, dict)
+        ])
+        payload["source_changed"] = bool(
+            row.source_hash and row.source_hash != current_source_hash
+        )
+        payload["source_hash_current"] = current_source_hash
         return payload
 
     async def get_status(self, tenant_id: str, kb_id: str) -> Optional[str]:
@@ -2034,6 +2728,44 @@ class AbstractSchemaService:
                 kb_id, exc, exc_info=True,
             )
 
+    async def export_bundle(self, tenant_id: str, kb_id: str) -> dict:
+        """导出抽象 schema（含落点语义标签），供跨系统导入后重映射。
+
+        与 `get` 的区别：本方法给每个落点补 `entity_label` / `attribute_label`
+        （目标文件表显示名 / 列描述），导入方即使物理列名与导出方不同，也能按
+        标签匹配；不做标脏注解、不带孤儿/陈旧信息 —— 导出文件只承载 schema 本身。
+        """
+        tenant_id = require_tenant(tenant_id)
+        async with get_db_session() as session:
+            row = await OntologyAbstractSchemaRepository(session).get_by_kb(
+                tenant_id, kb_id,
+            )
+        if row is None:
+            raise ResourceNotFoundError(message=translate(
+                "err.abstract_schema.not_found",
+                fallback="该知识库还没有抽象 schema",
+            ))
+        schema = row.schema if isinstance(row.schema, dict) else {}
+        try:
+            rows, ds_names = await self._load_source_schemas(tenant_id, kb_id)
+            bundles = build_source_bundles(rows, ds_names)
+            schema = _enrich_landing_labels(schema, bundles)
+        except Exception as exc:  # noqa: BLE001 —— 标签是增益项
+            logger.warning(
+                "抽象 schema 导出落点标签失败（仍导出原 schema）: kb=%s err=%s",
+                kb_id, exc,
+            )
+        return {
+            "schema": schema,
+            "meta": {
+                "format_version": _ABSTRACT_EXPORT_FORMAT_VERSION,
+                "knowledge_base_id": kb_id,
+                "schema_version": row.schema_version,
+                "status": row.status,
+                "exported_at": datetime.now(timezone.utc).isoformat(),
+            },
+        }
+
     async def save(
         self,
         tenant_id: str,
@@ -2046,6 +2778,7 @@ class AbstractSchemaService:
         record_snapshot: bool = True,
         snapshot_source: str = "manual",
         trusted_origins: bool = False,
+        source_hash: Optional[str] = None,
     ) -> dict:
         """界面的改名 / 合并 / 删源 / 确认都走它（入参是 v2 的 `{entities, relations}`）。
 
@@ -2067,10 +2800,13 @@ class AbstractSchemaService:
         `record_snapshot=False`（演化 UI 采纳）都**不产**快照；只有两者同时为
         True 才写。
 
-        `snapshot_source`：保存历史快照的来源（`manual` / `restore` / `agent`）。
-        只在 `_carry_landing_slots=True` 且 `record_snapshot=True` 时写快照；快照
-        失败只 warning，不影响保存。`agent` 由 landings-only 的落点回写使用
-        （spec §5.5：agent 与人的保存共用同一条 save 路径，只靠 source 区分）。
+        `snapshot_source`：保存历史快照的来源（`manual` / `restore` / `agent` /
+        `auto`）。只在 `_carry_landing_slots=True` 且 `record_snapshot=True` 时
+        写快照；快照失败只 warning，不影响保存。`agent` 由 landings-only 的落点
+        回写使用；`auto` 由「源变化自动增量」使用（历史里标为系统自动）。
+
+        `source_hash`：显式覆盖落库的源指纹；None = 保留旧行（人工保存的默认）。
+        自动增量是从源重新生成，必须写入本次源版本，否则 `source_changed` 永远为真。
 
         `trusted_origins`：默认 False = **公开保存**，落点 diff 把新增 /
         `included` 翻转的条目标成 `origin="manual"`（见
@@ -2104,6 +2840,7 @@ class AbstractSchemaService:
                     tenant_id, kb_id,
                 )
             old_schema = getattr(old_row, "schema", None)
+            landing_reconcile: dict | None = None
             if _carry_landing_slots:
                 # 指标可执行定义先按名字继承（W3.3），再补落点语义槽；两者都是
                 # 「旧客户端不认识的键」，同一道 gate：权威内部写不继承。
@@ -2127,6 +2864,25 @@ class AbstractSchemaService:
                 # 这两个键，原样回传会把人工公式与 disable 状态静默抹掉。
                 # 权威内部写（`_carry_landing_slots=False`）**不继承**。
                 schema = self._carry_metric_fields_from_row(schema, old_schema)
+            if _carry_landing_slots and isinstance(schema, dict):
+                # 参考落点修正（抽象 schema 跨系统导入）：先按
+                # data_source_id+entity_name+attribute_name 精确命中，不中按
+                # entity_label/attribute_label 与当前系统列描述语义匹配；
+                # 未匹配项放进响应，不静默丢弃。失败不阻断保存。
+                try:
+                    landing_rows, landing_ds_names = \
+                        await self._load_source_schemas(tenant_id, kb_id)
+                    landing_bundles = build_source_bundles(
+                        landing_rows, landing_ds_names,
+                    )
+                    schema, landing_reconcile = _reconcile_landings(
+                        schema, landing_bundles,
+                    )
+                except Exception as exc:  # noqa: BLE001 —— 落点修正是增益项
+                    logger.warning(
+                        "抽象 schema 落点修正失败（原样保存）: kb=%s err=%s",
+                        kb_id, exc,
+                    )
             if _carry_landing_slots and "tools" not in schema:
                 # **只对公开保存保底**：键缺失 = 不管理 tools 的调用方（旧前端 /
                 # YAML 导入 / 模板 reseed），从旧行继承；显式 `tools: []` = 用户
@@ -2155,7 +2911,10 @@ class AbstractSchemaService:
                 knowledge_base_id=kb_id,
                 schema=normalized,
                 status=status,
-                source_hash=(old.source_hash if old is not None else None),
+                source_hash=(
+                    source_hash if source_hash is not None
+                    else (old.source_hash if old is not None else None)
+                ),
                 edited_by=edited_by or None,
                 expected_version=expected_version,
             )
@@ -2201,6 +2960,8 @@ class AbstractSchemaService:
             **row.to_dict(),
             "stale_count": stale_count,
             **({"kb_schema_mirror": mirror} if mirror is not None else {}),
+            **({"landing_reconcile": landing_reconcile}
+               if landing_reconcile is not None else {}),
         }
 
     # ── 保存历史：列表 / 详情 / 还原（spec 2026-10-27 §4）────────────
@@ -2492,7 +3253,9 @@ class AbstractSchemaService:
                     slot["relations"].add(rel_name)
         return declared
 
-    def _annotate_schema_staleness(self, schema, declared, live_sources, ds_names):
+    def _annotate_schema_staleness(
+        self, schema, declared, live_sources, ds_names, source_meta=None,
+    ):
         """落点/属性/背书**读时**标脏（决策 7：只标不改）。
 
         判据链（逐级）：
@@ -2526,7 +3289,15 @@ class AbstractSchemaService:
                 stale, reason = False, None
             if stale:
                 stale_count += 1
-            return {**s, "source_name": ds_names.get(ds), "stale": stale, "stale_reason": reason}
+            meta = (source_meta or {}).get((ds, ent), {})
+            return {
+                **s,
+                "source_name": meta.get("source_name") or ds_names.get(ds),
+                **({"source_table": meta["source_table"]} if meta.get("source_table") else {}),
+                **({"display_name": meta["display_name"]} if meta.get("display_name") else {}),
+                "stale": stale,
+                "stale_reason": reason,
+            }
 
         entities = []
         for e in _list_field(schema.get("entities")):
@@ -2538,6 +3309,13 @@ class AbstractSchemaService:
             ent["sources"] = [
                 mark_landing(s) for s in _list_field(e.get("sources")) if isinstance(s, dict)
             ]
+            # 概念级孤儿标记：没有任何**有效**落点（零落点 / 落点全失效）。
+            # 这类概念是「全部重来」保留人工内容的产物 —— 落点置空、概念与
+            # 人工描述留下，删除只能由人确认。`included=false` 的活落点不算孤儿：
+            # 那是人主动排除，不是源消失。
+            ent["orphan"] = not any(
+                not s.get("stale") for s in ent["sources"]
+            )
             attrs = []
             for a in _list_field(e.get("attributes")):
                 if not isinstance(a, dict):
@@ -2561,7 +3339,15 @@ class AbstractSchemaService:
                         stale, reason = False, None
                     if stale:
                         stale_count += 1
-                    marked.append({**s, "stale": stale, "stale_reason": reason})
+                    meta = (source_meta or {}).get((ds, name), {})
+                    marked.append({
+                        **s,
+                        "source_name": meta.get("source_name") or ds_names.get(ds),
+                        **({"source_table": meta["source_table"]}
+                           if meta.get("source_table") else {}),
+                        "stale": stale,
+                        "stale_reason": reason,
+                    })
                 attr["sources"] = marked
                 attrs.append(attr)
             ent["attributes"] = attrs
@@ -2725,11 +3511,27 @@ class AbstractSchemaService:
                 tenant_id, kb_id, offset=0, limit=500,
             )
         ds_names = {d.id: d.name for d in ds_rows}
-        live_sources = set(ds_names)
-        return [r for r in rows if r.data_source_id in live_sources], ds_names
+        return _effective_source_rows(rows, ds_rows), ds_names
+
+    async def _load_publication_source_meta(
+        self, tenant_id: str, kb_id: str, rows, ds_names: dict,
+    ) -> dict:
+        """受管表的展示元数据；读不到时退空，不阻断概念候选。"""
+        try:
+            async with get_db_session() as session:
+                publications = await KbSemanticPublicationRepository(
+                    session,
+                ).list_by_kb(tenant_id, kb_id)
+            return _publication_source_meta(rows, publications, ds_names)
+        except Exception as exc:  # noqa: BLE001 —— 展示是增益项
+            logger.warning(
+                "受管语义表展示元数据读取失败（概念候选继续）: kb=%s err=%s",
+                kb_id, exc,
+            )
+            return {}
 
     @staticmethod
-    def _source_entities(rows, ds_names: dict) -> list[dict]:
+    def _source_entities(rows, ds_names: dict, source_meta: dict | None = None) -> list[dict]:
         """把各源的 entity_types 铺平成 LLM 输入。
 
         `source_name` 一并给模型：同一个实体名在两个库里意思可能不同，
@@ -2762,12 +3564,17 @@ class AbstractSchemaService:
                     label = str(e.get("display_name") or "").strip()
                     if label and label != name:
                         desc = label
+                meta = (source_meta or {}).get((ds_id, name)) or {}
                 item = {
                     "data_source_id": ds_id,
-                    "source_name": src_name,
+                    "source_name": meta.get("source_name") or src_name,
                     "entity_name": name,
                     "description": desc,
                 }
+                if meta.get("display_name"):
+                    item["display_name"] = meta["display_name"]
+                if meta.get("source_table"):
+                    item["source_table"] = meta["source_table"]
                 if not desc:
                     cols = _sample_columns(e)
                     if cols:

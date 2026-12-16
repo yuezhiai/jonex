@@ -162,6 +162,7 @@ _DESTROY_CANDIDATES_SQL = text(
         WHERE d.is_deleted = 0
           AND d.status = 'archived'
           AND d.archived_at IS NOT NULL
+          AND d.retention_exempt = FALSE
           AND NOT (d.id = ANY(:cooling_ids))
           AND NOT EXISTS (
               SELECT 1 FROM knowledge_base.task_center_documents tc

@@ -9,7 +9,7 @@ import math
 import os
 import re
 import time
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import quote
 
 from jonex_core.capability.atomic.rag.client import get_rag_client
@@ -2100,6 +2100,95 @@ def _filter_refs_to_cited(
     return kept, cited
 
 
+def filter_table_refs_for_mode(
+    refs: list[dict], *, structured_enabled: bool,
+) -> list[dict]:
+    """[阶段 0A] document_safe KB 的读时表格门禁。
+
+    - ``table_row``：写入侧标了 ``tfid=verified`` 或 ``degraded`` 的 chunk
+      保留；``unsafe`` 与无 tfid 的旧行级 chunk 丢弃（存量数据按不可信处理）。
+      degraded 行内容正文自带「结构存疑，不可直接引用」标注。
+    - ``table_summary``：unsafe 也保留（正文带「结构不安全」标注）；无 tfid
+      的旧摘要保留。
+    - 其余 ctype 原样保留。
+    """
+    if structured_enabled:
+        return refs
+    kept: list[dict] = []
+    for ref in refs or []:
+        try:
+            parsed = parse_file_source(ref.get("file_path") or "") or {}
+        except (NameError, AttributeError, ImportError):
+            raise
+        except Exception:
+            parsed = {}
+        ctype = parsed.get("chunk_type") or ref.get("chunk_type") or ""
+        if ctype not in ("table_row", "table_summary"):
+            kept.append(ref)
+            continue
+        fidelity = (
+            parsed.get("table_fidelity")
+            or ref.get("table_fidelity")
+            or ""
+        )
+        if ctype == "table_row" and fidelity not in (
+            "verified", "normalized", "degraded",
+        ):
+            continue
+        kept.append(ref)
+    return kept
+
+
+def filter_refs_by_kb_modes(
+    refs: list[dict], *, structured_flags: dict[str, bool],
+) -> list[dict]:
+    """[阶段 0A] 按每个 ref 所属 KB 的开关过滤表格 chunk（统一池合并后用）。"""
+    kept: list[dict] = []
+    for ref in refs or []:
+        try:
+            parsed = parse_file_source(ref.get("file_path") or "") or {}
+        except (NameError, AttributeError, ImportError):
+            raise
+        except Exception:
+            parsed = {}
+        kb_id = str(parsed.get("kb_id") or ref.get("kb_id") or "")
+        if structured_flags.get(kb_id, False):
+            kept.append(ref)
+            continue
+        kept.extend(
+            filter_table_refs_for_mode([ref], structured_enabled=False)
+        )
+    return kept
+
+
+def filter_table_ontology_instances(
+    instances: list[dict], *, structured_flags: dict[str, bool],
+) -> list[dict]:
+    """[阶段 0A] document_safe KB 的本体侧表格门禁。
+
+    行对象（``table_sig`` 非空）、表节点（``type == "Table"`` 或名字前缀
+    ``表·``）在关闭结构化的 KB 下不参与候选。普通实体原样保留。
+    """
+    kept: list[dict] = []
+    for inst in instances or []:
+        kb_id = str(inst.get("kb_id") or "")
+        if structured_flags.get(kb_id, False):
+            kept.append(inst)
+            continue
+        if str(inst.get("table_sig") or "").strip():
+            continue
+        entity_type = str(
+            inst.get("type") or inst.get("entity_type") or ""
+        )
+        if entity_type == "Table":
+            continue
+        name = str(inst.get("name") or inst.get("canonical_name") or "")
+        if name.startswith("表·"):
+            continue
+        kept.append(inst)
+    return kept
+
+
 class SearchService:
     def __init__(self):
         self._history = SearchHistoryService()
@@ -2131,6 +2220,26 @@ class SearchService:
                 trace_id=trace_id or None,
             )
 
+        # [阶段 0B] document_safe KB 的数值问题：先看是否命中 verified 小表。
+        # 命中则走确定性执行器（结果带单位/来源/行范围）；执行失败直接回
+        # table_not_answerable，**不回退**到 RAG 行块自由计算。
+        if kb_type not in LLM_WIKI_TYPES:
+            _flags = await self._load_structured_flags(
+                tenant_id, [req.knowledge_base_id],
+            )
+            if not _flags.get(req.knowledge_base_id, False):
+                from jonex_core.capability.atomic.rag.table_plan import (
+                    INTENT_NUMERIC,
+                    classify_table_question,
+                )
+
+                if classify_table_question(req.query) == INTENT_NUMERIC:
+                    light = await self._try_table_light_query(
+                        tenant_id, user_id, req, trace_id,
+                    )
+                    if light is not None:
+                        return light
+
         detailed = await get_rag_client().query_detailed(
             query=req.query,
             tenant_id=tenant_id,
@@ -2142,6 +2251,40 @@ class SearchService:
         )
         answer = detailed.get("answer", "")
         raw_refs = detailed.get("references", [])
+        # 纯表格 KB 没有实体/关系图，hybrid/local/global 可能召回为空（只
+        # 有 chunks_vdb 有内容）。这类 KB 回退一次 naive（纯向量）再判定；
+        # 有图 KB 不受影响（第一次就有 refs 时不触发）。
+        if not raw_refs and req.mode != "naive":
+            try:
+                fallback = await get_rag_client().query_detailed(
+                    query=req.query,
+                    tenant_id=tenant_id,
+                    mode="naive",
+                    top_k=req.top_k,
+                    knowledge_base_id=req.knowledge_base_id,
+                    trace_id=trace_id,
+                    user_id=user_id,
+                )
+                if fallback.get("references"):
+                    detailed = fallback
+                    answer = fallback.get("answer", "")
+                    raw_refs = fallback.get("references", [])
+                    logger.info(
+                        "检索回退 naive 命中: kb=%s mode=%s refs=%d",
+                        req.knowledge_base_id, req.mode, len(raw_refs),
+                    )
+            except Exception as exc:  # noqa: BLE001 — 回退失败保留原结果
+                logger.warning("检索回退 naive 失败（保留原结果）: %s", exc)
+        # [阶段 0A] document_safe 读时门禁：旧表格行级 chunk 不进入引用。
+        # ⚠ 这里的 answer 由 LightRAG 原生生成、已用掉召回内容；核心问数
+        # （/search/mix）走平台作答，召回在 _rag_recall_chunks 处过滤。
+        _flags = await self._load_structured_flags(
+            tenant_id, [req.knowledge_base_id],
+        )
+        raw_refs = filter_table_refs_for_mode(
+            raw_refs,
+            structured_enabled=_flags.get(req.knowledge_base_id, False),
+        )
         duration_ms = int((time.perf_counter() - start) * 1000)
         references = await self._build_references(
             tenant_id, raw_refs, allowed_kb_ids=[req.knowledge_base_id],
@@ -2196,6 +2339,231 @@ class SearchService:
                 kb_ids=[req.knowledge_base_id] if req.knowledge_base_id else [],
             )
         return result
+
+    async def _try_table_light_query(
+        self,
+        tenant_id: str,
+        user_id: str,
+        req: SearchRequest,
+        trace_id: str = "",
+    ) -> Optional[dict]:
+        """[阶段 0B] 数值问题 + verified 小表 → 确定性执行。
+
+        返回 ``None`` 表示「没有命中 verified 表格」——调用方继续走 RAG。
+        一旦命中，执行失败也返回 ``table_not_answerable`` 结构，不回退。
+        """
+        try:
+            detailed = await get_rag_client().query_detailed(
+                query=req.query,
+                tenant_id=tenant_id,
+                mode=req.mode,
+                top_k=req.top_k,
+                knowledge_base_id=req.knowledge_base_id,
+                trace_id=trace_id or "",
+                user_id=user_id,
+                only_need_context=True,
+            )
+        except Exception as exc:  # noqa: BLE001 — 预召回失败按未命中处理
+            logger.warning("[0B] 轻量问表预召回失败: %s", exc)
+            return None
+
+        refs = filter_table_refs_for_mode(
+            (detailed or {}).get("references") or [],
+            structured_enabled=False,
+        )
+        candidate: Optional[tuple[str, int]] = None
+        for ref in refs:
+            try:
+                parsed = parse_file_source(ref.get("file_path") or "") or {}
+            except Exception:
+                continue
+            # 摘要与行 chunk 都算「命中该表」：摘要被召回是数值问题的常见
+            # 入口（实测摘要的向量相似度高于行块），只认 table_row 会让
+            # 轻量执行器永远命中不了。
+            # ⚠ 优先读 ref 顶层：RAG 查询返回的 `file_path` 是**纯文件名**，
+            # 不是 file_source 串（ctype/tfid 由 RAG 服务解析后放顶层）。
+            ctype = ref.get("chunk_type") or parsed.get("chunk_type") or ""
+            fidelity = (
+                ref.get("table_fidelity")
+                or parsed.get("table_fidelity")
+                or ""
+            )
+            if ctype not in ("table_row", "table_summary"):
+                continue
+            if fidelity != "verified":
+                continue
+            doc_id = str(ref.get("doc_id") or parsed.get("doc_id") or "")
+            table_idx = ref.get("table_idx")
+            if table_idx is None:
+                table_idx = parsed.get("table_idx")
+            if table_idx is None and ctype == "table_summary":
+                # 存量摘要（本修复前入库）没有 table_idx；单表/CSV 按 0 定位。
+                table_idx = 0
+            if doc_id and table_idx is not None:
+                candidate = (doc_id, int(table_idx))
+                break
+        if candidate is None:
+            return None
+
+        from .table_light_query_service import TableLightQueryService
+
+        try:
+            result = await TableLightQueryService().query(
+                tenant_id,
+                req.knowledge_base_id,
+                candidate[0],
+                candidate[1],
+                req.query,
+                user_id=user_id,
+                trace_id=trace_id or "",
+            )
+        except Exception as exc:  # noqa: BLE001 — 执行异常也不回退自由计算
+            logger.warning("[0B] 轻量问表执行异常: %s", exc)
+            result = {
+                "ok": False,
+                "reason_code": "table_not_answerable",
+                "reason": f"执行异常: {type(exc).__name__}",
+            }
+
+        answer = result.get("answer") or (
+            "答不了：" + str(
+                result.get("reason") or result.get("reason_code") or "无法回答"
+            )
+        )
+        table_meta = None
+        if result.get("columns"):
+            table_meta = {
+                "columns": result.get("columns") or [],
+                "rows": result.get("rows") or [],
+                "row_count": result.get("row_count", 0),
+                "source": result.get("source") or {},
+                "plan": result.get("plan") or None,
+            }
+        return {
+            "query": req.query,
+            "answer": answer,
+            "mode": req.mode,
+            "top_k": req.top_k,
+            "references": [],
+            "metadata": {
+                "knowledge_base_id": req.knowledge_base_id,
+                "route": "table_light",
+                "reason_code": result.get("reason_code") or None,
+                "table": table_meta,
+            },
+        }
+
+    async def _try_table_light_query_multi(
+        self,
+        tenant_id: str,
+        user_id: str,
+        req: Any,
+        kb_ids: list[str],
+        structured_flags: dict[str, bool],
+        trace_id: str = "",
+    ) -> Optional[dict]:
+        """[阶段 0B] 多 KB 版：在 document_safe 的 lightrag KB 中找 verified 小表。"""
+        from .table_light_query_service import TableLightQueryService
+
+        rag = get_rag_client()
+        candidate: Optional[tuple[str, str, int]] = None
+        for kid in kb_ids:
+            if structured_flags.get(kid, False):
+                continue
+            try:
+                detailed = await rag.query_detailed(
+                    query=req.query,
+                    tenant_id=tenant_id,
+                    mode=req.mode,
+                    top_k=req.top_k,
+                    knowledge_base_id=kid,
+                    trace_id=trace_id or "",
+                    user_id=user_id,
+                    only_need_context=True,
+                )
+            except Exception as exc:  # noqa: BLE001 — 单 KB 预召回失败不阻断
+                logger.warning("[0B] 轻量问表预召回失败 kb=%s: %s", kid, exc)
+                continue
+            refs = filter_table_refs_for_mode(
+                (detailed or {}).get("references") or [],
+                structured_enabled=False,
+            )
+            for ref in refs:
+                try:
+                    parsed = parse_file_source(ref.get("file_path") or "") or {}
+                except Exception:
+                    continue
+                ctype = ref.get("chunk_type") or parsed.get("chunk_type") or ""
+                fidelity = (
+                    ref.get("table_fidelity")
+                    or parsed.get("table_fidelity")
+                    or ""
+                )
+                if ctype not in ("table_row", "table_summary"):
+                    continue
+                if fidelity != "verified":
+                    continue
+                doc_id = str(ref.get("doc_id") or parsed.get("doc_id") or "")
+                table_idx = ref.get("table_idx")
+                if table_idx is None:
+                    table_idx = parsed.get("table_idx")
+                if table_idx is None and ctype == "table_summary":
+                    table_idx = 0
+                if doc_id and table_idx is not None:
+                    candidate = (kid, doc_id, int(table_idx))
+                    break
+            if candidate is not None:
+                break
+        if candidate is None:
+            return None
+
+        kb_id, doc_id, table_idx = candidate
+        try:
+            result = await TableLightQueryService().query(
+                tenant_id, kb_id, doc_id, table_idx, req.query,
+                user_id=user_id, trace_id=trace_id or "",
+            )
+        except Exception as exc:  # noqa: BLE001 — 执行异常也不回退自由计算
+            logger.warning("[0B] 轻量问表执行异常: %s", exc)
+            result = {
+                "ok": False,
+                "reason_code": "table_not_answerable",
+                "reason": f"执行异常: {type(exc).__name__}",
+            }
+
+        answer = result.get("answer") or (
+            "答不了：" + str(
+                result.get("reason") or result.get("reason_code") or "无法回答"
+            )
+        )
+        table_meta = None
+        if result.get("columns"):
+            table_meta = {
+                "columns": result.get("columns") or [],
+                "rows": result.get("rows") or [],
+                "row_count": result.get("row_count", 0),
+                "source": result.get("source") or {},
+                "plan": result.get("plan") or None,
+            }
+        return {
+            "answer": answer,
+            "source": "table",
+            "references": [],
+            "ontology_instances": [],
+            "rag_used": False,
+            "knowledge_base_ids": [kb_id],
+            "reasoning": {},
+            "references_available": False,
+            "ontology_instances_available": False,
+            "query_outcomes": [],
+            "incomplete": None,
+            "metadata": {
+                "knowledge_base_ids": [kb_id],
+                "route": "table_light",
+                "reason_code": result.get("reason_code") or None,
+                "table": table_meta,
+            },
+        }
 
     async def enhanced_search(
         self,
@@ -5115,6 +5483,26 @@ class SearchService:
 
         return all_refs
 
+    async def _load_structured_flags(
+        self, tenant_id: str, kb_ids: list[str],
+    ) -> dict[str, bool]:
+        """[阶段 0A] 一次查齐 KB 的 structured_enabled（读时门禁用）。"""
+        flags: dict[str, bool] = {}
+        try:
+            async with get_db_session() as session:
+                repo = KnowledgeInfoRepository(session)
+                for kid in kb_ids:
+                    row = await repo.get_by_id(kid, tenant_id)
+                    flags[kid] = bool(
+                        getattr(row, "structured_enabled", False)
+                    )
+        except Exception as exc:  # noqa: BLE001 — 读开关失败不阻断检索
+            logger.warning(
+                "读取 structured_enabled 失败（按 document_safe 处理）: %s", exc,
+            )
+            return {kid: False for kid in kb_ids}
+        return flags
+
     async def _rag_recall_chunks(
         self,
         tenant_id: str,
@@ -5131,17 +5519,39 @@ class SearchService:
         Returns: `(refs, 命中的 kb 列表, 失败的 kb 列表)`
         """
         rag = get_rag_client()
+        # [阶段 0A] structured_enabled 读时门禁：按 KB 查一次，召回后立即过滤。
+        structured_flags = await self._load_structured_flags(tenant_id, kb_ids)
         _sem = asyncio.Semaphore(ONTOLOGY_RAG_MAX_CONCURRENCY)
 
         async def _query_ctx(kid: str) -> dict | Exception:
             async with _sem:
                 try:
-                    return await rag.query_detailed(
+                    first = await rag.query_detailed(
                         query=req.query, tenant_id=tenant_id, mode=req.mode,
                         top_k=req.top_k, knowledge_base_id=kid,
                         trace_id=trace_id or "", user_id=user_id,
                         only_need_context=True,
                     )
+                    # 纯表格 KB 无实体图：hybrid/local/global 可能召回为空，
+                    # 回退一次 naive 纯向量（有 refs 时不触发）。
+                    if (
+                        not (first or {}).get("references")
+                        and req.mode != "naive"
+                    ):
+                        fallback = await rag.query_detailed(
+                            query=req.query, tenant_id=tenant_id,
+                            mode="naive", top_k=req.top_k,
+                            knowledge_base_id=kid,
+                            trace_id=trace_id or "", user_id=user_id,
+                            only_need_context=True,
+                        )
+                        if fallback.get("references"):
+                            logger.info(
+                                "[L0] 检索回退 naive 命中: kb=%s mode=%s refs=%d",
+                                kid, req.mode, len(fallback["references"]),
+                            )
+                            return fallback
+                    return first
                 except Exception as e:
                     return e
 
@@ -5158,6 +5568,10 @@ class SearchService:
                 kb_failed.append(kid)
                 continue
             refs = (res or {}).get("references") or []
+            # [阶段 0A] document_safe：旧表格行级 chunk 在进入统一池前剔除
+            refs = filter_table_refs_for_mode(
+                refs, structured_enabled=structured_flags.get(kid, False),
+            )
             if refs:
                 ctx_kb.append(kid)
                 refs_out.extend(refs)
@@ -5222,6 +5636,16 @@ class SearchService:
         (rag_refs, _ctx_kb, _kb_failed), onto_refs = await asyncio.gather(
             _rag_task, _onto(),
         )
+        # [阶段 0A] 本体侧回捞的 refs 也过一遍读时门禁（RAG 路已在
+        # _rag_recall_chunks 内按 KB 过滤；这里覆盖 onto 路与后续合并）。
+        _structured_flags = await self._load_structured_flags(tenant_id, kb_ids)
+        if any(not value for value in _structured_flags.values()):
+            rag_refs = filter_refs_by_kb_modes(
+                rag_refs, structured_flags=_structured_flags,
+            )
+            onto_refs = filter_refs_by_kb_modes(
+                onto_refs, structured_flags=_structured_flags,
+            )
 
         # ③ 按 (doc_id, chunk_index) 合并（§3.3 #2 指定的语义键）。
         # ⚠️ 冲突时**不是丢弃本体那条**——`_evidence_score` **只由本体侧写**，
@@ -6662,6 +7086,14 @@ class SearchService:
         try:
             ontology_instances = await self._match_ontology(
                 gdao, tenant_id, kb_ids, req.query, trace_id=trace_id,
+            )
+            # [阶段 0A] document_safe：表格行对象/表节点不进候选（旧图谱事实
+            # 立即不可用于当前回答；物理清理是异步的）
+            ontology_instances = filter_table_ontology_instances(
+                ontology_instances,
+                structured_flags=await self._load_structured_flags(
+                    tenant_id, kb_ids,
+                ),
             )
             _hits_src = list(ontology_instances[:5])
             _hits_detail = [_hit_trace_of(i) for i in _hits_src]
@@ -8442,6 +8874,7 @@ class SearchService:
     async def _build_openkb_references(
         self, tenant_id: str, per_kb_traces: list[tuple[str, list[dict]]],
         compiler: Any | None = None,
+        allowed_kb_ids: list[str] | None = None,
     ) -> list[dict]:
         """[jonex] 从 agent 的 wiki 浏览轨迹反解出引用（方案 B，答案定稿后执行）。
 
@@ -8477,11 +8910,18 @@ class SearchService:
         #    注意循环层级：路径判定必须在 `for call` 内层。此前误缩进到 `for turn`
         #    层级，导致每轮只看最后一个调用（一轮内先读 summaries 再读 entities 会
         #    丢掉前者），且首轮 calls 为空时 path 未绑定直接 NameError。
+        allowed = set(allowed_kb_ids) if allowed_kb_ids is not None else None
         seen_paths: set[tuple[str, str]] = set()
         browsed: list[tuple[str, str]] = []  # [(kb_id, wiki_path), ...] 按浏览顺序
         for kb_id, turns in per_kb_traces:
+            if allowed is not None and kb_id not in allowed:
+                continue
             for turn in (turns or []):
                 for call in (turn.get("calls") or []):
+                    # 只有拿到工具输出回执的调用才算真实浏览；未配对的 tool_call
+                    # 不能作为引用来源（可被模型在参数里伪造路径）。
+                    if "output_chars" not in call and "output_preview" not in call:
+                        continue
                     path = str((call.get("args") or {}).get("path") or "")
                     if not path:
                         continue
@@ -8569,7 +9009,11 @@ class SearchService:
             from ..repository.document_repository import KnowledgeDocumentRepository
             repo = KnowledgeDocumentRepository(session)
             docs = await repo.get_by_ids(doc_ids, tenant_id)
-        doc_map = {d.id: d for d in docs}
+        doc_map = {
+            d.id: d for d in docs
+            if (allowed is None or d.knowledge_base_id in allowed)
+            and getattr(d, "status", None) not in ("archived", "deleting", "deleted")
+        }
 
         # ③ 富化（照 _build_references 的口径，但不走它的 chunk 入参）
         # [jonex] 批量查询 KB 名称
@@ -8580,7 +9024,7 @@ class SearchService:
         out: list[dict] = []
         for doc_id, wiki_path, kb_id in ref_sources:
             d = doc_map.get(doc_id)
-            if d is None:
+            if d is None or d.knowledge_base_id != kb_id:
                 continue
             raw_url: str | None = None
             try:
@@ -8754,9 +9198,12 @@ class SearchService:
                    if isinstance(c, dict) and c.get("document_id")]
         if not entries:
             return []
-        async with get_db_session() as session:
-            docs = await KnowledgeDocumentRepository(session).get_by_ids(
-                list(dict.fromkeys(c["document_id"] for _, c in entries)), tenant_id)
+        original_ids = list(dict.fromkeys(c["document_id"] for _, c in entries
+                                         if (c.get("evidence_ref") or {}).get("kind") != "authored_revision"))
+        docs = []
+        if original_ids:
+            async with get_db_session() as session:
+                docs = await KnowledgeDocumentRepository(session).get_by_ids(original_ids, tenant_id)
         allowed = set(allowed_kb_ids) if allowed_kb_ids is not None else None
         doc_map = {d.id: d for d in docs
                    if (allowed is None or d.knowledge_base_id in allowed)
@@ -8767,11 +9214,37 @@ class SearchService:
         out = []
         seen = set()
         for kid, c in entries:
-            d = doc_map.get(c["document_id"])
-            if d is None or d.knowledge_base_id != kid:
+            if allowed is not None and kid not in allowed:
                 continue
+            evidence = c.get("evidence_ref") or {}
             key = (kid, c.get("query_id"), c.get("handle"), c.get("chunk_id"), c.get("excerpt"))
             if key in seen:
+                continue
+            if evidence.get("kind") == "authored_revision":
+                revision = c.get("bundle_sha") or ""
+                path = str(c.get("page_path") or "")
+                revision_id = evidence.get("authored_revision_id") or ""
+                if (not re.fullmatch(r"[0-9a-f]{64}", revision)
+                        or not re.fullmatch(r"[0-9a-f]{64}", revision_id)
+                        or c["document_id"] != "authored_revision_" + revision_id
+                        or path != evidence.get("path") or not path.startswith("articles/authored/")
+                        or ".." in path.split("/") or not path.endswith(".md")
+                        or evidence.get("bundle_sha") != revision):
+                    continue
+                seen.add(key)
+                spans = evidence.get("spans") or []
+                out.append(SourceReference(
+                    doc_id=c["document_id"], kb_id=kid, kb_name=kb_names.get(kid),
+                    file_name="Wiki 人工修订", mime_type="text/markdown", media_type="text",
+                    wiki_path=path, query_id=c.get("query_id"), evidence_handle=c.get("handle"),
+                    bundle_sha=revision, locations=[SourceLocation(
+                        type="char", text=c.get("excerpt"), evidence_ref=evidence,
+                        char_start=spans[0][0] if spans else None, char_end=spans[0][1] if spans else None,
+                    )],
+                ).dict())
+                continue
+            d = doc_map.get(c["document_id"])
+            if d is None or d.knowledge_base_id != kid:
                 continue
             seen.add(key)
             if d.id not in urls:
@@ -8780,19 +9253,28 @@ class SearchService:
                         d.storage_key or build_object_key(kid, d.id, d.file_name or ""), tenant_id)
                 except Exception:
                     urls[d.id] = None
-            evidence = c.get("evidence_ref") or {}
             if evidence.get("kind") == "media_segment" and evidence.get("object_id"):
                 from .wiki_media import resource_media_url
                 urls[d.id] = resource_media_url(tenant_id, kid, d.id,
                     evidence["revision"], evidence["object_id"])
             spans = evidence.get("spans") or []
+            timestamp = evidence.get("kind") in {"media_segment", "time_evidence"}
+            page = evidence.get("page_number")
+            if timestamp:
+                location_type = "timestamp"
+            elif evidence.get("table_id"):
+                location_type = "table_row"
+            elif type(page) is int and page > 0:
+                location_type = "page"
+            else:
+                location_type = "char" if spans else "chunk"
             location = SourceLocation(
-                type="timestamp" if evidence.get("kind") == "media_segment" else "page" if evidence.get("kind") == "pdf_native_text" else "char" if spans else "table_row" if evidence.get("table_id") else "chunk",
-                page_no=(int(evidence["page_number"]) - 1) if evidence.get("kind") == "pdf_native_text" else None,
+                type=location_type,
+                page_no=(page - 1) if type(page) is int and page > 0 else None,
                 text=(f"原文图片：{d.file_name}" if evidence.get("kind") == "image_metadata"
                       else c.get("excerpt") or ""), evidence_ref=evidence or None,
-                time_start=(evidence.get("locator") or {}).get("start_seconds") if evidence.get("kind") == "media_segment" else None,
-                time_end=(evidence.get("locator") or {}).get("end_seconds") if evidence.get("kind") == "media_segment" else None,
+                time_start=(evidence.get("locator") or {}).get("start_seconds", evidence.get("time_start")) if timestamp else None,
+                time_end=(evidence.get("locator") or {}).get("end_seconds", evidence.get("time_end")) if timestamp else None,
                 char_start=spans[0][0] if spans else None,
                 char_end=spans[0][1] if spans else None,
                 row_start=evidence.get("row_start", evidence.get("row")),
@@ -9135,6 +9617,7 @@ class SearchService:
         #     每个 KB 的 answer 用该 KB 自己的引用卡片锚定，故按 kb_id 拆分 _references）。
         _references = await self._build_openkb_references(
             tenant_id, _trace_by_kb, compiler=compiler,
+            allowed_kb_ids=list(kb_ids or []),
         ) if _trace_by_kb else []
         _refs_by_kb: dict[str, list[dict]] = {kid: [] for kid, _ in _trace_by_kb}
         for _r in _references:
@@ -9287,6 +9770,15 @@ class SearchService:
 
         # 1. KB 解析 + 租户校验
         kb_ids = await self._resolve_kb_ids(tenant_id, req)
+        from jonex_core.common.wiki_search_session import WikiFollowupError
+
+        previous_query_id = None
+        if req.previous_search_session_id is not None:
+            if len(kb_ids) != 1:
+                raise WikiFollowupError()
+            from .wiki_search_session_service import WikiSearchSessionService
+            previous_query_id = await WikiSearchSessionService().resolve_followup_query(
+                tenant_id, user_id, req.previous_search_session_id, kb_ids[0])
 
         # 2. 管线校验：三引擎显式——openkb 报错指路 /search/llmwiki，lightrag 指路 /search/mix
         pipeline_map = await self._get_kb_types(tenant_id, kb_ids)
@@ -9341,6 +9833,8 @@ class SearchService:
         _doc_counts = await self._count_llm_wiki_docs(tenant_id, kb_ids)
         _query_ids = [k for k in kb_ids if _doc_counts.get(k, 0) > 0]
         _empty_ids = [k for k in kb_ids if _doc_counts.get(k, 0) == 0]
+        if previous_query_id is not None and not _query_ids:
+            raise WikiFollowupError()
 
         async def _query_one_jw(kid: str) -> tuple[str, object, int]:
             _t0 = time.perf_counter()
@@ -9350,10 +9844,14 @@ class SearchService:
                         kb_name=kid, tenant_id=tenant_id, kb_id=kid, question=req.query,
                         return_trace=_want_trace,
                         trace_id=trace_id,
+                        **({"thinking_mode": req.thinking_mode} if req.thinking_mode else {}),
                         **({'query_context':query_context} if query_context else {}),
                         **({"progress_session": progress_session} if progress_session else {}),
+                        **({"previous_query_id": previous_query_id} if previous_query_id is not None else {}),
                     )
                     return (kid, _res, int((time.perf_counter() - _t0) * 1000))
+                except WikiFollowupError:
+                    raise
                 except Exception as e:
                     return (kid, e, int((time.perf_counter() - _t0) * 1000))
 
@@ -9558,10 +10056,15 @@ class SearchService:
             "incomplete": incomplete,
             "query_outcomes": query_outcomes,
         }
-        # 按 trace 汇总本次检索 Token（查不到则不写键）。
-        # 该 dict 会被 WikiSearchSessionService 原样序列化，作为 SSE complete 事件透出。
+        # 单库文本查询已包含所有问答轮次的网关实收量，无需再轮询异步入账。
+        # 额外读图、多库融合和没有用量回执的旧版仍走完整 trace。
         if attach_tokens:
-            await _attach_total_tokens(result, tenant_id, trace_id)
+            usage = (query_outcomes[0].get("token_usage") or {}) if len(query_outcomes) == 1 else {}
+            total = usage.get("total_tokens")
+            if len(kb_ids) == 1 and not req.query_image_ids and type(total) is int and total > 0:
+                result["total_tokens"] = total
+            else:
+                await _attach_total_tokens(result, tenant_id, trace_id)
 
         # 8. 保存检索历史（D8: 多 KB knowledge_base_id=""）
         if req.save_history:
@@ -9655,6 +10158,28 @@ class SearchService:
         lightrag_ids = [k for k in raw_ids if pipeline_map.get(k) == "lightrag"]
         openkb_ids = [k for k in raw_ids if pipeline_map.get(k) == "openkb"]
         jonex_wiki_ids = [k for k in raw_ids if pipeline_map.get(k) == "jonex_wiki"]
+
+        # [阶段 0B] document_safe KB 的数值问题：先看是否命中 verified 小表。
+        # 命中则走确定性执行器，失败直接回 table_not_answerable，不回退。
+        if lightrag_ids:
+            from jonex_core.capability.atomic.rag.table_plan import (
+                INTENT_NUMERIC,
+                classify_table_question,
+            )
+
+            if classify_table_question(req.query) == INTENT_NUMERIC:
+                _structured_flags = await self._load_structured_flags(
+                    tenant_id, lightrag_ids,
+                )
+                if any(
+                    not value for value in _structured_flags.values()
+                ):
+                    light = await self._try_table_light_query_multi(
+                        tenant_id, user_id, req, lightrag_ids,
+                        _structured_flags, trace_id or "",
+                    )
+                    if light is not None:
+                        return light
 
         # 2. 路由决策（reasoning 阶段①）
         collector.step(

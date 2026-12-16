@@ -1036,6 +1036,23 @@ class OntologyCompiler:
             "prompt_schema": self._build_prompt_schema(entity_types, relation_types),
         }
 
+    def prepare_generated_schema(
+        self, entity_types: list[dict], relation_types: list[dict],
+    ) -> tuple[list[dict], list[dict], dict]:
+        """把生成器产出的 entity/relation 归一化并生成 prompt_schema。
+
+        发布事务里需要把 staged 编译 Schema 直接落成 active；复用
+        `save_compiled_schema` 会另开会话，故把其中纯计算的这段提出来。
+        """
+        normalized_entities = self._normalize_entity_types(entity_types)
+        normalized_relations = self._normalize_relation_types(
+            relation_types, normalized_entities,
+        )
+        prompt_schema = self._build_prompt_schema(
+            normalized_entities, normalized_relations,
+        )
+        return normalized_entities, normalized_relations, prompt_schema
+
     async def save_compiled_schema(
         self,
         tenant_id: str,
@@ -1919,6 +1936,10 @@ class OntologyCompiler:
                 "attributes": attributes,
                 # [jonex] P1：TBox 构建技能声明透传（否则保存路径静默丢弃）
                 "extraction_skills": item.get("extraction_skills"),
+                # 日期覆盖（{from, to}）：发布时由 spec 注入；编辑器/回滚保存重归一化
+                # 时不能丢 —— 丢了运行时就无法做「问题期间 vs 数据覆盖」校验。
+                **({"coverage": dict(item["coverage"])}
+                   if isinstance(item.get("coverage"), dict) else {}),
             })
 
         return normalized

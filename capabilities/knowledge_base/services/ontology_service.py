@@ -17,6 +17,7 @@ from jonex_core.common.i18n import translate
 from jonex_core.common.tenant import require_tenant
 
 from ..models import OntologyStatus
+from ..models.task_center import TaskCenterDocState
 from ..ontology_write_state import clear_ontology_write_state
 from ..repository import KnowledgeDocumentRepository
 from ..repository.task_center_repository import TaskCenterDocumentRepository
@@ -26,68 +27,6 @@ logger = logging.getLogger(__name__)
 
 
 class OntologyService:
-    async def _require_compile_step_in_task(
-        self, *, tenant_id: str, document_id: str
-    ) -> None:
-        """用户点「重新编译」前**只读**确认任务里真的有 `compile_1`（2026-12-02）。
-
-        jonex_wiki 的用户路径会先做「解析身份预检 + 自愈」，而自愈会直接调
-        `compile_documents`。如果编排里没有编译步骤，那一步会先把文档编译成功、
-        之后任务中心才拒绝——现象是「编译中→编译完成」，与预期相反。
-        所以这里先按 `task_id + compile_1` 只读问一次：没有就 1003，不触发自愈。
-
-        只读、不改任何任务状态；任务中心不可用/查不到时同样按「不能确认有编译步骤」
-        拒绝，宁可不编译也不做一次绕过编排的编译。
-        """
-        async with get_db_session() as session:
-            row = await TaskCenterDocumentRepository(session).read(
-                document_id, tenant_id
-            )
-        if row is None:
-            raise ResourceConflictError(
-                message=translate(
-                    "err.kb.task_center.no_task",
-                    fallback=(
-                        "这份文档没有任务中心任务，无法重跑它的步骤；"
-                        "请重新上传这份文档后再试"
-                    ),
-                ),
-                details={"document_id": document_id},
-            )
-
-        from jonex_core.capability.business.task_center import (
-            get_task_center_client,
-        )
-
-        from .task_runner_service import NODE_COMPILE
-
-        try:
-            result = await get_task_center_client().get_subtask(
-                tenant_id, row.task_id, NODE_COMPILE
-            )
-        except Exception as exc:  # noqa: BLE001 —— 查不到就不编译，不让异常跳过检查
-            reason = f"无法确认任务 {row.task_id} 的编译步骤"
-            raise ResourceConflictError(
-                message=translate(
-                    "err.kb.task_center.recompile_not_accepted",
-                    params={"reason": reason},
-                    fallback=f"任务中心未受理这次重新编译：{reason}",
-                ),
-                details={"document_id": document_id, "task_id": row.task_id},
-            ) from exc
-        if not result.success:
-            # **不把内部节点名（compile_1）暴露给用户**：对用户来说就是「这条任务
-            # 没有编译这个步骤」，节点名是编排内部实现。
-            reason = f"任务 {row.task_id} 里没有编译节点"
-            raise ResourceConflictError(
-                message=translate(
-                    "err.kb.task_center.recompile_not_accepted",
-                    params={"reason": reason},
-                    fallback=f"任务中心未受理这次重新编译：{reason}",
-                ),
-                details={"document_id": document_id, "task_id": row.task_id},
-            )
-
     async def _reroute_compile_to_task_center(
         self, *, tenant_id: str, document_id: str, operator_id: Optional[str] = None,
     ) -> dict:
@@ -97,14 +36,19 @@ class OntologyService:
         指认靠节点名（`compile_1` 三条链同名）。至于那一步到了运行方手里是「抽本体」还是
         「哪一类 Wiki 编译」，由**运行方 handler 按库类型**分流，与本方法无关。
 
-        前提与失败语义都归 `rearm_for_rerun` / `retry_subtask_for_step`：
+        **只做简单只读校验，然后直接请任务中心重跑**：不提前武装接管行、不提前改文档
+        状态，因此也没有失败回滚（避免「回执丢失但任务中心其实已受理」时补偿覆盖新执行）。
+        真正的本地状态切换放在派活到达时由 `_prepare_step` 完成：
+        `released` 接管行就地重新武装，jonex_wiki 已 `compiled` 文档重置为 `stale`。
 
-        · **没有接管行**（接入之前上传的老文档 / 任务被删过）→ `rearm_for_rerun` 抛
+        前提与失败语义：
+
+        · **没有接管行**（接入之前上传的老文档 / 任务被删过）→ 抛
           `err.kb.task_center.no_task`（1003），**绝不偷偷新建一条任务**（用户定的口径：
           重来一次 ≠ 新起一个）；
-        · **没被任务中心受理** → 交还接管行 + 抛 `err.kb.task_center.recompile_not_accepted`
-          （留着那条在途行会把用户一直挡在「正在由任务中心处理」那道闸外面，而看门狗要等满
-          `TC_NO_DISPATCH_SEC` 才放行）。
+        · **文档仍在任务中心处理中** → 抛 `err.doc.task_center_managed`，不改任何状态；
+        · **没被任务中心受理** → 抛 `err.kb.task_center.recompile_not_accepted`，本地状态
+          原样未动，用户可稍后重试。
 
         ⚠️ **`strict=True` 不许走这里**：那是任务中心派回来的 `compile` 步自己在调
         `retry_extract`，它必须真去调引擎 —— 也走这里就是「任务中心重跑一步 → 这一步又叫
@@ -114,60 +58,115 @@ class OntologyService:
         # （`retry_extract(strict=True)`），模块级互相 import 会成环。
         from .task_runner_service import (
             STEP_COMPILE,
-            rearm_for_rerun,
             retry_accepted,
             retry_subtask_for_step,
         )
 
-        # 第一段事务：校验「这份文档有没有可重跑的任务」并把接管行武装回 `managed`
-        # （`current_step=compile`、清掉上次的执行号与下游任务号）。**与后面那次
-        # HTTP 调用分开两次事务** —— 不让一段事务跨越一个网络调用。
+        # 只读校验：有接管行、且当前已收口可重跑；不修改任何本地状态。
         async with get_db_session() as session:
-            plan = await rearm_for_rerun(
-                session,
-                tenant_id=tenant_id,
-                document_id=document_id,
-                step_code=STEP_COMPILE,
+            row = await TaskCenterDocumentRepository(session).read(
+                document_id, tenant_id
             )
-            await session.commit()
+            if row is None:
+                raise ResourceConflictError(
+                    message=translate(
+                        "err.kb.task_center.no_task",
+                        fallback=(
+                            "这份文档没有任务中心任务，无法重跑它的步骤；"
+                            "请重新上传这份文档后再试"
+                        ),
+                    ),
+                    details={"document_id": document_id},
+                )
+            if row.state != TaskCenterDocState.RELEASED.value:
+                raise ResourceConflictError(
+                    message=translate(
+                        "err.doc.task_center_managed",
+                        fallback="该文档正在由任务中心处理，请等当前步骤结束后再重新抽取",
+                    ),
+                    details={"document_id": document_id, "state": row.state},
+                )
+            task_id = row.task_id
+            space_id = row.space_id
 
-        # 第二段：让任务中心把这条任务里的「知识编译」重跑一次。指认用的是节点名
-        # （`compile_1`），由 `retry_subtask_for_step` 在那里翻 —— 本方法不需要知道它。
+        # 请任务中心把「知识编译」重跑一次。指认用的是节点名（`compile_1`），由
+        # `retry_subtask_for_step` 在那里翻 —— 本方法不需要知道它。
+        async def _retry_progress() -> Optional[tuple[int, int]]:
+            """读任务与 compile 步的当前尝试号，用作「重试是否真的被受理」指纹。"""
+            try:
+                from jonex_core.task_runtime import get_task_runtime
+                from .task_runner_service import node_id_for_step
+
+                runtime = get_task_runtime()
+                node_id = node_id_for_step(STEP_COMPILE)
+                task = await runtime.get_task(tenant_id, task_id)
+                step = await runtime.get_subtask(tenant_id, task_id, node_id)
+                task_attempt = 0
+                step_attempt = 0
+                if task.success and isinstance(task.data, dict):
+                    task_attempt = int(task.data.get("current_attempt") or 0)
+                if step.success and isinstance(step.data, dict):
+                    step_attempt = int(step.data.get("current_attempt") or 0)
+                if not task_attempt and not step_attempt:
+                    return None
+                return task_attempt, step_attempt
+            except Exception:  # noqa: BLE001 —— 探查失败按未确认处理
+                return None
+
+        async def _actually_accepted_after_lost_receipt(
+            before: Optional[tuple[int, int]],
+        ) -> bool:
+            """只有在尝试号确实前进时才认定已受理，避免把原 pending 误判成重试成功。"""
+            if before is None:
+                return False
+            now = await _retry_progress()
+            if now is None:
+                return False
+            return now[0] > before[0] or now[1] > before[1]
+
+        before_progress = await _retry_progress()
         try:
             retry_result = await retry_subtask_for_step(
                 tenant_id=tenant_id,
-                space_id=plan["space_id"],
-                task_id=plan["task_id"],
+                space_id=space_id,
+                task_id=task_id,
                 step_code=STEP_COMPILE,
-                # 只用于任务中心的 `updated_by`（「最后是谁动的」）。可选：漏传不报错，
-                # 只会静默记成空值。
                 operator_id=operator_id,
             )
         except Exception:
-            # **出站抛异常也必须交还**：武装那一步已经提交了，不交还的话行停在
-            # `managed`、任务中心却没收到重跑请求 —— 用户被 `exists_active` 锁
-            # 满 `TC_NO_DISPATCH_SEC`（30 分钟），期间什么按钮都点不了。
-            async with get_db_session() as session:
-                await TaskCenterDocumentRepository(session).mark_released(
-                    document_id,
-                    error_message="任务中心重跑请求发送失败",
-                    only_if_idle=True,
+            if await _actually_accepted_after_lost_receipt(before_progress):
+                logger.warning(
+                    "重新编译请求回执异常，但任务中心已在处理该步骤: doc=%s task=%s",
+                    document_id, task_id,
                 )
-                await session.commit()
-            raise
+                async with get_db_session() as session:
+                    fresh = await KnowledgeDocumentRepository(session).get_by_id(
+                        document_id, tenant_id
+                    )
+                return fresh.to_dict() if fresh is not None else {}
+            else:
+                logger.warning(
+                    "重新编译请求任务中心失败（本地状态未改，任务中心受理后会照常派活）: "
+                    "doc=%s task=%s",
+                    document_id, task_id, exc_info=True,
+                )
+                raise
+        else:
+            if not retry_accepted(retry_result) and await _actually_accepted_after_lost_receipt(before_progress):
+                logger.warning(
+                    "重新编译未收到受理回执，但任务中心已在处理该步骤: doc=%s task=%s",
+                    document_id, task_id,
+                )
+                logger.info(
+                    "重新编译已交任务中心重跑: doc=%s task=%s node=%s",
+                    document_id, task_id, "compile_1",
+                )
+                async with get_db_session() as session:
+                    fresh = await KnowledgeDocumentRepository(session).get_by_id(
+                        document_id, tenant_id
+                    )
+                return fresh.to_dict() if fresh is not None else {}
         if not retry_accepted(retry_result):
-            # 没被受理 → **交还接管行 + 显式报错**。
-            # 交还是必须的：留着那条在途行，用户会被「正在由任务中心处理」那道闸一直
-            # 挡住，而看门狗要等满 `TC_NO_DISPATCH_SEC`（默认 30 分钟）才放行。
-            # 报错也是必须的：用户点的是「重新编译」，不能显示成成功。
-            async with get_db_session() as session:
-                await TaskCenterDocumentRepository(session).mark_released(
-                    document_id,
-                    error_message=(
-                        f"任务中心未受理重新编译：{retry_result.message}"
-                    )[:2000],
-                )
-                await session.commit()
             err_msg = translate(
                 "err.kb.task_center.recompile_not_accepted",
                 params={"reason": retry_result.message or ""},
@@ -175,19 +174,19 @@ class OntologyService:
             )
             logger.warning(
                 "重新编译未被任务中心受理: doc=%s task=%s disposition=%s message=%s",
-                document_id, plan["task_id"],
+                document_id, task_id,
                 retry_result.disposition.value, retry_result.message,
             )
             raise ResourceConflictError(
                 message=err_msg,
-                details={"document_id": document_id, "task_id": plan["task_id"]},
+                details={"document_id": document_id, "task_id": task_id},
             )
 
         # 到此为止：**本方法不再自己调引擎**。任务中心会把 `compile_1` 派回来，
         # 那一刻 compile handler 用 `strict=True` 再进本方法，走下面那段真活。
         logger.info(
             "重新编译已交任务中心重跑: doc=%s task=%s node=%s",
-            document_id, plan["task_id"], "compile_1",
+            document_id, task_id, "compile_1",
         )
         async with get_db_session() as session:
             fresh = await KnowledgeDocumentRepository(session).get_by_id(
@@ -319,24 +318,8 @@ class OntologyService:
             # 的前置校验（它不抽本体、没有 ontology schema），这也是它必须在这里分流、
             # 不能落到下面 lightrag 那段的原因。
             if not strict:
-                # ⚠️ **先只读确认任务里真的有 compile_1，再做自愈**（2026-12-02）：
-                # `assert_kb_parsed_sources_current` 的 `refresh_stale_sources` 会直接
-                # 调 `compile_documents` 编译。如果编排里根本没有编译步骤，这一步会
-                # 先把文档编译成功，之后任务中心才拒绝——用户看到「编译中→编译完成」，
-                # 与「没有编译步骤就拒绝」的预期相反。没有 compile_1 就当场 1003，
-                # 不做任何自愈/编译。
-                await self._require_compile_step_in_task(
-                    tenant_id=tenant_id, document_id=document_id
-                )
-                # ── [jonex] 整库解析身份预检 + 自愈（只走用户这条路）──
-                # 编译是整库级：本库任何一份产物的解析身份过期，引擎就会在取源材料阶段
-                # 硬失败。不预检的话，用户点「重新编译」→ 任务中心排队 → compile 步跑
-                # 起来才失败，报错还指着**用户没点的**文档。
-                # 注意是**自愈**、不是拒绝：产物代次只在 ingest 时前进，直接拒会把唯一
-                # 的刷新路径也关掉（死锁，2026-10-21 现网复现）。strict=True 是链上回来
-                # 那一步，由 recompile_jonex_wiki 自己再查一次（同一判据），不重复做。
-                from .jonex_wiki_service import assert_kb_parsed_sources_current
-                await assert_kb_parsed_sources_current(tenant_id, real_kb_id)
+                # 重跑接口按节点寻址，拒绝时保持文档原状。避免额外预读时将限流误报成缺少节点。
+                # 解析身份在整库合批派发前统一检查。
                 return await self._reroute_compile_to_task_center(
                     tenant_id=tenant_id,
                     document_id=document_id,
@@ -421,6 +404,25 @@ class OntologyService:
             kb_backend=await self._get_kb_compile_backend(tenant_id, real_kb_id),
         )
 
+        # [阶段 0A] 表格入库模式：与知识库开关同源，提交那一刻定死。
+        # 读不到库行按 document_safe（安全方向）：不让一次未知开关把表格
+        # 行级事实写回图。
+        from ..repository.knowledge_info_repository import KnowledgeInfoRepository
+
+        try:
+            async with get_db_session() as session:
+                kb_row = await KnowledgeInfoRepository(session).get_by_id(
+                    real_kb_id, tenant_id
+                )
+            _structured = bool(getattr(kb_row, "structured_enabled", False))
+        except Exception as exc:  # noqa: BLE001 — 读开关失败按安全方向降级
+            logger.warning(
+                "Retry extract: 读取 KB %s 的 structured_enabled 失败"
+                "（按 document_safe 处理）: %s", real_kb_id, exc,
+            )
+            _structured = False
+        table_ingestion_mode = "structured" if _structured else "document_safe"
+
         # [jonex] P3a：KB 级本体抽取模型 —— 派活那一刻读（「保存只影响未派活的步骤」）。
         # 判据（灰度开关 / 该 scope 对 lightrag 是否适用 / 有没有值）全在
         # `resolve_dispatch_models` 一处；取不到就是空串 ⇒ 报文不带这个键 ⇒
@@ -473,6 +475,8 @@ class OntologyService:
                     content_generation=content_generation,
                     # [jonex] KB 级本体抽取模型（空 = 不带这个键，容器用默认模型）
                     ontology_model=ontology_model,
+                    # [阶段 0A] document_safe 时容器不跑 Row-as-Object/表格兜底
+                    table_ingestion_mode=table_ingestion_mode,
                 )
                 task_id = (result or {}).get("compile_id", "")
             else:
@@ -489,6 +493,8 @@ class OntologyService:
                     engine_chunks=engine_chunks,
                     # [jonex] KB 级本体抽取模型（空 = 不带这个键，引擎用默认模型）
                     ontology_model=ontology_model,
+                    # [阶段 0A] document_safe 时抽取前剔除表格 chunk、不跑表格对象
+                    table_ingestion_mode=table_ingestion_mode,
                     # [jonex] 手动重抽 = 明确要求重跑，必须传 force_retry。
                     # 否则 atomic-rag 按幂等键 `ontology:{tenant}:{kb}:{doc}:{schema_version}`
                     # 命中同版本的 completed 任务时直接 return（handler 里

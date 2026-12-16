@@ -158,6 +158,7 @@ class _RecordCompileStatusTest(unittest.IsolatedAsyncioTestCase):
         now = datetime.utcnow()
         rows = [SimpleNamespace(id=str(i), tenant_id="tenant", knowledge_base_id="wiki",
                                 llm_wiki_task_id="engine-task",
+                                step_timeout_seconds=None,
                                 llm_wiki_compile_requested_at=now - timedelta(hours=1))
                 for i in range(20)]
         session = SimpleNamespace(execute=AsyncMock(return_value=SimpleNamespace(all=lambda: rows)))

@@ -34,6 +34,8 @@ from .domain_service import (
     ServiceKnowledgeBase,
 )
 from .knowledge_info import KnowledgeInfo
+from .wiki_source_change import WikiSourceChange
+from .wiki_authored_edit import WikiAuthoredAsset, WikiAuthoredDraft, WikiAuthoredPublication
 from .kb_permission import KbPermission
 from .ontology_abstract_schema import AbstractSchemaSaveHistory
 from .ontology_axiom import OntologyAxiom
@@ -52,6 +54,16 @@ from .answer_feedback import KnowledgeAnswerFeedback, KnowledgeAnswerFeedbackEve
 from .search_feedback import KnowledgeSearchFeedback
 from .search_history import KnowledgeSearchHistory, build_query_hash, normalize_query
 from .query_image import KnowledgeQueryImage, KnowledgeSearchHistoryImage
+from .structured_data_asset import (
+    KbDataIngestionRun,
+    KbDataTransformationVersion,
+    KbManagedIngestionBatch,
+    KbSemanticPublication,
+)
+from .virtual_semantic_publication import (
+    DEFAULT_LIMITS as VIRTUAL_PUBLICATION_DEFAULT_LIMITS,
+    KbVirtualSemanticPublication,
+)
 from .search_event import (
     AssetStatusEvent,
     ProcessingTaskEvent,
@@ -110,7 +122,12 @@ __all__ = [
     "KnowledgeQueryImage",
     "KnowledgeDocumentVersion",
     "KnowledgeSearchHistoryImage",
+    "KbDataIngestionRun",
+    "KbDataTransformationVersion",
+    "KbManagedIngestionBatch",
     "KbPermission",
+    "KbSemanticPublication",
+    "KbVirtualSemanticPublication",
     "LineageEdge",
     "MetricCallApproval",
     "Nl2SqlMetricShadow",

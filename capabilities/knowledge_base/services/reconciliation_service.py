@@ -56,6 +56,45 @@ from .rag_storage_lookup import find_rag_doc_ids
 logger = logging.getLogger(__name__)
 
 
+async def catalog_step_timeout(step_code: str, tenant_id: str) -> int:
+    """任务中心步骤清单注册的默认超时（缺派活下发值时的回落）。
+
+    2026-12-14 起，步骤超时的唯一来源是任务中心：新任务用编排值
+    （接管行 `step_timeout_seconds`），历史行 / 旧链路没有值时回落到
+    `task_center.task_catalog_steps.timeout_seconds` —— **通过任务中心的
+    `catalog.step_get` 动作查询，运行方不直读任务中心的库**。
+    接口失败 / 没给值 / 值非法时返回任务中心配置的兜底值
+    （`TASK_CENTER_DEFAULT_STEP_TIMEOUT`，默认 3600；不判超时会让文档永久卡住）。
+    """
+    from jonex_core.common.config import get_config
+
+    configured = int(get_config().TASK_CENTER_DEFAULT_STEP_TIMEOUT)
+    fallback = configured if configured > 0 else 3600
+    if not step_code or not tenant_id:
+        return fallback
+    from jonex_core.capability.business.task_center.client import (
+        get_task_center_client,
+    )
+
+    try:
+        response = await get_task_center_client().get_catalog_step(
+            tenant_id, step_code
+        )
+    except Exception:  # noqa: BLE001 — 拿不到就落最终兜底，不阻断主流程
+        logger.warning("查询步骤 %s 的默认超时失败", step_code, exc_info=True)
+        return fallback
+    if not response.success or not isinstance(response.data, dict):
+        logger.warning(
+            "查询步骤 %s 的默认超时未成功：code=%s message=%s",
+            step_code, response.code, response.message,
+        )
+        return fallback
+    value = response.data.get("timeout_seconds")
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return fallback
+    return value
+
+
 # [jonex] §11 v2 stage key 白名单：过滤未知阶段、避免噪音泄露到聚合字段
 _V2_STAGE_KEYS = frozenset({
     "created", "queued", "parse", "text_insert", "multimodal",
@@ -81,6 +120,7 @@ _JONEX_WIKI_COMPILE_BUSY_MARKERS = (
     "uq_tasks_queued_compile",
     "uq_tasks_running_compile",
     "running_compile",
+    "WIKI_MIXED_KB_BUSY",
 )
 
 
@@ -152,17 +192,19 @@ _OPENKB_PATROL_AFTER_ID: Optional[str] = None
 _JONEX_WIKI_BUSY_SQL = """
     SELECT 1 FROM knowledge_base.knowledge_documents
      WHERE tenant_id = :tenant AND knowledge_base_id = :kb AND is_deleted = 0
-       AND ((status IN ('parsing', 'ingesting')
-             -- 2026-11-18 审计：`pending` 不能无条件算「上传窗口未关」——
-             -- upload-only 文档可能在队列里躺很久，会把整库批量编译永久饿死。
-             -- 只认「最近更新过」或「有在途接管行」的 pending。
-             OR (status = 'pending' AND (
+       AND (
+            llm_wiki_compile_status IN ('preparing', 'submitting', 'queued', 'compiling')
+            OR status IN ('parsing', 'ingesting')
+            -- 2026-11-18 审计：`pending` 不能无条件算「上传窗口未关」——
+            -- upload-only 文档可能在队列里躺很久，会把整库批量编译永久饿死。
+            -- 只认「最近更新过」或「有在途接管行」的 pending。
+            OR (status = 'pending' AND (
                     updated_at > :quiet_before
                     OR EXISTS (
                         SELECT 1 FROM knowledge_base.task_center_documents owner_p
                          WHERE owner_p.document_id = knowledge_documents.id
                            AND owner_p.tenant_id = :tenant
-                           AND owner_p.state = ANY(:active_states)))))
+                           AND owner_p.state = ANY(:active_states))))
             OR (status = 'ready'
                 AND (llm_wiki_compile_status = 'stale' OR llm_wiki_compile_status IS NULL)
                 AND updated_at > :quiet_before)
@@ -176,7 +218,8 @@ _JONEX_WIKI_BUSY_SQL = """
                            IS DISTINCT FROM owner.execution_id)
                   AND NOT (owner.current_step IS NOT DISTINCT FROM 'parse'
                            AND owner.execution_id IS NULL
-                           AND owner.handled_execution_id IS NOT NULL))))
+                           AND owner.handled_execution_id IS NOT NULL)))
+       )
      LIMIT 1
 """
 
@@ -186,6 +229,13 @@ _JONEX_WIKI_STALE_DOCS_SQL = """
      WHERE tenant_id = :tenant AND knowledge_base_id = :kb AND is_deleted = 0
        AND status = 'ready'
        AND (llm_wiki_compile_status = 'stale' OR llm_wiki_compile_status IS NULL)
+       AND NULLIF(d.extra_metadata->>'wiki_source_change_id', '') IS NULL
+       AND NOT EXISTS (
+           SELECT 1 FROM knowledge_base.wiki_source_changes c
+            WHERE c.tenant_id = d.tenant_id AND c.knowledge_base_id = d.knowledge_base_id
+              AND c.status IN ('preparing', 'submitting', 'compiling')
+              AND c.added_sources @> jsonb_build_array(jsonb_build_object('document_id', d.id))
+       )
        -- 2026-12-01：编排的最后一步就是 parse（last_step=True + current_step='parse'）
        -- ⇒ 这条链**本来就没打算编译**，补投巡检不许替它编译（文档停在「待编译」）。
        -- 老任务中心 last_step 为 NULL → 不命中这条，维持原有的补投兜底。
@@ -1551,6 +1601,30 @@ class ReconciliationService:
                 )
                 vlm_override = ""
 
+            # [阶段 0A] 表格入库模式：对账重投也按 KB 开关走（读失败按
+            # document_safe 的安全方向降级）。
+            try:
+                from ..repository.knowledge_info_repository import (
+                    KnowledgeInfoRepository,
+                )
+
+                async with get_db_session() as session:
+                    _kb_row = await KnowledgeInfoRepository(session).get_by_id(
+                        doc.knowledge_base_id, doc.tenant_id,
+                    )
+                _table_mode = (
+                    "structured"
+                    if _kb_row is not None
+                    and bool(getattr(_kb_row, "structured_enabled", False))
+                    else "document_safe"
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Patrol read structured_enabled failed (doc=%s): %s",
+                    doc.id, exc,
+                )
+                _table_mode = "document_safe"
+
             try:
                 rag_result = await get_rag_client().insert(
                     file_path=doc.file_path,
@@ -1564,6 +1638,8 @@ class ReconciliationService:
                     kb_type=kb_type,
                     # [jonex] KB 级 VLM 覆盖（空 = 不带这个键，引擎用默认模型）
                     kb_vlm_override=vlm_override,
+                    # [阶段 0A] 表格入库模式
+                    table_ingestion_mode=_table_mode,
                 )
 
                 new_status = DocStatus.READY if not rag_result.get("task_id") else DocStatus.PARSING
@@ -2711,7 +2787,7 @@ class ReconciliationService:
 
         **为什么必须写**：看门狗 `_inspect_compile` 的止损判据是「`ontology_status`
         是 `EXTRACTING` **且 `ontology_error` 非空**」。只在对账日志里留一句话时，
-        看门狗读不到原因，文档只能等 `TC_STEP_HARD_TIMEOUT_SEC`（6 小时）——
+        看门狗读不到原因，文档只能等本步的编排超时（`step_timeout_seconds`）——
         2026-11-17 线上「一直编译中」就是这一格。
 
         状态仍是 `EXTRACTING`：这一步还没收口，写 error 只是把真因交给看门狗与
@@ -2896,8 +2972,8 @@ class ReconciliationService:
                     # · **归任务中心管**：落 `FAILED`。compile 步的看门狗
                     #   （`task_watch_service._inspect_compile`）只看
                     #   `ontology_status` 的 READY / FAILED —— 保持 EXTRACTING
-                    #   会让界面「编译中」一直挂到 `TC_STEP_HARD_TIMEOUT_SEC`
-                    #   （默认 6 小时），而真正失败的任务 30 秒前就结束了
+                    #   会让界面「编译中」一直挂到本步的编排超时
+                    #   （`step_timeout_seconds`），而真正失败的任务 30 秒前就结束了
                     #   （2026-10-19 事故）。旧对账本来也不能替它重抽（下面那道
                     #   归属闸门），落 FAILED 不会引出任何自动重试；用户点
                     #   「重新编译」时 `retry_extract` 会重新置回 EXTRACTING。
@@ -3097,6 +3173,29 @@ class ReconciliationService:
                 "对账重抽读取 KB 模型覆盖失败（按无覆盖处理）doc=%s: %s", doc.id, exc,
             )
 
+        # [阶段 0A] 表格入库模式：对账重抽也按 KB 开关走（读失败按安全方向）。
+        _table_mode = "document_safe"
+        try:
+            from ..repository.knowledge_info_repository import (
+                KnowledgeInfoRepository,
+            )
+
+            async with get_db_session() as session:
+                _kb_row = await KnowledgeInfoRepository(session).get_by_id(
+                    kb_id, doc.tenant_id,
+                )
+            _table_mode = (
+                "structured"
+                if _kb_row is not None
+                and bool(getattr(_kb_row, "structured_enabled", False))
+                else "document_safe"
+            )
+        except Exception as exc:  # noqa: BLE001 — 读开关失败不拦对账主流程
+            logger.warning(
+                "对账重抽读取 structured_enabled 失败（按 document_safe）doc=%s: %s",
+                doc.id, exc,
+            )
+
         try:
             result = await get_rag_client().retry_ontology_extract(
                 document_id=doc.id,
@@ -3109,6 +3208,8 @@ class ReconciliationService:
                 engine_chunks=engine_chunks,
                 # [jonex] KB 级本体抽取模型（空 = 不带这个键，引擎用默认模型）
                 ontology_model=_ontology_model,
+                # [阶段 0A] document_safe 时抽取前剔除表格 chunk
+                table_ingestion_mode=_table_mode,
                 # [jonex] A18（N5）：无条件 force_retry —— 对账重抽 = 明确要求重跑；
                 # 不传会被同一幂等键下的 completed 任务早退复用（空转告终根因）。
                 force_retry=True,
@@ -3361,25 +3462,36 @@ class ReconciliationService:
         - completed → llm_wiki_compile_status='compiled'（含 warnings / compiled_at）
         - failed → 'failed'（error 取任务）
         - running → 按任务 started_at 起算超时（排队时间不算）
-        - pending → 还在 mutation 锁队列排队，不判死（批量上传队尾任务）
+        - pending → 从提交时刻起算，给 2 × 下发值的排队宽限
         - task 未知（容器重启清理）→ 判死 failed（error='task lost'）
         - task_id IS NULL → 只按 requested_at 超时（claim 后 submit 未回写的窗口）
-        env 兼容：OPENKB_COMPILE_TIMEOUT_SEC 优先，回退 OPENKB_RECOMPILE_TIMEOUT_SEC。
+
+        ⚠️ **超时阈值唯一来源是任务中心**（2026-12-14 起）：优先用接管行上的
+        `step_timeout_seconds`（= 编排 `steps[].timeout_seconds`）；没有接管行
+        （历史数据 / 旧链路）时回落 `task_catalog_steps.timeout_seconds`。
         """
-        TIMEOUT = int(os.getenv("OPENKB_COMPILE_TIMEOUT_SEC",
-                     os.getenv("OPENKB_RECOMPILE_TIMEOUT_SEC", "1800")))
         from sqlalchemy import text
 
         # ① compiling 的 openkb 文档（索引查询；带 knowledge_base_id 供分组 invoke；
         #    kb_type 过滤防把 jonex_wiki 的 compiling 文档误拿到 OpenKB 轮询）
         sql = text("""
             SELECT d.id, d.tenant_id, d.knowledge_base_id, d.llm_wiki_task_id,
-                   d.llm_wiki_compile_requested_at
+                   d.llm_wiki_compile_requested_at,
+                   owner.step_timeout_seconds
               FROM knowledge_base.knowledge_documents d
               JOIN knowledge_base.knowledge_info ki
                 ON ki.id = d.knowledge_base_id
                AND ki.tenant_id = d.tenant_id
                AND ki.is_deleted = 0
+              -- 超时阈值从任务中心接管行取；没有接管行（旧链路）时回落步骤清单默认值
+              LEFT JOIN LATERAL (
+                  SELECT owned.step_timeout_seconds
+                    FROM knowledge_base.task_center_documents owned
+                   WHERE owned.document_id = d.id
+                     AND owned.tenant_id = d.tenant_id
+                   ORDER BY owned.updated_at DESC
+                   LIMIT 1
+              ) owner ON TRUE
              WHERE d.is_deleted = 0
                AND d.llm_wiki_compile_status = 'compiling'
                AND ki.kb_type = 'openkb'
@@ -3415,6 +3527,8 @@ class ReconciliationService:
         from .openkb_service import KnowledgeCompilerService
         compiler = KnowledgeCompilerService()
         for (tenant_id, kb_id), group in by_kb.items():
+            # 旧链路（无接管行）回落步骤清单默认超时；按租户查一次，组内共用
+            default_timeout = await catalog_step_timeout("compile", tenant_id)
             task_map: dict[str, dict] = {}
             try:
                 res = await compiler.list_compile_tasks(
@@ -3429,9 +3543,11 @@ class ReconciliationService:
             for r in group:
                 doc_id, task_id = r.id, r.llm_wiki_task_id
                 req_at = r.llm_wiki_compile_requested_at
+                # 下发值优先；旧链路没有接管行时回落步骤清单默认超时（仍来自任务中心）
+                timeout = r.step_timeout_seconds or default_timeout
                 if not task_id:
                     # claim 后 submit 尚未回写 task_id 的正常窗口：只按 requested_at 超时
-                    if req_at and (now - req_at).total_seconds() > TIMEOUT:
+                    if timeout and req_at and (now - req_at).total_seconds() > timeout:
                         await self._record_openkb_status_by_id(
                             doc_id, tenant_id, status="failed",
                             error="OPENKB_COMPILE_TIMEOUT: 编译超时（submit 未回写 task_id），请重试",
@@ -3472,7 +3588,7 @@ class ReconciliationService:
                         elapsed = (now - started_dt).total_seconds()
                     except (ValueError, TypeError):
                         elapsed = 0   # started_at 缺失不判死（保守）
-                    if elapsed > TIMEOUT:
+                    if timeout and elapsed > timeout:
                         await self._record_openkb_status_by_id(
                             doc_id, tenant_id, status="failed",
                             error="OPENKB_COMPILE_TIMEOUT: 编译超时，请重试",
@@ -3482,8 +3598,9 @@ class ReconciliationService:
                     # 排队也要有上限（2026-11-19 审计）：原来 pending 永不判死，
                     # 引擎队列卡住时文档永久 compiling，而「重新编译」又被
                     # claim 的 `status <> 'compiling'` 条件挡住 —— 没有出口。
-                    # 用 requested_at 起算，给 2×TIMEOUT 的排队宽限。
-                    if req_at and (now - req_at).total_seconds() > TIMEOUT * 2:
+                    # 用 requested_at 起算，给 2 × 下发值的排队宽限（2026-12-14：
+                    # 阈值来自任务中心，不再是本地 1800 × 2）。
+                    if timeout and req_at and (now - req_at).total_seconds() > timeout * 2:
                         await self._record_openkb_status_by_id(
                             doc_id, tenant_id, status="failed",
                             error="OPENKB_COMPILE_QUEUE_TIMEOUT: 编译排队超时，请重试",
@@ -3497,21 +3614,33 @@ class ReconciliationService:
                 "timed_out": timed_out, "stale_submitted": stale_submitted}
 
     async def patrol_jonex_wiki_compile(self, limit: int = 50) -> dict:
-        """Reflect engine terminal states; use a submit timeout only before task_id is known."""
-        TIMEOUT = int(os.getenv("JONEX_WIKI_COMPILE_TIMEOUT_SEC",
-                     os.getenv("OPENKB_COMPILE_TIMEOUT_SEC",
-                     os.getenv("OPENKB_RECOMPILE_TIMEOUT_SEC", "1800"))))
+        """回写 jonex_wiki 引擎终态；超时阈值只认任务中心下发的编排值。
+
+        `task_id` 尚未回写时按 `requested_at` 判超时；排队（pending）给
+        2 × 下发值的宽限。没有接管行（历史数据 / 旧链路）时回落
+        `task_catalog_steps.timeout_seconds`。
+        """
         from sqlalchemy import text
 
         # ① compiling 的 jonex_wiki 文档（索引查询；带 knowledge_base_id 供分组 invoke）
         sql = text("""
             SELECT d.id, d.tenant_id, d.knowledge_base_id, d.llm_wiki_task_id,
-                   d.llm_wiki_compile_requested_at
+                   d.llm_wiki_compile_requested_at,
+                   owner.step_timeout_seconds
               FROM knowledge_base.knowledge_documents d
               JOIN knowledge_base.knowledge_info ki
                 ON ki.id = d.knowledge_base_id
                AND ki.tenant_id = d.tenant_id
                AND ki.is_deleted = 0
+              -- 超时阈值从任务中心接管行取；没有接管行（旧链路）时回落步骤清单默认值
+              LEFT JOIN LATERAL (
+                  SELECT owned.step_timeout_seconds
+                    FROM knowledge_base.task_center_documents owned
+                   WHERE owned.document_id = d.id
+                     AND owned.tenant_id = d.tenant_id
+                   ORDER BY owned.updated_at DESC
+                   LIMIT 1
+              ) owner ON TRUE
              WHERE d.is_deleted = 0
                AND d.llm_wiki_compile_status = 'compiling'
                AND ki.kb_type = 'jonex_wiki'
@@ -3537,6 +3666,8 @@ class ReconciliationService:
         from .jonex_wiki_service import JonexWikiService
         compiler = JonexWikiService()
         for (tenant_id, kb_id), group in by_kb.items():
+            # 旧链路（无接管行）回落步骤清单默认超时；按租户查一次，组内共用
+            default_timeout = await catalog_step_timeout("compile", tenant_id)
             task_map: dict[str, dict | None] = {}
             unavailable_tasks: set[str] = set()
             try:
@@ -3552,10 +3683,12 @@ class ReconciliationService:
             for r in group:
                 doc_id, task_id = r.id, r.llm_wiki_task_id
                 req_at = r.llm_wiki_compile_requested_at
+                # 下发值优先；旧链路没有接管行时回落步骤清单默认超时（仍来自任务中心）
+                timeout = r.step_timeout_seconds or default_timeout
                 fence = {"expected_compile": (task_id, req_at)}
                 if not task_id:
                     # claim 后 submit 尚未回写 task_id 的正常窗口：只按 requested_at 超时
-                    if req_at and (now - req_at).total_seconds() > TIMEOUT:
+                    if timeout and req_at and (now - req_at).total_seconds() > timeout:
                         applied = await self._record_openkb_status_by_id(
                             doc_id, tenant_id, status="failed",
                             error="JONEX_WIKI_COMPILE_TIMEOUT: 编译超时（submit 未回写 task_id），请重试",
@@ -3614,8 +3747,8 @@ class ReconciliationService:
                 elif tstatus == "pending":
                     # 排队也要有上限（2026-11-19 审计）：原来 pending 没有分支，
                     # 引擎队列卡住时文档永久 compiling，而「重新编译」被 claim 的
-                    # `status <> 'compiling'` 条件挡住。给 2×TIMEOUT 的排队宽限。
-                    if req_at and (now - req_at).total_seconds() > TIMEOUT * 2:
+                    # `status <> 'compiling'` 条件挡住。给 2 × 下发值的排队宽限。
+                    if timeout and req_at and (now - req_at).total_seconds() > timeout * 2:
                         applied = await self._record_openkb_status_by_id(
                             doc_id, tenant_id, status="failed",
                             error="JONEX_WIKI_COMPILE_QUEUE_TIMEOUT: 编译排队超时，请重试",
@@ -3677,6 +3810,8 @@ class ReconciliationService:
                     OR d.llm_wiki_compile_status IS NULL)
                AND d.status = 'ready'
                AND ki.kb_type = :kb_type
+               AND (:kb_type != 'jonex_wiki' OR ki.wiki_generation_requested)
+               AND (:kb_type != 'jonex_wiki' OR NULLIF(d.extra_metadata->>'wiki_source_change_id', '') IS NULL)
                AND (:kb_type != 'jonex_wiki' OR NOT EXISTS (
                    SELECT 1 FROM knowledge_base.knowledge_documents pending
                     WHERE pending.tenant_id = d.tenant_id
@@ -3736,19 +3871,26 @@ class ReconciliationService:
                                AND tcd.execution_id IS NULL
                                AND tcd.handled_execution_id IS NOT NULL)
                )
+               AND d.id > :after_id
+             ORDER BY d.id
              LIMIT :limit
         """)
+        cursor_attr = f"_stale_recompile_cursor_{kb_type}"
+        after_id = getattr(self, cursor_attr, "") or ""
         async with get_db_session() as session:
             rows = (await session.execute(
                 sql,
                 {
                     "limit": limit,
+                    "after_id": after_id,
                     "kb_type": kb_type,
                     "active_states": list(ACTIVE_STATES),
                     "managed_states": list(MANAGED_STATES),
                     "quiet_before": datetime.now() - timedelta(seconds=5),
                 },
             )).all()
+        # 轮转游标：卡住的条目不再每轮占满 limit，后续文档下一轮能排到。
+        setattr(self, cursor_attr, rows[-1].id if len(rows) == limit else "")
 
         if kb_type == "jonex_wiki":
             return await self._resubmit_jonex_wiki_stale(rows)
@@ -3862,7 +4004,9 @@ class ReconciliationService:
             # 而里面是多次 HTTP 往返。放进下面那个事务里，会把 DB 连接与
             # `pg_try_advisory_xact_lock`（事务结束才释放）一起按在整段网络上，
             # 其它副本/请求在这一整个往返序列里都拿不到这个 KB 的派发权。
-            if await self._ensure_jonex_parse_identity(compiler, tenant_id, kb_id) != "ok":
+            if await self._ensure_jonex_parse_identity(
+                compiler, tenant_id, kb_id, replacing={doc.id for doc in candidates},
+            ) != "ok":
                 continue
             # The uploaded document rows exist before parser submission. Include
             # pending as well as parsing/ingesting; failures/deletions are terminal.
@@ -3900,12 +4044,16 @@ class ReconciliationService:
                         claimed.append(d.id)
                     if not artifacts:
                         continue
-                    result = await compiler.compile_documents(kb_id, tenant_id, kb_id, artifacts)
+                    result = await compiler.compile_documents(kb_id, tenant_id, kb_id, artifacts, upload_window_session=session)
                     accepted = {d["document_id"]: d for d in result.get("documents", [])}
                     rejected = {d["document_id"]: d for d in result.get("errors", [])}
                     for doc_id in claimed:
                         if doc_id in rejected:
                             error = rejected[doc_id].get("error") or "JONEX_WIKI_SOURCE_INGEST_FAILED"
+                            logger.warning(
+                                "[jonex] patrol 编译被引擎拒绝 doc=%s raw=%s",
+                                doc_id, rejected[doc_id],
+                            )
                             await self._record_openkb_status_by_id(doc_id, tenant_id, status="failed", error=error)
                             settled.add(doc_id)
                             continue
@@ -3930,7 +4078,8 @@ class ReconciliationService:
                     logger.exception("jonex_wiki upload-window dispatch failed kb=%s", kb_id)
         return submitted
 
-    async def _ensure_jonex_parse_identity(self, compiler, tenant_id: str, kb_id: str) -> str:
+    async def _ensure_jonex_parse_identity(self, compiler, tenant_id: str, kb_id: str, *,
+                                           replacing: set[str] | None = None) -> str:
         """[jonex] 巡检派发前的整库「解析身份」预检。返回 ``ok`` / ``healed`` / ``blocked``。
 
         ── 为什么巡检也要预检 ──
@@ -3952,7 +4101,7 @@ class ReconciliationService:
           **增强项**：不可用时按原样继续，别让一次只读调用故障把巡检整体停掉。
         """
         try:
-            healed = await compiler.ensure_parsed_sources_current(tenant_id, kb_id)
+            healed = await compiler.ensure_parsed_sources_current(tenant_id, kb_id, replacing=replacing)
         except ResourceConflictError as exc:
             blocked = list((getattr(exc, "details", None) or {}).get("documents") or [])
             names = "、".join(

@@ -225,8 +225,12 @@ class TaskCenterDocument(Base, TenantMixin, TimestampMixin):
     #: 这一步的超时秒数（2026-11-27 加，任务中心派活报文 `timeout_seconds`，取自编排）。
     #:
     #: 运行方据此**自己判超时**（提交前 / 轮询收尾 / 成功收口前各判一次），超时照常上报。
-    #: `None` = 老行 / 老任务中心没带 → 回落本地硬超时 `TC_STEP_HARD_TIMEOUT_SEC`。
-    step_timeout_seconds = Column(Integer, nullable=True)
+    #: 2026-12-14 起必填：任务中心是超时的唯一来源，运行方不再有本地回落常数；
+    #: 存量为 NULL 的行由迁移统一回填，之后派活缺值会被运行方明确拒绝。
+    #: 历史行 / 旧链路若仍读到 NULL，回落 `task_catalog_steps.timeout_seconds`。
+    #: `default=3600` 只服务派活前的占位行（SUBMITTING / MANAGED 阶段），
+    #: 派活时会被编排值覆盖，不参与判死。
+    step_timeout_seconds = Column(Integer, nullable=False, default=3600)
     #: 看门狗的计时基准。**不是 `created_at`** —— 那个是「接管开始」的时刻，
     #: 而每步的活是从「本步开始」算的，共用一个基准会把前一步的耗时算到后一步头上。
     #:

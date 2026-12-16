@@ -42,6 +42,7 @@ class KnowledgeInfo(TenantMixin, TimestampMixin, SoftDeleteMixin, Base):
     # 撞在同一个全局 env 上，改谁伤谁；下沉到库上后两边各自就地设置。
     # 建列脚本：`deploy/postgres/update/045_knowledge_info_ingest_backend.sql`。
     ingest_backend = Column(String(32), nullable=True)
+    wiki_generation_requested = Column(Boolean, nullable=False, default=True)
     # [jonex] P2 库级派单值：这个库的 **compile 步**（本体编译）走哪个后端，
     # `rag`（atomic-rag 现状）/ `ontology_compile`（独立编译服务）。
     # **NULL 是合法值** = 没表态、跟随服务端开关（`ONTOLOGY_COMPILE_BACKEND`）—— 存量库全是
@@ -70,11 +71,17 @@ class KnowledgeInfo(TenantMixin, TimestampMixin, SoftDeleteMixin, Base):
     # 结构化数据支持（数据源 / schema / 抽象 schema / 血缘 / 治理 / ETL / ②）。
     # 新建默认关闭；存量由 015 迁移置为开启；关闭不删除任何数据。
     structured_enabled = Column(Boolean, nullable=False, default=False)
+    # [阶段 1.5] 解析完成后自动发布 verified 简单单表（默认开，KB 级可关）。
+    # 复杂/降级表不自动转换，仍走转换预览确认。
+    auto_publish_verified_tables = Column(Boolean, nullable=False, default=True)
     # 本体闸门（D9）：独立于 structured_enabled，默认开启。控制抽象 schema 的
     # get/save/import/merge/快照，以及公理与规则动作；关闭不删除任何数据。
     ontology_enabled = Column(Boolean, nullable=False, default=True)
     # 推理链开关（D11）：只控制检索时的规则推导展示，默认关闭；只有 TRUE 算开。
     reasoning_enabled = Column(Boolean, nullable=False, default=False)
+    # 抽象 schema 自动增量：数据源 Schema 变更后，自动跑增量构造并直接 active。
+    # 只增不删（mode=append / incremental_only）；新知识库默认开启。
+    abstract_auto_incremental = Column(Boolean, nullable=False, default=True)
 
     def to_dict(self, space_name: str = None):
         result = {
@@ -88,11 +95,14 @@ class KnowledgeInfo(TenantMixin, TimestampMixin, SoftDeleteMixin, Base):
             "status": self.status,
             "owner_id": self.owner_id,
             "kb_type": self.kb_type,  # [jonex]
+            "wiki_generation_requested": self.wiki_generation_requested is not False,
             "structured_enabled": bool(self.structured_enabled),
+            "auto_publish_verified_tables": bool(self.auto_publish_verified_tables),
             # 本体闸门（D9）：独立于结构化开关
             "ontology_enabled": bool(self.ontology_enabled),
             # 推理链开关（D11）：只有 TRUE 算开
             "reasoning_enabled": bool(self.reasoning_enabled),
+            "abstract_auto_incremental": bool(self.abstract_auto_incremental),
             "ingest_backend": self.ingest_backend,  # [jonex] NULL = 跟随服务端开关
             # [jonex] 动态本体（技能 / 动作抽取）库级开关；NULL 与 FALSE 都是关
             "procedural_extract": self.procedural_extract is True,

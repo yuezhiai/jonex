@@ -9,7 +9,9 @@
 5. 空间下无启用服务 → 3029；
 6. 空间下有启用服务 → 放行；
 7. 停用服务但请求带其 kb_ids（不带 service_id）→ 走空间剔除，全被剔除拒 3029、
-   部分剔除保留可用空间下的 KB。
+   部分剔除保留可用空间下的 KB；
+8. 服务 active 但所属空间 disabled / 不存在，请求只带 service_id（MCP / API Key
+   形态）→ 403 / 404 —— 空间判定由服务反查空间，不依赖 domain_space_id。
 
 测试策略：不打真实 DB。把 `capability` 与 `service_availability` 两个模块的
 `get_db_session` 都指向同一个假会话，由假会话按 SQL 文本分发：
@@ -91,10 +93,13 @@ def _is_searchable(row: dict, tenant_id: str) -> bool:
 
 
 class _FakeSession:
-    def __init__(self, kb_rows=(), service_rows=()):
+    def __init__(self, kb_rows=(), service_rows=(), space_status="active"):
         self.kb_rows = list(kb_rows)
         # service_rows 直接收 `_service_row(...)` 产出的 dict（不再二次展开）。
         self.service_rows = list(service_rows)
+        # `require_space_active` 走 ORM 查 spaces.status；None 表示空间
+        # 不存在/已软删（返回空行）。
+        self.space_status = space_status
         self.statements: list[str] = []
 
     async def execute(self, statement, params=None):
@@ -103,6 +108,10 @@ class _FakeSession:
         self.statements.append(sql)
         if "knowledge_base.knowledge_info" in sql:
             return _FakeResult(self.kb_rows)
+        if "knowledge_base.spaces" in sql:
+            if self.space_status is None:
+                return _FakeResult([])
+            return _FakeResult([(self.space_status,)])
         if "knowledge_base.services" in sql:
             tenant_id = params.get("t")
             searchable = [
@@ -116,6 +125,11 @@ class _FakeSession:
                 }
                 return _FakeResult([(s,) for s in sorted(spaces)])
             wanted_id = params.get("sid")
+            # 服务→空间反查（get_service_space_id）只取 space_id。
+            if "SELECT space_id" in sql:
+                return _FakeResult(
+                    [(r["space_id"],) for r in searchable if r["id"] == wanted_id]
+                )
             return _FakeResult(
                 [(r["id"],) for r in searchable if r["id"] == wanted_id]
             )
@@ -137,13 +151,19 @@ class _FakeSessionCM:
 def fake_db(monkeypatch):
     """安装按 SQL 分发的假会话（两个模块共用同一个实例）。"""
 
-    def _install(*, kb_rows=(), service_rows=()):
-        session = _FakeSession(kb_rows=kb_rows, service_rows=service_rows)
+    def _install(*, kb_rows=(), service_rows=(), space_status="active"):
+        session = _FakeSession(
+            kb_rows=kb_rows, service_rows=service_rows, space_status=space_status
+        )
         monkeypatch.setattr(
             capability_mod, "get_db_session", lambda: _FakeSessionCM(session)
         )
         monkeypatch.setattr(
             availability_mod, "get_db_session", lambda: _FakeSessionCM(session)
+        )
+        # 服务→空间反查后复用 `require_space_active`（ORM 查 spaces.status）。
+        monkeypatch.setattr(
+            space_perm_mod, "get_db_session", lambda: _FakeSessionCM(session)
         )
         return session
 
@@ -286,6 +306,63 @@ def test_search_service_action_rejected_3028(fake_db):
     )
     assert resp.success is False
     assert resp.code == 3028
+
+
+# ---------------------------------------------------------------------------
+# 4b：服务所属空间闸门（只传 service_id 的 MCP / API Key / 内部链路）
+# ---------------------------------------------------------------------------
+
+
+def test_service_space_disabled_rejected_for_mcp_like_callers(fake_db):
+    """服务 active 但所属空间 disabled + 无 user_id（MCP 形态）→ 403。
+
+    MCP 报文只有 ``service_id``、没有 ``domain_space_id``，且
+    ``skip_space_check=True`` 会跳过 ``_filter_search_kbs`` —— 空间停用只能靠
+    服务反查空间兜住。
+    """
+    fake_db(service_rows=[_service_row()], space_status="disabled")
+    resp = asyncio.run(_bare_capability().execute(_request({"service_id": SERVICE})))
+    assert resp.success is False
+    assert resp.code == 3006
+    assert SPACE in resp.message
+
+
+def test_service_space_missing_rejected(fake_db):
+    """空间行不存在 / 已软删（反查得到 space_id 但空间查不到）→ 404。"""
+    fake_db(service_rows=[_service_row()], space_status=None)
+    resp = asyncio.run(_bare_capability().execute(_request({"service_id": SERVICE})))
+    assert resp.success is False
+    assert resp.code == 1002
+
+
+def test_service_space_active_passes(fake_db):
+    """服务与空间都可用 → 放行。"""
+    fake_db(service_rows=[_service_row()], space_status="active")
+    resp = asyncio.run(_bare_capability().execute(_request({"service_id": SERVICE})))
+    assert resp.success is True, resp.message
+
+
+def test_search_service_space_disabled_rejected(fake_db):
+    """Gateway REST ``search_service`` 同样按服务所属空间拦。"""
+    fake_db(service_rows=[_service_row()], space_status="disabled")
+    resp = asyncio.run(
+        _bare_capability(action="search_service").execute(
+            _request({"service_id": SERVICE, "query": "x"}, action="search_service")
+        )
+    )
+    assert resp.success is False
+    assert resp.code == 3006
+
+
+def test_domain_space_disabled_rejected_for_mcp_like_callers(fake_db):
+    """只传 domain_space_id + 无 user_id：空间本身停用也要拦。"""
+    fake_db(service_rows=[_service_row()], space_status="disabled")
+    resp = asyncio.run(
+        _bare_capability().execute(_request({"domain_space_id": SPACE}))
+    )
+    assert resp.success is False
+    assert resp.code == 3006
+    assert SPACE in resp.message
 
 
 # ---------------------------------------------------------------------------

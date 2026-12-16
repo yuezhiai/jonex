@@ -7,6 +7,8 @@ from datetime import datetime
 from sqlalchemy import exists, func, or_ as sa_or, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from jonex_core.common.exceptions import ResourceNotFoundError
+from jonex_core.common.i18n import translate
 from jonex_core.common.repository import BaseRepository
 
 from ..models import DocStatus, KnowledgeDocument, OntologyStatus
@@ -33,6 +35,7 @@ UNCLASSIFIED_SENTINEL = "__unclassified__"
 
 class KnowledgeDocumentRepository(BaseRepository[KnowledgeDocument]):
     model = KnowledgeDocument
+    resource_label = "err.entity.document"
 
     def __init__(self, session: AsyncSession):
         super().__init__(session)
@@ -300,6 +303,8 @@ class KnowledgeDocumentRepository(BaseRepository[KnowledgeDocument]):
         to_status: str | DocStatus,
         reason: str | None = None,
         archived_at: datetime | None = None,
+        archive_origin: str | None = None,
+        retention_exempt: bool | None = None,
         clear_rag_doc_ids: bool = False,
         kb_id: str | None = None,
     ) -> bool:
@@ -319,6 +324,10 @@ class KnowledgeDocumentRepository(BaseRepository[KnowledgeDocument]):
         }
         if archived_at is not None:
             values["archived_at"] = archived_at
+        if archive_origin is not None:
+            values["archive_origin"] = archive_origin
+        if retention_exempt is not None:
+            values["retention_exempt"] = bool(retention_exempt)
         if clear_rag_doc_ids:
             values["rag_doc_ids"] = []
 
@@ -383,12 +392,19 @@ class KnowledgeDocumentRepository(BaseRepository[KnowledgeDocument]):
         manual_restore…），状态变化时随 `asset_status_event` 一并落库。
         """
         fresh = await self.get_by_id(doc.id, doc.tenant_id)
-        # [jonex] 数据运营二期：改动前的状态要**在赋值之前**取（merge 兜底路径
-        # 拿不到旧值，故在 merge 之前算，否则那条路的终态事件会丢）。
-        prev_status = fresh.status if fresh is not None else None
         if fresh is None:
-            # doc not found in this session — use merge as last resort
-            fresh = await self.session.merge(doc)
+            # 查不到未删行（并发软删 / 租户不符）不得 merge 旧快照，否则会把
+            # is_deleted=0 与旧状态写回，复活已删文档。
+            raise ResourceNotFoundError(
+                message=translate(
+                    "err.doc.not_found",
+                    params={"document_id": doc.id},
+                    fallback="知识文档不存在",
+                ),
+                details={"document_id": doc.id},
+            )
+        # [jonex] 数据运营二期：改动前的状态要**在赋值之前**取。
+        prev_status = fresh.status
         fresh.status = _value(status)
         if rag_task_id is not None:
             fresh.rag_task_id = rag_task_id
@@ -479,9 +495,16 @@ class KnowledgeDocumentRepository(BaseRepository[KnowledgeDocument]):
         抽取，落一行 `extract/success` 会让「知识抽取任务数」凭空多出来）。
         """
         fresh = await self.get_by_id(doc.id, doc.tenant_id)
-        prev_status = fresh.ontology_status if fresh is not None else None
         if fresh is None:
-            fresh = await self.session.merge(doc)
+            raise ResourceNotFoundError(
+                message=translate(
+                    "err.doc.not_found",
+                    params={"document_id": doc.id},
+                    fallback="知识文档不存在",
+                ),
+                details={"document_id": doc.id},
+            )
+        prev_status = fresh.ontology_status
         fresh.ontology_status = _value(status)
         if error is not None:
             fresh.ontology_error = error

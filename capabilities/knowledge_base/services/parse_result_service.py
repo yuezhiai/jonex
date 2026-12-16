@@ -1,5 +1,7 @@
 """Parse result query service for Knowledge Base."""
 
+import re
+
 from jonex_core.capability.atomic.rag.client import get_rag_client
 from jonex_core.common.exceptions import InvalidParameterError
 from jonex_core.common.i18n import translate
@@ -15,6 +17,21 @@ from ..dtos import (
 )
 from .document_service import _payload
 from .kb_type_service import LLM_WIKI_TYPES  # [jonex] llm-wiki 子集 {openkb, jonex_wiki}
+
+_WIKI_SOURCE_CHANGE_ERRORS = (
+    "WIKI_MIXED_ADDITION_EXISTS",
+    "WIKI_MIXED_CHANGE_ID_REUSED",
+    "WIKI_MIXED_COMPILE_FAILED",
+    "WIKI_MIXED_DELIVERY_EXPIRED",
+    "WIKI_MIXED_DELIVERY_IDENTITY_INVALID",
+    "WIKI_MIXED_GENERATION_CHANGED",
+    "WIKI_MIXED_GENERATION_EXISTS",
+    "WIKI_MIXED_MEMBER_UNAVAILABLE",
+    "WIKI_MIXED_PARENT_CHANGED",
+    "WIKI_MIXED_PERMISSION_CHANGED",
+    "WIKI_MIXED_SOURCE_INVENTORY_CHANGED",
+    "WIKI_MIXED_TARGET_CHANGED",
+)
 
 
 class ParseResultService:
@@ -188,7 +205,17 @@ class ParseResultService:
         except Exception:
             return {"entities": [], "relationships": []}
 
-    async def get_wiki_page(self, tenant_id: str, kb_id: str, path: str, *, actor: str = "") -> dict:
+    async def get_wiki_compile_history(self, tenant_id: str, request: dict) -> dict:
+        from jonex_core.capability.atomic.jonex_wiki.client import get_jonex_wiki_client
+
+        kb_id = request["knowledge_base_id"]
+        if await self._get_kb_type(tenant_id, kb_id) != "jonex_wiki":
+            raise InvalidParameterError(message="仅 Jonex Wiki 支持编译记录")
+        options = {field: request[field] for field in ("revision", "path", "document_id") if field in request}
+        return await get_jonex_wiki_client().query_resources(tenant_id, kb_id, "compile_history", options)
+
+    async def get_wiki_page(self, tenant_id: str, kb_id: str, path: str, *, actor: str = "",
+                            bundle_sha: str = "") -> dict:
         """[jonex] llm-wiki 管线：读取 Wiki 页面内容（编译结果阅读模式）。
 
         页面级 References（溯源到源文档）由引擎适配器给出 document_id 与摘录；
@@ -198,12 +225,15 @@ class ParseResultService:
         kb_type = await self._get_kb_type(tenant_id, kb_id)
         if kb_type not in LLM_WIKI_TYPES:
             raise InvalidParameterError(message=translate("err.kb.not_openkb", fallback="仅 LLM Wiki 知识库支持 Wiki 页面读取"))
+        if bundle_sha and kb_type != "jonex_wiki":
+            raise InvalidParameterError(message="仅 Jonex Wiki 支持读取指定发布版本")
         compiler = self._wiki_compiler(kb_type) if kb_type != 'jonex_wiki' else None
         if compiler is None:
             from jonex_core.capability.atomic.jonex_wiki.client import get_jonex_wiki_client
             compiler = get_jonex_wiki_client()
         page = await compiler.read_page(
             kb_name=kb_id, tenant_id=tenant_id, kb_id=kb_id, path=path,
+            **({"bundle_sha": bundle_sha} if bundle_sha else {}),
         ) or {}
         refs = page.get("references")
         if isinstance(refs, list) and refs:
@@ -324,7 +354,7 @@ class ParseResultService:
         return result
 
     async def get_wiki_backlinks(self, tenant_id: str, kb_id: str, path: str,
-                                 document_id: str = "") -> dict:
+                                 document_id: str = "", *, bundle_sha: str = "") -> dict:
         """[jonex] 「链入本页」：谁链接到了这一页（维基百科 What links here）。
 
         边来自引擎适配器的全库链接索引（frontmatter links + 正文首次提及，
@@ -333,9 +363,11 @@ class ParseResultService:
         kb_type = await self._get_kb_type(tenant_id, kb_id)
         if kb_type not in LLM_WIKI_TYPES:
             raise InvalidParameterError(message=translate("err.kb.not_openkb", fallback="仅 LLM Wiki 知识库支持 Wiki 页面读取"))
+        if bundle_sha and kb_type != "jonex_wiki":
+            raise InvalidParameterError(message="仅 Jonex Wiki 支持读取指定发布版本")
         return await self._wiki_compiler(kb_type).get_wiki_backlinks(
             kb_name=kb_id, tenant_id=tenant_id, kb_id=kb_id, path=path,
-            document_id=document_id,
+            document_id=document_id, **({"bundle_sha": bundle_sha} if bundle_sha else {}),
         ) or {}
 
     async def get_wiki_claims(self, tenant_id: str, kb_id: str, path: str = "",
@@ -419,12 +451,15 @@ class ParseResultService:
         ) or {}
 
     async def compilation_state(self, tenant_id: str, kb_id: str, paused=None) -> dict:
+        tenant_id = require_tenant(tenant_id)
         if await self._get_kb_type(tenant_id, kb_id) != "jonex_wiki":
             raise InvalidParameterError(message="仅 Jonex Wiki 支持编译暂停和恢复")
         from jonex_core.capability.atomic.jonex_wiki.client import get_jonex_wiki_client
-        from sqlalchemy import select, func
+        from sqlalchemy import case, func, select
         from jonex_core.common.database import get_db_session
-        from ..models import KnowledgeDocument
+        from ..models import KnowledgeDocument, WikiSourceChange
+        from ..models.wiki_source_change import OPEN_WIKI_SOURCE_CHANGE_STATES
+
         state = await get_jonex_wiki_client().compilation_state(tenant_id, kb_id, paused)
         async with get_db_session() as session:
             counts = (await session.execute(select(
@@ -433,12 +468,37 @@ class ParseResultService:
                     KnowledgeDocument.knowledge_base_id == kb_id,
                     KnowledgeDocument.is_deleted == 0).group_by(
                 KnowledgeDocument.status, KnowledgeDocument.llm_wiki_compile_status))).all()
+            change = WikiSourceChange
+            postgres = session.get_bind().dialect.name == "postgresql"
+            json_type = func.jsonb_typeof if postgres else func.json_type
+            json_length = func.jsonb_array_length if postgres else func.json_array_length
+            active = change.status.in_(OPEN_WIKI_SOURCE_CHANGE_STATES)
+            latest = (await session.execute(select(
+                change.change_id, change.status,
+                case((json_type(change.added_sources) == "array", json_length(change.added_sources)), else_=0)
+                .label("added_count"),
+                case((json_type(change.removed_sources) == "array", json_length(change.removed_sources)), else_=0)
+                .label("removed_count"),
+                case((change.status == "done", change.published_bundle)).label("published_bundle"),
+                case(((change.status == "failed") & change.error.in_(_WIKI_SOURCE_CHANGE_ERRORS),
+                      change.error)).label("error_code"),
+            ).where(
+                change.tenant_id == tenant_id, change.knowledge_base_id == kb_id,
+                change.status.in_((*OPEN_WIKI_SOURCE_CHANGE_STATES, "done", "failed", "cancelled")),
+            ).order_by(active.desc(), change.created_at.desc(), change.change_id.desc()).limit(1)
+            )).mappings().one_or_none()
         state["pending_source_count"] = sum(n for status, _, n in counts
                                             if status in {"pending", "parsing", "ingesting"})
         state["waiting_source_count"] = sum(n for status, compile_status, n in counts
                                             if status == "ready" and compile_status in {"stale", "pending", None, ""})
         state["failed_source_count"] = sum(n for status, compile_status, n in counts
                                            if status == "failed" or compile_status == "failed")
+        summary = dict(latest) if latest is not None else None
+        if summary and summary["published_bundle"] is not None:
+            bundle = summary["published_bundle"]
+            if not isinstance(bundle, str) or not re.fullmatch(r"[a-f0-9]{64}", bundle):
+                summary["published_bundle"] = None
+        state["latest_source_change"] = summary
         return state
 
     @staticmethod

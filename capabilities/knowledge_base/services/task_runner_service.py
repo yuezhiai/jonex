@@ -110,7 +110,13 @@ atomic-rag**，真正干活的是它、跑几十分钟；handler 里等它跑完
 所以分工是：**handler 负责「发出去」，看门狗负责「盯结果 + 上报」**。
 """
 
+from collections import OrderedDict
+import asyncio
+from contextlib import suppress
+import json
 import logging
+import os
+from pathlib import PurePosixPath
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
 from jonex_core.capability.atomic.jonex_anything.client import (
@@ -157,7 +163,11 @@ from ..models.task_center import (
     TaskCenterDocument,
 )
 from ..repository.document_repository import KnowledgeDocumentRepository
+from ..repository.knowledge_info_repository import KnowledgeInfoRepository
 from ..repository.model_setting_repository import KnowledgeModelSettingRepository
+from ..repository.structured_data_asset_repository import (
+    KbManagedIngestionBatchRepository,
+)
 from ..repository.processing_task_repository import (
     TASK_STATUS_RUNNING,
     TASK_TYPE_PARSE,
@@ -168,6 +178,66 @@ from ..repository.task_center_repository import TaskCenterDocumentRepository
 
 logger = logging.getLogger(__name__)
 
+#: 长步骤（发布 / 表格 / 受管入湖）后台任务的强引用容器。
+#: `asyncio.create_task` 只持有弱引用，不保留会在大任务执行中途被 GC 掉。
+_LONG_STEP_BACKGROUND_TASKS: set[asyncio.Task] = set()
+# 当前进程内长步骤状态副本（有界 LRU）：Redis 不可用时仍能回答真实状态。
+_LONG_STEP_LOCAL_STATES: OrderedDict[str, dict] = OrderedDict()
+_LONG_STEP_LOCAL_MAX = 1024
+# 运行中标记走短 TTL + 后台心跳续期：worker 崩溃后最多 ~TTL 秒不再谎报 running，
+# 对账会据此回到接管行/unknown 并收口，而不是挂到步骤硬超时（7 小时）。
+_LONG_STEP_RUNNING_TTL = 120
+_LONG_STEP_HEARTBEAT_SEC = 30
+# 进程内长步骤取消表：按 execution_id 记录 task_stopped/remove_task 到达时的取消请求。
+_LONG_STEP_CANCELLED_EXECUTIONS: OrderedDict[str, None] = OrderedDict()
+_LONG_STEP_CANCEL_MAX = 4096
+# (tenant_id, task_id) -> 当前进程内仍在跑的长步骤 execution_id 集合。
+_LONG_STEP_ACTIVE_EXECUTIONS: dict[tuple[str, str], set[str]] = {}
+
+
+def _remember_long_step_active(tenant_id: str, task_id: str, execution_id: str) -> None:
+    if not execution_id:
+        return
+    _LONG_STEP_ACTIVE_EXECUTIONS.setdefault((tenant_id, task_id), set()).add(execution_id)
+
+
+def _forget_long_step_active(tenant_id: str, task_id: str, execution_id: str) -> None:
+    if not execution_id:
+        return
+    bucket = _LONG_STEP_ACTIVE_EXECUTIONS.get((tenant_id, task_id))
+    if not bucket:
+        return
+    bucket.discard(execution_id)
+    if not bucket:
+        _LONG_STEP_ACTIVE_EXECUTIONS.pop((tenant_id, task_id), None)
+
+
+def mark_long_step_cancelled(
+    tenant_id: str, task_id: str, execution_id: Optional[str] = None,
+) -> list[str]:
+    """记录本进程内该任务/执行的长步骤取消请求，返回被标记的 execution_id。"""
+    keys: set[str] = set()
+    if execution_id:
+        keys.add(execution_id)
+    else:
+        keys.update(_LONG_STEP_ACTIVE_EXECUTIONS.get((tenant_id, task_id), set()))
+    if execution_id:
+        _remember_long_step_active(tenant_id, task_id, execution_id)
+    marked: list[str] = []
+    for key in keys:
+        if key in _LONG_STEP_CANCELLED_EXECUTIONS:
+            _LONG_STEP_CANCELLED_EXECUTIONS.move_to_end(key)
+        else:
+            if len(_LONG_STEP_CANCELLED_EXECUTIONS) >= _LONG_STEP_CANCEL_MAX:
+                _LONG_STEP_CANCELLED_EXECUTIONS.popitem(last=False)
+            _LONG_STEP_CANCELLED_EXECUTIONS[key] = None
+        marked.append(key)
+    return marked
+
+
+def is_long_step_cancelled(execution_id: str) -> bool:
+    return bool(execution_id) and execution_id in _LONG_STEP_CANCELLED_EXECUTIONS
+
 #: 本运行方认的步骤 —— 与内置清单里的三个 `step_code` 一一对应。
 #: **运行方只认这三个字面量**，收到别的一律由基类回失败壳。
 #:
@@ -177,12 +247,36 @@ logger = logging.getLogger(__name__)
 STEP_PARSE = "parse"
 STEP_INGEST = "ingest"
 STEP_COMPILE = "compile"
+STEP_PUBLISH = "publish"
+STEP_MANAGED_PUBLISH = "managed_publish"
 
 #: 引用（`output_refs` / `input_refs`）里 `kind` 的**运行方前缀** = 本运行方在
 #: `task_center.runner_definitions` 里的 `code`。任务中心是**多运行方**的，`kind` 不带
 #: 前缀迟早和别人撞（谁都在切块）—— 协议层那两张枚举表就是按 `{前缀}.{资源}` 编的。
 #: 定义在这个模块：看门狗（`task_watch_service`）已经依赖本模块，反过来 import 会成环。
 REF_KIND_PREFIX = "knowledge_base"
+
+
+def _to_engine_input_path(local_path: Optional[str]) -> Optional[str]:
+    """把宿主输入根前缀换成引擎容器内的挂载点（仅「宿主 + 容器」混跑需要）。
+
+    `JONEX_ANYTHING_INPUT_ROOT` 为空 = 宿主与容器同路径（全容器部署），原样返回。
+    路径不在宿主根内时也原样返回，让引擎自己的越界守卫明确拒绝，而不是在这里
+    悄悄拼出一个错误的路径。
+    """
+    if not local_path:
+        return local_path
+    engine_root = (os.getenv("JONEX_ANYTHING_INPUT_ROOT") or "").strip()
+    host_root = (os.getenv("KB_INPUT_DIR") or "").strip()
+    if not engine_root or not host_root:
+        return local_path
+    try:
+        relative = os.path.relpath(local_path, host_root)
+    except ValueError:  # Windows 跨盘符
+        return local_path
+    if relative.startswith(".."):
+        return local_path
+    return str(PurePosixPath(engine_root) / relative.replace("\\", "/"))
 
 
 async def load_document_name(tenant_id: str, document_id: str) -> Optional[str]:
@@ -539,6 +633,12 @@ class TaskRunnerService(RunnerBase):
             STEP_PARSE: self._on_parse,
             STEP_INGEST: self._on_ingest,
             STEP_COMPILE: self._on_compile,
+            STEP_PUBLISH: self._on_publish,
+            "table_parse": self._on_table_parse,
+            "table_profile": self._on_table_profile,
+            "table_curate": self._on_table_curate,
+            "table_publish": self._on_publish,
+            STEP_MANAGED_PUBLISH: self._on_managed_publish,
         }
 
     async def _on_parse(self, execution: ExecutionDispatch) -> ApiResponse:
@@ -549,6 +649,542 @@ class TaskRunnerService(RunnerBase):
 
     async def _on_compile(self, execution: ExecutionDispatch) -> ApiResponse:
         return await self._handle_step(execution, STEP_COMPILE)
+
+    def _schedule_long_step(self, coro: Awaitable[Any]) -> asyncio.Task:
+        """调度长步骤后台任务（强引用住，任务结束自动移除）。"""
+        task = asyncio.create_task(coro)
+        _LONG_STEP_BACKGROUND_TASKS.add(task)
+        task.add_done_callback(_LONG_STEP_BACKGROUND_TASKS.discard)
+        return task
+
+    async def _validate_scope_in_session(
+        self,
+        session: Any,
+        tenant_id: str,
+        space_id: str,
+        *,
+        knowledge_base_id: str,
+        document_id: Optional[str] = None,
+        batch_id: Optional[str] = None,
+    ) -> Optional[ApiResponse]:
+        """在给定会话里核对目标知识库/文档/批次都属于任务的执行空间。"""
+        space_id = str(space_id or "").strip()
+        if not space_id:
+            return ApiResponse.fail("任务缺少空间信息，拒绝操作知识库资源")
+        kb_id = str(knowledge_base_id or "").strip()
+        if not kb_id:
+            return ApiResponse.fail("任务缺少 knowledge_base_id")
+        kb = await KnowledgeInfoRepository(session).get_by_id(kb_id, tenant_id)
+        if kb is None:
+            return ApiResponse.fail(
+                translate(
+                    "err.kb.task_center.kb_not_found",
+                    params={"knowledge_id": kb_id},
+                    fallback=f"知识库 {kb_id} 不存在",
+                )
+            )
+        kb_space = str(getattr(kb, "space_id", None) or "")
+        if kb_space != space_id:
+            return ApiResponse.fail(
+                translate(
+                    "err.kb.task_center.target_space_mismatch",
+                    params={
+                        "resource_type": "knowledge_base",
+                        "resource_id": kb_id,
+                        "resource_space_id": kb_space,
+                        "task_space_id": space_id,
+                    },
+                    fallback=(
+                        f"知识库 {kb_id} 属于空间 {kb_space}，"
+                        f"与任务执行空间 {space_id} 不一致"
+                    ),
+                )
+            )
+        if document_id:
+            doc = await KnowledgeDocumentRepository(session).get_by_id(
+                document_id, tenant_id
+            )
+            if doc is None or bool(getattr(doc, "is_deleted", False)):
+                return ApiResponse.fail(
+                    translate(
+                        "err.kb.task_center.document_not_found",
+                        params={"document_id": document_id},
+                        fallback=f"文档 {document_id} 不存在或已删除",
+                    )
+                )
+            doc_kb = str(getattr(doc, "knowledge_base_id", "") or "")
+            if doc_kb != kb_id:
+                return ApiResponse.fail(
+                    translate(
+                        "err.kb.task_center.document_kb_mismatch",
+                        params={"document_id": document_id, "knowledge_id": kb_id},
+                        fallback=f"文档 {document_id} 不属于知识库 {kb_id}",
+                    )
+                )
+        if batch_id:
+            batch = await KbManagedIngestionBatchRepository(session).get_by_id(
+                batch_id, tenant_id
+            )
+            if batch is None:
+                return ApiResponse.fail(
+                    translate(
+                        "err.kb.task_center.batch_not_found",
+                        params={"batch_id": batch_id},
+                        fallback=f"受管入湖批次 {batch_id} 不存在",
+                    )
+                )
+            batch_kb = str(getattr(batch, "knowledge_base_id", "") or "")
+            if batch_kb != kb_id:
+                return ApiResponse.fail(
+                    translate(
+                        "err.kb.task_center.batch_kb_mismatch",
+                        params={"batch_id": batch_id, "knowledge_id": kb_id},
+                        fallback=f"批次 {batch_id} 不属于知识库 {kb_id}",
+                    )
+                )
+            batch_space = str(getattr(batch, "space_id", None) or "")
+            if batch_space and batch_space != space_id:
+                return ApiResponse.fail(
+                    translate(
+                        "err.kb.task_center.target_space_mismatch",
+                        params={
+                            "resource_type": "managed_batch",
+                            "resource_id": batch_id,
+                            "resource_space_id": batch_space,
+                            "task_space_id": space_id,
+                        },
+                        fallback=(
+                            f"受管入湖批次 {batch_id} 属于空间 {batch_space}，"
+                            f"与任务执行空间 {space_id} 不一致"
+                        ),
+                    )
+                )
+        return None
+
+    async def _validate_target_scope(
+        self,
+        ctx,
+        execution: ExecutionDispatch,
+        *,
+        knowledge_base_id: str,
+        document_id: Optional[str] = None,
+        batch_id: Optional[str] = None,
+    ) -> Optional[ApiResponse]:
+        """运行方 handler 的第二道空间校验：资源空间必须等于 execution.space_id。"""
+        tenant_id = require_tenant(ctx.tenant_id)
+        space_id = str(
+            getattr(execution, "space_id", None)
+            or getattr(ctx, "space_id", None)
+            or ""
+        ).strip()
+        async with get_db_session() as session:
+            return await self._validate_scope_in_session(
+                session,
+                tenant_id,
+                space_id,
+                knowledge_base_id=knowledge_base_id,
+                document_id=document_id,
+                batch_id=batch_id,
+            )
+
+    async def _dispatch_long_step(
+        self,
+        ctx,
+        execution: ExecutionDispatch,
+        work: Callable[[], Awaitable[dict]],
+        *,
+        label: str,
+    ) -> ApiResponse:
+        """长步骤统一入口：写 running 标记 + 排后台执行 + 立即回 `ok`。
+
+        发布 / 表格 / 受管入湖都要跑几分钟，不能在派活 handler 里同步等完：
+        派活读超时只有 `TASK_CENTER_RUNNER_TIMEOUT`（默认 30 秒），超时会被判
+        `DELIVERY_UNKNOWN` 重发并拖住调度循环；而对账查询在 120 秒后会来问，
+        运行中没有终态缓存 + 没有接管行会答 `UNKNOWN` 被误判失败/重试。
+        所以 handler 只做入参校验，真正的执行放到后台协程；完成/失败都在后台写
+        Redis 状态并上报终态，`query_step_status` 据此回答 `running`/终态。
+        """
+        await self._mark_step_running(ctx.execution_id, step=execution.step_code)
+        _remember_long_step_active(ctx.tenant_id, execution.task_id, ctx.execution_id)
+
+        async def _heartbeat() -> None:
+            while True:
+                await asyncio.sleep(_LONG_STEP_HEARTBEAT_SEC)
+                try:
+                    from jonex_core.common.cache import CacheUtil
+
+                    await CacheUtil.set(
+                        self._step_report_key(ctx.execution_id),
+                        json.dumps(
+                            {"status": "running", "step": execution.step_code},
+                            ensure_ascii=False,
+                        ),
+                        expire=_LONG_STEP_RUNNING_TTL,
+                    )
+                except Exception as exc:  # noqa: BLE001 — 心跳失败仍由短 TTL 兜底
+                    logger.warning(
+                        "长步骤运行心跳失败 execution=%s err=%s",
+                        ctx.execution_id, exc,
+                    )
+
+        async def _run() -> None:
+            heartbeat_task = asyncio.create_task(_heartbeat())
+            try:
+                if is_long_step_cancelled(ctx.execution_id):
+                    raise RuntimeError(f"{label} 已取消（任务停止/删除）")
+                try:
+                    outputs = await work()
+                except asyncio.CancelledError:
+                    message = f"{label} 已取消（服务关闭）"[:1000]
+                    logger.warning(
+                        "长步骤后台任务被取消: step=%s task=%s execution=%s",
+                        execution.step_code, execution.task_id, ctx.execution_id,
+                    )
+                    try:
+                        await self._store_table_step_failure(ctx.execution_id, message)
+                    except Exception:  # noqa: BLE001
+                        logger.exception("长步骤取消失败态写入出错: execution=%s", ctx.execution_id)
+                    try:
+                        from jonex_core.task_runtime import TerminalReport, get_task_runtime
+
+                        await get_task_runtime().report_terminal(
+                            ctx, TerminalReport.failed(message)
+                        )
+                    except Exception:  # noqa: BLE001
+                        logger.exception("长步骤取消失败上报出错: execution=%s", ctx.execution_id)
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    message = str(exc).strip()[:1000] or f"{label} 执行失败"
+                    logger.exception(
+                        "长步骤后台执行失败: step=%s task=%s execution=%s",
+                        execution.step_code, execution.task_id, ctx.execution_id,
+                    )
+                    try:
+                        await self._report_table_step_failure(ctx, execution, message)
+                    except Exception:  # noqa: BLE001
+                        logger.exception(
+                            "长步骤失败上报出错: execution=%s", ctx.execution_id,
+                        )
+                    return
+                try:
+                    await self._report_table_step(ctx, execution, outputs)
+                except Exception:  # noqa: BLE001
+                    logger.exception(
+                        "长步骤成功上报出错: execution=%s", ctx.execution_id,
+                    )
+            finally:
+                heartbeat_task.cancel()
+                with suppress(BaseException):
+                    await heartbeat_task
+                _forget_long_step_active(ctx.tenant_id, execution.task_id, ctx.execution_id)
+
+        self._schedule_long_step(_run())
+        return ApiResponse.ok()
+
+    async def _on_publish(self, execution: ExecutionDispatch) -> ApiResponse:
+        """Task Center 发布步骤：校验后转后台执行，立即回执受理。"""
+        ctx = require_execution_context()
+        inputs = dict(execution.inputs or {})
+        document_id = str(inputs.get("document_id") or "").strip()
+        knowledge_base_id = str(inputs.get("knowledge_base_id") or "").strip()
+        if not document_id or not knowledge_base_id:
+            return ApiResponse.fail(
+                "发布任务缺少 document_id / knowledge_base_id",
+            )
+        try:
+            table_index = (
+                None
+                if inputs.get("table_index") is None
+                else int(inputs.get("table_index"))
+            )
+            sheet_index = int(inputs.get("sheet_index") or 0)
+        except (TypeError, ValueError):
+            return ApiResponse.fail("发布任务的 table_index / sheet_index 必须是整数")
+        rejected = await self._validate_target_scope(
+            ctx,
+            execution,
+            knowledge_base_id=knowledge_base_id,
+            document_id=document_id,
+        )
+        if rejected is not None:
+            return rejected
+
+        async def _work() -> dict:
+            from .structured_data_asset_service import StructuredDataAssetService
+
+            service = StructuredDataAssetService()
+            if table_index is None:
+                result = await service.auto_publish_document(
+                    ctx.tenant_id, knowledge_base_id, document_id,
+                    execution_id=ctx.execution_id,
+                    task_id=execution.task_id,
+                    allow_large=True,
+                )
+                return {
+                    "published": len(result.get("published") or []),
+                    "skipped": len(result.get("skipped") or []),
+                }
+            result = await service.publish(
+                ctx.tenant_id, knowledge_base_id, document_id,
+                table_index,
+                sheet_index=sheet_index,
+                expected_spec_hash=str(
+                    inputs.get("expected_spec_hash") or ""
+                ),
+                confirmed=True,
+                transform=inputs.get("transform"),
+                allow_async=False,
+                allow_large=True,
+                execution_id=ctx.execution_id,
+                task_id=execution.task_id,
+            )
+            if not result.get("ok"):
+                raise RuntimeError(
+                    str(result.get("reason") or result.get("reason_code")
+                        or "语义表发布失败")
+                )
+            return {"published": 1, "skipped": 0}
+
+        return await self._dispatch_long_step(ctx, execution, _work, label="publish")
+
+    async def _on_managed_publish(self, execution: ExecutionDispatch) -> ApiResponse:
+        """外部 PostgreSQL 受管入湖：校验后转后台执行，立即回执受理。"""
+        ctx = require_execution_context()
+        inputs = dict(execution.inputs or {})
+        batch_id = str(inputs.get("batch_id") or "").strip()
+        knowledge_base_id = str(inputs.get("knowledge_base_id") or "").strip()
+        if not batch_id or not knowledge_base_id:
+            return ApiResponse.fail(
+                "受管入湖任务缺少 batch_id / knowledge_base_id")
+        rejected = await self._validate_target_scope(
+            ctx,
+            execution,
+            knowledge_base_id=knowledge_base_id,
+            batch_id=batch_id,
+        )
+        if rejected is not None:
+            return rejected
+
+        async def _work() -> dict:
+            from .managed_semantic_ingestion_service import (
+                ManagedSemanticIngestionService,
+            )
+
+            return await ManagedSemanticIngestionService().run_batch(
+                ctx.tenant_id, batch_id,
+                execution_id=ctx.execution_id,
+                task_id=execution.task_id,
+            )
+
+        return await self._dispatch_long_step(
+            ctx, execution, _work, label="managed_publish"
+        )
+
+    @staticmethod
+    def _step_report_key(execution_id: str) -> str:
+        return f"kb:task-step-report:{execution_id}"
+
+    @staticmethod
+    def _remember_long_step_state(execution_id: str, payload: dict) -> None:
+        if execution_id in _LONG_STEP_LOCAL_STATES:
+            _LONG_STEP_LOCAL_STATES[execution_id] = payload
+            _LONG_STEP_LOCAL_STATES.move_to_end(execution_id)
+            return
+        if len(_LONG_STEP_LOCAL_STATES) >= _LONG_STEP_LOCAL_MAX:
+            _LONG_STEP_LOCAL_STATES.popitem(last=False)
+        _LONG_STEP_LOCAL_STATES[execution_id] = payload
+
+    async def _mark_step_running(self, execution_id: str, *, step: str = "") -> None:
+        """长步骤一开始就写运行标记，对账查询据此答 `running`（而非 `unknown`）。"""
+        self._remember_long_step_state(execution_id, {"status": "running", "step": step})
+        try:
+            from jonex_core.common.cache import CacheUtil
+
+            await CacheUtil.set(
+                self._step_report_key(execution_id),
+                json.dumps(
+                    {"status": "running", "step": step},
+                    ensure_ascii=False,
+                ),
+                expire=_LONG_STEP_RUNNING_TTL,
+            )
+        except Exception as exc:  # noqa: BLE001 — 缓存只是观测，不阻断执行
+            logger.warning(
+                "长步骤运行标记缓存失败 execution=%s err=%s", execution_id, exc,
+            )
+
+    async def _store_table_step_report(self, execution_id: str, outputs: dict) -> None:
+        """终态上报的本地副本：上报若连续失败，任务中心 query_step_status 仍能拉到。"""
+        self._remember_long_step_state(
+            execution_id, {"status": "success", "outputs": outputs}
+        )
+        try:
+            from jonex_core.common.cache import CacheUtil
+
+            await CacheUtil.set(
+                self._step_report_key(execution_id),
+                json.dumps(
+                    {"status": "success", "outputs": outputs},
+                    ensure_ascii=False,
+                ),
+                expire=86400,
+            )
+        except Exception as exc:  # noqa: BLE001 — Redis 只是兜底，不阻断上报
+            logger.warning("表格步骤终态缓存失败 execution=%s err=%s", execution_id, exc)
+
+    async def _store_table_step_failure(
+        self, execution_id: str, error_message: str,
+    ) -> None:
+        """失败终态本地副本：对账查询在推式上报丢失时也能拿到失败结论。"""
+        self._remember_long_step_state(
+            execution_id, {"status": "failed", "error_message": error_message}
+        )
+        try:
+            from jonex_core.common.cache import CacheUtil
+
+            await CacheUtil.set(
+                self._step_report_key(execution_id),
+                json.dumps(
+                    {"status": "failed", "error_message": error_message},
+                    ensure_ascii=False,
+                ),
+                expire=86400,
+            )
+        except Exception as exc:  # noqa: BLE001 — Redis 只是兜底，不阻断上报
+            logger.warning("表格步骤失败终态缓存失败 execution=%s err=%s", execution_id, exc)
+
+    async def _report_table_step(
+        self, ctx, execution: ExecutionDispatch, outputs: dict,
+    ) -> ApiResponse:
+        from jonex_core.task_protocol.results import TerminalSubmitDisposition
+        from jonex_core.task_runtime import TerminalReport, get_task_runtime
+
+        await self._store_table_step_report(ctx.execution_id, outputs)
+        reported = await get_task_runtime().report_terminal(
+            ctx, TerminalReport.success(outputs),
+        )
+        if reported.disposition is not TerminalSubmitDisposition.DURABLY_ACCEPTED:
+            logger.warning(
+                "表格发布步骤终态上报未被持久受理: task=%s step=%s execution=%s disposition=%s",
+                execution.task_id, execution.step_code, ctx.execution_id,
+                reported.disposition,
+            )
+        return ApiResponse.ok()
+
+    async def _report_table_step_failure(
+        self, ctx, execution: ExecutionDispatch, error_message: str,
+    ) -> ApiResponse:
+        from jonex_core.task_protocol.results import TerminalSubmitDisposition
+        from jonex_core.task_runtime import TerminalReport, get_task_runtime
+
+        await self._store_table_step_failure(ctx.execution_id, error_message)
+        reported = await get_task_runtime().report_terminal(
+            ctx, TerminalReport.failed(error_message),
+        )
+        if reported.disposition is not TerminalSubmitDisposition.DURABLY_ACCEPTED:
+            logger.warning(
+                "表格发布步骤失败上报未被持久受理: task=%s step=%s execution=%s disposition=%s",
+                execution.task_id, execution.step_code, ctx.execution_id,
+                reported.disposition,
+            )
+        return ApiResponse.ok()
+
+    async def _table_step_inputs(
+        self, execution: ExecutionDispatch,
+    ) -> tuple[Any, str, str, Optional[int], Optional[dict]] | ApiResponse:
+        ctx = require_execution_context()
+        inputs = dict(execution.inputs or {})
+        document_id = str(inputs.get("document_id") or "").strip()
+        knowledge_base_id = str(inputs.get("knowledge_base_id") or "").strip()
+        if not document_id or not knowledge_base_id:
+            return ApiResponse.fail(
+                "表格发布步骤缺少 document_id / knowledge_base_id",
+            )
+        table_index = inputs.get("table_index")
+        if table_index is not None:
+            table_index = int(table_index)
+        rejected = await self._validate_target_scope(
+            ctx,
+            execution,
+            knowledge_base_id=knowledge_base_id,
+            document_id=document_id,
+        )
+        if rejected is not None:
+            return rejected
+        return (
+            ctx, document_id, knowledge_base_id, table_index,
+            inputs.get("transform"),
+        )
+
+    async def _on_table_parse(self, execution: ExecutionDispatch) -> ApiResponse:
+        prepared = await self._table_step_inputs(execution)
+        if isinstance(prepared, ApiResponse):
+            return prepared
+        ctx, document_id, kb_id, _table_index, _transform = prepared
+
+        async def _work() -> dict:
+            from .structured_data_asset_service import StructuredDataAssetService
+
+            source = await StructuredDataAssetService().ensure_table_documents(
+                ctx.tenant_id, kb_id, document_id,
+                execution_id=ctx.execution_id,
+            )
+            return {
+                "document_count": len(source.get("documents") or []),
+                "cache_hit": bool(source.get("cache_hit")),
+                "source_hash": str(source.get("source_hash") or ""),
+            }
+
+        return await self._dispatch_long_step(
+            ctx, execution, _work, label="table_parse"
+        )
+
+    async def _on_table_profile(self, execution: ExecutionDispatch) -> ApiResponse:
+        prepared = await self._table_step_inputs(execution)
+        if isinstance(prepared, ApiResponse):
+            return prepared
+        ctx, document_id, kb_id, table_index, _transform = prepared
+
+        async def _work() -> dict:
+            from .structured_data_asset_service import StructuredDataAssetService
+
+            result = await StructuredDataAssetService().profile_documents(
+                ctx.tenant_id, kb_id, document_id, table_index=table_index,
+                execution_id=ctx.execution_id,
+            )
+            return {
+                "table_count": int(result.get("table_count") or 0),
+                "pending_count": int(result.get("pending_count") or 0),
+                "convertible_count": int(result.get("convertible_count") or 0),
+            }
+
+        return await self._dispatch_long_step(
+            ctx, execution, _work, label="table_profile"
+        )
+
+    async def _on_table_curate(self, execution: ExecutionDispatch) -> ApiResponse:
+        prepared = await self._table_step_inputs(execution)
+        if isinstance(prepared, ApiResponse):
+            return prepared
+        ctx, document_id, kb_id, table_index, transform = prepared
+
+        async def _work() -> dict:
+            from .structured_data_asset_service import StructuredDataAssetService
+
+            result = await StructuredDataAssetService().curate_documents(
+                ctx.tenant_id, kb_id, document_id,
+                table_index=table_index, transform=transform,
+                execution_id=ctx.execution_id,
+            )
+            return {
+                "table_count": int(result.get("table_count") or 0),
+                "blocked_count": int(result.get("blocked_count") or 0),
+                "spec_hash": str(result.get("spec_hash") or ""),
+            }
+
+        return await self._dispatch_long_step(
+            ctx, execution, _work, label="table_curate"
+        )
 
     # ========================================================
     # 三个 handler 的公共骨架
@@ -782,15 +1418,31 @@ class TaskRunnerService(RunnerBase):
         task_id: str,
         document_id: str,
     ) -> None:
-        """「任务重试」受理之后：把文档行按「重新解析」的口径重置。
+        """「任务重试」受理之后：按步骤重置文档行。
+
+        - `parse`：与用户点「重新解析」共用 `reset_document_for_rerun`；
+        - `compile` + jonex_wiki：用户明确要求重编时把 `compiled` 重置为 `stale`，
+          否则 `queue_task_compile` 的「晚到步骤」捷径会把重试变成静默空跑。
+          文档整体状态与代次不动（切片仍是上一代）。
+        - 其他步骤：文档行一个字不动。
 
         **调用点排在 `begin_step` 成功之后**（理由见 `_rearm_after_console_retry`
         与那里的调用点注释）—— 到这一步为止，闸门全过了、这次派活真的成立了。
-
-        与用户点「重新解析」**共用同一个函数**（`reset_document_for_rerun`），
-        所以两条路在文档侧留下的形状一定一样。
         """
         from .kb_type_service import LLM_WIKI_TYPES
+
+        if step_code == STEP_COMPILE and kb_type == _KB_TYPE_JONEX_WIKI:
+            if getattr(doc, "llm_wiki_compile_status", None) == "compiled":
+                from .jonex_wiki_service import reset_jonex_wiki_compile_state
+
+                reset_jonex_wiki_compile_state(doc)
+                await session.flush()
+                logger.warning(
+                    "任务重试：compile 步显式重编，已把 compiled 文档重置为 stale: "
+                    "doc=%s task=%s",
+                    document_id, task_id,
+                )
+            return
 
         if step_code != STEP_PARSE:
             # 重跑的第一步**不是** `parse`：文档行一个字不动。
@@ -980,6 +1632,15 @@ class TaskRunnerService(RunnerBase):
                                     ),
                                 )
                             )
+                        rejected_scope = await self._validate_scope_in_session(
+                            session,
+                            tenant_id,
+                            execution.space_id,
+                            knowledge_base_id=lazy_knowledge_id,
+                            document_id=lazy_document_id,
+                        )
+                        if rejected_scope is not None:
+                            return rejected_scope
                         occupied = await tc_repo.read(lazy_document_id, tenant_id)
                         if occupied is not None and occupied.task_id != execution.task_id:
                             # 只有**在途**的旧行才算占用；`released` 是「上一次已交还」，
@@ -1039,6 +1700,16 @@ class TaskRunnerService(RunnerBase):
                                     state=TaskCenterDocState.MANAGED.value,
                                 )
                             )
+                        # 无论重挂旧行还是首次懒建新行，只要 READY 文档这次要走
+                        # parse，就必须按「重新解析」重置，否则 upload 意图的 full
+                        # 解析会在旧切片上再叠一份（不删旧切片）。
+                        if (
+                            row is not None
+                            and step_code == STEP_PARSE
+                            and lazy_doc is not None
+                            and lazy_doc.status == DocStatus.READY.value
+                        ):
+                            reattached_doc_ready = True
                         # **upload-only 文档的 PENDING → PARSING**（2026-11-18 审计
                         # critical）：不提升的话，任务被停止/放弃、接管行交还之后，
                         # 没有任何巡检会再扫 PENDING，而删除/重解析/归档三个入口都会
@@ -1068,6 +1739,43 @@ class TaskRunnerService(RunnerBase):
                             fallback=f"没有找到任务 {execution.task_id} 的知识库接管记录",
                         )
                     )
+            row_space = str(getattr(row, "space_id", None) or "")
+            execution_space = str(getattr(execution, "space_id", None) or "")
+            if row_space and execution_space and row_space != execution_space:
+                await tc_repo.mark_released(
+                    row.document_id,
+                    error_message="派活空间与接管行空间不一致",
+                    only_if_idle=True,
+                )
+                return ApiResponse.fail(
+                    translate(
+                        "err.kb.task_center.target_space_mismatch",
+                        params={
+                            "resource_type": "takeover",
+                            "resource_id": row.document_id,
+                            "resource_space_id": row_space,
+                            "task_space_id": execution_space,
+                        },
+                        fallback=(
+                            f"接管行属于空间 {row_space}，"
+                            f"与任务执行空间 {execution_space} 不一致"
+                        ),
+                    )
+                )
+            rejected_scope = await self._validate_scope_in_session(
+                session,
+                tenant_id,
+                execution_space or row_space,
+                knowledge_base_id=str(getattr(row, "knowledge_base_id", "") or ""),
+                document_id=str(getattr(row, "document_id", "") or ""),
+            )
+            if rejected_scope is not None:
+                await tc_repo.mark_released(
+                    row.document_id,
+                    error_message="派活空间与知识库资源空间不一致",
+                    only_if_idle=True,
+                )
+                return rejected_scope
             retrying = row.state not in ACTIVE_STATES
             # **第二种「任务重试」形态**：行仍是 `managed`、`execution_id` 已清空、
             # 但 `handled_execution_id` 有值 —— 上一轮 `parse` 已经成功收口、正等
@@ -1113,6 +1821,36 @@ class TaskRunnerService(RunnerBase):
                 )
                 if rejected is not None:
                     return rejected
+
+            # 已武装且空闲的接管行只属于 armed 的那一步（例如用户刚点「重新解析」
+            # 先把行武装成 current_step=parse，随后并发的重编派活先到了）。若这里
+            # 直接 begin_step，会把为另一操作准备的接管行改写成 compile，后续文档
+            # 重置与补偿 CAS 全乱。回绝且**不动接管行**，让原武装方的补偿可以
+            # 干净地交还并回滚文档。
+            armed_step = str(getattr(row, "current_step", "") or "")
+            if (
+                row.state == TaskCenterDocState.MANAGED.value
+                and not (getattr(row, "execution_id", None) or "")
+                and not (getattr(row, "handled_execution_id", None) or "")
+                and armed_step
+                and armed_step != step_code
+            ):
+                logger.warning(
+                    "派活步骤与已武装接管行不一致，拒绝本次派活: doc=%s task=%s "
+                    "armed_step=%s dispatch_step=%s execution=%s",
+                    row.document_id, execution.task_id,
+                    armed_step, step_code, execution.execution_id,
+                )
+                return ApiResponse.fail(
+                    translate(
+                        "err.kb.task_center.rearm_step_mismatch",
+                        params={"armed": armed_step, "step": step_code},
+                        fallback=(
+                            f"接管记录当前为步骤 {armed_step} 重新武装，"
+                            f"不能受理步骤 {step_code} 的派活"
+                        ),
+                    )
+                )
 
             # ② 交叉核对：派活报文里的 `document_id` 与接管行必须指同一份文档。
             # `inputs` 由任务中心按上一步的 `outputs` 填好（`bind_inputs`），正常路径
@@ -1267,8 +2005,36 @@ class TaskRunnerService(RunnerBase):
                     )
                 )
 
+            if (kb_type == "jonex_wiki" and step_code == STEP_PARSE
+                    and (retrying or console_retry_reparse or reattached_doc_ready)):
+                from .wiki_source_changes import ensure_wiki_source_member_mutable
+
+                await ensure_wiki_source_member_mutable(
+                    session, tenant_id, row.knowledge_base_id, row.document_id, wait=False)
+
             # ③ 记「本步开始」。**必须在调 atomic-rag 之前** —— 看门狗以
             #    `step_started_at` 计时，先发下游再写会让计时起点晚于事实。
+            #
+            # 超时只认编排下发的值（2026-12-14）：任务中心是唯一来源，缺值说明
+            # 派活方与运行方的协议版本不一致。此时**明确拒绝派活**（交还接管行），
+            # 不能猜一个本地默认值 —— 那会让「统一由任务中心控制」名存实亡。
+            step_timeout_seconds = getattr(execution, "timeout_seconds", None)
+            if (
+                not isinstance(step_timeout_seconds, int)
+                or isinstance(step_timeout_seconds, bool)
+                or step_timeout_seconds <= 0
+            ):
+                await tc_repo.mark_released(
+                    row.document_id,
+                    error_message="派活报文缺少合法的 timeout_seconds",
+                    only_if_idle=True,
+                )
+                return ApiResponse.fail(
+                    translate(
+                        "err.kb.task_center.missing_step_timeout",
+                        fallback="派活报文缺少合法的 timeout_seconds，无法判定本步超时",
+                    )
+                )
             started = await tc_repo.begin_step(
                 row.document_id,
                 tenant_id=tenant_id,
@@ -1277,8 +2043,8 @@ class TaskRunnerService(RunnerBase):
                 execution_id=execution.execution_id,
                 # 三态透传：None = 老运行方没带（看门狗回落 compile 判定）
                 last_step=getattr(execution, "is_last_step", None),
-                # 编排给的超时（2026-11-27）：本步判定与看门狗判死都按它，None 回落本地硬超时
-                step_timeout_seconds=getattr(execution, "timeout_seconds", None),
+                # 编排给的超时（2026-11-27，2026-12-14 起必填）：本步判定与看门狗判死都按它
+                step_timeout_seconds=step_timeout_seconds,
             )
             if not started:
                 # 从上面读到写之间接管行变了（被删任务 / 被看门狗交还）—— 这次派活
@@ -1326,6 +2092,27 @@ class TaskRunnerService(RunnerBase):
                 ingest_backend=ingest_backend.backend_for_document(doc),
             ).get("parse_multimodal", "")
 
+            # [阶段 0A] 表格入库模式：派活那一刻读库，与 kb_type / VLM 覆盖同源。
+            # 读不到库行按 document_safe 处理 —— 这是**安全方向**：宁可少写表格
+            # 行级事实，也不拿一个未知开关去污染图谱。
+            try:
+                _kb_row = await KnowledgeInfoRepository(session).get_by_id(
+                    row.knowledge_base_id, tenant_id
+                )
+                _structured = bool(
+                    getattr(_kb_row, "structured_enabled", False)
+                )
+            except Exception as exc:  # noqa: BLE001 — 读开关失败按安全方向降级
+                logger.warning(
+                    "派活读取 KB %s 的 structured_enabled 失败"
+                    "（按 document_safe 处理）: %s",
+                    row.knowledge_base_id, exc,
+                )
+                _structured = False
+            _table_ingestion_mode = (
+                "structured" if _structured else "document_safe"
+            )
+
             # ④ 把这一步要用的东西全部拍成快照：事务一关，ORM 对象就 detached 了。
             return _StepSnapshot(
                 tenant_id=tenant_id,
@@ -1365,6 +2152,7 @@ class TaskRunnerService(RunnerBase):
                 content_generation=int(getattr(doc, "content_generation", 0) or 0),
                 old_rag_doc_ids=list(doc.rag_doc_ids or []),
                 vlm_override=_vlm_override,
+                table_ingestion_mode=_table_ingestion_mode,
             )
 
     # ========================================================
@@ -1503,6 +2291,11 @@ class TaskRunnerService(RunnerBase):
         if (snapshot.storage_backend or "").strip().lower() == "local":
             fs_path = getattr(storage, "fs_path", None)
             local_path = fs_path(snapshot.storage_key) if fs_path else None
+            # 宿主 + 引擎容器混跑（Windows 宿主、Linux 容器）：`fs_path` 给的是宿主
+            # 绝对路径（如 `D:\app\inputs\...`），容器里的路径守卫只认它的挂载点
+            # （`/app/inputs`）。`JONEX_ANYTHING_INPUT_ROOT` 由部署侧给出容器内挂载点，
+            # 这里把宿主前缀换掉；未配置时保持原样（全容器同路径部署不需要）。
+            local_path = _to_engine_input_path(local_path)
         file_url = ""
         if not local_path:
             file_url = await storage.presigned_url(
@@ -1579,6 +2372,8 @@ class TaskRunnerService(RunnerBase):
             kb_type=snapshot.kb_type,
             # [jonex] KB 级 VLM 覆盖（空 = 不带这个键，引擎用默认模型）
             kb_vlm_override=snapshot.vlm_override,
+            # [阶段 0A] 表格入库模式（空 = 引擎按现状处理）
+            table_ingestion_mode=snapshot.table_ingestion_mode,
         )
         return _require_task_id(result, step_code)
 
@@ -1660,6 +2455,8 @@ class TaskRunnerService(RunnerBase):
             # 步骤」—— 重新解析就是一次新派活）。这一条尤其重要：引擎那边
             # reparse_strict 会先预检这个模型，模型不可用时在删旧数据之前就失败。
             kb_vlm_override=snapshot.vlm_override,
+            # [阶段 0A] 表格入库模式（空 = 引擎按现状处理）
+            table_ingestion_mode=snapshot.table_ingestion_mode,
         )
         return _require_task_id(result, STEP_PARSE)
 
@@ -1713,13 +2510,28 @@ class TaskRunnerService(RunnerBase):
         return wiki_task_id
 
     async def _submit_jonex_wiki_compile(self, snapshot: "_StepSnapshot") -> None:
-        """Accept one compile step without compiling before the upload window closes."""
+        """Fence one compile request; the KB batch is submitted by the patrol.
+
+        没有下游任务号就返回，是这条链**已经约定好**的形状：`_handle_step` 对
+        `jonex_wiki` 的 compile 步在 `rag_task_id is None` 时直接回 `ok()`
+        ——「受理成功，真实任务号由看门狗回填」（见那里第三段事务的注释）。所以这里
+        **不许自己再报一次成功**：报了就等于把「还在等整库合批」说成「已完成」，
+        任务中心显示完成、文档却永远停在「待编译」，正是 2026-12-10 现场那三份文档。
+        """
         from .jonex_wiki_service import JonexWikiService
 
-        await JonexWikiService().queue_task_compile(
-            snapshot.tenant_id, snapshot.document_id, snapshot.knowledge_base_id,
-            snapshot.execution_id,
-        )
+        try:
+            await JonexWikiService().queue_task_compile(
+                snapshot.tenant_id, snapshot.document_id,
+                snapshot.knowledge_base_id, snapshot.execution_id,
+            )
+        except Exception:  # noqa: BLE001 — 留堆栈后原样抛给 handler 上报
+            logger.exception(
+                "[jonex] queue_task_compile 失败 doc=%s kb=%s execution=%s",
+                snapshot.document_id, snapshot.knowledge_base_id,
+                snapshot.execution_id,
+            )
+            raise
 
     async def _submit_ontology_only(
         self, snapshot: "_StepSnapshot", *, engine_chunks: Optional[list] = None,
@@ -1829,6 +2641,11 @@ class TaskRunnerService(RunnerBase):
         """
         from ..models.task_center import TaskCenterDocState as _State
 
+        # 任务删除对长步骤与用户停止同效：先打取消标记并唤醒进程内取消表。
+        await self._mark_structured_cancel_requested(
+            tenant_id, task_id, execution_id=None, cancel_local=True,
+        )
+
         async with get_db_session() as session:
             repo = TaskCenterDocumentRepository(session)
             row = await repo.read_by_task_id(task_id, require_tenant(tenant_id))
@@ -1858,6 +2675,51 @@ class TaskRunnerService(RunnerBase):
             "任务中心 remove_task: task=%s doc=%s 接管行已交还", task_id, row.document_id
         )
         return ApiResponse.ok()
+
+    async def _mark_structured_cancel_requested(
+        self,
+        tenant_id: str,
+        task_id: str,
+        *,
+        execution_id: Optional[str] = None,
+        cancel_local: bool = False,
+    ) -> None:
+        """停止/删除通知的协作取消：DB 取消标记 + 进程内长步骤取消表。"""
+        from sqlalchemy import and_, or_, update
+
+        from ..models.structured_data_asset import (
+            KbDataIngestionRun,
+            KbManagedIngestionBatch,
+        )
+
+        if cancel_local:
+            mark_long_step_cancelled(
+                require_tenant(tenant_id), task_id, execution_id,
+            )
+        stop_tenant = require_tenant(tenant_id)
+        async with get_db_session() as session:
+            for model, active_statuses in (
+                (KbDataIngestionRun,
+                 ("pending_dispatch", "building", "validating", "publishing")),
+                (KbManagedIngestionBatch,
+                 ("pending_dispatch", "extracting", "validating", "publishing")),
+            ):
+                conditions = [
+                    model.tenant_id == stop_tenant,
+                    model.task_center_task_id == task_id,
+                    model.status.in_(active_statuses),
+                ]
+                if execution_id:
+                    conditions.append(or_(
+                        model.execution_id == execution_id,
+                        and_(
+                            model.status == "pending_dispatch",
+                            or_(model.execution_id.is_(None), model.execution_id == ""),
+                        ),
+                    ))
+                await session.execute(
+                    update(model).where(*conditions).values(cancel_requested=True)
+                )
 
     async def task_stopped(
         self,
@@ -1900,6 +2762,16 @@ class TaskRunnerService(RunnerBase):
         失败），**收不到是可能的** —— 真到不了时，看门狗自己的超时判定与
         `TC_NO_DISPATCH_SEC` 兜底仍然在（只是更慢）。
         """
+        from jonex_core.task_runtime import ExecutionContext
+
+        # 发布任务没有 task_center_documents 接管行；停止/超时通知都先把该任务
+        # 对应的发布批次标成取消，由发布切 active 前检查并清理 shadow。
+        # ⚠️ 必须排在 timeout 的提前返回之前 —— 否则长步骤超时永远看不到取消标记。
+        # execution_id 带着时只取消同一次执行，避免迟到的旧执行通知误杀重试后的新执行。
+        await self._mark_structured_cancel_requested(
+            tenant_id, task_id, execution_id=execution_id, cancel_local=True,
+        )
+
         # ── 平台判超时（2026-11-27）：直接按超时收口，不等那个杀不掉的下游任务 ──
         # ⚠️ **超时这一档必须把结算结果说清楚**（2026-12-02）：任务中心要靠这个回执
         # 决定「开不开新运行」。原来任何异常都吞掉、无条件回 ok，等于把「没收拾干净」
@@ -1930,8 +2802,6 @@ class TaskRunnerService(RunnerBase):
                 task_id, outcome, step, execution_id,
             )
             return ApiResponse.fail(message=f"超时收口未完成：{outcome}")
-
-        from jonex_core.task_runtime import ExecutionContext
 
         from ..models.task_center import TaskCenterDocState as _State
 
@@ -2063,6 +2933,39 @@ class TaskRunnerService(RunnerBase):
         **在途或刚收口**的那一步，与接管行对得上。真要按 `node_id` 分别记账，
         得另开一张表 —— 那是另一种设计，本方法刻意不往那个方向走。
         """
+        # 表格发布步骤没有 task_center_documents 接管行，先查本进程内存副本，
+        # 再查 Redis：Redis 不可用时本进程执行过的长步骤仍能回答真实状态。
+        payload = _LONG_STEP_LOCAL_STATES.get(envelope.execution_id)
+        if payload is None:
+            try:
+                from jonex_core.common.cache import CacheUtil
+
+                raw = await CacheUtil.get(self._step_report_key(envelope.execution_id))
+                payload = json.loads(raw) if raw else None
+            except Exception as exc:  # noqa: BLE001 — 缓存只是加速，回退接管行
+                logger.warning(
+                    "查询表格步骤终态缓存失败 execution=%s err=%s",
+                    envelope.execution_id, exc,
+                )
+        if payload:
+            status = str(payload.get("status") or "").lower()
+            if status == "running":
+                step = payload.get("step") or envelope.step_code or ""
+                return StepStatusQuery(
+                    status=STEP_STATUS_RUNNING,
+                    detail=f"正在执行 {step}".strip(),
+                )
+            if status == "success":
+                return StepStatusQuery(
+                    status=STEP_STATUS_SUCCEEDED, report=payload,
+                )
+            if status == "failed":
+                return StepStatusQuery(
+                    status=STEP_STATUS_FAILED,
+                    report=payload,
+                    detail=str(payload.get("error_message") or "")[:500],
+                )
+
         tenant_id = require_tenant(envelope.tenant_id)
         async with get_db_session() as session:
             row = await TaskCenterDocumentRepository(session).read_by_task_id(
@@ -2161,6 +3064,7 @@ class _StepSnapshot:
         "content_generation",
         "old_rag_doc_ids",
         "vlm_override",
+        "table_ingestion_mode",
     )
 
     def __init__(
@@ -2181,6 +3085,7 @@ class _StepSnapshot:
         content_generation: int = 0,
         old_rag_doc_ids: Optional[list] = None,
         vlm_override: str = "",
+        table_ingestion_mode: str = "",
     ) -> None:
         # 前两个来自执行上下文（不是从文档行读的），其余来自接管行 + 文档行。
         # 全部在构造时定死 —— 快照就该是不可变的，不再有「事后补一个字段」这种口子。
@@ -2209,6 +3114,10 @@ class _StepSnapshot:
         # 存在快照里而不是发请求时现读：一份文档这次派活用哪个模型，应该与它的
         # 幂等键 / 起点时刻一致 —— 中途改配置只影响**下一次**派活。
         self.vlm_override = vlm_override
+        # [阶段 0A] 表格入库模式：structured / document_safe。
+        # 与 vlm_override 同理，派活那一刻从 knowledge_info 读定；空 = 老行为
+        # （调用方没传时由引擎按 structured 处理，保证灰度外的调用零变化）。
+        self.table_ingestion_mode = table_ingestion_mode
 
 
 def _require_task_id(result: Any, step_code: str) -> str:
@@ -2327,6 +3236,94 @@ async def submit_ontology_task(
             # 判断 —— 判据只能有一份，多一份就多一处会分叉的地方。
             name=task_name or None,
             operator_id=operator_id,
+            # jonex_wiki 的 compile 是整库编译，同一知识库同时只能跑一个；
+            # openkb / lightrag 是逐篇编译/本体抽取，不限制。
+            concurrency_scopes=(
+                [{"step_code": "compile", "key_inputs": ["knowledge_id"]}]
+                if kb_type == "jonex_wiki"
+                else []
+            ),
+        ),
+        tenant_id=tenant_id,
+    )
+
+
+async def submit_semantic_publish_task(
+    *,
+    tenant_id: str,
+    space_id: str,
+    task_id: str,
+    document_id: str,
+    knowledge_base_id: str,
+    table_index: Optional[int] = None,
+    sheet_index: int = 0,
+    transform: Optional[dict] = None,
+    expected_spec_hash: str = "",
+    task_name: Optional[str] = None,
+    operator_id: Optional[str] = None,
+) -> SubmissionResult:
+    """提交一条 semantic 发布任务（独立于文档 parse/compile 链）。
+
+    任务只含一个 `publish` 步骤；发布服务在步骤内完成转换、shadow、
+    回归和 active 切换。`task_id` 由调用方生成并落到入库批次上，重发
+    撞上同一条任务时按 `REUSED` 收口。
+    """
+    from jonex_core.task_runtime import get_task_runtime
+
+    inputs: dict = {
+        "document_id": document_id,
+        "knowledge_base_id": knowledge_base_id,
+        "sheet_index": int(sheet_index or 0),
+    }
+    if table_index is not None:
+        inputs["table_index"] = int(table_index)
+    if transform:
+        inputs["transform"] = transform
+    if expected_spec_hash:
+        inputs["expected_spec_hash"] = expected_spec_hash
+    return await get_task_runtime().submit(
+        TaskSubmission(
+            definition_id="definition-kb-semantic-publish",
+            space_id=space_id,
+            task_id=task_id,
+            inputs=inputs,
+            version_no=2,
+            name=task_name or None,
+            operator_id=operator_id,
+            task_source="knowledge_base.semantic.publish",
+        ),
+        tenant_id=tenant_id,
+    )
+
+
+async def submit_managed_refresh_task(
+    *,
+    tenant_id: str,
+    space_id: str,
+    task_id: str,
+    batch_id: str,
+    knowledge_base_id: str,
+    data_source_id: str,
+    task_name: Optional[str] = None,
+    operator_id: Optional[str] = None,
+) -> SubmissionResult:
+    """提交一条外部 PostgreSQL 受管入湖任务（单 `managed_publish` 步骤）。"""
+    from jonex_core.task_runtime import get_task_runtime
+
+    return await get_task_runtime().submit(
+        TaskSubmission(
+            definition_id="definition-kb-managed-refresh",
+            space_id=space_id,
+            task_id=task_id,
+            inputs={
+                "batch_id": batch_id,
+                "knowledge_base_id": knowledge_base_id,
+                "data_source_id": data_source_id,
+            },
+            version_no=1,
+            name=task_name or None,
+            operator_id=operator_id,
+            task_source="knowledge_base.semantic.managed",
         ),
         tenant_id=tenant_id,
     )
@@ -2435,6 +3432,19 @@ async def hand_over_in_flight_task_id(
     )
 
 
+async def shutdown_long_step_tasks(timeout: float = 30.0) -> None:
+    """服务关闭时等待并收口长步骤后台任务（避免正常重启直接丢活）。"""
+    pending = list(_LONG_STEP_BACKGROUND_TASKS)
+    if not pending:
+        return
+    done, still = await asyncio.wait(pending, timeout=timeout)
+    for task in still:
+        task.cancel()
+    if still:
+        await asyncio.gather(*still, return_exceptions=True)
+    logger.info("长步骤后台任务关闭收尾: done=%d cancelled=%d", len(done), len(still))
+
+
 async def rearm_for_rerun(
     session: Any,
     *,
@@ -2498,7 +3508,16 @@ async def rearm_for_rerun(
             ),
             details={"document_id": document_id, "state": row.state},
         )
-    return {"task_id": row.task_id, "space_id": row.space_id}
+    # 武装后的实况快照：`updated_at` 供调用方在失败补偿时做 CAS（防止旧武装的补偿
+    # 拆掉另一次重新武装 / 已接手的新执行）。`read` 已带 populate_existing。
+    armed_row = await repo.read(document_id, tenant_id)
+    return {
+        "task_id": row.task_id,
+        "space_id": row.space_id,
+        "row_updated_at": (
+            getattr(armed_row, "updated_at", None) if armed_row is not None else None
+        ),
+    }
 
 
 async def retry_subtask_for_step(
@@ -2587,11 +3606,7 @@ async def retry_subtasks_for_steps(
 #: 同档 —— 它同样「跑完了、有明确结论」，重跑它就是「重新排队」。
 #: 少了它，KB 侧读到的 `stopped` 会被当成「还在跑」，保守侧会**只交解析**，
 #: 于是「用户停过的那一步」永远重跑不到编译那一段。
-SUBTASK_TERMINAL_STATUSES = frozenset(
-    # 2026-11-18 加 `skipped`（任务中心「跳过并继续」）：被跳过的节点同样是终态，
-    # 运行方侧不能把它当「还在跑」。
-    {"success", "failed", "timeout", "stopped", "skipped"}
-)
+SUBTASK_TERMINAL_STATUSES = frozenset({"success", "failed", "timeout", "stopped"})
 
 #: 任务中心那侧「整条任务**已经结束**」的三档（`TaskStatus` 的终态）。
 #:
@@ -2621,6 +3636,83 @@ def _subtask_status_of(resp: Any) -> str:
     if not isinstance(data, dict):
         return ""
     return str(data.get("status") or "")
+
+
+def _task_status_of(resp: Any) -> str:
+    """从 `task.get` 的回包里取整条任务的状态；读不到同样回空串。"""
+    if not getattr(resp, "success", False):
+        return ""
+    data = getattr(resp, "data", None)
+    if not isinstance(data, dict):
+        return ""
+    return str(data.get("status") or "").lower()
+
+
+async def require_task_terminal_for_reparse(
+    *, tenant_id: str, task_id: str, document_id: str,
+) -> str:
+    """重新解析前确认整条任务已终态；读不到也按拒绝处理（fail-closed）。
+
+    任务中心在任务仍非终态时整批拒绝 `retry_subtasks`。若这里放行，本地会先
+    重置文档并重新武装接管行；随后的重试失败补偿可能因并发派活接管接管行而
+    落空，文档被留在 `parsing`（对账只扫 `ready` 文档）。因此任务状态读不到
+    时不沿用「保守只交解析」的 fail-open —— 必须在任何本地写入前拒绝。
+    """
+    from jonex_core.task_runtime import get_task_runtime
+
+    try:
+        runtime = get_task_runtime()
+        resp = await runtime.get_task(tenant_id, task_id)
+    except Exception as exc:  # noqa: BLE001 —— 运行时不可用/传送层异常统一按未知处理
+        logger.warning(
+            "重新解析：读不到任务状态，拒绝本次操作 doc=%s tenant=%s task=%s: %s",
+            document_id, tenant_id, task_id, exc,
+        )
+        raise ResourceConflictError(
+            message=translate(
+                "err.kb.task_center.task_status_unknown",
+                params={"task_id": task_id},
+                fallback=f"暂时无法确认任务 {task_id} 的状态，请稍后重新解析",
+            ),
+            details={
+                "task_id": task_id,
+                "reason": "task_status_unknown",
+            },
+        ) from exc
+    status = _task_status_of(resp)
+    if not status:
+        logger.warning(
+            "重新解析：任务状态回包为空，拒绝本次操作 doc=%s tenant=%s task=%s",
+            document_id, tenant_id, task_id,
+        )
+        raise ResourceConflictError(
+            message=translate(
+                "err.kb.task_center.task_status_unknown",
+                params={"task_id": task_id},
+                fallback=f"暂时无法确认任务 {task_id} 的状态，请稍后重新解析",
+            ),
+            details={
+                "task_id": task_id,
+                "reason": "task_status_unknown",
+            },
+        )
+    if status not in TASK_TERMINAL_STATUSES:
+        raise ResourceConflictError(
+            message=translate(
+                "err.kb.task_center.task_running",
+                params={"task_id": task_id, "status": status},
+                fallback=(
+                    f"任务 {task_id} 仍在运行（status={status}），"
+                    "请等任务结束后再重新解析"
+                ),
+            ),
+            details={
+                "task_id": task_id,
+                "task_status": status,
+                "reason": "task_running",
+            },
+        )
+    return status
 
 
 async def reparse_step_codes(
@@ -2680,6 +3772,10 @@ async def reparse_step_codes(
     """
     from jonex_core.task_runtime import get_task_runtime
 
+    await require_task_terminal_for_reparse(
+        tenant_id=tenant_id, task_id=task_id, document_id=document_id,
+    )
+
     node_id = node_id_for_step(STEP_COMPILE)
     try:
         resp = await get_task_runtime().get_subtask(tenant_id, task_id, node_id)
@@ -2704,7 +3800,12 @@ async def reparse_step_codes(
                     "请等这一步结束后再试"
                 ),
             ),
-            details={"task_id": task_id, "node_id": node_id, "status": status},
+            details={
+                "task_id": task_id,
+                "node_id": node_id,
+                "status": status,
+                "reason": "compile_step_running",
+            },
         )
     if status not in SUBTASK_TERMINAL_STATUSES:
         if status:
@@ -2752,6 +3853,7 @@ __all__ = [
     "STEP_COMPILE",
     "STEP_INGEST",
     "STEP_PARSE",
+    "STEP_PUBLISH",
     "SUBTASK_RUNNING",
     "SUBTASK_TERMINAL_STATUSES",
     "TaskRunnerService",
@@ -2768,5 +3870,6 @@ __all__ = [
     "retry_subtasks_for_steps",
     "submission_accepted",
     "submit_ontology_task",
+    "submit_semantic_publish_task",
     "task_source_for_access_type",
 ]

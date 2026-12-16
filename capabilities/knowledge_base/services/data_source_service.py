@@ -37,6 +37,10 @@ from ..models.data_source_connection import DataSourceConnection
 from ..repository.data_source_repository import KnowledgeDataSourceRepository
 from ..repository.data_source_connection_repository import DataSourceConnectionRepository
 from ..repository.document_repository import KnowledgeDocumentRepository
+from ..repository.ontology_schema_repository import OntologySchemaRepository
+from ..repository.virtual_semantic_publication_repository import (
+    VirtualSemanticPublicationRepository,
+)
 from .db_config import (
     catalog_source_for,
     encrypt_config,
@@ -95,6 +99,15 @@ def normalize_etl_config(cfg_raw: dict) -> dict:
         if ns:
             out["namespace"] = ns
     return out
+
+
+def _is_semantic_internal_table(name: str) -> bool:
+    """semantic 数据源内部表：上一版快照 / 发布中间态 / 回滚临时表。"""
+    return (
+        name.endswith("__prev")
+        or "__shadow_" in name
+        or "__rollback_" in name
+    )
 
 
 def _validate_etl_target(kb_id: str, target_kb_id: Any, target_access_type: Any) -> None:
@@ -246,11 +259,36 @@ class DataSourceService:
             total = await repo.count_by_kb(tenant_id, kb_id)
             # document_count 按文档表的 data_source_type 实时统计（按来源方式口径）
             type_count = await KnowledgeDocumentRepository(session).count_by_source_type(tenant_id, kb_id)
+            # 已生成 schema 的源：前端据此只保留「编辑 Schema」，不再给「生成 Schema」。
+            compiled = await OntologySchemaRepository(session).list_compiled_schemas(
+                tenant_id, kb_id,
+            )
+            # 只把「有实际内容」的编译行算作已有 schema：空壳行（生成失败/刚建行）
+            # 仍要保留「生成 Schema」入口，否则用户没有重试路径。
+            with_schema = {
+                str(row.data_source_id)
+                for row in compiled
+                if getattr(row, "data_source_id", None)
+                and (getattr(row, "entity_types", None)
+                     or getattr(row, "relation_types", None))
+            }
+            # 「虚拟语义」标签只认 active 发布：归档后模式仍是 virtual（查询
+            # fail-closed），但不应再显示成正在生效的虚拟语义。
+            virtual_rows = await VirtualSemanticPublicationRepository(
+                session,
+            ).list_by_kb(tenant_id, kb_id)
+            virtual_active = {
+                str(row.data_source_id)
+                for row in virtual_rows
+                if str(getattr(row, "status", "") or "") == "active"
+            }
         conn_cfgs = await self._connection_configs(tenant_id, items)
         result_items = []
         for i in items:
             d = i.to_dict()
             d["document_count"] = type_count.get(i.access_type, 0)
+            d["has_schema"] = i.id in with_schema
+            d["virtual_active"] = i.id in virtual_active
             if i.connection_id and i.connection_id in conn_cfgs:
                 # 连接那份在前、本行那份在后：引用行是 {}，合并后等于连接配置
                 d["config_json"] = {**conn_cfgs[i.connection_id], **d["config_json"]}
@@ -544,7 +582,75 @@ class DataSourceService:
         cfg = resolve_readonly_database_config(raw)
         if cfg is None:
             return None
+        # 语义发布源标记：NL2SQL 据此把列注释（源表头 + 单位）当语义契约
+        # 送进提示；只读配置解析会丢掉未知键，这里显式补回。
+        if (ds.config_json or {}).get("semantic_store"):
+            cfg["semantic_store"] = True
+        # 虚拟语义发布：显式 schema、发布级超时/并发/表白名单。
+        # 只读配置解析会把未知键丢掉，这里统一补回；没有 active 发布时不注入，
+        # 由 NL2SQL 层按数据源模式给出明确的 `virtual_source_not_published`。
+        cfg["semantic_mode"] = str(
+            (ds.config_json or {}).get("semantic_mode") or "")
+        async with get_db_session() as session:
+            publication = await VirtualSemanticPublicationRepository(session).get_active(
+                tenant_id, ds.knowledge_base_id, ds.id,
+            )
+        if publication is not None:
+            limits = publication.effective_limits()
+            cfg["semantic_schema"] = publication.schema_name
+            cfg["schemas"] = [publication.schema_name]
+            cfg["require_explicit_schema"] = True
+            cfg["knowledge_base_id"] = ds.knowledge_base_id
+            cfg["virtual_publication_id"] = publication.id
+            cfg["statement_timeout_ms"] = limits["statement_timeout_ms"]
+            cfg["max_rows"] = limits["max_rows"]
+            cfg["max_concurrency"] = limits["max_concurrency"]
+            cfg["max_tables"] = limits["max_tables"]
+            cfg["max_joins"] = limits["max_joins"]
+            cfg["table_allowlist"] = list(publication.table_allowlist or [])
+            cfg["join_allowlist"] = list(publication.join_allowlist or [])
+            cfg["column_contract"] = dict(publication.column_contract or {})
         return catalog_source_for(cfg.get("engine")), cfg
+
+    async def get_virtual_publication(
+        self, tenant_id: str, ds_id: str,
+    ) -> Optional[dict]:
+        """取该数据源当前 active 的虚拟语义发布（无则 None）。"""
+        tenant_id = require_tenant(tenant_id)
+        ds = await self._load(tenant_id, ds_id)
+        if ds.access_type != "database":
+            return None
+        async with get_db_session() as session:
+            publication = await VirtualSemanticPublicationRepository(session).get_active(
+                tenant_id, ds.knowledge_base_id, ds.id,
+            )
+        return publication.to_dict() if publication is not None else None
+
+    async def is_virtual_mode(self, tenant_id: str, ds_id: str) -> bool:
+        """该数据源是否已被声明为虚拟语义源（无论是否仍有 active 发布）。"""
+        tenant_id = require_tenant(tenant_id)
+        ds = await self._load(tenant_id, ds_id)
+        return str((ds.config_json or {}).get("semantic_mode") or "") == "virtual"
+
+    async def virtual_query_state(
+        self, tenant_id: str, ds_id: str,
+    ) -> tuple[str, Optional[dict]]:
+        """一次取齐「数据源模式 + active 虚拟发布」，供 NL2SQL 入口判定。"""
+        tenant_id = require_tenant(tenant_id)
+        ds = await self._load(tenant_id, ds_id)
+        if ds.access_type != "database":
+            return "", None
+        mode = str((ds.config_json or {}).get("semantic_mode") or "")
+        async with get_db_session() as session:
+            publication = await VirtualSemanticPublicationRepository(session).get_active(
+                tenant_id, ds.knowledge_base_id, ds.id,
+            )
+        # active 发布是权威：即便配置被改动，也按 virtual 约束执行。
+        # **managed 例外**：受管入湖已关闭实时查询，脏的 active 发布不能把它
+        # 重新打开（正常流程下两者互斥，这里是脏数据的最后一道闸）。
+        if publication is not None and mode != "managed":
+            mode = "virtual"
+        return mode, publication.to_dict() if publication is not None else None
 
     async def read_catalog(self, tenant_id: str, ds_id: str) -> dict:
         """读数据库数据源的库表结构（**只读 information_schema，不取业务数据**）。
@@ -556,6 +662,41 @@ class DataSourceService:
         ds = await self._load(tenant_id, ds_id)
         src, cfg = await self._db_catalog_source(ds)
         catalog = await src.read_catalog(cfg)
+        payload = catalog.to_dict()
+        # [阶段一] semantic 数据源只暴露 active 表：`__prev` 是回滚快照，
+        # `__shadow_*` 是发布中间态，都不能进入 catalog / 编译 schema / NL2SQL。
+        if (ds.config_json or {}).get("semantic_store"):
+            payload["tables"] = [
+                table for table in payload.get("tables") or []
+                if not _is_semantic_internal_table(str(table.get("name") or ""))
+            ]
+        return {
+            "data_source_id": ds.id,
+            "knowledge_base_id": ds.knowledge_base_id,
+            "connection_id": ds.connection_id,
+            **payload,
+        }
+
+    async def read_schema_catalog(
+        self, tenant_id: str, ds_id: str, schema_name: str,
+    ) -> dict:
+        """只读**指定 schema** 的 catalog（虚拟语义预览/发布专用）。
+
+        与 `read_catalog` 的区别是显式 schema：绝不回退 `public`，也不把
+        `config_json.schemas` 里的其他 schema 混进来。
+        """
+        tenant_id = require_tenant(tenant_id)
+        ds = await self._load(tenant_id, ds_id)
+        # 优先用只读账号读 catalog：虚拟发布不应要求平台持有外部库写凭据。
+        target = await self.query_config(tenant_id, ds_id)
+        if target is not None:
+            src, cfg = target
+        else:
+            src, cfg = await self._db_catalog_source(ds)
+        cfg = dict(cfg)
+        cfg["schemas"] = [schema_name]
+        cfg["schema"] = schema_name
+        catalog = await src.read_catalog(cfg)
         return {
             "data_source_id": ds.id,
             "knowledge_base_id": ds.knowledge_base_id,
@@ -565,7 +706,10 @@ class DataSourceService:
 
     # ── 由库表结构生成数据源级 schema ──
 
-    async def generate_schema(self, tenant_id: str, ds_id: str, compiler) -> dict:
+    async def generate_schema(
+        self, tenant_id: str, ds_id: str, compiler,
+        *, preserve_manual: bool = True,
+    ) -> dict:
         """读该数据源的库表结构 → 交给生成器 → 写成**数据源级**的一份 compiled schema。
 
         三步的顺序不可换，且**失败不落库**：任何一步出错都直接抛出，绝不留下半份 schema。
@@ -626,6 +770,16 @@ class DataSourceService:
         relation_types, fk_added = merge_declared_fks(
             entity_types, result.get("relation_types") or [], catalog)
 
+        # 「重新生成」默认保留人工调整：物理表/列没了才移除，其余人工命名/描述/
+        # 关系原样保留；新表/列/关系追加。只有显式勾选「覆盖人工修改」才整份覆盖。
+        merge_stats = None
+        if preserve_manual and current:
+            from .compiled_schema_merge import merge_compiled_schema
+
+            entity_types, relation_types, merge_stats = merge_compiled_schema(
+                current, entity_types, relation_types,
+            )
+
         saved = await compiler.save_compiled_schema(
             tenant_id=tenant_id,
             knowledge_base_id=ds.knowledge_base_id,
@@ -664,6 +818,15 @@ class DataSourceService:
         # 一直「已对齐但无边」，直到有人手工重建。投影同样 best-effort。
         await rebuild_alignments_best_effort(tenant_id, ds.knowledge_base_id)
 
+        # 源 Schema 变了：如果该 KB 开了「自动增量」，后台补一次抽象概念候选。
+        # 失败/在飞只记日志，绝不影响本次生成结果。
+        try:
+            from .abstract_auto_incremental import schedule_auto_incremental
+
+            schedule_auto_incremental(tenant_id, ds.knowledge_base_id)
+        except Exception:  # noqa: BLE001
+            logger.warning("调度抽象 schema 自动增量失败（不影响生成）", exc_info=True)
+
         stats = dict(result.get("stats") or {})
         stats["fk_relations_added"] = fk_added
         return {
@@ -671,6 +834,8 @@ class DataSourceService:
             "knowledge_base_id": ds.knowledge_base_id,
             "schema_version": (saved or {}).get("schema_version"),
             "stats": stats,
+            "merge": merge_stats,
+            "preserve_manual": bool(preserve_manual),
             "losses": result.get("losses") or [],
             "warnings": result.get("warnings") or [],
         }
@@ -861,12 +1026,14 @@ class DataSourceService:
         return result
 
     # ── 入站推送（api_push，内部 action，tenant 由 ds 推导）──
-    async def ingest_push(
-        self, ds_id: str, ingest_key: str, *,
-        storage_key: str, file_name: str, mime_type: Optional[str] = None,
-        file_size: int = 0, external_id: Optional[str] = None,
-    ) -> dict:
-        # 从 key 中提前解析租户/知识库，做自校验（防 ds_id 与 key 不匹配）
+    async def _validate_ingest_push(
+        self, ds_id: str, ingest_key: str, *, file_name: str, file_size: int,
+    ) -> tuple[str, str, dict]:
+        """校验入站 key、数据源归属与文件约束，返回 canonical (tenant, kb, cfg)。
+
+        网关必须在**写对象存储之前**调用，否则伪造的 key 会先按 payload 中的
+        租户前缀落字节，等能力侧验签失败时对象已经写进桶里。
+        """
         key_info = decode_ingest_key(ingest_key)
         if key_info and key_info.get("ds_id") and key_info["ds_id"] != ds_id:
             raise InvalidApiKeyError(message=translate("err.ingest.key_mismatch", fallback="ingest key 与数据源不匹配"))
@@ -879,14 +1046,13 @@ class DataSourceService:
             kb_id = ds.knowledge_base_id
             cfg = dict(ds.config_json or {})
 
-            # 用 key 中的租户信息做二次校验
             if key_info:
                 if key_info.get("tenant_id") and key_info["tenant_id"] != tenant_id:
                     raise InvalidApiKeyError(message=translate("err.ingest.key_tenant_mismatch", fallback="ingest key 租户不匹配"))
                 if key_info.get("kb_id") and key_info["kb_id"] != kb_id:
                     raise InvalidApiKeyError(message=translate("err.ingest.key_kb_mismatch", fallback="ingest key 知识库不匹配"))
 
-        # [jonex] 入站推送是公开端点（ingest key 自包含租户），不经过 capability 的
+        # 入站推送是公开端点（ingest key 自包含租户），不经过 capability 的
         # 空间判定；禁用空间必须在这里拒绝，否则外部系统仍能持续写入。
         await self._require_active_space_of_kb(tenant_id, kb_id)
 
@@ -899,6 +1065,25 @@ class DataSourceService:
         max_mb = cfg.get("max_file_mb", 50)
         if file_size and file_size > max_mb * 1024 * 1024:
             raise InvalidParameterError(message=translate("err.datasource.file_too_large", params={"max_mb": str(max_mb)}, fallback=f"文件超过 {max_mb}MB 限制"))
+        return tenant_id, kb_id, cfg
+
+    async def validate_ingest_push(
+        self, ds_id: str, ingest_key: str, *,
+        file_name: str, file_size: int = 0,
+    ) -> dict:
+        tenant_id, kb_id, _ = await self._validate_ingest_push(
+            ds_id, ingest_key, file_name=file_name, file_size=file_size,
+        )
+        return {"tenant_id": tenant_id, "knowledge_base_id": kb_id}
+
+    async def ingest_push(
+        self, ds_id: str, ingest_key: str, *,
+        storage_key: str, file_name: str, mime_type: Optional[str] = None,
+        file_size: int = 0, external_id: Optional[str] = None,
+    ) -> dict:
+        tenant_id, kb_id, _cfg = await self._validate_ingest_push(
+            ds_id, ingest_key, file_name=file_name, file_size=file_size,
+        )
 
         doc = await self._docs.upload_document(tenant_id, {
             "file_name": file_name,

@@ -134,6 +134,7 @@ class JonexWikiSearchRequest(BaseModel):
         extra = "forbid"
 
     query: str = Field(..., min_length=1, max_length=2000)
+    previous_search_session_id: Optional[str] = Field(default=None, regex=r"^[a-f0-9]{32}\Z")
     query_image_ids: list[str] = Field(default_factory=list, max_items=8)
     image_question: Optional[str] = Field(default=None, max_length=500)
     # Accepted for old callers; Wiki now uses the deployment's policy.

@@ -37,11 +37,16 @@ from jonex_core.common.exceptions import (
     SpaceNoEnabledServiceError,
     TenantIsolationError,
 )
+from jonex_core.common.audit import open_api_audit_context
 from jonex_core.common.i18n import translate
 from jonex_core.common.neo4j_client import (
     close_neo4j_driver,
     ensure_ontology_schema,
     get_neo4j_driver,
+)
+from jonex_core.common.open_api_contract import (
+    KB_RUNTIME_ACTIONS as OPEN_API_RUNTIME_ACTIONS,
+    REQUIRED_FIELDS as OPEN_API_REQUIRED_FIELDS,
 )
 from jonex_core.common.quota import get_system_quota
 from jonex_core.common.security_guards import assert_secure_jwt_secret
@@ -117,6 +122,17 @@ _REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "get_document_quality_report": ("document_id", "knowledge_base_id"),
     "get_document_quality_reports": ("document_ids", "knowledge_base_id"),
     "delete_document": ("document_id", "knowledge_base_id"),
+    "confirm_wiki_source_change": ("knowledge_base_id", "change_id", "add_document_ids", "remove_document_ids"),
+    "get_wiki_source_change": ("knowledge_base_id", "change_id"),
+    "get_wiki_authored_workspace": ("knowledge_base_id",),
+    "get_wiki_authored_article": ("knowledge_base_id", "path"),
+    "save_wiki_authored_article": ("knowledge_base_id", "path"),
+    "save_wiki_authored_outline": ("knowledge_base_id", "outline"),
+    "publish_wiki_authored": ("knowledge_base_id", "request_id"),
+    "restore_wiki_authored": ("knowledge_base_id", "target_revision"),
+    "upload_wiki_authored_asset": ("knowledge_base_id", "content_base64"),
+    "get_wiki_authored_asset": ("knowledge_base_id", "asset_id"),
+    "get_wiki_draft_asset": ("knowledge_base_id", "asset_id"),
     # 第 3 期生命周期：归档 / 恢复 / 销毁（KB 执行）
     "archive_document": ("document_id", "knowledge_base_id"),
     "restore_document": ("document_id", "knowledge_base_id"),
@@ -165,6 +181,7 @@ _REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "get_wiki_page": ("knowledge_base_id", "path"),
     "list_wiki_contents": ("knowledge_base_id",),  # document_id 不进必填（服务层可选）
     "get_wiki_compilation_state": ("knowledge_base_id",),
+    "get_wiki_compile_history": ("knowledge_base_id",),
     "pause_wiki_compilation": ("knowledge_base_id",),
     "resume_wiki_compilation": ("knowledge_base_id",),
     # ── [jonex] Wiki 阅读侧：反向链接 / claim 级溯源审计（仅 jonex_wiki）──
@@ -188,6 +205,43 @@ _REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "get_compiled_schema": ("knowledge_base_id",),
     "get_kb_compiled_schema_status": ("knowledge_base_id",),
     "preview_kb_compiled_schema_recompile": ("knowledge_base_id",),
+    # 阶段一：文件表格 → semantic 发布
+    "preview_structured_data_asset": (
+        "knowledge_base_id", "document_id", "table_index",
+    ),
+    "list_document_table_regions": (
+        "knowledge_base_id", "document_id",
+    ),
+    "publish_structured_data_asset": (
+        "knowledge_base_id", "document_id", "table_index",
+    ),
+    "rollback_structured_data_asset": ("knowledge_base_id", "asset_id"),
+    "list_structured_data_assets": ("knowledge_base_id",),
+    "scan_structured_assets": ("knowledge_base_id",),
+    # 阶段二 A：外部 PostgreSQL 虚拟语义发布
+    "preview_virtual_semantic_publication": (
+        "knowledge_base_id", "data_source_id", "schema_name",
+    ),
+    # 黑名单模式下 table_allowlist 不再是必填：不传 = 整 schema 全量发布。
+    "publish_virtual_semantic_publication": (
+        "knowledge_base_id", "data_source_id", "schema_name",
+    ),
+    "infer_virtual_publication_columns": (
+        "knowledge_base_id", "data_source_id", "schema_name",
+    ),
+    "list_virtual_semantic_publications": ("knowledge_base_id",),
+    "get_virtual_semantic_publication": ("knowledge_base_id", "publication_id"),
+    "archive_virtual_semantic_publication": ("knowledge_base_id", "publication_id"),
+    # 阶段二 B：外部 PostgreSQL 受管入湖
+    "preview_managed_semantic_publication": (
+        "knowledge_base_id", "data_source_id", "schema_name", "table_name",
+    ),
+    "create_managed_semantic_publication": (
+        "knowledge_base_id", "data_source_id", "schema_name", "table_name",
+    ),
+    "refresh_managed_semantic_publication": ("knowledge_base_id", "publication_id"),
+    "list_managed_ingestion_batches": ("knowledge_base_id",),
+    "get_managed_ingestion_batch": ("knowledge_base_id", "batch_id"),
     # [jonex] 原子抽取入口（atomic-rag Stage4）：等同 get_compiled_schema **+ 注入
     # KB 级同义词**。原先这条语义只存在于容器 REST 层
     # （api/__init__.py 的 GET /ontology/compiled-schema，见其注释「仅在对外下发
@@ -310,6 +364,7 @@ _REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
                               "expected_version"),
     "preview_verified_query_match": ("knowledge_base_id", "data_source_id",
                                      "question"),
+    "capture_verified_query_summary": ("verified_query_id", "knowledge_base_id"),
     # ── 知识库信息管理 ──
     "list_knowledge_info": (),
     "get_quota_view": (),  # [jonex] 系统配额查询（无空间语义）
@@ -346,17 +401,14 @@ _REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "update_service_configs": ("service_id",),
     "search_service": ("service_id", "query"),
     # ── 开放 API 运行时（/open/v1）──
-    # 授权不来自用户身份，而来自 Sidecar 注入的 open_api_grants；四个动作必须与
-    # Sidecar 的 OPEN_API_ALLOWED_ACTIONS **逐字一致**（改名两边一起改）。
-    "open_api_search": ("service_id", "query"),
-    "open_api_submit_document": (
-        "service_id", "knowledge_base_id", "file_name", "staging_key",
-    ),
-    "open_api_request_upload": (
-        "service_id", "knowledge_base_id", "file_name", "file_size",
-    ),
-    "open_api_get_operation": ("operation_id",),
-    "open_api_list_knowledge_bases": ("service_id",),
+    # 授权不来自用户身份，而来自 Sidecar 注入的 open_api_grants；动作名与必填字段
+    # 的唯一事实源是 `jonex_core.common.open_api_contract`（Sidecar 白名单、
+    # 空间豁免、运行时集合都从那里取）。
+    **{
+        action: fields
+        for action, fields in OPEN_API_REQUIRED_FIELDS.items()
+        if action in OPEN_API_RUNTIME_ACTIONS
+    },
     "set_document_folder": ("document_id", "knowledge_base_id"),
     "batch_set_document_folder": ("knowledge_base_id", "document_ids"),
     "generate_upload_url": ("knowledge_base_id", "file_name"),
@@ -405,6 +457,7 @@ _REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "list_ontology_relation_types": ("knowledge_base_id",),
     # ── 跨数据源抽象 schema（概念对齐层）──
     "get_abstract_schema": ("knowledge_base_id",),
+    "export_abstract_schema": ("knowledge_base_id",),
     # ── 本体公理（T4）──
     "list_ontology_axioms": ("knowledge_base_id",),
     "get_ontology_axiom": ("knowledge_base_id", "axiom_key"),
@@ -545,6 +598,7 @@ _REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     # ── KB 级模型配置（解析/编译阶段的模型覆盖）──
     "list_model_settings": ("knowledge_base_id",),
     "save_model_settings": ("knowledge_base_id", "items"),
+    "validate_ingest_push": ("ds_id", "ingest_key", "file_name"),
     "ingest_push": ("ds_id", "ingest_key", "storage_key", "file_name"),
     # ETL OpenLineage 事件（内部 action，event 体可为空 ⇒ 只查 ds_id）
     "ingest_lineage_event": ("ds_id",),
@@ -669,6 +723,24 @@ _STRUCTURED_ACTIONS = frozenset({
     # 数据源的结构化派生能力（源连接本身不设闸）
     "import_lineage_file", "read_data_source_catalog", "generate_ds_schema",
     "ingest_lineage_event",
+    # 阶段一：受管文件 → semantic 发布的预览/发布/回滚/列表（结构化派生能力）
+    "preview_structured_data_asset", "list_document_table_regions",
+    "publish_structured_data_asset",
+    "rollback_structured_data_asset", "list_structured_data_assets",
+    "scan_structured_assets",
+    # 阶段二 A：虚拟语义发布依赖结构化数据源能力
+    "preview_virtual_semantic_publication",
+    "infer_virtual_publication_columns",
+    "publish_virtual_semantic_publication",
+    "list_virtual_semantic_publications",
+    "get_virtual_semantic_publication",
+    "archive_virtual_semantic_publication",
+    # 阶段二 B：受管入湖依赖结构化数据源能力
+    "preview_managed_semantic_publication",
+    "create_managed_semantic_publication",
+    "refresh_managed_semantic_publication",
+    "list_managed_ingestion_batches",
+    "get_managed_ingestion_batch",
     # 抽象 schema 的派生能力（生成/构造/聚焦）仍依赖结构化数据源。
     # get/save/import/merge/快照是本体模型本身，已迁到 `_ONTOLOGY_ACTIONS`（D9）。
     "generate_abstract_schema",
@@ -702,7 +774,7 @@ _STRUCTURED_ACTIONS = frozenset({
     # 已验证查询（N1-1）依赖结构化数据源
     "list_verified_queries", "get_verified_query", "save_verified_query",
     "activate_verified_query", "retire_verified_query", "delete_verified_query",
-    "preview_verified_query_match",
+    "preview_verified_query_match", "capture_verified_query_summary",
 })
 
 
@@ -710,7 +782,8 @@ _STRUCTURED_ACTIONS = frozenset({
 #: 控制。覆盖抽象 schema 本体模型（get/save/import/merge/快照）与公理/规则动作。
 #: 结构性派生（generate/construct/focus）仍在 `_STRUCTURED_ACTIONS`。
 _ONTOLOGY_ACTIONS = frozenset({
-    "get_abstract_schema", "save_abstract_schema", "import_abstract_schema",
+    "get_abstract_schema", "export_abstract_schema",
+    "save_abstract_schema", "import_abstract_schema",
     "list_abstract_schema_snapshots", "get_abstract_schema_snapshot",
     "restore_abstract_schema_snapshot",
     # 公理（T4）
@@ -1077,7 +1150,7 @@ async def _evolution_allowed_kb_ids(
 # - list_spaces / get_space：判定在 service 层（成员过滤落 SQL / 非成员 404）
 # - create_space：纯豁免——校验完全下沉 service（owner 注入 + service:write，双入口都覆盖）
 # - 历史/反馈：已按 _user_id(r) 用户级隔离；ingest_push / ingest_lineage_event：内部链路；
-#   resolve_references：无空间语义
+#   resolve_references 不在此列：按引用文档反查空间/KB 做过滤（_REFERENCE_ACTIONS）
 _SPACE_EXEMPT_ACTIONS = frozenset({
     "list_spaces", "create_space", "get_space",
     "get_search_overview", "list_search_history", "save_search_history",
@@ -1099,6 +1172,7 @@ _SPACE_EXEMPT_ACTIONS = frozenset({
     "submit_mcp_feedback",
     "ingest_push",
     "ingest_lineage_event",
+    "validate_ingest_push",
     # [jonex] B6 §5.2：view-ticket 的文档可读校验口。它**自己**在 service 层做
     # KB 空间/KB 授权读权限判定（has_space_role / get_kb_grant_role），没有空间语义
     # 可供 capability 统一判定；密级过滤仍由 classification_access_guard 承担。
@@ -1106,7 +1180,7 @@ _SPACE_EXEMPT_ACTIONS = frozenset({
     # 流式检索埋点：不读 KB 内容，权限已由 assert_kb_searchable 预检过；
     # 再走空间判定会因 action 无空间语义而误拒。
     "record_stream_search",
-    "resolve_references", "poll_jonex_wiki_search", "cancel_jonex_wiki_search",
+    "poll_jonex_wiki_search", "cancel_jonex_wiki_search",
     "get_quota_view",
     # [jonex] KB_ENABLED_TYPES 的下发口：报文体里没有任何 id（没有 space_id、没有 kb_id），
     # 走常规判定只会「解析不到空间、什么也不判」。豁免是把这份「不判」写成意图而不是巧合
@@ -1137,9 +1211,7 @@ _SPACE_EXEMPT_ACTIONS = frozenset({
     # 上面 `require_active_tenant` 对所有 action 都生效。
     # ⚠ 同样不能放进 `_SEARCH_ACTIONS`：那条分组用的是用户可见性过滤，
     #    对开放 Key 恒为空，会把已授权范围裁光。
-    "open_api_search", "open_api_submit_document", "open_api_request_upload",
-    "open_api_get_operation", "open_api_list_knowledge_bases",
-}) | _EVOLUTION_ACTIONS
+}) | _EVOLUTION_ACTIONS | OPEN_API_RUNTIME_ACTIONS
 
 # 空间级管理：仅 owner 或租户管理员（tenant:write）。
 # 显式声明，不得落入前缀推导的 write 语义（manager 删空间必须 403）。
@@ -1180,10 +1252,16 @@ _KB_GRANT_EXCLUDED_ACTIONS = frozenset({
 })
 
 # 空间内写（owner / manager）
-_SPACE_WRITE_ACTIONS = frozenset({
+_WIKI_EDITOR_ACTIONS = frozenset({
+    "get_wiki_authored_workspace", "get_wiki_authored_article", "save_wiki_authored_article",
+    "save_wiki_authored_outline", "publish_wiki_authored", "restore_wiki_authored",
+    "upload_wiki_authored_asset", "get_wiki_draft_asset",
+})
+_SPACE_WRITE_ACTIONS = _WIKI_EDITOR_ACTIONS | frozenset({
     "configure_wiki_scenario", "run_wiki_scenario", "review_wiki_scenario", "annotate_wiki_scenario",
     "create_knowledge_info", "update_knowledge_info", "delete_knowledge_info",
     "upload_document", "upload_document_only", "delete_document", "reparse_document",
+    "confirm_wiki_source_change",
     "upload_document_version", "activate_document_version",
     "discard_document_version_upload",
     # 相似建议：忽略 / 合并为新版本（按空间写口径）
@@ -1203,6 +1281,15 @@ _SPACE_WRITE_ACTIONS = frozenset({
     "import_lineage_file",
     # 生成会写 ontology_compiled_schemas，属写操作（与 read_data_source_catalog 的只读不同级）
     "generate_ds_schema",
+    # 阶段一：semantic 发布/回滚写平台 PostgreSQL 的独立 schema，按空间写口径
+    "publish_structured_data_asset", "rollback_structured_data_asset",
+    "scan_structured_assets",
+    # 阶段二 A：虚拟语义发布写契约表与编译 Schema，按空间写口径
+    "publish_virtual_semantic_publication",
+    "archive_virtual_semantic_publication",
+    # 阶段二 B：受管入湖创建/刷新会写 semantic 表与批次
+    "create_managed_semantic_publication",
+    "refresh_managed_semantic_publication",
     # 手工重建数据资产子图（写 Neo4j；data_source_id 可选，不影响空间解析）
     "rebuild_ontology_data_assets",
     # 跨模态对齐：建议生成与审批都写库（proposed / 状态流转），与血缘写同权限级
@@ -1327,6 +1414,18 @@ _SPACE_READ_ACTIONS = frozenset({
     "get_data_source", "list_data_sources",
     # 读 catalog 是只读操作（只查 information_schema），与 get_data_source 同权限级
     "read_data_source_catalog",
+    # 阶段一：转换预览只读原文件、不写库；发布记录列表同样只读
+    "preview_structured_data_asset", "list_document_table_regions",
+    "list_structured_data_assets",
+    # 阶段二 A：虚拟语义发布预览/列推断/列表/详情只读（发布/归档在写组）
+    "preview_virtual_semantic_publication",
+    "infer_virtual_publication_columns",
+    "list_virtual_semantic_publications",
+    "get_virtual_semantic_publication",
+    # 阶段二 B：受管入湖预览/批次读取
+    "preview_managed_semantic_publication",
+    "list_managed_ingestion_batches",
+    "get_managed_ingestion_batch",
     # 数据资产子图只读查询（P1.5a Task 4）：只读 Neo4j，与 read_data_source_catalog 同权限级
     "list_ontology_data_assets",
     # 跨模态对齐列举（P1.5b）：只读 PG 对齐行
@@ -1360,7 +1459,7 @@ _SPACE_READ_ACTIONS = frozenset({
     # KB 级 schema 生命周期读取与重编译预览（只读，不触发自动编译）：与
     # get_compiled_schema 同权限级；预览只做 diff，不写库。
     "get_kb_compiled_schema_status", "preview_kb_compiled_schema_recompile",
-    "get_abstract_schema",
+    "get_abstract_schema", "export_abstract_schema",
     # 保存历史读动作（2026-10-27）：与 `get_abstract_schema` 同权限级。
     # ⚠️ 漏登记 = 不在任何闸门集合里 = execute 的 if/elif 全不命中 ⇒ **静默不判权**
     # （任何租户用户都能读别的 KB 的快照）。
@@ -1379,8 +1478,9 @@ _SPACE_READ_ACTIONS = frozenset({
     "list_governance_audit", "evaluate_governance_policy",
     # W2.7a 敏感扫描是只读分析（不写标签）；采纳（adopt）才走写闸门。
     "governance_sensitive_scan",
-    # 已验证查询（N1-1）：列表/详情/预览匹配都是只读（预览不执行 SQL）
+    # 已验证查询（N1-1）：列表/详情/预览匹配/采集摘要都是只读
     "list_verified_queries", "get_verified_query", "preview_verified_query_match",
+    "capture_verified_query_summary",
     "list_lineage_paths",  # 血缘路径评分查询（P2b）：纯只读，与 list_ontology_data_assets 同级
     "analyze_lineage_impact",  # 血缘影响分析（W2.4a）：纯只读展开，不写库
     "get_lineage_coverage",  # 血缘覆盖率（W2.4a）：读时聚合，不写库
@@ -1390,14 +1490,16 @@ _SPACE_READ_ACTIONS = frozenset({
     "list_kb_tools",
     "list_model_settings",
     "resolve_wiki_evidence", "get_wiki_page", "list_wiki_contents", "get_wiki_outline", "get_editor_state",
-    "get_wiki_compilation_state",
+    "get_wiki_compilation_state", "get_wiki_compile_history",
+    "get_wiki_source_change", "get_wiki_authored_asset",
     "get_wiki_backlinks", "get_wiki_claims",
     # MCP 列式浏览图源：只读、按 single-KB 密级守卫；wiki 不受 structured_enabled 闸门约束
     "get_wiki_page_graph",
     "get_wiki_graph_types", "search_wiki_nodes", "get_wiki_node",
     "get_wiki_neighbors", "get_wiki_graph_evidence", "get_wiki_media", "query_wiki_resources",
-    "list_wiki_scenarios", "read_wiki_scenario_resources", "select_wiki_scenario_resources",
-    "read_wiki_scenario_materials", "read_wiki_scenario_material",
+    # 这 5 个 wiki 场景读动作已收紧到 _KB_MEMBER_READ_ACTIONS（KB 成员口径）。
+    # execute 的 elif 链先命中后者，在这里重复声明只会成为永不命中的死代码；
+    # 且两组一旦交叉，调整分支顺序就会静默把口径放宽到「空间成员」。
     "get_parse_result_documents", "get_parse_result_entities",
     "get_parse_result_graph", "get_parse_result_graph_summary",
     "get_parse_result_relationships", "get_parse_result_summary",
@@ -1439,6 +1541,9 @@ _ANALYTICS_ACTIONS = frozenset({
     "get_nl2sql_failures", "get_nl2sql_detail",
 })
 
+# 引用富化：没有单个 KB 入参，按 doc_ids/refs 反查文档所属空间/KB 后逐条裁剪。
+_REFERENCE_ACTIONS = frozenset({"resolve_references"})
+
 # 空间解析路径（action 组 → space_id 数据来源）
 _SPACE_ID_DIRECT_ACTIONS = frozenset({
     "update_space", "delete_space", "set_space_permissions", "get_space_permission_candidates",
@@ -1452,6 +1557,8 @@ _KB_ID_FIELD_ACTIONS = frozenset({
 _DOC_ID_ACTIONS = frozenset({
     "reparse_document", "scan_stale_chunks", "purge_stale_chunks",
     "get_chunk", "get_raw_content", "get_asset_raw_location",  # [jonex] §image-refs P2-3
+    "get_raw_location", "get_raw_url", "get_raw_view_url",
+    "get_document_chunks", "get_document_status",
     "get_document_parse_result",
     "get_document_source_spans",  # 引用 bbox 定位：靠 document_id 解析空间
     # 文档版本链（第 2 项）
@@ -1524,19 +1631,14 @@ _SERVICE_ID_ACTIONS = frozenset({
 class KnowledgeBaseCapability(BaseCapability):
     """Knowledge Base capability adapter."""
 
-    _INTERNAL_ACTIONS = {"ingest_push", "ingest_lineage_event"}
+    _INTERNAL_ACTIONS = {"ingest_push", "ingest_lineage_event", "validate_ingest_push"}
 
-    # [jonex] 开放 API 运行时四个动作的必填校验归 `OpenApiService`。
+    # [jonex] 开放 API 运行时动作的必填校验归 `OpenApiService`。
     # `_REQUIRED_FIELDS` 的通用校验只能回「参数验证失败」这种无指向文案，且返回
     # 的是 HTTP 语义的 `code=400`（不是 JonexException 码段）；服务层都有逐字段
     # 判定，能给出「缺少 service_id 或 query」这类可行动文案。
-    _OPEN_API_RUNTIME_ACTIONS = frozenset({
-        "open_api_search",
-        "open_api_submit_document",
-        "open_api_request_upload",
-        "open_api_get_operation",
-        "open_api_list_knowledge_bases",
-    })
+    # 动作名单唯一事实源在 `jonex_core.common.open_api_contract`。
+    _OPEN_API_RUNTIME_ACTIONS = OPEN_API_RUNTIME_ACTIONS
 
     async def __call__(self, request: CapabilityRequest) -> CapabilityResponse:
         """开放 API 运行时动作跳过通用必填校验（见 ``_OPEN_API_RUNTIME_ACTIONS``）。"""
@@ -1555,6 +1657,14 @@ class KnowledgeBaseCapability(BaseCapability):
         "task_stopped",
         "query_step_status",
     }
+
+    # 只允许内部 API Key 链路调用的动作：运行方派活/回收/查询与公开入库。
+    # 用户 JWT 直连 Sidecar `/invoke` 时请求会带 user_id，必须在这里拒绝，
+    # 避免普通登录用户伪造运行方报文改写任务接管行或绕过入库验签链路。
+    _INTERNAL_IDENTITY_FORBIDDEN_ACTIONS = frozenset(
+        _TASK_CENTER_RUNNER_ACTIONS
+        | {"ingest_push", "ingest_lineage_event", "validate_ingest_push"}
+    )
 
     # [jonex] 双向门禁（方案 §15）：本体 schema/抽取类 action 拒绝 openkb KB。
     # 清单与方案 §15 一致——这些 action 当前都在 dispatch 直接分发、无 kb_type 校验。
@@ -1724,6 +1834,14 @@ class KnowledgeBaseCapability(BaseCapability):
         logger.info("Knowledge Base capability initialized (reconciliation loop started)")
 
     async def shutdown(self) -> None:
+        # 先给在跑的长步骤后台任务一个收尾窗口（正常关机不丢已受理的发布/入湖）。
+        try:
+            from .services.task_runner_service import shutdown_long_step_tasks
+
+            await shutdown_long_step_tasks()
+        except Exception as exc:  # noqa: BLE001 —— 关停失败不阻塞其余清理
+            logger.warning("长步骤后台任务关闭收尾失败: %s", exc)
+
         # [jonex] 第 3 期 · 任务 5/8：先停保留扫描（它与对账循环无共享状态，
         # 顺序只是为了在关 Neo4j 驱动前收掉所有后台任务）。
         try:
@@ -1908,6 +2026,13 @@ class KnowledgeBaseCapability(BaseCapability):
                     logger.info("对账→LLM-Wiki 编译巡检: %s", okb_result)
 
                 # [jonex] Phase 5：jonex_wiki 编译巡检（状态机同 openkb，kb_type 过滤 jonex_wiki）
+                from .services.wiki_source_changes import WikiSourceChangeService
+                changes = await self._reconcile_pass(
+                    "Jonex Wiki 来源变更", lambda: WikiSourceChangeService().patrol(),
+                )
+                if changes is _PASS_FAILED:
+                    failed.append("Jonex Wiki 来源变更")
+
                 jw_result = await self._reconcile_pass(
                     "jonex_wiki 编译巡检",
                     lambda: self.service.reconciliation.patrol_jonex_wiki_compile(limit=50),
@@ -2016,6 +2141,13 @@ class KnowledgeBaseCapability(BaseCapability):
         )
         # 纯数据模式不经 search_service，Token 汇总在这里补
         await attach_total_tokens(result, r.tenant_id, r.request_id)
+        # 数据链路原先完全不落检索历史（只有前端补存、且不带 KB 归属），
+        # 行会被列表读取侧的可见性过滤隐藏。这里统一落一条带 KB 的记录。
+        history_id = await _save_data_search_history(
+            r, d, question, kb_ids, result, mode="data",
+        )
+        if history_id:
+            result["history_id"] = history_id
         return result
 
     async def _search_ontology_data_action(self, r, d: dict, nl) -> dict:
@@ -2042,6 +2174,13 @@ class KnowledgeBaseCapability(BaseCapability):
         )
         # 本体+数据模式的最终返回在这里，Token 汇总一并补上
         await attach_total_tokens(result, r.tenant_id, r.request_id)
+        # 本体检索已写过一条带 KB 的历史（history_id 在结果里）：更新同一条，
+        # 把数据块/数据引用/血缘补进快照，避免数据部分在历史回放里丢失。
+        history_id = await _save_data_search_history(
+            r, d, question, kb_ids, result, mode="ontology_data",
+        )
+        if history_id:
+            result["history_id"] = history_id
         return result
 
     def _build_dispatch(self) -> dict[str, Any]:
@@ -2085,6 +2224,22 @@ class KnowledgeBaseCapability(BaseCapability):
         from .services.open_api_service import OpenApiService  # noqa: PLC0415
 
         open_api = OpenApiService()
+        # 阶段一：文件表格 → semantic 发布（预览/发布/回滚/列表）
+        from .services.structured_data_asset_service import StructuredDataAssetService
+
+        sda = StructuredDataAssetService()
+        # 阶段二 A：外部 PostgreSQL 虚拟语义发布
+        from .services.virtual_semantic_publication_service import (
+            VirtualSemanticPublicationService,
+        )
+
+        vsp = VirtualSemanticPublicationService(compiler=compiler)
+        # 阶段二 B：外部 PostgreSQL 受管入湖
+        from .services.managed_semantic_ingestion_service import (
+            ManagedSemanticIngestionService,
+        )
+
+        managed = ManagedSemanticIngestionService(compiler=compiler)
         quota = QuotaService()
         analytics = AnalyticsService()
         dsc = DataSourceConnectionService()
@@ -2361,6 +2516,10 @@ class KnowledgeBaseCapability(BaseCapability):
             # 由守卫打标记后在这里直接返回空 items。
             "get_document_quality_reports": self._get_document_quality_reports,
             "delete_document": lambda r, d: docs.delete_document(r.tenant_id, d["document_id"], d, user_id=r.user_id, username=r.username, ip=r.ip),
+            "confirm_wiki_source_change": self._confirm_wiki_source_change,
+            "get_wiki_source_change": self._get_wiki_source_change,
+            **{name: self._wiki_authored_edit for name in _WIKI_EDITOR_ACTIONS},
+            "get_wiki_authored_asset": self._wiki_authored_edit,
             # ── 第 3 期生命周期：归档 / 恢复 / 销毁（KB 执行）──
             "archive_document": lambda r, d: docs.archive_document(
                 r.tenant_id, d["document_id"], d["knowledge_base_id"],
@@ -2510,11 +2669,13 @@ class KnowledgeBaseCapability(BaseCapability):
             "get_document_parse_result": lambda r, d: parse.get_document_parse_result(r.tenant_id, d),
             # ── [jonex] OpenKB Wiki 阅读模式（编译结果页）──
             "get_wiki_page": lambda r, d: parse.get_wiki_page(
-                r.tenant_id, d["knowledge_base_id"], d["path"], actor=str(r.user_id or "")),
+                r.tenant_id, d["knowledge_base_id"], d["path"], actor=str(r.user_id or ""),
+                **({"bundle_sha": d["bundle_sha"]} if d.get("bundle_sha") else {})),
             "list_wiki_contents": lambda r, d: parse.get_wiki_contents(
                 r.tenant_id, d["knowledge_base_id"], d.get("document_id", ""),
                 # view=counts：编译资产 tab 只要三类页数，别搬整棵页面树
                 d.get("view", "")),
+            "get_wiki_compile_history": lambda r, d: parse.get_wiki_compile_history(r.tenant_id, d),
             "get_wiki_compilation_state": lambda r, d: parse.compilation_state(
                 r.tenant_id, d["knowledge_base_id"]),
             "pause_wiki_compilation": lambda r, d: parse.compilation_state(
@@ -2523,14 +2684,16 @@ class KnowledgeBaseCapability(BaseCapability):
                 r.tenant_id, d["knowledge_base_id"], False),
             # ── [jonex] Wiki 阅读侧：反向链接（链入本页）/ claim 级溯源审计 ──
             "get_wiki_backlinks": lambda r, d: parse.get_wiki_backlinks(
-                r.tenant_id, d["knowledge_base_id"], d["path"], d.get("document_id", "")),
+                r.tenant_id, d["knowledge_base_id"], d["path"], d.get("document_id", ""),
+                **({"bundle_sha": d["bundle_sha"]} if d.get("bundle_sha") else {})),
             "get_wiki_claims": lambda r, d: parse.get_wiki_claims(
                 r.tenant_id, d["knowledge_base_id"], d.get("path", ""),
                 d.get("document_id", ""), int(d.get("limit") or 500)),
             # ── [jonex] Wiki 阅读目录（Topic/Section/Entry 纯展示投影）──
             # document_id 非空 = 文档级阅读视图：页面清单按文档过滤 + 目录做过滤投影
             "get_wiki_outline": lambda r, d: wo.get_view(
-                r.tenant_id, d["knowledge_base_id"], d.get("document_id", "")),
+                r.tenant_id, d["knowledge_base_id"], d.get("document_id", ""),
+                **({"bundle_sha": d["bundle_sha"]} if d.get("bundle_sha") else {})),
             # MCP 列式浏览：带语义全库图（BFS / depth / limit 都在 MCP 侧）
             "get_wiki_page_graph": lambda r, d: wb.get_page_graph(
                 r.tenant_id, d["knowledge_base_id"]),
@@ -2579,6 +2742,76 @@ class KnowledgeBaseCapability(BaseCapability):
             ),
             "preview_kb_compiled_schema_recompile": lambda r, d: compiler.preview_recompile(
                 r.tenant_id, d["knowledge_base_id"],
+            ),
+            # ── 阶段一：文件表格 → semantic 发布 ──
+            "preview_structured_data_asset": lambda r, d: sda.preview(
+                r.tenant_id, d["knowledge_base_id"], d["document_id"],
+                int(d["table_index"]),
+                sheet_index=int(d.get("sheet_index") or 0),
+                transform=d.get("transform"),
+            ),
+            "list_document_table_regions": lambda r, d: sda.list_table_regions(
+                r.tenant_id, d["knowledge_base_id"], d["document_id"],
+            ),
+            "publish_structured_data_asset": lambda r, d: sda.publish(
+                r.tenant_id, d["knowledge_base_id"], d["document_id"],
+                int(d["table_index"]),
+                sheet_index=int(d.get("sheet_index") or 0),
+                expected_spec_hash=str(d.get("expected_spec_hash") or ""),
+                confirmed=d.get("confirmed") is True,
+                transform=d.get("transform"),
+            ),
+            "rollback_structured_data_asset": lambda r, d: sda.rollback(
+                r.tenant_id, d["knowledge_base_id"], d["asset_id"],
+            ),
+            "list_structured_data_assets": lambda r, d: sda.list_publications(
+                r.tenant_id, d["knowledge_base_id"],
+            ),
+            "scan_structured_assets": lambda r, d: sda.scan_structured_assets(
+                r.tenant_id, d["knowledge_base_id"],
+            ),
+            # ── 阶段二 A：外部 PostgreSQL 虚拟语义发布 ──
+            "preview_virtual_semantic_publication": lambda r, d: vsp.preview(
+                r.tenant_id, d["knowledge_base_id"], d["data_source_id"], d,
+            ),
+            "infer_virtual_publication_columns": lambda r, d: vsp.infer_columns(
+                r.tenant_id, d["knowledge_base_id"], d["data_source_id"], d,
+                user_id=str(getattr(r, "user_id", "") or ""),
+            ),
+            "publish_virtual_semantic_publication": lambda r, d: vsp.publish(
+                r.tenant_id, d["knowledge_base_id"], d["data_source_id"], d,
+                user_id=str(getattr(r, "user_id", "") or ""),
+                username=str(getattr(r, "username", "") or ""),
+            ),
+            "list_virtual_semantic_publications": lambda r, d: vsp.list_publications(
+                r.tenant_id, d["knowledge_base_id"], d.get("data_source_id") or "",
+            ),
+            "get_virtual_semantic_publication": lambda r, d: vsp.get_publication(
+                r.tenant_id, d["publication_id"], d["knowledge_base_id"],
+            ),
+            "archive_virtual_semantic_publication": lambda r, d: vsp.archive(
+                r.tenant_id, d["publication_id"], d["knowledge_base_id"],
+            ),
+            # ── 阶段二 B：外部 PostgreSQL 受管入湖 ──
+            "preview_managed_semantic_publication": lambda r, d: managed.preview(
+                r.tenant_id, d["knowledge_base_id"], d["data_source_id"], d,
+            ),
+            "create_managed_semantic_publication": lambda r, d: managed.create_publication(
+                r.tenant_id, d["knowledge_base_id"], d["data_source_id"], d,
+                user_id=str(getattr(r, "user_id", "") or ""),
+                username=str(getattr(r, "username", "") or ""),
+            ),
+            "refresh_managed_semantic_publication": lambda r, d: managed.refresh(
+                r.tenant_id, d["knowledge_base_id"], d["publication_id"],
+                user_id=str(getattr(r, "user_id", "") or ""),
+                username=str(getattr(r, "username", "") or ""),
+            ),
+            "list_managed_ingestion_batches": lambda r, d: managed.list_batches(
+                r.tenant_id, d["knowledge_base_id"],
+                d.get("data_source_id") or "", d.get("asset_id") or "",
+            ),
+            "get_managed_ingestion_batch": lambda r, d: managed.get_batch(
+                r.tenant_id, d["batch_id"],
             ),
             # ── 跨数据源抽象 schema（概念对齐层）──
             # 与 compiled schema 的区别：那份是「某个数据源的表结构」，这份是
@@ -2639,6 +2872,10 @@ class KnowledgeBaseCapability(BaseCapability):
                 user_id=r.user_id or "",
                 expected_version=d.get("expected_schema_version"),
                 dry_run=d.get("dry_run") is True,
+            ),
+            # 导出抽象 schema（含落点语义标签）：跨系统导入后按标签重映射落点。
+            "export_abstract_schema": lambda r, d: abs_schema.export_bundle(
+                r.tenant_id, d["knowledge_base_id"],
             ),
             # 保存历史（2026-10-27）：handler 见 `_build_dispatch` 开头的
             # `_history_*` —— 空 KB 在进服务前按 1001 拒（防空间闸门被空串跳过）。
@@ -3018,6 +3255,12 @@ class KnowledgeBaseCapability(BaseCapability):
                 _with_verified_query_service(lambda s: s.delete(
                     r.tenant_id, d["knowledge_base_id"], d["verified_query_id"],
                     int(d["expected_version"])))),
+            "capture_verified_query_summary": lambda r, d: _with_verified_query_service(
+                lambda s: s.capture_expected_summary(
+                    r.tenant_id, d["knowledge_base_id"],
+                    d["verified_query_id"], str(d.get("question") or ""),
+                )
+            ),
             "preview_verified_query_match": lambda r, d: _with_verified_query_service(
                 lambda s: s.preview_match(
                     r.tenant_id, d["knowledge_base_id"], d["data_source_id"],
@@ -3105,6 +3348,24 @@ class KnowledgeBaseCapability(BaseCapability):
             "open_api_request_upload": open_api.request_upload,
             "open_api_get_operation": open_api.get_operation,
             "open_api_list_knowledge_bases": open_api.list_knowledge_bases,
+            "open_api_archive_document": open_api.archive_document,
+            "open_api_restore_document": open_api.restore_document,
+            "open_api_get_document": open_api.get_document,
+            "open_api_parse_document": open_api.parse_document,
+            "open_api_get_document_result": open_api.get_document_result,
+            "open_api_manage_knowledge_base": open_api.manage_knowledge_base,
+            "open_api_read_ontology": open_api.read_ontology,
+            "open_api_manage_ontology_model": open_api.manage_ontology_model,
+            "open_api_manage_ontology_instance": open_api.manage_ontology_instance,
+            "open_api_ontology_reasoning": open_api.ontology_reasoning,
+            "open_api_execute_ontology_action": open_api.execute_ontology_action,
+            "open_api_list_data_sources": open_api.list_data_sources,
+            "open_api_manage_data_source": open_api.manage_data_source,
+            "open_api_sync_data_source": open_api.sync_data_source,
+            "open_api_get_service": open_api.get_service,
+            "open_api_manage_service": open_api.manage_service,
+            "open_api_ask_data": open_api.ask_data,
+            "open_api_compile_knowledge": open_api.compile_knowledge,
             # ── 引用富化 ──
             "resolve_references": lambda r, d: search.resolve_references(
                 r.tenant_id,
@@ -3135,11 +3396,20 @@ class KnowledgeBaseCapability(BaseCapability):
                 _decode_lineage_content(d),
                 user_id=getattr(r, "user_id", None)),
             # [jonex] 数据库数据源：读库表结构（只读 information_schema，不取业务数据）
-            "read_data_source_catalog": lambda r, d: ds.read_catalog(r.tenant_id, d["ds_id"]),
+            "read_data_source_catalog": lambda r, d: (
+                ds.read_schema_catalog(
+                    r.tenant_id, d["ds_id"], str(d["schema_name"]).strip())
+                if d.get("schema_name")
+                else ds.read_catalog(r.tenant_id, d["ds_id"])
+            ),
             # 由 catalog 生成该数据源自己那份 schema。compiler 从 _build_dispatch 开头
             # （`compiler = self.service.compiler`）闭包进来——保存那一步归编译器管，
             # DataSourceService 不持有它，免得两个服务互相 import 出环。
-            "generate_ds_schema": lambda r, d: ds.generate_schema(r.tenant_id, d["ds_id"], compiler),
+            "generate_ds_schema": lambda r, d: ds.generate_schema(
+                r.tenant_id, d["ds_id"], compiler,
+                # 默认保留人工修改；只有显式 false 才整份覆盖。
+                preserve_manual=d.get("preserve_manual") is not False,
+            ),
             # 手工重建数据资产子图（P1.5a）：只碰 database 源；data_source_id 可选。
             "rebuild_ontology_data_assets": lambda r, d: ds.rebuild_data_assets(
                 r.tenant_id, d["knowledge_base_id"], d.get("data_source_id")),
@@ -3277,6 +3547,13 @@ class KnowledgeBaseCapability(BaseCapability):
             # ── 本体实体搜索（用于表单字段搜索选择） ──
             "search_ontology_entities": lambda r, d: oq.search_entities(
                 r.tenant_id, OntologyEntitySearchRequest(**d),
+            ),
+            # 入站推送预检：网关在写入对象存储之前先校验 key、数据源与文件约束，
+            # 避免未经验签的租户/路径被用来落字节（写入后才验签等于公开桶可被刷）。
+            "validate_ingest_push": lambda r, d: ds.validate_ingest_push(
+                d["ds_id"], d["ingest_key"],
+                file_name=d["file_name"],
+                file_size=int(d.get("file_size") or 0),
             ),
             # 入站推送（内部 action，tenant 由 ds 推导，不校验 require_tenant）
             "ingest_push": lambda r, d: ds.ingest_push(
@@ -3626,6 +3903,40 @@ class KnowledgeBaseCapability(BaseCapability):
         await self.service.query_image.check_viewable(request.tenant_id, user_id, data["image_id"])
         return {"image_id": data["image_id"], "user_id": user_id}
 
+    async def _confirm_wiki_source_change(self, request: CapabilityRequest, data: dict[str, Any]) -> dict:
+        from .services.wiki_source_changes import WikiSourceChangeService
+
+        return await WikiSourceChangeService().confirm(request.tenant_id, data, actor_id=request.user_id)
+
+    async def _get_wiki_source_change(self, request: CapabilityRequest, data: dict[str, Any]) -> dict:
+        from .services.wiki_source_changes import WikiSourceChangeService
+
+        if not request.user_id or request.user_id == "anonymous":
+            raise PermissionDeniedError(message="需要登录后读取 Wiki 来源变更")
+        return await WikiSourceChangeService().get(request.tenant_id, data["knowledge_base_id"], data["change_id"])
+
+    async def _wiki_authored_edit(self, request: CapabilityRequest, data: dict[str, Any]) -> dict:
+        from .services.wiki_authored_edit import WikiAuthoredEditService
+
+        service = WikiAuthoredEditService()
+        action = request.payload["action"]
+        scope = (request.tenant_id, data["knowledge_base_id"], request.user_id)
+        if action == "get_wiki_authored_workspace":
+            return await service.workspace(*scope)
+        if action == "get_wiki_authored_article":
+            return await service.article(*scope, data["path"])
+        if action in {"get_wiki_authored_asset", "get_wiki_draft_asset"}:
+            return await service.asset(*scope, data["asset_id"], draft=action == "get_wiki_draft_asset",
+                                       bundle_sha=data.get("bundle_sha", ""))
+        handler = {
+            "save_wiki_authored_article": service.save_article,
+            "save_wiki_authored_outline": service.save_outline,
+            "publish_wiki_authored": service.publish,
+            "restore_wiki_authored": service.restore,
+            "upload_wiki_authored_asset": service.upload_asset,
+        }[action]
+        return await handler(*scope, data)
+
     async def _resolve_space_context(
         self, action: str, data: dict[str, Any], tenant_id: str
     ) -> tuple[str | None, str | None, str | None]:
@@ -3743,6 +4054,92 @@ class KnowledgeBaseCapability(BaseCapability):
             "WHERE id=:kb AND tenant_id=:t AND is_deleted=0",
             {"kb": kb_id, "t": tenant_id},
         )
+
+    async def _filter_reference_documents(
+        self, request: CapabilityRequest, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        """引用富化的空间/KB 权限裁剪：按文档反查所属 KB，只保留调用方可见者。
+
+        `resolve_references` 请求体没有 knowledge_base_id，不能走单 KB 空间判定；
+        这里复用检索口径（启用空间 + 可见空间 + KB 授权），并把 refs 中伪造的
+        kb_id 一并校验，避免跨空间富化或泄露预签名 URL。
+        """
+        doc_ids = data.get("doc_ids")
+        refs = data.get("refs")
+        refs_list = refs if isinstance(refs, list) else None
+        wanted_ids: set[str] = set()
+        if isinstance(doc_ids, list):
+            wanted_ids.update(str(item) for item in doc_ids if item)
+        for ref in refs_list or []:
+            if isinstance(ref, dict) and ref.get("doc_id"):
+                wanted_ids.add(str(ref["doc_id"]))
+        if not wanted_ids:
+            return data
+
+        from sqlalchemy import text
+
+        from .services.kb_permission_service import get_granted_kb_ids
+        from .services.space_permission_service import (
+            get_active_space_ids,
+            get_visible_space_ids,
+        )
+
+        async with get_db_session() as session:
+            rows = (await session.execute(
+                text(
+                    "SELECT d.id, d.knowledge_base_id, ki.space_id "
+                    "FROM knowledge_base.knowledge_documents d "
+                    "JOIN knowledge_base.knowledge_info ki "
+                    "  ON ki.id = d.knowledge_base_id "
+                    " AND ki.tenant_id = d.tenant_id AND ki.is_deleted = 0 "
+                    "WHERE d.tenant_id = :tenant_id AND d.is_deleted = 0 "
+                    "  AND d.id = ANY(:ids)"
+                ),
+                {"tenant_id": request.tenant_id, "ids": list(wanted_ids)},
+            )).all()
+        doc_info = {
+            str(row[0]): (str(row[1] or ""), str(row[2] or ""))
+            for row in rows
+        }
+        active_spaces = set(await get_active_space_ids(request.tenant_id))
+        active_docs = {
+            doc_id: (kb_id, space_id)
+            for doc_id, (kb_id, space_id) in doc_info.items()
+            if space_id in active_spaces
+        }
+        user_id = _user_id(request)
+        visible_spaces = await get_visible_space_ids(request.tenant_id, user_id)
+        if visible_spaces is None:
+            allowed_docs = set(active_docs)
+        else:
+            visible_set = set(visible_spaces)
+            granted_kbs = set(await get_granted_kb_ids(request.tenant_id, user_id))
+            allowed_docs = {
+                doc_id
+                for doc_id, (kb_id, space_id) in active_docs.items()
+                if space_id in visible_set or kb_id in granted_kbs
+            }
+
+        result = dict(data)
+        if isinstance(doc_ids, list):
+            result["doc_ids"] = [
+                item for item in doc_ids if str(item) in allowed_docs
+            ]
+        if refs_list is not None:
+            filtered_refs = []
+            for ref in refs_list:
+                if not isinstance(ref, dict) or not ref.get("doc_id"):
+                    filtered_refs.append(ref)
+                    continue
+                doc_id = str(ref["doc_id"])
+                if doc_id not in allowed_docs:
+                    continue
+                ref_kb = str(ref.get("kb_id") or "")
+                if ref_kb and ref_kb != active_docs[doc_id][0]:
+                    continue
+                filtered_refs.append(ref)
+            result["refs"] = filtered_refs
+        return result
 
     async def _filter_search_kbs(
         self, request: CapabilityRequest, data: dict[str, Any]
@@ -4171,6 +4568,14 @@ class KnowledgeBaseCapability(BaseCapability):
             # **租户交叉校验**：任务中心 → 运行方的四个 action 报文里带 `tenant_id`，
             # handler 直接采信它。Sidecar 只校验信封/认证租户，不校验 payload ——
             # 不比对的话，租户 A 能让运行方按租户 B 读写接管行。
+            if action in self._INTERNAL_IDENTITY_FORBIDDEN_ACTIONS and request.user_id:
+                raise PermissionDeniedError(
+                    message=translate(
+                        "err.auth.internal_action_forbidden",
+                        fallback="该操作仅允许内部服务调用",
+                    ),
+                    details={"action": action},
+                )
             if action in self._TASK_CENTER_RUNNER_ACTIONS:
                 payload_tenant = data.get("tenant_id")
                 if payload_tenant and payload_tenant != request.tenant_id:
@@ -4179,8 +4584,8 @@ class KnowledgeBaseCapability(BaseCapability):
                         details={"action": action},
                     )
             # 检索类 action 的「领域服务可用性」闸门：
-            # 服务必须存在/同租户/未删/active/enabled≠0（3028）；空间下必须至少
-            # 有一个启用中的服务（3029）。
+            # 服务必须存在/同租户/未删/active/enabled≠0（3028）；服务所属空间必须
+            # 可用（不存在 404 / 停用 403）；空间下必须至少有一个启用中的服务（3029）。
             #
             # ⚠ 故意放在下面 `if not skip_space_check:` 块**之外**：MCP 链路
             # （mcp_key_id 认证）与无 actor 的内部链路会把 skip_space_check 置 True，
@@ -4191,15 +4596,37 @@ class KnowledgeBaseCapability(BaseCapability):
             # 只认 ``_SEARCH_ACTIONS`` 会漏掉这条 REST 直连路径（MCP 本地闸门覆盖不到）。
             if action in _SEARCH_ACTIONS or action in _SERVICE_SEARCH_ACTIONS:
                 from .services.service_availability import (
+                    get_service_space_id,
                     require_service_searchable,
                     require_space_has_enabled_service,
+                )
+                from .services.space_permission_service import (
+                    require_space_active,
                 )
 
                 if data.get("service_id"):
                     await require_service_searchable(
                         request.tenant_id, data["service_id"]
                     )
+                    # 服务所属空间停用同样要拦：MCP / API Key / 内部链路只传
+                    # ``service_id``，报文体里没有 ``domain_space_id``，下面那条
+                    # 空间闸门吃不到；而 ``skip_space_check`` 会让
+                    # ``_filter_search_kbs``（会剔除禁用空间下的 KB）整段不执行。
+                    # 反查服务自身空间后复用 ``require_space_active``，错误语义与
+                    # Web 检索保持一致（不存在 404 / 停用 403）。
+                    service_space_id = await get_service_space_id(
+                        request.tenant_id, data["service_id"]
+                    )
+                    if service_space_id:
+                        await require_space_active(
+                            request.tenant_id, service_space_id
+                        )
                 if data.get("domain_space_id"):
+                    # 空间维度同样先判「空间本身可用」，再看「空间下有没有启用
+                    # 服务」：前者是资源存在性/启停，后者是检索入口可用性。
+                    await require_space_active(
+                        request.tenant_id, data["domain_space_id"]
+                    )
                     await require_space_has_enabled_service(
                         request.tenant_id, data["domain_space_id"]
                     )
@@ -4211,7 +4638,25 @@ class KnowledgeBaseCapability(BaseCapability):
             # create_space 虽在豁免组，其 owner/service:write 校验在 service 层，不受影响。
             actor = request.user_id
             is_mcp = (request.context or {}).get("mcp_key_id")
+            # [jonex] MCP 上下文可信化：Gateway/Sidecar 都不能证明调用方持有 Key
+            # （内部密钥共享，转发只带 Key ID），能力层必须独立复核 Key 状态与
+            # 目标空间/知识库/服务授权，不能仅凭 mcp_key_id 存在就跳过空间判定。
+            # 失败统一 401/403，并写 mcp.access_denied 审计。
+            if is_mcp or (request.context or {}).get("source") == "mcp":
+                from .services.mcp_context_guard import enforce_mcp_context
+
+                await enforce_mcp_context(
+                    tenant_id=request.tenant_id,
+                    context=request.context,
+                    action=action,
+                    data=data,
+                    is_write=action in _SPACE_WRITE_ACTIONS,
+                )
             skip_space_check = (not actor or actor == "anonymous") or bool(is_mcp)
+            authored_endpoint = action in _WIKI_EDITOR_ACTIONS or action == "get_wiki_authored_asset"
+            historical_wiki = action in {"get_wiki_page", "get_wiki_outline", "get_wiki_backlinks"} and data.get("bundle_sha")
+            if (authored_endpoint or historical_wiki) and skip_space_check:
+                raise PermissionDeniedError(message="请先登录")
             # _kb_granted 防客户端注入：任何判定之前无条件 pop（客户端塞 true 只会
             # 收紧自己、不会放开，但必须保证「空间成员行为零变化」——成员路径不得
             # 残留注入标记导致字段被意外裁剪）
@@ -4247,6 +4692,53 @@ class KnowledgeBaseCapability(BaseCapability):
                 from .services.space_permission_service import require_space_active
 
                 await require_space_active(request.tenant_id, data["space_id"])
+            # [jonex] MCP 写路径兜底：MCP 本地已按目标 KB 判过空间/领域服务可用性并
+            # 返回 -32004（见 mcp_server/auth.write_target_block_reason）；这里只防
+            # 绕过 mcp_server 的直连调用 —— 持有内部密钥的调用方可以自行构造
+            # context.mcp_key_id，不能仅凭该标记就跳过资源可用性判定。
+            #
+            # 只对带 mcp_key_id 的写动作生效：Web JWT 路径（is_mcp 为空）零变化，
+            # 空间成员在服务全停用时仍可维护 KB。放在 skip_space_check 之外，因为
+            # MCP 链路会把 skip_space_check 置 True，放进去等于不判。
+            if is_mcp and action in _SPACE_WRITE_ACTIONS:
+                # 只有「能定位到目标 KB」的写动作才适用；create_service /
+                # create_data_source 这类没有 KB 目标的动作不在此触发。
+                declares_target = bool(
+                    data.get("knowledge_base_id")
+                    or (action in _KB_ID_FIELD_ACTIONS and data.get("kb_id"))
+                    or (action in _DOC_ID_ACTIONS and data.get("document_id"))
+                )
+                if declares_target:
+                    target_space_id, _target_kb_type, target_kb_id = (
+                        await self._resolve_space_context(
+                            action, data, request.tenant_id
+                        )
+                    )
+                    # 解析不到是确定性结论（跨租户 / 软删 / 目标缺失），fail-closed；
+                    # 与 MCP 层的 fail-open（查询异常放行）不矛盾：那是异常，这是结论。
+                    if not target_space_id or not target_kb_id:
+                        raise ResourceNotFoundError(
+                            message=translate(
+                                "err.kb.not_found",
+                                params={
+                                    "kb_id": data.get("knowledge_base_id")
+                                    or data.get("kb_id")
+                                    or ""
+                                },
+                                fallback="知识库不存在",
+                            )
+                        )
+                    from .services.space_permission_service import (
+                        require_space_active,
+                    )
+                    from .services.service_availability import (
+                        require_kb_has_enabled_service,
+                    )
+
+                    await require_space_active(request.tenant_id, target_space_id)
+                    await require_kb_has_enabled_service(
+                        request.tenant_id, target_kb_id, target_space_id
+                    )
             if not skip_space_check:
                 # is_tenant_admin 仍由块内各分支共用（analytics / search_service /
                 # space write|read / kb member read），所以这里保留它 —— 上面那道闸门
@@ -4268,6 +4760,8 @@ class KnowledgeBaseCapability(BaseCapability):
 
                 if action in _SEARCH_ACTIONS:
                     data = await self._filter_search_kbs(request, data)
+                elif action in _REFERENCE_ACTIONS:
+                    data = await self._filter_reference_documents(request, data)
                 elif action in _ANALYTICS_ACTIONS:
                     # 数据运营聚合：domain_space_id 传则空间成员可见；
                     # 不传则仅租户管理员（租户级全量总览）。
@@ -4290,6 +4784,8 @@ class KnowledgeBaseCapability(BaseCapability):
                     space_id, kb_type, kb_id = await self._resolve_space_context(
                         action, data, request.tenant_id
                     )
+                    if authored_endpoint and not space_id and not await is_tenant_admin(request.tenant_id, actor):
+                        raise ResourceNotFoundError(message="Jonex Wiki 知识库不存在")
                     if space_id:
                         # [jonex] 资源可用性闸：与 action 分组解耦，先于角色判定执行。
                         # 「禁用」是资源级事实，管理员同样受限 —— 管理员的豁免只保留在
@@ -4440,7 +4936,8 @@ class KnowledgeBaseCapability(BaseCapability):
             # 本体闸门（D9）：独立于结构化开关；放在同一位置，内部链路同样要拦。
             if action in _ONTOLOGY_ACTIONS:
                 await self._require_ontology_enabled(request.tenant_id, data)
-            result = await handler(request, data)
+            with open_api_audit_context(request):
+                result = await handler(request, data)
             return CapabilityResponse.ok(request.request_id, result)
         # 能力信封不经 HTTP 异常处理器，文案必须在这里按 locale 本地化：
         # 直接回 `exc.message` 会把类默认中文带出去，Gateway 见 message 非空就当
@@ -4468,6 +4965,44 @@ class KnowledgeBaseCapability(BaseCapability):
 
 def _user_id(request: CapabilityRequest) -> str:
     return request.user_id or "anonymous"
+
+
+async def _save_data_search_history(
+    request, payload: dict, question: str, kb_ids: list[str],
+    result: dict, *, mode: str,
+) -> str:
+    """数据检索结果写进检索历史（`history_id` 非空 = 更新已有那条）。
+
+    历史是增益项：写库失败只记日志，不影响本次问答返回。纯数据档新建一条带
+    KB 归属的记录；「本体 + 数据」档更新本体检索刚写的那条，把数据块/引用/血缘
+    补进快照。
+    """
+    from .services.search_history_service import (
+        SearchHistoryService,
+        build_data_search_history_request,
+    )
+
+    # 没有可核验的 KB 归属就不落历史：这种行会被列表读取侧隐藏，
+    # 落库只会留下一条永远看不见的孤儿记录。
+    if not [k for k in kb_ids if str(k or "").strip()]:
+        return ""
+    try:
+        saved = await SearchHistoryService().save_history(
+            request.tenant_id,
+            _user_id(request),
+            build_data_search_history_request(
+                question=question,
+                kb_ids=kb_ids,
+                result=result,
+                history_id=str(result.get("history_id") or ""),
+                mode=mode,
+                domain_space_id=str(payload.get("domain_space_id") or "") or None,
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001 —— 历史是增益项，失败不阻断问答
+        logger.warning("数据检索历史保存失败（忽略）: %s", exc)
+        return ""
+    return str(saved.get("id") or "")
 
 
 def _decode_lineage_content(data: dict[str, Any]) -> bytes:

@@ -172,7 +172,11 @@ class KnowledgeInfoService:
                 status=data.get("status", "synced"),
                 owner_id=data.get("owner_id"),
                 kb_type=raw_kb_type,  # [jonex]
+                wiki_generation_requested=raw_kb_type != "jonex_wiki",
                 structured_enabled=bool(data.get("structured_enabled", False)),
+                auto_publish_verified_tables=bool(
+                    data.get("auto_publish_verified_tables", True)
+                ),
             )
 
             # ── 默认数据源：新建 KB 自动创建「文件上传」(file) 数据源 ──
@@ -324,7 +328,8 @@ class KnowledgeInfoService:
                         "err.kb.not_found",
                         params={"kb_id": kb_id},
                         fallback=f"知识库不存在: {kb_id}",
-                    )
+                    ),
+                    error_key="err.kb.not_found",
                 )
 
             data["can_manage_permissions"] = (
@@ -570,6 +575,7 @@ class KnowledgeInfoService:
             "ingest_backend", "structured_enabled", "ontology_enabled",
             "reasoning_enabled", "similarity_check_enabled",
             "similarity_check_threshold", "procedural_extract", "extract_tool_calls",
+            "auto_publish_verified_tables", "abstract_auto_incremental",
         }
         if kb_granted:
             updatable = {
@@ -577,6 +583,7 @@ class KnowledgeInfoService:
                 "structured_enabled", "ontology_enabled", "reasoning_enabled",
                 "similarity_check_enabled",
                 "similarity_check_threshold", "procedural_extract", "extract_tool_calls",
+                "auto_publish_verified_tables", "abstract_auto_incremental",
             }
         # [jonex] 本函数下方另有局部 import，会把这两个名字绑成局部变量；须先用先绑。
         from jonex_core.common.exceptions import InvalidParameterError
@@ -647,6 +654,16 @@ class KnowledgeInfoService:
         for field, error_key, fallback in (
             ("ontology_enabled", "err.kb.ontology_enabled_invalid", "本体开关必须是布尔值"),
             ("reasoning_enabled", "err.kb.reasoning_enabled_invalid", "推理链开关必须是布尔值"),
+            (
+                "auto_publish_verified_tables",
+                "err.kb.auto_publish_verified_tables_invalid",
+                "自动发布开关必须是布尔值",
+            ),
+            (
+                "abstract_auto_incremental",
+                "err.kb.abstract_auto_incremental_invalid",
+                "抽象 Schema 自动增量开关必须是布尔值",
+            ),
         ):
             if field not in updatable:
                 continue
@@ -772,6 +789,26 @@ class KnowledgeInfoService:
             task_ids = await TaskCenterDocumentRepository(session).list_task_ids_by_kb(
                 knowledge_base_id=kb_id, tenant_id=tenant_id
             )
+            # 结构化语义发布/受管入湖任务不挂在 task_center_documents 上，
+            # 也要把它们的 task_center_task_id 一并收进级联删除名单。
+            from ..models.structured_data_asset import (
+                KbDataIngestionRun,
+                KbManagedIngestionBatch,
+            )
+
+            structured_task_ids: list[str] = []
+            for model in (KbDataIngestionRun, KbManagedIngestionBatch):
+                values = (await session.execute(
+                    select(model.task_center_task_id).where(
+                        model.tenant_id == tenant_id,
+                        model.knowledge_base_id == kb_id,
+                        model.task_center_task_id.is_not(None),
+                    ).distinct()
+                )).scalars().all()
+                structured_task_ids.extend(
+                    str(value) for value in values if value
+                )
+            task_ids = list(dict.fromkeys([*task_ids, *structured_task_ids]))
             # **与源头删除同一事务落 outbox**：下面那次出站调用失败时，task_id
             # 不能只留在日志里 —— 后台 30 秒循环按这张表补删。
             await TaskCenterDocumentRepository(session).enqueue_cleanups(

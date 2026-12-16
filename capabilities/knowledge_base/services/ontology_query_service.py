@@ -109,6 +109,10 @@ _DEGRADED_REASON = "图数据库（Neo4j）暂不可用，知识图谱无法展�
 # 但在此独立读取，避免 import search_service 把两条链路耦合起来。
 _MULTIHOP_TIMEOUT_REASON = "多跳邻居展开超时，已返回空结果（可缩小 depth 或 limit 后重试）"
 
+# 每节点每层的扇出上限（契约固定 20）。与总边数 limit 独立：
+# 调大 limit 只放宽总边数，不能解除单节点扇出截断。
+_MULTIHOP_FANOUT = 20
+
 
 def _multihop_depth_max() -> int:
     """同 KB 多跳深度上限；非法值回落 3。"""
@@ -129,7 +133,11 @@ def _multihop_timeout() -> float:
 
 
 def _multihop_degraded(req: "OntologyNeighborRequest", reason: str) -> dict:
-    """多跳降级出口：空图 + 契约字段齐全（depth/limit/returned/truncated）。"""
+    """多跳降级出口：空图 + 契约字段齐全。
+
+    除 depth/limit/returned/truncated 外，截断诊断字段也必须存在且为空值，
+    调用方无需区分「降级」与「未降级」的键集合。
+    """
     return {
         "nodes": [],
         "edges": [],
@@ -139,6 +147,9 @@ def _multihop_degraded(req: "OntologyNeighborRequest", reason: str) -> dict:
         "limit": req.limit,
         "returned": 0,
         "truncated": False,
+        "truncated_reason": [],
+        "fanout": _MULTIHOP_FANOUT,
+        "capped_nodes": [],
     }
 
 
@@ -544,6 +555,7 @@ class OntologyQueryService:
                         req.canonical_name,
                         depth=req.depth,
                         limit=req.limit,
+                        per_node_fanout=_MULTIHOP_FANOUT,
                     ),
                     timeout=_multihop_timeout(),
                 )
@@ -572,6 +584,9 @@ class OntologyQueryService:
                 "limit": req.limit,
                 "returned": raw.get("returned_edges", len(edges)),
                 "truncated": bool(raw.get("truncated", False)),
+                "truncated_reason": list(raw.get("truncated_reason") or []),
+                "fanout": int(raw.get("fanout") or _MULTIHOP_FANOUT),
+                "capped_nodes": list(raw.get("capped_nodes") or []),
             }
 
         try:

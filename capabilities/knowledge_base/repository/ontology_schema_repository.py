@@ -251,6 +251,108 @@ class OntologySchemaRepository:
         bump_schema_generation()
         return compiled
 
+    async def stage_compiled_schema(
+        self,
+        tenant_id: str,
+        knowledge_base_id: str,
+        data_source_id: str,
+        *,
+        spec_hash: str,
+        entity_types: list,
+        relation_types: list,
+    ) -> None:
+        """写 staged 编译 Schema，不改 active 字段、不推进 schema_version。"""
+        current = await self.get_compiled_schema(
+            tenant_id, knowledge_base_id, data_source_id,
+        )
+        now = datetime.now(timezone.utc)
+        if current is None:
+            current = OntologyCompiledSchema(
+                tenant_id=require_tenant(tenant_id),
+                knowledge_base_id=knowledge_base_id,
+                data_source_id=data_source_id,
+                source_type="semantic_publish",
+                source_version=1,
+                schema_version=0,
+                entity_types=[],
+                relation_types=[],
+                constraints=[],
+                disambiguation={"case_insensitive": True, "alias_merge": True},
+                prompt_schema={},
+                status="active",
+                schema_mode="semantic_publish",
+                sync_status="staged",
+                compiled_at=now,
+            )
+            self.session.add(current)
+        current.staged_spec_hash = spec_hash
+        current.staged_entity_types = entity_types
+        current.staged_relation_types = relation_types
+        current.staged_at = now
+        current.updated_at = datetime.utcnow()
+        await self.session.flush()
+
+    async def activate_staged_compiled_schema(
+        self,
+        tenant_id: str,
+        knowledge_base_id: str,
+        data_source_id: str,
+        *,
+        spec_hash: str,
+        prompt_schema: dict,
+        constraints: Optional[list] = None,
+        disambiguation: Optional[dict] = None,
+    ) -> Optional[OntologyCompiledSchema]:
+        """在发布事务内把 staged 复制为 active，并清空 staged。"""
+        current = await self.get_compiled_schema(
+            tenant_id, knowledge_base_id, data_source_id,
+        )
+        if constraints is None:
+            constraints = list(getattr(current, "constraints", None) or [])
+        if disambiguation is None:
+            disambiguation = dict(
+                getattr(current, "disambiguation", None)
+                or {"case_insensitive": True, "alias_merge": True}
+            )
+        now = datetime.now(timezone.utc)
+        stmt = (
+            update(OntologyCompiledSchema)
+            .where(
+                OntologyCompiledSchema.tenant_id == tenant_id,
+                OntologyCompiledSchema.knowledge_base_id == knowledge_base_id,
+                OntologyCompiledSchema.data_source_id == data_source_id,
+                OntologyCompiledSchema.status == "active",
+                OntologyCompiledSchema.staged_spec_hash == spec_hash,
+                OntologyCompiledSchema.staged_entity_types.is_not(None),
+            )
+            .values(
+                entity_types=OntologyCompiledSchema.staged_entity_types,
+                relation_types=OntologyCompiledSchema.staged_relation_types,
+                constraints=constraints,
+                disambiguation=disambiguation,
+                prompt_schema=prompt_schema,
+                schema_version=OntologyCompiledSchema.schema_version + 1,
+                source_type="semantic_publish",
+                schema_mode="semantic_publish",
+                sync_status="synced",
+                status="active",
+                compiled_at=now,
+                updated_at=datetime.utcnow(),
+                staged_spec_hash=None,
+                staged_entity_types=None,
+                staged_relation_types=None,
+                staged_at=None,
+            )
+            .returning(OntologyCompiledSchema.id)
+        )
+        result = await self.session.execute(stmt)
+        if result.first() is None:
+            return None
+        bump_schema_generation()
+        return await self.get_compiled_schema(
+            tenant_id, knowledge_base_id, data_source_id,
+        )
+
     async def set_evidence(
         self,
         tenant_id: str,

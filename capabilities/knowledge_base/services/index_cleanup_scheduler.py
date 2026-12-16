@@ -72,6 +72,14 @@ _ARCHIVED_PENDING_SQL = text("""
 # Only the Wiki delete path leaves this state after an uncertain engine reply.
 # A generous lease keeps the recovery loop away from normally running deletes.
 _WIKI_DELETE_STALE_SECONDS = 1800
+_INDEPENDENT_WIKI_DELETE = """
+       AND NOT EXISTS (
+           SELECT 1 FROM knowledge_base.wiki_source_changes c
+            WHERE c.tenant_id = d.tenant_id AND c.knowledge_base_id = d.knowledge_base_id
+              AND c.status IN ('submitting', 'compiling')
+              AND c.removed_sources @> jsonb_build_array(jsonb_build_object('document_id', d.id))
+       )
+"""
 _STALE_WIKI_DELETES_SQL = text("""
     SELECT d.id, d.tenant_id, d.knowledge_base_id, d.updated_at
       FROM knowledge_base.knowledge_documents d
@@ -80,15 +88,17 @@ _STALE_WIKI_DELETES_SQL = text("""
      WHERE d.is_deleted = 0 AND d.status = 'deleting'
        AND k.is_deleted = 0 AND k.kb_type = 'jonex_wiki'
        AND d.updated_at < now() - (:stale_seconds * interval '1 second')
+""" + _INDEPENDENT_WIKI_DELETE + """
      ORDER BY d.updated_at
      LIMIT :batch
 """)
 _CLAIM_WIKI_DELETE_SQL = text("""
-    UPDATE knowledge_base.knowledge_documents
+    UPDATE knowledge_base.knowledge_documents d
        SET updated_at = now()
      WHERE id = :id AND tenant_id = :tenant_id
        AND knowledge_base_id = :knowledge_base_id
        AND is_deleted = 0 AND status = 'deleting' AND updated_at = :updated_at
+""" + _INDEPENDENT_WIKI_DELETE + """
     RETURNING id
 """)
 

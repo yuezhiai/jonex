@@ -159,7 +159,55 @@ def normalize_verified_query_payload(data: dict) -> dict:
         "questions": questions,
         "sql_template": sql_template,
         "params": params,
+        "expected_summary": _normalize_expected_summary(
+            payload.get("expected_summary")),
     }
+
+
+_SUMMARY_KEYS = ("columns", "row_count", "first_row", "totals", "hash")
+_MAX_SUMMARY_LIST = 200
+
+
+def _summary_scalar(value) -> bool:
+    return value is None or isinstance(value, (str, int, float, bool))
+
+
+def _normalize_expected_summary(raw) -> dict:
+    """发布回归期望摘要（方案 §9.5）：只保留已知键，类型不符直接 1001。"""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise _invalid("expected_summary 必须是对象")
+    out: dict = {}
+    for key in _SUMMARY_KEYS:
+        if key not in raw:
+            continue
+        value = raw[key]
+        if key == "columns":
+            if not isinstance(value, list) or len(value) > _MAX_SUMMARY_LIST:
+                raise _invalid("expected_summary.columns 必须是不超过 200 项的数组")
+            out[key] = [str(item) for item in value]
+        elif key == "row_count":
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise _invalid("expected_summary.row_count 必须是非负整数")
+            out[key] = value
+        elif key == "first_row":
+            if not isinstance(value, list) or len(value) > _MAX_SUMMARY_LIST:
+                raise _invalid("expected_summary.first_row 必须是不超过 200 项的数组")
+            if not all(_summary_scalar(item) for item in value):
+                raise _invalid("expected_summary.first_row 只能是标量")
+            out[key] = list(value)
+        elif key == "totals":
+            if not isinstance(value, dict) or len(value) > _MAX_SUMMARY_LIST:
+                raise _invalid("expected_summary.totals 必须是对象")
+            if not all(_summary_scalar(item) for item in value.values()):
+                raise _invalid("expected_summary.totals 只能是标量")
+            out[key] = {str(name): item for name, item in value.items()}
+        elif key == "hash":
+            if not isinstance(value, str) or len(value) > 128:
+                raise _invalid("expected_summary.hash 必须是不超过 128 字符的字符串")
+            out[key] = value
+    return out
 
 
 def _sample_value(param: dict) -> str:
@@ -316,6 +364,76 @@ class Nl2SqlVerifiedQueryService:
             tenant_id, kb_id, verified_query_id, int(expected_version))
         await self.session.commit()
         return True
+
+    async def capture_expected_summary(
+        self, tenant_id: str, kb_id: str, verified_query_id: str,
+        question: str = "",
+    ) -> dict:
+        """执行当前 active 结果并生成 expected_summary（只读）。"""
+        from .data_source_service import DataSourceService
+        from .nl2sql.publish_regression import result_summary
+        from .nl2sql.runner import run_readonly
+
+        tenant_id = require_tenant(tenant_id)
+        await ensure_kb(self.session, kb_id, tenant_id)
+        row = await self.repo.get(tenant_id, kb_id, verified_query_id)
+        if row is None:
+            raise ResourceNotFoundError(message="已验证查询不存在")
+        sample_question = str(question or "").strip()
+        if not sample_question:
+            questions = list(row.questions or [])
+            sample_question = str(questions[0] if questions else "")
+        if not sample_question:
+            raise InvalidParameterError(message="缺少用于抽参的示例问句")
+        engine, schema_map = await self._engine_and_schema(
+            tenant_id, kb_id, row.data_source_id,
+        )
+        validate_activation(
+            row.sql_template or "", list(row.params or []),
+            engine=engine, schema_map=schema_map,
+        )
+        values = verified.extract_params(
+            sample_question, list(row.params or []),
+        )
+        if values is None:
+            raise InvalidParameterError(message="无法从示例问句抽取参数")
+        try:
+            sql = verified.render_template(
+                row.sql_template or "", list(row.params or []), values,
+            )
+        except ValueError as exc:
+            raise InvalidParameterError(message=f"SQL 渲染失败：{exc}") from exc
+        target = await DataSourceService().query_config(
+            tenant_id, row.data_source_id,
+        )
+        if target is None:
+            raise InvalidParameterError(message="数据源没有可用的只读连接")
+        source, cfg = target
+        schema = str((cfg.get("schemas") or [""])[0] or "").strip()
+        if schema:
+            try:
+                import sqlglot
+                from sqlglot import exp
+
+                tree = sqlglot.parse_one(sql, read="postgres")
+                for table in tree.find_all(exp.Table):
+                    if not table.db:
+                        table.set("db", exp.to_identifier(schema))
+                sql = tree.sql(dialect="postgres")
+            except Exception:  # noqa: BLE001 — 解析失败保留原 SQL，交给执行报错
+                pass
+        result = await run_readonly(source, cfg, sql)
+        summary = result_summary(
+            result.get("columns") or [], result.get("rows") or [],
+        )
+        return {
+            "verified_query_id": row.id,
+            "name": row.name,
+            "question": sample_question,
+            "params": values,
+            "sql": sql,
+            "summary": summary,
+        }
 
     async def preview_match(self, tenant_id: str, kb_id: str, data_source_id: str,
                             question: str, *, floor: float = 0.8) -> dict:

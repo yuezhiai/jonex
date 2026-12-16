@@ -37,6 +37,9 @@ class Nl2SqlVerifiedQuery(TenantMixin, TimestampMixin, SoftDeleteMixin, Base):
     questions = Column(JSONB, nullable=False, default=list)
     sql_template = Column(Text, nullable=False, default="")
     params = Column(JSONB, nullable=False, default=list)
+    #: 阶段一：semantic 发布前确定性回归的期望摘要（列/行数/首行/合计/哈希）。
+    #: 空对象 = 只校验可执行，不比较结果值。
+    expected_summary = Column(JSONB, nullable=False, default=dict)
     status = Column(String(16), nullable=False, default=STATUS_DRAFT)
     version = Column(Integer, nullable=False, default=1)
     created_by = Column(String(64), nullable=True)
@@ -54,6 +57,7 @@ class Nl2SqlVerifiedQuery(TenantMixin, TimestampMixin, SoftDeleteMixin, Base):
             "description": self.description or "",
             "questions": list(self.questions or []),
             "params": list(self.params or []),
+            "expected_summary": dict(self.expected_summary or {}),
             "status": self.status,
             "version": self.version,
             "created_by": self.created_by,

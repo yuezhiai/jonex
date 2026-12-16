@@ -61,7 +61,13 @@ class TaskCenterDocumentRepository(BaseRepository[TaskCenterDocument]):
         conditions = [TaskCenterDocument.document_id == document_id]
         if tenant_id is not None:
             conditions.append(TaskCenterDocument.tenant_id == tenant_id)
-        stmt = select(TaskCenterDocument).where(*conditions)
+        stmt = (
+            select(TaskCenterDocument)
+            .where(*conditions)
+            # 武装/交还都是 UPDATE；同一会话里的身份映射可能还留着改前旧值。
+            # 读接管行必须拿库里的实况（尤其是补偿 CAS 要用的 updated_at）。
+            .execution_options(populate_existing=True)
+        )
         if for_update:
             stmt = stmt.with_for_update()
         result = await self.session.execute(stmt)
@@ -366,7 +372,7 @@ class TaskCenterDocumentRepository(BaseRepository[TaskCenterDocument]):
         step_code: str,
         execution_id: str,
         last_step: bool | None = None,
-        step_timeout_seconds: int | None = None,
+        step_timeout_seconds: int,
     ) -> bool:
         """本步开始：写 `current_step` / `execution_id` / `step_started_at`。
 
@@ -398,7 +404,8 @@ class TaskCenterDocumentRepository(BaseRepository[TaskCenterDocument]):
                 # 看门狗收口时据此决定要不要把接管行置 `released`，
                 # 不再写死「只有 compile 才是最后一步」。
                 last_step=last_step,
-                # 编排给的超时（2026-11-27）：运行方据此自己判超时；None = 老任务中心没带
+                # 编排给的超时（2026-11-27，2026-12-14 起必填）：运行方据此自己判超时；
+                # 任务中心是唯一来源，没有本地回落常数。
                 step_timeout_seconds=step_timeout_seconds,
                 step_started_at=datetime.now(),
                 # **必须清掉上一轮的下游任务号**：`task_stopped` 通知丢失等情况下，
@@ -581,6 +588,8 @@ class TaskCenterDocumentRepository(BaseRepository[TaskCenterDocument]):
             # 新一轮开始 —— 上一次的收口报文**作废**（否则管理方来问时会拿到上一轮的
             # 那份报文，把这一次的「还没跑」读成「已经成了」，还会拿旧产出去派下游）。
             "last_report": None,
+            # 显式刷新快照时间：调用方拿它做失败补偿的 CAS（旧武装不能被新武装的补偿拆掉）。
+            "updated_at": datetime.now(),
         }
         if clear_handled:
             values["handled_execution_id"] = None

@@ -2,6 +2,8 @@
 # -*- coding:utf-8 -*-
 """Repository for KnowledgeInfo."""
 
+import re
+
 from sqlalchemy import text
 
 from jonex_core.common.repository import BaseRepository
@@ -21,7 +23,20 @@ _HARD_DELETE_TABLES = (
     "ontology_template_bindings",
     "ontology_compiled_schemas",
     "llm_wiki_schemas",
+    "kb_semantic_publications",
+    "kb_data_transformation_versions",
+    "kb_data_ingestion_runs",
+    "kb_managed_ingestion_batches",
 )
+
+_SAFE_IDENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
+
+
+def _quoted_ident(name: str) -> str | None:
+    value = str(name or "")
+    if not _SAFE_IDENT_RE.match(value):
+        return None
+    return f'"{value}"'
 
 
 async def cleanup_kb_residue(session, tenant_id: str, kb_id: str) -> dict:
@@ -72,6 +87,59 @@ async def cleanup_kb_residue(session, tenant_id: str, kb_id: str) -> dict:
         )
         counts["document_tags"] = result.rowcount or 0
 
+    # semantic 发布物理表（kb_sem_*）必须逐表 DROP；元数据行在下方硬删表清单里。
+    # 与 publish 共用锁顺序（KB → 文档 → 资产）：先锁再重读目标，避免「扫描之后
+    # 才冒出的发布」在删库提交后留下 active 表/发布记录。
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+        {"key": f"semantic-publish-kb:{tenant_id}:{kb_id}"},
+    )
+    for doc_id in sorted(doc_ids):
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+            {"key": f"semantic-publish-doc:{tenant_id}:{kb_id}:{doc_id}"},
+        )
+    asset_ids: set[str] = set()
+    for sql in (
+        "SELECT DISTINCT asset_id FROM knowledge_base.kb_semantic_publications "
+        " WHERE tenant_id = :tenant_id AND knowledge_base_id = :kb_id",
+        "SELECT DISTINCT asset_id FROM knowledge_base.kb_data_ingestion_runs "
+        " WHERE tenant_id = :tenant_id AND knowledge_base_id = :kb_id",
+        "SELECT DISTINCT asset_id FROM knowledge_base.kb_data_transformation_versions "
+        " WHERE tenant_id = :tenant_id AND knowledge_base_id = :kb_id",
+        "SELECT DISTINCT asset_id FROM knowledge_base.kb_managed_ingestion_batches "
+        " WHERE tenant_id = :tenant_id AND knowledge_base_id = :kb_id",
+    ):
+        rows = (await session.execute(
+            text(sql), {"tenant_id": tenant_id, "kb_id": kb_id},
+        )).scalars().all()
+        asset_ids.update(str(value) for value in rows if value)
+    for asset_id in sorted(asset_ids):
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+            {"key": f"semantic-publish:{tenant_id}:{kb_id}:{asset_id}"},
+        )
+    semantic_rows = (await session.execute(
+        text("""
+            SELECT asset_id, semantic_schema, table_name
+              FROM knowledge_base.kb_semantic_publications
+             WHERE tenant_id = :tenant_id AND knowledge_base_id = :kb_id
+        """),
+        {"tenant_id": tenant_id, "kb_id": kb_id},
+    )).mappings().all()
+    dropped_tables = 0
+    for row in semantic_rows:
+        schema = _quoted_ident(str(row.get("semantic_schema") or ""))
+        table = _quoted_ident(str(row.get("table_name") or ""))
+        if not schema or not table:
+            continue
+        prev_table = _quoted_ident(str(row.get("table_name") or "") + "__prev")
+        await session.execute(text(f"DROP TABLE IF EXISTS {schema}.{table}"))
+        if prev_table:
+            await session.execute(text(f"DROP TABLE IF EXISTS {schema}.{prev_table}"))
+        dropped_tables += 1
+    counts["deleted"]["kb_semantic_publication_tables"] = dropped_tables
+
     result = await session.execute(
         text("""
             UPDATE knowledge_base.knowledge_documents
@@ -115,3 +183,4 @@ async def cleanup_kb_residue(session, tenant_id: str, kb_id: str) -> dict:
 
 class KnowledgeInfoRepository(BaseRepository[KnowledgeInfo]):
     model = KnowledgeInfo
+    resource_label = "err.entity.knowledge_base"

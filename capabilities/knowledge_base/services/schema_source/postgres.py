@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional
+from typing import Any, AsyncIterator, Optional
 
 from .base import CatalogColumn, CatalogForeignKey, CatalogTable, SchemaCatalog
 
@@ -90,7 +90,11 @@ class PostgresSchemaSource:
 
     @staticmethod
     def _schemas(cfg: dict[str, Any]) -> list[str]:
-        raw = cfg.get("schemas") or cfg.get("schema") or ["public"]
+        raw = cfg.get("schemas") or cfg.get("schema")
+        if not raw and cfg.get("require_explicit_schema"):
+            # 虚拟语义发布禁止空值回退 public：没有显式 schema 就是配置错误。
+            raise ValueError("虚拟语义发布必须显式配置 semantic schema")
+        raw = raw or ["public"]
         if isinstance(raw, str):
             raw = [raw]
         return [s for s in (str(x).strip() for x in raw) if s] or ["public"]
@@ -98,6 +102,21 @@ class PostgresSchemaSource:
     async def _connect(self, cfg: dict[str, Any]):
         import asyncpg
 
+        server_settings: dict[str, str] = {}
+        raw_schema = cfg.get("semantic_schema") or cfg.get("schema")
+        if raw_schema:
+            schema = (
+                str(raw_schema[0]).strip()
+                if isinstance(raw_schema, (list, tuple)) and raw_schema
+                else str(raw_schema).strip()
+            )
+            if schema:
+                # 只把发布契约的 schema 放进 search_path；裸表名不会落到 public
+                # 或其他 schema。
+                server_settings["search_path"] = schema
+        timeout_ms = cfg.get("statement_timeout_ms")
+        if timeout_ms:
+            server_settings["statement_timeout"] = str(int(timeout_ms))
         return await asyncpg.connect(
             host=cfg.get("host"),
             port=int(cfg.get("port") or 5432),
@@ -105,6 +124,7 @@ class PostgresSchemaSource:
             password=cfg.get("password") or "",
             database=cfg.get("database"),
             timeout=float(cfg.get("timeout") or 10),
+            server_settings=server_settings or None,
         )
 
     async def test_connection(self, cfg: dict[str, Any]) -> dict:
@@ -143,6 +163,37 @@ class PostgresSchemaSource:
                 "rows": [list(r.values()) for r in records],
                 "row_count": len(records),
             }
+        finally:
+            await conn.close()
+
+    async def stream_query(
+        self, cfg: dict[str, Any], sql: str, *,
+        batch_size: int = 5000, timeout: float = 1800,
+    ) -> AsyncIterator[tuple[list[str], list[list[Any]]]]:
+        """流式读取一条只读 SQL（受管入湖专用）。
+
+        在**同一个只读 repeatable-read 事务**里创建游标，保证整次抽取看到同一个
+        源库快照；分批 yield `(columns, rows)`，调用方不需要把全表放进内存。
+        """
+        import asyncpg
+
+        conn = await self._connect({**cfg, "timeout": timeout})
+        try:
+            async with conn.transaction(
+                isolation="repeatable_read", readonly=True,
+            ):
+                stmt = await conn.prepare(sql)
+                columns = [attr.name for attr in stmt.get_attributes()]
+                size = max(1, int(batch_size))
+                cursor = stmt.cursor(prefetch=size)
+                batch: list[list[Any]] = []
+                async for record in cursor:
+                    batch.append([record[name] for name in columns])
+                    if len(batch) >= size:
+                        yield columns, batch
+                        batch = []
+                if batch:
+                    yield columns, batch
         finally:
             await conn.close()
 

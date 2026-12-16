@@ -43,6 +43,7 @@ from ..repository.knowledge_info_repository import KnowledgeInfoRepository
 from ..repository.similarity_repository import KnowledgeSimilarityRepository
 from ..repository.task_center_repository import TaskCenterDocumentRepository
 from .kb_type_service import LLM_WIKI_TYPES, get_kb_type_or_none
+from .wiki_source_changes import ensure_wiki_source_member_mutable
 
 logger = logging.getLogger(__name__)
 
@@ -684,6 +685,9 @@ class DocumentSimilarityService:
 
             # ── 版本行 + 文档行 + 建议状态：同一事务提交 ──
             async with get_db_session() as session:
+                if kb_type == "jonex_wiki":
+                    await ensure_wiki_source_member_mutable(session, tenant_id, kb_id, source_document_id)
+                    await ensure_wiki_source_member_mutable(session, tenant_id, kb_id, target_id)
                 # 行锁重读：并发删除 / 重解析 / 另一次合并必须在这里被挡住。
                 source = (await session.execute(
                     select(KnowledgeDocument).where(
@@ -722,6 +726,7 @@ class DocumentSimilarityService:
                     raise ResourceConflictError(message=handled)
 
                 version_repo = KnowledgeDocumentVersionRepository(session)
+                upload_seq = await version_repo.allocate_wiki_upload_seq(tenant_id, target_kb_id)
                 version_no = await version_repo.next_version_no(tenant_id, target_id)
                 await version_repo.create(
                     KnowledgeDocumentVersion(
@@ -736,6 +741,7 @@ class DocumentSimilarityService:
                         content_hash=source_content_hash,
                         source="merge",
                         created_by=username or user_id,
+                        upload_seq=upload_seq,
                     )
                 )
 
