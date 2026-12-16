@@ -367,7 +367,7 @@ async def _call_kb_capability_mcp(
 async def _require_active_mcp_key(tenant_id: str, mcp_key_id: str) -> None:
     """校验 MCP Key 归属与租户可用性。
 
-    与 ``mcp_server/auth.py::find_by_key_hash`` 同口径：Key 必须存在、属于
+    与 ``mcp_server/auth/key.py::find_by_key_hashes`` 同口径：Key 必须存在、属于
     请求声明的租户、未撤销/停用/软删/过期，且所属租户 active。失败统一 401、
     不区分失败原因，避免持有内部 Key 的调用方枚举租户与 Key。
     """

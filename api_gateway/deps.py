@@ -66,4 +66,7 @@ def raise_from_capability_result(result: dict):
         message=result.get("message"),
         details=result.get("details") or None,
         params=result.get("params") or None,
+        # 能力侧已声明的 key 原样沿用（同一语义跨能力一致）；老信封没有该字段时
+        # 回落到异常类按 code 推导的默认 key。
+        error_key=result.get("error_key") or None,
     )

@@ -17,7 +17,7 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import date
 from typing import Any, List, Optional
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 from uuid import uuid4
 
 import httpx
@@ -37,8 +37,10 @@ from api_gateway.identity import (
 from jonex_core.common.crypto import (
     generate_query_image_token,
     generate_view_token,
+    generate_wiki_original_token,
     verify_query_image_token,
     verify_view_token,
+    verify_wiki_original_token,
 )
 from jonex_core.common.monitor_collector import attempt_span
 from pydantic.v1 import BaseModel, Field
@@ -1447,7 +1449,13 @@ async def _wiki_session_frames(request: Request, session_id: str, user_id: Optio
             yield "event: complete\ndata: " + json.dumps(state["result"], ensure_ascii=False) + "\n\n"
             return
         if status in ("failed", "cancelled"):
-            yield "event: error\ndata: " + json.dumps({"message": state.get("error") or status}) + "\n\n"
+            from jonex_core.common.wiki_search_session import FOLLOWUP_MESSAGES
+
+            error = {"message": state.get("error") or status}
+            code = state.get("error_code")
+            if code in FOLLOWUP_MESSAGES:
+                error = {"message": FOLLOWUP_MESSAGES[code], "code": code}
+            yield "event: error\ndata: " + json.dumps(error) + "\n\n"
             return
         public = json.dumps({"events": state["events"], "status": status}, ensure_ascii=False)
         if public != previous:
@@ -1533,10 +1541,22 @@ class WikiEvidenceRequest(BaseModel):
     handle: str
 
 
+def _wiki_original_url(tenant_id: str, user_id: str, kb_id: str, document_id: str, revision: str) -> str:
+    token = generate_wiki_original_token(tenant_id, user_id, kb_id, document_id, revision)
+    query = urlencode({"knowledge_base_id": kb_id, "revision": revision, "token": token})
+    return f"/api/v1/knowledge-base/wiki/source-original/{quote(document_id, safe='')}?{query}"
+
+
 @router.post("/search/jonex_wiki/evidence", summary="查看 Wiki 查询的原文证据位置")
 async def wiki_evidence(request: Request, payload: WikiEvidenceRequest):
+    user_id = _extract_user_id(request)
     result = await _call_kb_capability(request, "resolve_wiki_evidence",
-                                      _schema_payload(payload), user_id=_extract_user_id(request))
+                                      _schema_payload(payload), user_id=user_id)
+    document_id, revision = result.get("document_id"), result.get("bundle_sha")
+    if user_id and document_id and isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{64}", revision):
+        result = {**result, "original_url": _wiki_original_url(
+            extract_tenant_id(request), user_id, payload.knowledge_base_id, document_id, revision,
+        )}
     return success_response(data=result)
 
 
@@ -2365,14 +2385,37 @@ async def get_parse_result_graph(
 async def get_parse_result_wiki_page(
     request: Request,
     knowledge_base_id: str = Query(..., min_length=1, max_length=128, description="知识库 ID"),
-    path: str = Query(..., min_length=1, max_length=256, description="wiki 相对路径，如 entities/xxx"),
+    path: str = Query(..., min_length=1, max_length=512, description="wiki 相对路径，如 entities/xxx"),
+    bundle_sha: Optional[str] = Query(None, regex=r"^[a-f0-9]{64}$"),
 ):
     """读取单个 Wiki 页面 markdown（实体/概念/摘要页正文）。"""
     result = await _call_kb_capability(
         request, "get_wiki_page",
-        {"knowledge_base_id": knowledge_base_id, "path": path},
+        {"knowledge_base_id": knowledge_base_id, "path": path, **({"bundle_sha": bundle_sha} if bundle_sha else {})},
     )
-    return success_response(data=result)
+    user_id, revision = _extract_user_id(request), result.get("bundle_sha")
+    references = result.get("references")
+    signed = False
+    if (user_id and isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{64}", revision)
+            and isinstance(references, list)):
+        tenant_id = extract_tenant_id(request)
+        references = list(references)
+        for index, ref in enumerate(references):
+            if not isinstance(ref, dict) or not isinstance(ref.get("document_id"), str) or not ref["document_id"]:
+                continue
+            mime_type = str(ref.get("mime_type") or "").lower()
+            file_name = str(ref.get("file_name") or "").lower()
+            if mime_type == "application/pdf" or (
+                mime_type in {"", "application/octet-stream"} and file_name.endswith(".pdf")
+            ):
+                references[index] = {**ref, "original_url": _wiki_original_url(
+                    tenant_id, user_id, knowledge_base_id, ref["document_id"], revision,
+                )}
+                signed = True
+    response = success_response(data={**result, "references": references} if signed else result)
+    if signed:
+        response.headers["Cache-Control"] = "private, no-store"
+    return response
 
 
 @router.get("/wiki/compilation", summary="读取 Wiki 编译状态")
@@ -2395,6 +2438,142 @@ async def pause_wiki_compilation(request: Request, payload: ParseResultScopeRequ
 async def resume_wiki_compilation(request: Request, payload: ParseResultScopeRequest = Body(...)):
     result = await _call_kb_capability(request, "resume_wiki_compilation", _schema_payload(payload))
     return success_response(data=result)
+
+
+class WikiSourceChangeRequest(BaseModel):
+    knowledge_base_id: str = Field(..., min_length=1, max_length=128)
+    change_id: str = Field(..., min_length=1, max_length=64)
+    parent_bundle: Optional[str] = Field(None, min_length=64, max_length=64)
+    add_document_ids: list[str] = Field(..., min_items=1, max_items=50)
+    remove_document_ids: list[str] = Field(..., min_items=1, max_items=50)
+
+
+@router.post("/wiki/source-changes", summary="确认一批 Wiki 来源的新增和撤回")
+async def confirm_wiki_source_change(request: Request, payload: WikiSourceChangeRequest):
+    result = await _call_kb_capability(request, "confirm_wiki_source_change", _schema_payload(payload))
+    return success_response(data=result)
+
+
+@router.get("/wiki/source-changes/{change_id}", summary="读取已确认的 Wiki 来源变更状态")
+async def get_wiki_source_change(
+    request: Request, change_id: str = Path(..., min_length=1, max_length=64),
+    knowledge_base_id: str = Query(..., min_length=1, max_length=128),
+):
+    result = await _call_kb_capability(request, "get_wiki_source_change",
+        {"knowledge_base_id": knowledge_base_id, "change_id": change_id})
+    return success_response(data=result)
+
+
+class WikiAuthoredArticleRequest(BaseModel):
+    path: str = Field(..., min_length=1, max_length=512)
+    title: str = Field(..., min_length=1, max_length=256)
+    markdown: str = Field(..., max_length=512 * 1024)
+    base_revision: str = Field(..., regex=r"^[a-f0-9]{64}$")
+    expected_revision: int = Field(..., ge=0)
+    resolved_conflicts: list[str] = Field(default_factory=list, max_items=50)
+
+
+class WikiAuthoredOutlineRequest(BaseModel):
+    outline: dict[str, Any]
+    base_revision: str = Field(..., regex=r"^[a-f0-9]{64}$")
+    expected_revision: int = Field(..., ge=0)
+
+
+class WikiAuthoredPublishRequest(BaseModel):
+    request_id: str = Field(..., regex=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+    base_revision: str = Field(..., regex=r"^[a-f0-9]{64}$")
+    revisions: dict[str, int]
+    outline_revision: Optional[int] = Field(None, ge=0)
+
+
+class WikiAuthoredRestoreRequest(BaseModel):
+    base_revision: str = Field(..., regex=r"^[a-f0-9]{64}$")
+    target_revision: str = Field(..., regex=r"^[a-f0-9]{64}$")
+
+
+@router.get("/wiki/authored-edit/workspace", summary="读取 Wiki 编辑工作区")
+async def get_wiki_authored_workspace(request: Request, knowledge_base_id: str = Query(..., max_length=128)):
+    result = await _call_kb_capability(request, "get_wiki_authored_workspace",
+                                       {"knowledge_base_id": knowledge_base_id})
+    return success_response(data=result)
+
+
+@router.get("/wiki/authored-edit/article", summary="读取 Wiki 文章编辑稿")
+async def get_wiki_authored_article(
+    request: Request, knowledge_base_id: str = Query(..., max_length=128),
+    path: str = Query(..., min_length=1, max_length=512),
+):
+    result = await _call_kb_capability(request, "get_wiki_authored_article",
+                                       {"knowledge_base_id": knowledge_base_id, "path": path})
+    return success_response(data=result)
+
+
+@router.put("/wiki/authored-edit/article", summary="保存 Wiki 文章草稿")
+async def save_wiki_authored_article(
+    request: Request, payload: WikiAuthoredArticleRequest, knowledge_base_id: str = Query(..., max_length=128),
+):
+    result = await _call_kb_capability(request, "save_wiki_authored_article",
+        {"knowledge_base_id": knowledge_base_id, **_schema_payload(payload)}, retry_transport=False)
+    return success_response(data=result)
+
+
+@router.put("/wiki/authored-edit/outline", summary="保存 Wiki 目录草稿")
+async def save_wiki_authored_outline(
+    request: Request, payload: WikiAuthoredOutlineRequest, knowledge_base_id: str = Query(..., max_length=128),
+):
+    result = await _call_kb_capability(request, "save_wiki_authored_outline",
+        {"knowledge_base_id": knowledge_base_id, **_schema_payload(payload)}, retry_transport=False)
+    return success_response(data=result)
+
+
+@router.post("/wiki/authored-edit/publish", summary="批量发布 Wiki 草稿")
+async def publish_wiki_authored(
+    request: Request, payload: WikiAuthoredPublishRequest, knowledge_base_id: str = Query(..., max_length=128),
+):
+    result = await _call_kb_capability(request, "publish_wiki_authored",
+                                      {"knowledge_base_id": knowledge_base_id, **_schema_payload(payload)})
+    return success_response(data=result)
+
+
+@router.post("/wiki/authored-edit/restore", summary="恢复 Wiki 上一发布版")
+async def restore_wiki_authored(
+    request: Request, payload: WikiAuthoredRestoreRequest, knowledge_base_id: str = Query(..., max_length=128),
+):
+    result = await _call_kb_capability(request, "restore_wiki_authored",
+        {"knowledge_base_id": knowledge_base_id, **_schema_payload(payload)}, retry_transport=False)
+    return success_response(data=result)
+
+
+@router.post("/wiki/authored-edit/assets", summary="上传 Wiki 草稿图片")
+async def upload_wiki_authored_asset(
+    request: Request, file: UploadFile = File(...), knowledge_base_id: str = Query(..., max_length=128),
+):
+    limit = 2 * 1024 * 1024
+    content = await file.read(limit + 1)
+    if len(content) > limit:
+        raise HTTPException(413, detail="图片须小于 2 MiB")
+    result = await _call_kb_capability(request, "upload_wiki_authored_asset",
+        {"knowledge_base_id": knowledge_base_id, "filename": file.filename,
+         "content_base64": base64.b64encode(content).decode("ascii")})
+    return success_response(data=result)
+
+
+@router.get("/wiki/authored-edit/assets/{asset_id}", summary="读取 Wiki 编校图片")
+async def get_wiki_authored_asset(
+    request: Request, asset_id: str = Path(..., regex=r"^[a-f0-9]{64}$"),
+    knowledge_base_id: str = Query(..., max_length=128), draft: bool = Query(False),
+    bundle_sha: Optional[str] = Query(None, regex=r"^[a-f0-9]{64}$"),
+):
+    action = "get_wiki_draft_asset" if draft else "get_wiki_authored_asset"
+    result = await _call_kb_capability(request, action, {
+        "knowledge_base_id": knowledge_base_id, "asset_id": asset_id, "bundle_sha": bundle_sha or "",
+    })
+    return Response(
+        content=base64.b64decode(result["content_base64"], validate=True),
+        media_type=result["media_type"], headers={
+            "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @router.get("/parse-results/wiki-contents", summary="列出 OpenKB Wiki 页面树（按文档过滤，缺省=KB 级）")
@@ -2425,6 +2604,21 @@ async def get_parse_result_wiki_contents(
 # 查询参数式风格与上方 wiki 阅读接口保持一致。
 
 
+@router.get("/wiki/compile-history", summary="读取 Wiki 整库编译记录或保留版本的页面")
+async def get_wiki_compile_history(
+    request: Request,
+    knowledge_base_id: str = Query(..., min_length=1, max_length=128),
+    revision: str = Query(default="", max_length=64),
+    document_id: str = Query(default="", max_length=64),
+    path: str = Query(default="", max_length=512),
+):
+    result = await _call_kb_capability(request, "get_wiki_compile_history", {
+        "knowledge_base_id": knowledge_base_id, "revision": revision,
+        "document_id": document_id, "path": path,
+    })
+    return success_response(data=result)
+
+
 @router.get("/wiki/outline", summary="读取 Wiki 阅读目录 + 页面清单")
 async def get_wiki_outline(
     request: Request,
@@ -2433,9 +2627,12 @@ async def get_wiki_outline(
         None, max_length=64,
         description="文档 ID：非空则返回该文档的页面子集与目录投影（文档详情页的 Wiki 界面）",
     ),
+    bundle_sha: Optional[str] = Query(None, regex=r"^[a-f0-9]{64}$"),
 ):
     """返回目录（未生成时 outline=null）与扁平页面清单（阅读页/搜索/链接校验共用）。"""
     payload: dict[str, Any] = {"knowledge_base_id": knowledge_base_id}
+    if bundle_sha:
+        payload["bundle_sha"] = bundle_sha
     if document_id:
         payload["document_id"] = document_id
     result = await _call_kb_capability(request, "get_wiki_outline", payload)
@@ -2471,9 +2668,12 @@ async def get_wiki_backlinks(
     knowledge_base_id: str = Query(..., min_length=1, max_length=128, description="知识库 ID"),
     path: str = Query(..., min_length=1, max_length=256, description="页面 canonical 路径，如 corporate-governance/audit-committee.md"),
     document_id: Optional[str] = Query(default=None, max_length=64, description="仅统计来自该文档的页面"),
+    bundle_sha: Optional[str] = Query(None, regex=r"^[a-f0-9]{64}$"),
 ):
     """「链入本页」：frontmatter 页间链接 + 正文首次提及（与正文蓝链同口径）。"""
     payload: dict = {"knowledge_base_id": knowledge_base_id, "path": path}
+    if bundle_sha:
+        payload["bundle_sha"] = bundle_sha
     if document_id:
         payload["document_id"] = document_id
     result = await _call_kb_capability(request, "get_wiki_backlinks", payload)
@@ -4017,6 +4217,24 @@ async def delete_verified_query(
     return success_response(data=result)
 
 
+@router.post("/verified-queries/{verified_query_id}/capture-summary",
+             summary="采集已验证查询期望摘要")
+async def capture_verified_query_summary(
+    request: Request,
+    verified_query_id: str,
+    payload: dict = Body(default={}),
+):
+    body = {
+        "verified_query_id": verified_query_id,
+        "knowledge_base_id": payload.get("knowledge_base_id"),
+        "question": payload.get("question") or "",
+    }
+    result = await _call_kb_capability(
+        request, "capture_verified_query_summary", body,
+        user_id=_extract_user_id(request))
+    return success_response(data=result)
+
+
 @router.post("/verified-queries/preview-match", summary="预览已验证查询匹配")
 async def preview_verified_query_match(request: Request, payload: dict = Body(...)):
     result = await _call_kb_capability(
@@ -4715,6 +4933,21 @@ async def import_abstract_schema(request: Request, payload: dict = Body(...)):
     return success_response(data=result)
 
 
+@router.post(
+    "/ontology/abstract-schema/export",
+    summary="导出抽象 schema（含落点语义标签，跨系统导入用）",
+)
+async def export_abstract_schema(request: Request, payload: dict = Body(...)):
+    """导出当前 KB 的抽象 schema。
+
+    与 `GET /ontology/abstract-schema` 的差异：每个落点额外带
+    `entity_label` / `attribute_label`（目标文件表显示名 / 列描述），导入方即使
+    物理列名不同也能按标签重映射；不含标脏/孤儿等读时派生信息。
+    """
+    result = await _call_kb_capability(request, "export_abstract_schema", payload)
+    return success_response(data=result)
+
+
 # ── 抽象 schema 保存历史（spec 2026-10-27 §4）───────────────────
 #
 # 每次公开保存（手动保存 / 确认 / TBox 导入 / 还原）都会留一条内容快照。
@@ -5385,6 +5618,102 @@ async def delete_ontology_relation(
 # 数据源接入方式 /api/v1/knowledge-base/data-sources
 # ════════════════════════════════════════════════════════════
 
+# ════════════════════════════════════════════════════════════
+# 结构化数据资产（阶段一）：文件表格 → semantic 发布
+# ════════════════════════════════════════════════════════════
+
+@router.post("/structured-data-assets/table-regions", summary="文件表格的 sheet / 表区域清单")
+async def list_document_table_regions(request: Request, payload: dict = Body(...)):
+    """发布抽屉的级联下拉：某文件有哪些 sheet、每个 sheet 有哪些表区域。"""
+    body = {
+        key: payload.get(key)
+        for key in ("knowledge_base_id", "document_id")
+        if payload.get(key) is not None
+    }
+    result = await _call_kb_capability(
+        request, "list_document_table_regions", body,
+        user_id=_extract_user_id(request),
+    )
+    return success_response(data=result)
+
+
+@router.post("/structured-data-assets/preview", summary="预览文件表格的 semantic 转换")
+async def preview_structured_data_asset(request: Request, payload: dict = Body(...)):
+    """只读原文件生成转换预览（spec / 样例 / 质量告警），不写任何表。"""
+    body = {
+        key: payload.get(key)
+        for key in (
+            "knowledge_base_id", "document_id", "sheet_index", "table_index",
+            "transform",
+        )
+        if payload.get(key) is not None
+    }
+    result = await _call_kb_capability(
+        request, "preview_structured_data_asset", body,
+        user_id=_extract_user_id(request),
+    )
+    return success_response(data=result)
+
+
+@router.post("/structured-data-assets/publish", summary="确认发布文件表格为 semantic 表")
+async def publish_structured_data_asset(request: Request, payload: dict = Body(...)):
+    """人工确认后发布；`confirmed` 必须为 true，`expected_spec_hash` 用于乐观锁。"""
+    body = {
+        key: payload.get(key)
+        for key in (
+            "knowledge_base_id", "document_id", "sheet_index", "table_index",
+            "expected_spec_hash", "confirmed", "transform",
+        )
+        if payload.get(key) is not None
+    }
+    result = await _call_kb_capability(
+        request, "publish_structured_data_asset", body,
+        user_id=_extract_user_id(request),
+    )
+    return success_response(data=result)
+
+
+@router.post("/structured-data-assets/rollback", summary="回滚 semantic 发布到上一版")
+async def rollback_structured_data_asset(request: Request, payload: dict = Body(...)):
+    body = {
+        key: payload.get(key)
+        for key in ("knowledge_base_id", "asset_id")
+        if payload.get(key) is not None
+    }
+    result = await _call_kb_capability(
+        request, "rollback_structured_data_asset", body,
+        user_id=_extract_user_id(request),
+    )
+    return success_response(data=result)
+
+
+@router.post("/structured-data-assets/scan", summary="扫描并补建待发布数据资产记录")
+async def scan_structured_data_assets(request: Request, payload: dict = Body(...)):
+    """对已就绪的表格文件补跑自动发布/待处理记录（存量文档补偿）。"""
+    body = {
+        key: payload.get(key)
+        for key in ("knowledge_base_id",)
+        if payload.get(key) is not None
+    }
+    result = await _call_kb_capability(
+        request, "scan_structured_assets", body,
+        user_id=_extract_user_id(request),
+    )
+    return success_response(data=result)
+
+
+@router.get("/structured-data-assets", summary="列出 semantic 发布记录")
+async def list_structured_data_assets(
+    request: Request,
+    knowledge_base_id: str = Query(..., min_length=1, max_length=128),
+):
+    result = await _call_kb_capability(
+        request, "list_structured_data_assets",
+        {"knowledge_base_id": knowledge_base_id},
+    )
+    return success_response(data=result)
+
+
 @router.get("/data-sources", summary="数据源列表")
 async def list_data_sources(
     request: Request,
@@ -5473,12 +5802,20 @@ async def suggest_lineage_forbidden_pairs(request: Request, ds_id: str,
 
 
 @router.get("/data-sources/{ds_id}/catalog", summary="读数据库数据源的库表结构")
-async def read_data_source_catalog(request: Request, ds_id: str):
+async def read_data_source_catalog(
+    request: Request,
+    ds_id: str,
+    schema_name: str = Query("", description="显式 schema；不传时读数据源配置的 schema"),
+):
     """读取数据库数据源的表/列/主键/外键/注释。
 
     只查 information_schema，**不读业务数据行**。仅 access_type=database 的数据源可用。
+    传 `schema_name` 时只读该显式 schema，供受管入湖的表名下拉使用。
     """
-    result = await _call_kb_capability(request, "read_data_source_catalog", {"ds_id": ds_id})
+    payload = {"ds_id": ds_id}
+    if schema_name.strip():
+        payload["schema_name"] = schema_name.strip()
+    result = await _call_kb_capability(request, "read_data_source_catalog", payload)
     return success_response(data=result)
 
 
@@ -5511,6 +5848,13 @@ async def ask_data_source(request: Request, payload: dict = Body(...)):
     | `not_answerable` | 模型认为这些列答不了这个问题 | 否 |
     | `rejected_unsafe_sql` | 生成的 SQL 未过安全闸（**附 `rejected_sql`，绝不执行**） | 否 |
     | `rejected_sensitive` | 生成的 SQL 被治理策略拒（密级/标签/行过滤，**附 `rejected_sql`**） | 否 |
+    | `virtual_source_not_published` | 虚拟语义源没有 active 发布（含已归档） | 否（先发布） |
+    | `managed_source_snapshot_only` | 数据源已启用受管入湖，外部库实时查询已关闭 | 否（查平台快照） |
+    | `virtual_join_not_allowed` | SQL 的表/字段/Join 超出虚拟发布契约（**附 `rejected_sql`**） | 否 |
+    | `virtual_source_timeout` | 虚拟源执行超时 | **是** |
+    | `virtual_source_unavailable` | 虚拟源连接/网络不可用 | **是** |
+    | `virtual_source_readonly_violation` | 虚拟源只读权限校验失败 | 否（改账号权限） |
+    | `virtual_concurrency_limit` | 虚拟源并发已达发布上限 | **是** |
     | `llm_failed` | 生成 SQL 那次调用失败（超时/传输/坏答案） | **是** |
     | `exec_failed` | 执行失败（连不上/超时/方言/权限，**附 `sql`**） | **是** |
 
@@ -5546,8 +5890,186 @@ async def ask_metric(request: Request, payload: dict = Body(...)):
     return success_response(data=result)
 
 
+@router.post(
+    "/data-sources/{ds_id}/virtual-publications/preview",
+    summary="预览外部 PostgreSQL 虚拟语义发布",
+)
+async def preview_virtual_semantic_publication(
+    request: Request, ds_id: str, payload: dict = Body(...),
+):
+    """读取显式 schema 的 catalog，列出可发布的表/列/外键。
+
+    只读，不写发布记录、不生成编译 Schema。`schema_name` 必填，空值不会
+    回退 `public`。
+    """
+    payload["data_source_id"] = ds_id
+    result = await _call_kb_capability(
+        request, "preview_virtual_semantic_publication", payload)
+    return success_response(data=result)
+
+
+@router.post(
+    "/data-sources/{ds_id}/virtual-publications/infer-columns",
+    summary="自动推断虚拟语义列元数据（显示名/单位/精度/维度）",
+)
+async def infer_virtual_publication_columns(
+    request: Request, ds_id: str, payload: dict = Body(...),
+):
+    """为发布契约预填列元数据；只读 catalog，不写发布记录。
+
+    返回每列的建议值与置信度（high/medium/low），前端只要求人复核低置信度。
+    """
+    payload["data_source_id"] = ds_id
+    result = await _call_kb_capability(
+        request, "infer_virtual_publication_columns", payload)
+    return success_response(data=result)
+
+
+@router.post(
+    "/data-sources/{ds_id}/virtual-publications",
+    summary="发布外部 PostgreSQL 虚拟语义契约",
+)
+async def publish_virtual_semantic_publication(
+    request: Request, ds_id: str, payload: dict = Body(...),
+):
+    """校验只读角色权限、过滤 catalog、生成编译 Schema，并原子激活发布。
+
+    `contract_exclusions`（黑名单）或 `table_allowlist`（旧白名单）决定模型
+    能看到哪些对象；未发布对象不会进入候选召回或 SQL allowlist。
+    """
+    payload["data_source_id"] = ds_id
+    result = await _call_kb_capability(
+        request, "publish_virtual_semantic_publication", payload)
+    return success_response(data=result)
+
+
+@router.get(
+    "/data-sources/{ds_id}/virtual-publications",
+    summary="虚拟语义发布记录列表",
+)
+async def list_virtual_semantic_publications(
+    request: Request, ds_id: str,
+    knowledge_base_id: str = Query(..., min_length=1),
+):
+    result = await _call_kb_capability(
+        request, "list_virtual_semantic_publications",
+        {"knowledge_base_id": knowledge_base_id, "data_source_id": ds_id},
+    )
+    return success_response(data=result)
+
+
+@router.get(
+    "/virtual-publications/{publication_id}",
+    summary="虚拟语义发布记录详情",
+)
+async def get_virtual_semantic_publication(
+    request: Request, publication_id: str,
+    knowledge_base_id: str = Query(..., min_length=1),
+):
+    result = await _call_kb_capability(
+        request, "get_virtual_semantic_publication",
+        {"knowledge_base_id": knowledge_base_id,
+         "publication_id": publication_id},
+    )
+    return success_response(data=result)
+
+
+@router.post(
+    "/virtual-publications/{publication_id}/archive",
+    summary="归档虚拟语义发布",
+)
+async def archive_virtual_semantic_publication(
+    request: Request, publication_id: str, payload: dict = Body(...),
+):
+    """归档后该源不再有 active 发布，查询会明确返回不可用，不回落旧对象。"""
+    payload["publication_id"] = publication_id
+    result = await _call_kb_capability(
+        request, "archive_virtual_semantic_publication", payload)
+    return success_response(data=result)
+
+
+@router.post(
+    "/data-sources/{ds_id}/managed-publications/preview",
+    summary="预览外部 PostgreSQL 受管入湖",
+)
+async def preview_managed_semantic_publication(
+    request: Request, ds_id: str, payload: dict = Body(...),
+):
+    """读取源表 catalog、列类型和主键，返回目标 semantic 表与批次规格。
+
+    只读，不建表、不抽取。`schema_name` / `table_name` 必填。
+    """
+    payload["data_source_id"] = ds_id
+    result = await _call_kb_capability(
+        request, "preview_managed_semantic_publication", payload)
+    return success_response(data=result)
+
+
+@router.post(
+    "/data-sources/{ds_id}/managed-publications",
+    summary="创建外部 PostgreSQL 受管入湖发布",
+)
+async def create_managed_semantic_publication(
+    request: Request, ds_id: str, payload: dict = Body(...),
+):
+    """提交首次全量抽取任务；实际抽取/切换在 Task Center 异步执行。"""
+    payload["data_source_id"] = ds_id
+    result = await _call_kb_capability(
+        request, "create_managed_semantic_publication", payload)
+    return success_response(data=result)
+
+
+@router.post(
+    "/managed-publications/{publication_id}/refresh",
+    summary="手动刷新受管入湖发布",
+)
+async def refresh_managed_semantic_publication(
+    request: Request, publication_id: str, payload: dict = Body(...),
+):
+    """对同一源表重新全量抽取；旧 active 在成功切换前保持可查。"""
+    payload["publication_id"] = publication_id
+    result = await _call_kb_capability(
+        request, "refresh_managed_semantic_publication", payload)
+    return success_response(data=result)
+
+
+@router.get(
+    "/managed-ingestion-batches",
+    summary="受管入湖批次列表",
+)
+async def list_managed_ingestion_batches(
+    request: Request,
+    knowledge_base_id: str = Query(..., min_length=1),
+    data_source_id: str = Query(""),
+    asset_id: str = Query(""),
+):
+    result = await _call_kb_capability(
+        request, "list_managed_ingestion_batches",
+        {"knowledge_base_id": knowledge_base_id,
+         "data_source_id": data_source_id, "asset_id": asset_id},
+    )
+    return success_response(data=result)
+
+
+@router.get(
+    "/managed-ingestion-batches/{batch_id}",
+    summary="受管入湖批次详情",
+)
+async def get_managed_ingestion_batch(
+    request: Request, batch_id: str,
+    knowledge_base_id: str = Query(..., min_length=1),
+):
+    result = await _call_kb_capability(
+        request, "get_managed_ingestion_batch",
+        {"knowledge_base_id": knowledge_base_id, "batch_id": batch_id},
+    )
+    return success_response(data=result)
+
+
 @router.post("/data-sources/{ds_id}/generate-schema", summary="由库表结构生成该数据源的 schema")
-async def generate_data_source_schema(request: Request, ds_id: str):
+async def generate_data_source_schema(
+    request: Request, ds_id: str, payload: dict | None = Body(default=None),
+):
     """读该数据源的库表结构 → 生成 → 落成**数据源级**的一份 compiled schema。
 
     与知识库级那份互不影响：写的是 `data_source_id = ds_id` 那一行，
@@ -5556,11 +6078,13 @@ async def generate_data_source_schema(request: Request, ds_id: str):
     生成过程**失败不落库**：读 catalog / 调生成器任何一步出错都会抛出，
     不会留下半份 schema。
 
-    默认在 knowledge-base 进程内生成（`jonex_core.capability.atomic.schema_gen`）；
-    只有 `SCHEMA_GEN_BACKEND=remote` 时才需要 `ONTO_INTEL_BASE` 指向
-    onto-intelligent 的路由器 `POST {ONTO_INTEL_BASE}/schema-gen`。
+    `preserve_manual`（默认 true）= 保留人工修改：物理表/列没了才移除，其余
+    人工命名/描述/关系原样保留，新表/列自动补上；显式传 false 才整份覆盖。
     """
-    result = await _call_kb_capability(request, "generate_ds_schema", {"ds_id": ds_id})
+    data = {"ds_id": ds_id}
+    if isinstance(payload, dict) and "preserve_manual" in payload:
+        data["preserve_manual"] = payload.get("preserve_manual") is not False
+    result = await _call_kb_capability(request, "generate_ds_schema", data)
     return success_response(data=result)
 
 
@@ -5698,40 +6222,22 @@ async def save_model_settings(request: Request, payload: dict = Body(...)):
 ingest_router = APIRouter()
 
 
-async def _call_kb_capability_ingest(
+async def _invoke_kb_ingest_action(
     ds_id: str,
     ingest_key: str,
     *,
-    storage_key: str,
-    file_name: str,
-    mime_type: Optional[str],
-    file_size: int,
-    external_id: Optional[str],
+    tenant_id: str,
+    action: str,
+    data: dict,
 ) -> dict:
-    """调内部 ingest_push action。从 ingest key 解析租户传给 Sidecar。"""
-    from jonex_core.common.crypto import decode_ingest_key
-    key_info = decode_ingest_key(ingest_key) or {}
-    # 校验 key 中的 ds_id 与 URL 中的一致
-    if key_info.get("ds_id") and key_info["ds_id"] != ds_id:
-        raise InvalidApiKeyError(message=translate("err.ingest.key_mismatch", fallback="ingest key 与数据源不匹配"))
-    tenant_id = key_info.get("tenant_id")
-    if not tenant_id:
-        raise InvalidApiKeyError(message=translate("err.ingest.key_invalid", fallback="ingest key 无效"))
+    """调用知识库内部入站动作；认证租户只由能力侧返回的 canonical 值提供。"""
     config = get_config()
     sidecar_payload = {
         "capability_id": "business.knowledge_base.v1",
         "tenant_id": tenant_id,
         "payload": {
-            "action": "ingest_push",
-            "data": {
-                "ds_id": ds_id,
-                "ingest_key": ingest_key,
-                "storage_key": storage_key,
-                "file_name": file_name,
-                "mime_type": mime_type,
-                "file_size": file_size,
-                "external_id": external_id,
-            },
+            "action": action,
+            "data": {"ds_id": ds_id, "ingest_key": ingest_key, **data},
         },
     }
     headers = {"X-API-Key": config.GATEWAY_API_KEY}
@@ -5743,6 +6249,51 @@ async def _call_kb_capability_ingest(
     if resp.status_code != 200 or not result.get("success", False):
         raise_from_capability_result(result)
     return result.get("data") or {}
+
+
+async def _validate_kb_ingest_push(
+    ds_id: str,
+    ingest_key: str,
+    *,
+    file_name: str,
+    file_size: int,
+) -> dict:
+    """写对象存储之前先验签/校验数据源与文件约束，返回 canonical 租户与 KB。"""
+    from jonex_core.common.crypto import decode_ingest_key
+    key_info = decode_ingest_key(ingest_key) or {}
+    if key_info.get("ds_id") and key_info["ds_id"] != ds_id:
+        raise InvalidApiKeyError(message=translate("err.ingest.key_mismatch", fallback="ingest key 与数据源不匹配"))
+    tenant_id = key_info.get("tenant_id")
+    if not tenant_id:
+        raise InvalidApiKeyError(message=translate("err.ingest.key_invalid", fallback="ingest key 无效"))
+    return await _invoke_kb_ingest_action(
+        ds_id, ingest_key, tenant_id=tenant_id, action="validate_ingest_push",
+        data={"file_name": file_name, "file_size": file_size},
+    )
+
+
+async def _call_kb_capability_ingest(
+    ds_id: str,
+    ingest_key: str,
+    *,
+    tenant_id: str,
+    storage_key: str,
+    file_name: str,
+    mime_type: Optional[str],
+    file_size: int,
+    external_id: Optional[str],
+) -> dict:
+    """调内部 ingest_push action。tenant_id 使用预检返回的 canonical 租户。"""
+    return await _invoke_kb_ingest_action(
+        ds_id, ingest_key, tenant_id=tenant_id, action="ingest_push",
+        data={
+            "storage_key": storage_key,
+            "file_name": file_name,
+            "mime_type": mime_type,
+            "file_size": file_size,
+            "external_id": external_id,
+        },
+    )
 
 
 @ingest_router.post("/ingest/{ds_id}", summary="外部推送文档入库（API 开放）")
@@ -5760,13 +6311,13 @@ async def ingest_push(
     safe = re.sub(r"[^A-Za-z0-9_.-]", "_", file_name)
     doc_id = str(uuid4())
     prefix = os.getenv("COS_KEY_PREFIX", "jonex")
-    # 提前解析 ingest key 获取自包含租户，把对象纳入 kb/{tenant_id}/ingest/ 租户前缀，
-    # 使 STS 临时密钥 policy（kb/{tenant_id}/*）天然覆盖该对象的预签名下载
-    from jonex_core.common.crypto import decode_ingest_key
-    key_info = decode_ingest_key(x_ingest_key) or {}
-    if key_info.get("ds_id") and key_info["ds_id"] != ds_id:
-        raise InvalidApiKeyError(message=translate("err.ingest.key_mismatch", fallback="ingest key 与数据源不匹配"))
-    tenant_id = key_info.get("tenant_id")
+    # 先验签 + 校验数据源/租户/文件约束，再用能力侧返回的 canonical 租户拼对象键。
+    # 不能信任仅 base64 解出的 payload：decode_ingest_key 不验签，先写后验等于
+    # 允许伪造 key 按任意租户前缀把字节写进对象存储。
+    validated = await _validate_kb_ingest_push(
+        ds_id, x_ingest_key, file_name=file_name, file_size=len(content),
+    )
+    tenant_id = validated.get("tenant_id")
     if not tenant_id:
         raise InvalidApiKeyError(message=translate("err.ingest.key_invalid", fallback="ingest key 无效"))
     storage_key = f"{prefix}/kb/{tenant_id}/ingest/{ds_id}/{doc_id}/{doc_id}_{safe}"
@@ -5775,6 +6326,7 @@ async def ingest_push(
     result = await _call_kb_capability_ingest(
         ds_id,
         x_ingest_key,
+        tenant_id=tenant_id,
         storage_key=storage_key,
         file_name=file_name,
         mime_type=file.content_type,
@@ -6087,15 +6639,36 @@ async def get_wiki_image(request: Request, asset_id: str,
         tenant_id=info['tid'], user_id=info['uid'])
     if located['image']['document_id'] != document_id:
         raise InvalidApiKeyError(message="图片与查看票据不匹配")
+    path = '/reader/images/' + quote(knowledge_base_id, safe='') + '/' + quote(asset_id, safe='')
+    return await _stream_wiki_reader(request, info['tid'], path, {
+        'revision': revision, 'document_id': document_id, 'variant': variant,
+    }, cache_control='private, no-cache')
+
+
+@ingest_router.get("/wiki/source-original/{document_id}", summary="按引用的固定发布版本读取原件")
+async def get_wiki_source_original(request: Request, document_id: str,
+                                  knowledge_base_id: str = Query(..., min_length=1),
+                                  revision: str = Query(..., min_length=64, max_length=64),
+                                  token: str = Query(..., min_length=1)):
+    info = verify_wiki_original_token(token, knowledge_base_id, document_id, revision)
+    if not info:
+        raise InvalidApiKeyError(message="原件查看票据无效或已过期，请重新打开引用")
+    await _call_kb_capability(request, "assert_document_readable", {"document_id": document_id},
+                              tenant_id=info['tid'], user_id=info['uid'])
+    path = '/reader/original/' + quote(knowledge_base_id, safe='') + '/' + quote(document_id, safe='')
+    return await _stream_wiki_reader(request, info['tid'], path, {'revision': revision},
+                                     cache_control='private, no-store')
+
+
+async def _stream_wiki_reader(request, tenant_id, path, params, *, cache_control):
     config = get_config()
     client = httpx.AsyncClient(timeout=30, trust_env=False)
-    headers = {"X-API-Key": config.JONEX_WIKI_API_KEY, "X-Tenant-ID": info['tid']}
+    headers = {"X-API-Key": config.JONEX_WIKI_API_KEY, "X-Tenant-ID": tenant_id}
     for key in ('range', 'if-range', 'if-none-match'):
         if request.headers.get(key): headers[key] = request.headers[key]
-    url = config.JONEX_WIKI_URL.rstrip('/') + '/reader/images/' + quote(knowledge_base_id, safe='') + '/' + quote(asset_id, safe='')
+    url = config.JONEX_WIKI_URL.rstrip('/') + path
     try:
-        upstream = await client.send(client.build_request('GET', url, params={
-            'revision': revision, 'document_id': document_id, 'variant': variant}, headers=headers), stream=True)
+        upstream = await client.send(client.build_request('GET', url, params=params, headers=headers), stream=True)
     except BaseException:
         await client.aclose()
         raise
@@ -6106,9 +6679,7 @@ async def get_wiki_image(request: Request, asset_id: str,
     response_headers = {k: v for k, v in upstream.headers.items() if k.lower() in {
         'content-length', 'content-range', 'accept-ranges', 'etag', 'cache-control',
         'content-type', 'content-disposition', 'x-content-type-options'}}
-    # Ticket requests always traverse authorization again; a revoked user must
-    # not keep loading a browser-cached image. ETag still supports cheap 304s.
-    response_headers['cache-control'] = 'private, no-cache'
+    response_headers['cache-control'] = cache_control
     async def body():
         try:
             async for chunk in upstream.aiter_bytes(): yield chunk

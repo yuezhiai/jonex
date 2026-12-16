@@ -45,11 +45,16 @@ def _decode(request: Request) -> Optional[dict]:
     token = auth[7:].strip()
     config = get_config()
     try:
-        return jwt.decode(
+        payload = jwt.decode(
             token, config.JWT_SECRET, algorithms=[config.JWT_ALGORITHM]
         )
     except jwt.PyJWTError:
         return None
+    # refresh token 与 access token 同密钥同签名，必须靠 type 区分；否则长效
+    # refresh token 会被当成用户身份透传给下游（且可能绕过权限/审计口径）。
+    if payload.get("type") != "user":
+        return None
+    return payload
 
 
 def extract_user_id(request: Request) -> Optional[str]:

@@ -495,6 +495,9 @@ async def run_definition(
                 "inputs": parsed_inputs,
                 # 任务名用**上传的文件名**（不是定义名）：运行记录里一眼知道跑的是哪份文件
                 "name": file_name,
+                # 网关已从 `def.run_bindings` 解析出知识库；执行接口据此在内部
+                # 判断是否需要“同一 key 并发 = 1”，不把业务判断塞进 SDK。
+                "knowledge_id": knowledge_value,
             },
             retry_transport=False,
         )

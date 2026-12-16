@@ -7,6 +7,7 @@ from fastapi import APIRouter, Query, Request
 
 from jonex_core.common.config import get_config
 from jonex_core.common import transmit_locale_header
+from jonex_core.common.open_api_base_url import OPEN_API_PUBLIC_BASE_URL_HEADER
 from api_gateway.deps import raise_from_capability_result
 
 router = APIRouter()
@@ -32,6 +33,8 @@ async def _proxy_platform(request: Request, path: str):
         "X-API-Key": config.GATEWAY_API_KEY,
         "X-Request-ID": getattr(request.state, "request_id", ""),
         "X-Forwarded-For": request.client.host if request.client else "",
+        # 请求推导基址作为开放 API 对外基址的最低优先级回落（不信任客户端同名头）。
+        OPEN_API_PUBLIC_BASE_URL_HEADER: str(request.base_url).rstrip("/"),
     }
     auth_header = request.headers.get("Authorization")
     if auth_header:
@@ -504,6 +507,23 @@ async def list_open_api_keys(request: Request):
     return await _proxy_platform(request, "open-api-keys")
 
 
+# ⚠ 必须注册在 /open-api-keys/{key_id} 之前，否则 Starlette 会把 quota 当成 key_id。
+@router.get("/open-api-keys/quota", summary="获取开放 API Key 配额")
+async def get_open_api_key_quota(request: Request):
+    """获取租户 / 空间两级 Key 配额使用情况"""
+    return await _proxy_platform(request, "open-api-keys/quota")
+
+
+# ⚠ 必须注册在 /open-api-keys/{key_id} 之前，否则会被当成 key_id 解析。
+@router.get(
+    "/open-api-keys/authorized-key-summary",
+    summary="获取开放 API 服务已授权 Key 数量",
+)
+async def get_open_api_authorized_key_summary(request: Request):
+    """统计领域服务当前可用的开放 API Key 授权数量（仅开放 API Key）"""
+    return await _proxy_platform(request, "open-api-keys/authorized-key-summary")
+
+
 @router.get("/open-api-keys/{key_id}", summary="获取开放 API Key 详情")
 async def get_open_api_key(key_id: str, request: Request):
     """获取指定开放 API Key 的元数据与授权"""
@@ -541,6 +561,24 @@ async def review_open_api_key(key_id: str, request: Request):
 
 
 # ==================== MCP 服务目录 ====================
+
+
+@router.get("/open-api-catalog", summary="获取开放 API 服务目录")
+async def get_open_api_catalog(request: Request):
+    """按领域空间返回开放 API Key 可授权的服务与知识库配对"""
+    return await _proxy_platform(request, "open-api-catalog")
+
+
+@router.get("/open-api-docs", summary="获取开放 API 接入文档")
+async def get_open_api_docs(request: Request):
+    """获取开放 API 接入文档（版本、端点、认证、响应格式、错误码表）"""
+    return await _proxy_platform(request, "open-api-docs")
+
+
+@router.get("/open-api-permissions/catalog", summary="获取开放 API 接口权限目录")
+async def get_open_api_permission_catalog(request: Request):
+    """获取开放 API 接口权限目录（6 类 23 项）"""
+    return await _proxy_platform(request, "open-api-permissions/catalog")
 
 
 @router.get("/mcp-services", summary="获取 MCP 服务列表")
