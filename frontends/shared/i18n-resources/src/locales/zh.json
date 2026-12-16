@@ -106,7 +106,8 @@
     "operationLog": "审计日志",
     "systemMonitor": "系统监控",
     "evolution": "演化台",
-    "platformMonitor": "平台监控",    "taskCenter": "任务中心",
+    "platformMonitor": "平台监控",
+    "taskCenter": "任务中心",
     "integrationExtension": "集成扩展",
     "ecosystemManagement": "集成",
     "ecoAdapter": "集成适配器",
@@ -118,6 +119,7 @@
     "templateScenarios": "领域模板场景",
     "mcpKeyManagement": "MCP Key 管理",
     "mcpServiceDirectory": "MCP生态",
+    "logicDomainPackages": "审查方案",
     "openApiKeys": "API Key 管理"
   },
   "toolRuntime": {

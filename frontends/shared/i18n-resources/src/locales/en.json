@@ -106,7 +106,8 @@
     "operationLog": "Audit Logs",
     "systemMonitor": "System Monitoring",
     "evolution": "Evolution Console",
-    "platformMonitor": "Platform Monitoring",    "taskCenter": "Task Center",
+    "platformMonitor": "Platform Monitoring",
+    "taskCenter": "Task Center",
     "integrationExtension": "Integration & Extensions",
     "ecosystemManagement": "Integrations",
     "ecoAdapter": "Integration Adapters",
@@ -118,6 +119,7 @@
     "templateScenarios": "Domain Template Scenarios",
     "mcpKeyManagement": "MCP Key Management",
     "mcpServiceDirectory": "MCP Ecosystem",
+    "logicDomainPackages": "Review Profiles",
     "openApiKeys": "API Key Management"
   },
   "toolRuntime": {
