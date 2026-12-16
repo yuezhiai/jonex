@@ -131,7 +131,7 @@ LOCAL_BACKEND_ENV := ENV=dev DB_HOST=127.0.0.1 DB_PORT=$(DB_PORT) DB_USERNAME=$(
 	exec-postgres exec-gateway exec-sidecar exec-knowledge-base exec-business-domain exec-platform exec-lightrag exec-shell-frontend \
 	shell-postgres shell-gateway shell-sidecar shell-knowledge-base shell-business-domain shell-platform shell-lightrag shell-frontend \
 	up-ontology-compile logs-ontology-compile exec-ontology-compile rebuild-ontology-compile \
-	_require-service
+	_require-service mcp-contract-check
 
 # ------------------------------------------------------------
 # 帮助信息
@@ -1063,6 +1063,9 @@ db-create-jonex-anything: ## 创建 jonex-anything 独立库（幂等；存量�
 	else \
 		$(DOCKER_OVERRIDE) exec postgres psql -U $(DB_USERNAME) -d $(DB_NAME) -c "CREATE DATABASE jonex_anything"; \
 	fi
+
+mcp-contract-check: ## 校验 MCP 工具契约（golden 快照 + manifest 漂移 + 名称一致性）
+	bash scripts/check-mcp-contract.sh
 
 test: ## 运行基础健康检查
 	$(DOCKER_OVERRIDE) ps

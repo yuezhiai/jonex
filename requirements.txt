@@ -16,6 +16,13 @@ alembic>=1.13.0
 # 治理 P1：② 生成后 SQL 的掩码/行过滤/拒绝改写（跨 postgres/mysql/tsql）
 sqlglot>=25.0.0
 
+# 阶段 0B/一：KB 侧原生读 xlsx / xls（临时轻量问表与数据资产发布）。
+# 注意：pyproject.toml 已声明，但镜像走 requirements.txt，两处需同步；
+# 缺 openpyxl 时 TableReader 的 openpyxl 为 None，xlsx 会被判成「不可解析」；
+# 缺 xlrd 时 .xls 的语义发布会回退到只支持 xlsx/csv 的读取器并返回空表。
+openpyxl>=3.1.0,<4.0.0
+xlrd>=2.0.1,<3.0.0
+
 # Cache
 redis>=5.0.0
 

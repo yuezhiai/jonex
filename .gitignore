@@ -97,8 +97,17 @@ CLAUDE.md
 .planning/
 claude_ignore
 
-# Test files — keep local, never commit
-mcp_server/tests/
+# 测试文件默认保持本地、不入库
+mcp_server/tests/*
+# 例外：契约闸门产物与测试基建必须入库，新克隆才能直接跑 make mcp-contract-check
+!mcp_server/tests/golden/
+!mcp_server/tests/golden/**
+!mcp_server/tests/__init__.py
+!mcp_server/tests/conftest.py
+!mcp_server/tests/test_tools_list_snapshot.py
+!mcp_server/tests/test_tool_manifest.py
+!mcp_server/tests/test_registration_parity.py
+# mcp_server/tool_manifest.json 已入库作版本化基线，不再忽略
 tests/unit/
 .beads
 
@@ -390,3 +399,7 @@ Reference/Rag-anything/docs/process/result/document/export_response.json
 /Reference/JonexAnything/docs/
 /Reference/JonexAnything/scripts/audit/corpus/
 semantic-review
+
+# 写入工具的数据库 checkpoint（含业务数据，不入库）
+deploy/postgres/checkpoints/
+release-kit

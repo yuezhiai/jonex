@@ -35,6 +35,8 @@ dependencies = [
     "cryptography>=42.0.0",
     # [jonex] §table-grid-v2 L3: xlsx 前置规范化主轨
     "openpyxl>=3.1.0,<4.0.0",
+    # 旧版 .xls（BIFF）语义发布读取（xlrd 2.x 只读 .xls，互补 openpyxl）
+    "xlrd>=2.0.1,<3.0.0",
     "tencentcloud-sdk-python-sts>=3.0.1459",
     # 治理 P1：SQL AST 解析/改写（跨 postgres/mysql/tsql）
     "sqlglot>=25.0.0",

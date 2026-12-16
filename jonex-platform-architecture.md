@@ -203,19 +203,89 @@ Gateway → Sidecar → 能力服务存在两种代理模式，二者都经过 S
 
 对外集成方使用的稳定入口，与浏览器侧 `/api/v1/**` 分离：
 
+核心端点示例（完整 25 个端点与动作以 `jonex_core/common/open_api_contract.py` 的
+`ALL_PATHS` / `RUNTIME_ACTION_SPECS` 为唯一事实源；接入页文档元数据由
+`open_api_doc_metadata.py` 生成）：
+
 | 端点 | 说明 |
 |---|---|
 | `POST /open/v1/services/{service_id}/search` | 检索（`top_k` 默认 10、上限 50；`with_answer` 默认 false） |
-| `POST /open/v1/services/{service_id}/documents` | multipart 提交文档；202 + `Operation-Location` + `Retry-After: 5` |
+| `GET /open/v1/services/{service_id}/ask-data` | 结构化问数（`knowledge.ask_data`） |
+| `POST /open/v1/services/{service_id}/documents` | multipart 提交文档或预签名上传（202 + `Operation-Location` + `Retry-After: 5`） |
 | `GET /open/v1/operations/{operation_id}` | 查询异步任务（`pending/running/succeeded/failed/cancelled`） |
 | `GET /open/v1/services/{service_id}/knowledge-bases` | 分页列已授权知识库（`page_size` 默认 20、上限 100 + `cursor`） |
+| `/open/v1/services/{service_id}/knowledge-bases/{knowledge_base_id}/documents/{document_id}[/archive\|/restore\|/parse\|/result]` | 文档详情、归档、恢复、解析、解析结果 |
+| `/open/v1/services/{service_id}/knowledge-bases/{knowledge_base_id}/ontology[...]` | 本体读取、模型/实例管理、推理、动态本体动作执行 |
+| `/open/v1/services/{service_id}/knowledge-bases/{knowledge_base_id}/data-sources[...]` | 数据源列表、管理、同步 |
+| `/open/v1/services[/{service_id}]`、`/knowledge-bases`、`/compile` | 空间服务读取/管理、通用知识库列表、编译任务 |
+| `/open/v1/tasks`、`/open/v1/tasks/execute` | 开放任务读取（仅本 Key 任务）与执行/停止/重试 |
 
 - 网关只做路径 → `{capability_id, action, data}` 静态映射并透传 `Authorization`
   与 `X-Request-ID`；**不读**客户端 `X-Tenant-ID`，租户只由 Sidecar 从 `yxa_` Key 解析。
-- 能力侧四个 action（`open_api_*`）在 `business.knowledge_base.v1` 内实现，授权摘要
-  来自 Sidecar 构造的 `context["open_api_grants"]`；服务/知识库/operation 的租户、
-  软删、停用、空间状态实时查库。未授权 → 404（不泄露存在性），档位不足 → 403，
-  服务停用 → 503。
+- 25 个 `open_api_*` 动作按契约分别路由到 `business.knowledge_base.v1` 与
+  `business.task_center.v1`，并把 `X-Intent-Token` 注入 `data["intent_token"]`。
+  授权摘要来自 Sidecar 构造的 `context["open_api_grants"]`；公共判定在
+  `jonex_core/common/open_api_runtime.py`（权限码、资源快照、可信 Key 上下文）。
+  服务/知识库/operation/task 的租户、软删、停用、空间状态实时查库。未授权 → 404
+  （不泄露存在性），档位/权限不足 → 403，服务停用 → 503。
+- **权限目录**：6 类 23 项，22 项 `implemented=true`（仅 `knowledge.review=false`）；
+  旧三权限字段兼容集合冻结在 `RUNTIME_COMPAT_PERMISSION_CODES`。每资源授权支持
+  `custom=false` 继承态（按全局权限 ∩ 适用范围推导）与 `custom=true` 完整快照；
+  管理面高风险/写入类新增权限由目录元数据触发确认字段。
+- **IntentToken 一次性确认**：归档、恢复、数据源管理/同步、服务管理、任务执行
+  （含 stop/retry）、动态本体动作执行强制校验 `X-Intent-Token`。令牌绑定
+  tenant/key/action/payload_hash/expires_at/jti，默认 Redis 存储、TTL 5 分钟
+  （`OPEN_API_INTENT_TTL_SECONDS`，非法值 fail-closed 回落 300）、消费即删防重放；
+  缺失/过期/绑定不符/重放统一 403 `SCOPE_DENIED`（`details.reason` 为
+  `INTENT_REQUIRED`/`INTENT_INVALID`）。审计只记录 `jti`，绝不记录令牌原文。
+- **开放任务**：模板（`task_center.open_task_templates`）冻结版本字段与
+  `resource_manifest`（仅同租户同空间资源、权限码必须已实现），Key 绑定
+  （`platform.open_api_key_task_bindings`）无跨 schema 外键；任务写入
+  `open_api_key_id` 与 `task_source=open_api.task.execute`；步骤执行上下文用
+  HMAC-SHA256 签名（`OPEN_API_TASK_SIGNING_SECRET`，空则回落 `JWT_SECRET`），
+  输出按模板 `output_redaction_rules` 脱敏，跨 Key/越界统一 404。
+- **开放写动作审计**：Sidecar 对 14 个开放写动作强制采集，记录 `key_id` /
+  `key_prefix`（`platform.audit_logs` 可空列 + 索引，管理面审计可按 key_id 检索）；
+  25 个开放动作均已登记到 `audit_enums._ACTION_TO_RESOURCE`，`task` / `operation`
+  为独立资源类型；`request_params` 仅保留业务定位白名单字段与解析出的
+  `intent_jti`，绝不记录令牌原文、凭据或文件正文。
+- **运行时空间隔离**：自省 active 响应携带 Key 所属 `space_id`；Sidecar 把它注入
+  `context["open_api_key_space_id"]`，缺失/空串一律拒绝（fail-closed，空值不表示
+  「不限空间」）。能力侧在 search / submit_document / request_upload /
+  list_knowledge_bases / get_operation 五条路径统一比对
+  `service.space_id == key.space_id`，知识库查询再按 Key 空间过滤；资源被迁出
+  Key 所属空间后统一 404。发布顺序：**先 platform（自省补 `space_id`）再 Sidecar**；
+  滚动窗口内旧 platform 不返回该字段会让新 Sidecar 对全部开放调用 fail-closed。
+- **检索出口不返回原文直链**：`items[]` 由
+  `capabilities/knowledge_base/services/open_api_projection.py` 统一投影 ——
+  `raw_url` 恒定省略（`should_expose_raw_url()` 固定 `False`），`location` 按白名单
+  投影（`asset_url` / `presigned_url` / `download_url` / `url` 与对象键中间量一律
+  丢弃），图片只保留平台带 token 的短链 `asset_view_url`（只接受平台相对路径，
+  有公开基址时转绝对地址；对象存储直链即使写进该字段也丢弃）。
+- **全量授权是管理面行为**：创建/编辑时前端把当前空间全部可调用服务与实时关联库
+  展开为明细提交，**不新增** `/open/v1` 动作，也不在运行时增加分支；后端按整维度
+  全量替换并校验条数上限（`OPEN_API_MAX_SERVICE_GRANTS` / `OPEN_API_MAX_KB_GRANTS`，
+  超限整单 400、绝不截断），全量默认只读，后续新增资源不自动纳入。
+- **资源授权目录（开放 API 独立一套）**：管理面
+  `GET /api/v1/platform/open-api-catalog?space_id=...`（platform REST 透传，
+  网关逐条登记）自包含返回可授权空间 `spaces:[{id,name}]`、指定空间的领域服务
+  与 `kbs:[{id,name}]` 成对知识库、以及开放 API 自有 `access`（5 个运行时端点 +
+  `base_url`）。数据查询与 access DTO 均为开放 API 自有实现，不依赖 MCP 服务
+  仓储 / 服务 / DTO；不关联 `mcp_service_publish`。守卫是
+  `openapi:key:view/manage/grant` 任一，空间必须是调用方**可管理空间**（租户
+  管理员不受限；`spaces` 对管理员返回全部 active 未删空间，普通用户仅返回其
+  `space_manager` 空间），否则统一 404。`selectable =
+  service_status=='active' && enabled!=0`，不返回系统写服务；只读查询，不触发
+  发布桩写入。items 不再提供 MCP 语义字段 `status` / `kb_ids` / `kb_names`，
+  `kbs` 是唯一权威配对结构。开放 API 自有授权汇总接口
+  `GET /api/v1/platform/open-api-keys/authorized-key-summary?space_id=&service_id=`
+  （两参数必填，仅 `openapi:key:view`，范围与目录同口径，返回
+  `open_api_key_count`，不含 MCP 计数）与 `GET /api/v1/platform/open-api-keys/quota`
+  一样必须在网关登记，且注册在 `/open-api-keys/{key_id}` 之前。
+- **撤销口径**：撤销只收回调用凭证，**不中止**在途文档任务（继续跑完并落库）；
+  撤销后对外查询 operation 一律 404；撤销审计记录 `in_flight_operations`（撤权瞬间
+  在途任务数，统计失败记 `null`，只告警、不阻塞撤销）。撤销 / 授权收回最坏 5 秒
+  生效（自省正向缓存 TTL 默认 5s，`OPEN_API_KEY_CACHE_TTL` 可运维调整）。
 - 错误码在网关出口由 `jonex_core/common/open_api_errors.py` 把内部整数码换成对外
   字符串码（如 3006 → `SCOPE_DENIED`/403、3028 → `SERVICE_UNAVAILABLE`/503），
   响应体固定为 `{"error": {"code", "message", "request_id"}}`；`message` 按 `X-Lang`。
@@ -232,7 +302,7 @@ Sidecar 是能力调用的治理入口，职责包括：
 
 - 校验用户 JWT、测试 token 和 API Key。
 - 识别 `Authorization: Bearer yxa_...` 外部开放 API Key：调 platform 内部自省端点换身份
-  （正向缓存 30s、负结果短 TTL），租户**只来自 Key**（客户端 `X-Tenant-ID` 与 body
+  （正向缓存 5s、负结果短 TTL；授权收回最坏 5 秒生效），租户**只来自 Key**（客户端 `X-Tenant-ID` 与 body
   `tenant_id` 丢弃），按 Key 独立限流（默认 60 次/分）；自省超时/异常 fail-closed（503）。
   开放 Key 只能调 `open_api_*` 动作，流式端点对它关闭。
 - 解析并规范化租户上下文。
@@ -494,6 +564,23 @@ knowledge-base 在「文件上传」之外支持多种数据源接入方式，KB
 - 凭据安全：外部 API token、S3 ak/sk 经 `jonex_core/common/crypto.py`（Fernet 对称加密）落库，列表/详情接口脱敏为 `***`。
 - 一期范围：仅「立即同步」（定时同步需调度 worker，列为后续）、存储仅 MinIO/S3、API 仅 REST+JSON。
 - 设计与逐文件执行计划见 `docs/knowledge-base-data-access-methods-plan.md`、`docs/data-access-backend-execution-plan.md`、`docs/data-access-frontend-execution-plan.md`。
+- **外部 PostgreSQL 虚拟语义发布**（阶段二 A）：`access_type=database` 的源可发布
+  `knowledge_base.kb_virtual_semantic_publications`，显式登记允许访问的 schema/表/列/Join、每 KB
+  只读角色与执行限额。NL→SQL 实时查询外部库，不复制数据；候选召回和 SQL allowlist 只认 active
+  发布。同一数据源不能同时选择 virtual 与 managed 模式。接口：
+  `POST /data-sources/{ds_id}/virtual-publications/preview`、
+  `POST /data-sources/{ds_id}/virtual-publications`、
+  `GET /data-sources/{ds_id}/virtual-publications`、
+  `POST /virtual-publications/{id}/archive`。
+- **外部 PostgreSQL 受管入湖**（阶段二 B）：一个发布对应一张源表，首次发布和手动刷新都提交
+  Task Center `definition-kb-managed-refresh` 的 `managed_publish` 步骤。抽取在外部库只读
+  repeatable-read 事务内流式读取，写入平台 semantic schema 的 shadow 表；校验成功后复用
+  active / `__prev` 原子切换。批次记录在 `kb_managed_ingestion_batches`；查询结果附带
+  `source_mode=managed`、来源表、批次时间和 `freshness`。接口：
+  `POST /data-sources/{ds_id}/managed-publications/preview`、
+  `POST /data-sources/{ds_id}/managed-publications`、
+  `POST /managed-publications/{id}/refresh`、
+  `GET /managed-ingestion-batches`。
 
 ### 5.5 血缘、ETL 与结构化数据本体
 
@@ -945,6 +1032,7 @@ jonex-platform/
 | 实体 mixin | `jonex_core/common/entity.py` | `TenantMixin` / `TimestampMixin` / `SoftDeleteMixin` / `AuditMixin` |
 | 统一仓储基类 | `jonex_core/common/repository.py` | `BaseRepository`（租户隔离 + 软删除 + 分页） |
 | 租户工具 | `jonex_core/common/tenant.py` | `extract_tenant_id` / `require_tenant` / `TenantContext` / `tenant_scope` |
+| 服务可用性谓词 | `jonex_core/common/service_availability.py` | `SERVICE_SEARCHABLE_WHERE`（`status='active' AND COALESCE(enabled,1)<>0`）与 ORM 版 `searchable_service_conditions`；知识检索闸门与开放 API Key 保存校验唯一引用点 |
 | 配置管理 | `jonex_core/common/config.py` | 配置项管理 |
 | 数据库 | `jonex_core/common/database.py` | SQLAlchemy 异步 DB + 租户上下文 |
 | 缓存 | `jonex_core/common/cache.py` | Redis 缓存工具 + 租户隔离 |
