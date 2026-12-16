@@ -66,6 +66,7 @@ async def jonex_exception_handler(request: Request, exc: JonexException) -> JSON
         request_id=request_id,
         status_code=exc.status_code,
         details=exc.details if exc.details else None,
+        error_key=exc.error_key,
     )
 
 
@@ -92,6 +93,9 @@ async def http_exception_handler(request: Request, exc: HTTPException) -> JSONRe
         request_id=request_id,
         status_code=exc.status_code,
         localize=False,
+        # 框架级 HTTPException 没有业务语义，给一个稳定的通用键，保证前端
+        # 「总能拿到 error_key」；具体分支仍以业务异常的键为准。
+        error_key="err.common.http_error",
     )
 
 
@@ -123,6 +127,7 @@ async def validation_exception_handler(
         status_code=422,
         details={"validation_errors": errors},
         localize=False,
+        error_key="err.common.invalid_parameter",
     )
 
 
@@ -154,6 +159,7 @@ async def general_exception_handler(request: Request, exc: Exception) -> JSONRes
         request_id=request_id,
         status_code=internal_error.status_code,
         localize=True,
+        error_key=internal_error.error_key,
     )
 
 

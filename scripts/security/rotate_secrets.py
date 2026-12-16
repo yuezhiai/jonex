@@ -151,6 +151,15 @@ GROUPS: list[list[str]] = [
 # 分组成员一律只由分组路径处理（组内共享同一新值、跨全部文件）。
 _GROUP_MEMBERS = frozenset(k for g in GROUPS for k in g)
 
+# 必须跨文件**存在且同值**的键：值为 (平台侧文件名, MCP 侧文件名)。
+# 平台侧用 deploy/.env 的盐签 MCP Key，mcp-server 只加载 deploy/.env.mcp 并用它验；
+# 任一侧缺失会分别回退 JWT_SECRET / 拒绝启动，最终所有 yxm_ Key 401。
+# 语义是 fill（只在缺失/为空时写），不是 rotate：已有非空值原样复用，
+# 两侧都非空但不一致时只告警、不改动，避免静默作废存量 Key。
+SHARED_KEY_PAIRS: dict[str, tuple[str, str]] = {
+    "MCP_KEY_SECRET": (".env", ".env.mcp"),
+}
+
 _ALNUM = string.ascii_letters + string.digits
 
 # 历史上公开过的 llm-gateway 客户端 token。用于**按值发现**客户端键：
@@ -245,6 +254,49 @@ def _lookup(data, key: str) -> list[tuple[Path, str]]:
         if key in idx:
             out.append((p, _value_of(lines[idx[key]])))
     return out
+
+
+def ensure_shared_key_pairs(data, changed: list, skipped: list) -> None:
+    """确保成对文件里的共享键都存在且同值（fill 语义，幂等）。
+
+    - 两侧都非空且相同：不动；
+    - 只有一侧非空：以它为准则补写到另一侧；
+    - 两侧都空/缺失：生成一次，写入两侧；
+    - 两侧都非空但不同：只告警、不改动（换哪一侧都会作废一半存量 Key）。
+    """
+    for key, names in SHARED_KEY_PAIRS.items():
+        targets = [p for p in data if p.name in names]
+        if len(targets) < 2:
+            continue
+
+        non_empty = []
+        for p in targets:
+            lines, idx = data[p]
+            if key in idx:
+                value = _value_of(lines[idx[key]]).strip()
+                if value:
+                    non_empty.append(value)
+        distinct = set(non_empty)
+        if len(distinct) > 1:
+            skipped.append(f"{key}(两侧取值不一致，未改动以免作废存量 Key)")
+            continue
+        canonical = distinct.pop() if distinct else _new_secret(key)
+
+        for p in targets:
+            lines, idx = data[p]
+            if key in idx:
+                if _value_of(lines[idx[key]]).strip() == canonical:
+                    continue
+                lines[idx[key]] = f"{key}={canonical}"
+                changed.append((key, p.name, "为空，写入共享值"))
+                continue
+            if lines and lines[-1] == "":
+                lines.insert(len(lines) - 1, f"{key}={canonical}")
+                idx[key] = len(lines) - 2
+            else:
+                lines.append(f"{key}={canonical}")
+                idx[key] = len(lines) - 1
+            changed.append((key, p.name, "缺失，补写共享值"))
 
 
 def run(
@@ -349,6 +401,10 @@ def run(
         for key in FILL_MISSING_EXCLUDED:
             if _lookup(data, key):
                 skipped.append(f"{key}(有外部系统依赖，fill-missing 不处理)")
+
+    # 不变式：MCP 盐在平台侧与 mcp-server 侧必须同时存在且同值。
+    # 缺失一侧会导致「写入用 JWT_SECRET / 校验用另一把盐」或直接拒启。
+    ensure_shared_key_pairs(data, changed, skipped)
 
     # 不变式：所有 llm-gateway 客户端凭据必须等于当前白名单 token。
     # 无条件执行（只改「已知已失效」的值，不动自定义值），

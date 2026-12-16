@@ -36,7 +36,7 @@ TENANT_ACTIVE_SQL = text(
     "WHERE id = :tenant_id AND is_deleted = 0 AND status = 1"
 )
 
-#: MCP Key 归属 + 可用性判定（与 ``mcp_server/auth.py::find_by_key_hash`` 同口径，
+#: MCP Key 归属 + 可用性判定（与 ``mcp_server/auth/key.py::find_by_key_hashes`` 同口径，
 #: 差别只是按主键 ``k.id`` 而非 ``key_hash`` 查找）。
 MCP_KEY_ACTIVE_SQL = text(
     "SELECT 1 FROM platform.mcp_keys k "
@@ -147,3 +147,81 @@ async def is_mcp_key_active(
         return await _probe(session, MCP_KEY_ACTIVE_SQL, params)
     async with get_small_db_session() as own_session:
         return await _probe(own_session, MCP_KEY_ACTIVE_SQL, params)
+
+
+#: MCP Key 授权范围查询：与 ``MCP_KEY_ACTIVE_SQL`` 同一状态口径，额外取授权列。
+MCP_KEY_AUTHORIZATION_SQL = text(
+    "SELECT k.id, k.space_id, k.allowed_kb_ids, k.write_grants "
+    "FROM platform.mcp_keys k "
+    "JOIN platform.tenants t ON t.id = k.tenant_id "
+    "WHERE k.id = :mcp_key_id "
+    "  AND k.tenant_id = :tenant_id "
+    "  AND k.revoked_at IS NULL "
+    "  AND k.disabled_at IS NULL "
+    "  AND k.is_deleted = 0 "
+    "  AND (k.expires_at IS NULL OR k.expires_at > NOW()) "
+    "  AND t.is_deleted = 0 "
+    "  AND t.status = 1"
+)
+
+#: MCP Key 的服务级授权映射（permission_level 取值 call / view）。
+MCP_KEY_SERVICE_MAPPING_SQL = text(
+    "SELECT service_id, permission_level "
+    "FROM platform.mcp_key_service_mappings "
+    "WHERE mcp_key_id = :mcp_key_id"
+)
+
+
+async def get_mcp_key_authorization(
+    *,
+    tenant_id: Optional[str],
+    mcp_key_id: Optional[str],
+    session: Optional[AsyncSession] = None,
+) -> Optional[dict]:
+    """读取 MCP Key 的授权范围；Key 不可用时返回 ``None``。
+
+    与 :func:`is_mcp_key_active` 使用同一状态判定（Key 存在、归属租户、未撤销/
+    停用/软删/过期且租户 active）。返回授权范围供能力层做目标判定：
+
+    - ``space_id``：Key 绑定的领域空间（创建时必填；存量行可能为空）
+    - ``allowed_kb_ids``：KB 白名单，空列表表示「不限」
+    - ``write_kb_ids``：可写 KB 集合（只取 ``mode == "all"`` 的写授权）
+    - ``service_permissions``：``{service_id: permission_level}``
+
+    查询异常向上抛出，调用方必须 fail-closed，不得当作可用放行。
+    """
+    if not tenant_id or not mcp_key_id:
+        return None
+    params = {"tenant_id": tenant_id, "mcp_key_id": mcp_key_id}
+
+    async def _load(sess: AsyncSession) -> Optional[dict]:
+        row = (await sess.execute(MCP_KEY_AUTHORIZATION_SQL, params)).first()
+        if row is None:
+            return None
+        service_rows = (
+            await sess.execute(
+                MCP_KEY_SERVICE_MAPPING_SQL, {"mcp_key_id": mcp_key_id}
+            )
+        ).all()
+        write_kb_ids = {
+            grant.get("kb")
+            for grant in (row[3] or [])
+            if isinstance(grant, dict)
+            and grant.get("mode") == "all"
+            and grant.get("kb")
+        }
+        return {
+            "space_id": row[1],
+            "allowed_kb_ids": list(row[2] or []),
+            "write_kb_ids": write_kb_ids,
+            "service_permissions": {
+                service_row[0]: service_row[1]
+                for service_row in service_rows
+                if service_row and service_row[0]
+            },
+        }
+
+    if session is not None:
+        return await _load(session)
+    async with get_small_db_session() as own_session:
+        return await _load(own_session)

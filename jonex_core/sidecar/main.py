@@ -15,7 +15,6 @@ import asyncio
 import contextlib
 import json
 import logging
-import os
 import time
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -28,6 +27,7 @@ from fastapi.security import APIKeyHeader
 from pydantic import BaseModel
 
 from jonex_core.sidecar.proxy import get_capability_proxy
+from jonex_core.common.env_config import env_float
 from jonex_core.common.i18n import translate
 from jonex_core.sidecar.hooks import (
     get_rate_limiter,
@@ -46,6 +46,9 @@ from jonex_core.common.monitor_models import (
     CallTrigger,
     Protocol,
 )
+from jonex_core.common.open_api_base_url import OPEN_API_PUBLIC_BASE_URL_HEADER
+from jonex_core.common.open_api_contract import RUNTIME_ACTION_SPECS, RUNTIME_ACTIONS
+from jonex_core.common.open_api_intent import extract_intent_jti
 from jonex_core.common import (
     BudgetContext,
     error_response,
@@ -70,7 +73,10 @@ from jonex_core.common.exceptions import (
     ServiceUnavailableError,
 )
 from jonex_core.common.crypto import hash_mcp_key
-from jonex_core.security.internal_auth import get_internal_auth
+from jonex_core.security.internal_auth import (
+    get_internal_auth,
+    verify_internal_service,
+)
 from jonex_core.common.config import get_config
 from jonex_core.common.security_guards import (
     assert_secure_jwt_secret,
@@ -100,13 +106,8 @@ OPEN_API_KEY_BEARER_PREFIX = "yxa_"
 
 #: 开放运行时允许的动作。开放 API Key **只能**调这些 —— 否则一个外部 Key
 #: 就成了能调任意 capability action 的超级令牌，绕过全站权限闸门。
-OPEN_API_ALLOWED_ACTIONS = frozenset({
-    "open_api_search",
-    "open_api_submit_document",
-    "open_api_request_upload",
-    "open_api_get_operation",
-    "open_api_list_knowledge_bases",
-})
+#: 名单唯一事实源在 ``jonex_core.common.open_api_contract``，这里只保留别名。
+OPEN_API_ALLOWED_ACTIONS = RUNTIME_ACTIONS
 
 
 def open_api_key_prefix(plaintext: Optional[str]) -> str:
@@ -128,7 +129,7 @@ def _first_client_ip(*values: Optional[str]) -> Optional[str]:
 
 
 async def _introspect_open_api_key(key_hash: str, client_ip: Optional[str]) -> dict:
-    """调 platform 自省端点，返回 ``{key_id, tenant_id, status, grants}``。
+    """调 platform 自省端点，返回 ``{key_id, tenant_id, space_id, status, grants}``。
 
     platform 能力没有 invoke dispatch，自省与登录代理走同一通道：Sidecar →
     platform 内部 REST（内部服务 JWT，短超时）。**任何失败都 fail-closed**：
@@ -138,7 +139,11 @@ async def _introspect_open_api_key(key_hash: str, client_ip: Optional[str]) -> d
     """
     config = get_config()
     url = f"{config.PLATFORM_URL}/api/v1/platform/open-api-keys:introspect"
-    timeout = float(os.getenv("OPEN_API_INTROSPECT_TIMEOUT", "3"))
+    # 超时非法/缺失回落默认 3s，不在导入期抛错；0/负值会让自省必然超时
+    # （开放 API 全线 503），按非法处理，fail-closed 到默认值。
+    timeout = env_float(
+        "OPEN_API_INTROSPECT_TIMEOUT", 3.0, min_value=0.1, fail_closed=True,
+    )
     payload: dict[str, Any] = {"key_hash": key_hash}
     if client_ip:
         payload["ip"] = client_ip
@@ -187,7 +192,7 @@ def _raise_open_api_key_denied(status: str) -> None:
 async def _resolve_open_api_auth(token: str, client_ip: Optional[str]) -> dict:
     """``Authorization: Bearer yxa_...`` → 内部身份。
 
-    缓存 30s（正向）/ 短 TTL（负结果）；未命中才调自省。租户只来自 Key，
+    缓存 5s（正向，可配置）/ 短 TTL（负结果）；未命中才调自省。租户只来自 Key，
     客户端传的 ``X-Tenant-ID`` 与 body ``tenant_id`` 一律丢弃。
     """
     key_hash = hash_mcp_key(token)
@@ -212,10 +217,22 @@ async def _resolve_open_api_auth(token: str, client_ip: Optional[str]) -> dict:
                 fallback="开放 API 认证暂时不可用，请稍后重试",
             )
         )
+    key_space_id = data.get("space_id")
+    if not isinstance(key_space_id, str) or not key_space_id.strip():
+        # 旧版 platform 不返回该字段 / 空串：不视为「不限空间」，一律拒绝。
+        logger.error("开放 API Key 自省结果缺少 space_id，按 fail-closed 拒绝")
+        raise ServiceUnavailableError(
+            message=translate(
+                "err.open_api.introspect_unavailable",
+                fallback="开放 API 认证暂时不可用，请稍后重试",
+            )
+        )
     return {
         "auth_type": "open_api",
         "tenant_id": require_tenant(data.get("tenant_id")),
         "key_id": key_id,
+        # 能力侧运行时用它比对资源当前空间（缺失时上面已 fail-closed）。
+        "open_api_key_space_id": key_space_id,
         "key_prefix": open_api_key_prefix(token),
         "grants": data.get("grants") or {},
     }
@@ -230,33 +247,54 @@ def resolve_open_api_invoke_tenant(auth: dict) -> str:
     return require_tenant((auth or {}).get("tenant_id"))
 
 
-def _assert_open_api_dispatch(auth: dict, action: Optional[str]) -> None:
-    """开放 API 的双向闸门。
+def _assert_open_api_dispatch(
+    auth: dict, action: Optional[str], capability_id: Optional[str]
+) -> None:
+    """开放 API 的双向闸门 + 动作/能力配对校验。
 
-    - 开放 Key 只能调开放运行时的动作（否则一个 ``yxa_`` Key 就是能调任意
-      capability action 的超级令牌）；
+    - 开放 Key 只能调开放运行时的动作，且报文的 ``capability_id`` 必须等于
+      动作契约登记的目标能力（否则一个 ``yxa_`` Key 就能错路由到其它能力）；
     - 反过来，开放动作只接受开放 Key —— 用户 JWT 打到 ``/open/v1`` 的对外入口，
       经网关透传到 ``/invoke`` 时会落到这里，按 401 拒绝而不是当普通业务调用执行。
     """
     is_open_api = (auth or {}).get("auth_type") == "open_api"
-    if is_open_api and action not in OPEN_API_ALLOWED_ACTIONS:
-        raise PermissionDeniedError(
-            message=translate(
-                "err.open_api.action_not_allowed",
-                fallback="该开放 API Key 无权调用此动作",
+    if is_open_api:
+        spec = RUNTIME_ACTION_SPECS.get(action or "")
+        if spec is None or spec.capability_id != capability_id:
+            raise PermissionDeniedError(
+                message=translate(
+                    "err.open_api.action_not_allowed",
+                    fallback="该开放 API Key 无权调用此动作",
+                )
             )
-        )
-    if not is_open_api and action in OPEN_API_ALLOWED_ACTIONS:
+        return
+    if action in OPEN_API_ALLOWED_ACTIONS:
         raise InvalidApiKeyError()
 
 
 def _reject_open_api_stream(auth: dict) -> None:
-    """开放 API 只有 4 个非流式端点；流式口对 Key 一律关闭。"""
+    """开放 API 只开放契约登记的非流式端点；流式口对 Key 一律关闭。"""
     if (auth or {}).get("auth_type") == "open_api":
         raise PermissionDeniedError(
             message=translate(
                 "err.open_api.stream_not_allowed",
                 fallback="该开放 API Key 不支持流式调用",
+            )
+        )
+
+
+def _reject_open_api_platform(auth: dict) -> None:
+    """开放 Key 不得调用平台管理面（``/platform/*``）。
+
+    开放 Key 是外部集成方持有的资源访问凭据，绝不能触达用户/角色/审计等管理端点。
+    这里显式拒绝，而不是依赖「platform 只认用户 JWT、yxa_ 解码失败」这一附带结果：
+    未来 platform 若支持服务凭据，管理面可能被意外打开。403 与开放动作越权同口径。
+    """
+    if (auth or {}).get("auth_type") == "open_api":
+        raise PermissionDeniedError(
+            message=translate(
+                "err.open_api.platform_not_allowed",
+                fallback="该开放 API Key 无权调用平台管理接口",
             )
         )
 
@@ -273,6 +311,67 @@ class CapabilityInvokeRequest(BaseModel):
     impersonated: bool = False
     perms: list[str] = []
     original_tenant_id: Optional[str] = None
+
+
+#: 用户身份字段的唯一事实源。四处组装点（``verify_any_auth`` /
+#: ``verify_impersonation_end_auth`` / ``/invoke`` / ``/invoke/stream``）必须
+#: 产出同一字段集合；新增身份字段只改这里和对应构造函数，避免各拼一份造成
+#: 身份口径漂移。
+USER_IDENTITY_FIELDS: tuple[str, ...] = (
+    "user_id",
+    "username",
+    "impersonated",
+    "original_tenant_id",
+    "perms",
+)
+
+
+def _build_user_identity(payload: dict, *, auth_type: str = "user") -> dict:
+    """把已解码的用户 token payload 组装成统一的认证身份 dict。
+
+    ``verify_any_auth`` 与 ``verify_impersonation_end_auth`` 共用：字段取法与
+    归一化（``tenant_id`` 走 ``require_tenant``、``sub`` 转 int）必须逐字一致，
+    否则同一用户在两条认证链上会得到不同身份。
+    """
+    return {
+        "auth_type": auth_type,
+        "tenant_id": require_tenant(payload.get("tenant_id")),
+        "user_id": int(payload["sub"]),
+        "username": payload.get("username", ""),
+        "impersonated": bool(payload.get("impersonated")),
+        "original_tenant_id": payload.get("original_tenant_id"),
+        "perms": payload.get("perms") or [],
+    }
+
+
+def _resolve_invoke_identity(
+    invoke_request: CapabilityInvokeRequest, auth: dict
+) -> dict:
+    """解析 ``/invoke`` 与 ``/invoke/stream`` 的用户身份，字段集合完全一致。
+
+    内部受信调用方（API Key / 测试 token）可以采信报文里的身份字段；用户 JWT
+    直连只认 token 解析结果（原因见 :func:`_trusted_body_identity`）。
+    返回值键集合恒为 ``USER_IDENTITY_FIELDS``。
+    """
+    if _trusted_body_identity(auth):
+        return {
+            "user_id": invoke_request.user_id or str(auth.get("user_id", "")),
+            "username": invoke_request.username or auth.get("username", ""),
+            "impersonated": bool(
+                invoke_request.impersonated or auth.get("impersonated", False)
+            ),
+            "original_tenant_id": (
+                invoke_request.original_tenant_id or auth.get("original_tenant_id")
+            ),
+            "perms": invoke_request.perms or auth.get("perms") or [],
+        }
+    return {
+        "user_id": str(auth.get("user_id", "")),
+        "username": auth.get("username", ""),
+        "impersonated": bool(auth.get("impersonated", False)),
+        "original_tenant_id": auth.get("original_tenant_id"),
+        "perms": auth.get("perms") or [],
+    }
 
 
 # KB 级 compiled schema 的写动作：只有这两个动作采集审计明细
@@ -299,6 +398,65 @@ def _compiled_schema_audit_request_params(action: str, data: dict) -> dict:
             "source_type": data.get("source_type"),
         })
     return params
+
+
+_OPEN_API_AUDIT_SUMMARY_FIELDS = (
+    "operation_id",
+    "operation",
+    "action",
+    "scope",
+    "kind",
+    "target",
+    "name",
+    "service_id",
+    "knowledge_base_id",
+    "knowledge_id",
+    "kb_id",
+    "document_id",
+    "data_source_id",
+    "template_id",
+    "task_id",
+)
+
+_OPEN_API_RESOURCE_ID_FIELDS: dict[str, tuple[str, ...]] = {
+    "document": ("document_id", "knowledge_base_id"),
+    "knowledge_info": ("knowledge_base_id",),
+    "data_source": ("data_source_id", "knowledge_base_id"),
+    "service": ("service_id",),
+    "task": ("task_id", "template_id"),
+    "operation": ("operation_id",),
+    "ontology_graph": ("knowledge_base_id",),
+    "ontology_query": ("knowledge_base_id",),
+    "ontology_instance": ("knowledge_base_id",),
+    "compiled_schema": ("knowledge_base_id",),
+    "skill": ("knowledge_base_id",),
+    "search": ("knowledge_base_id", "service_id"),
+}
+
+
+def _open_api_audit_request_params(action: Optional[str], data: dict) -> dict:
+    """开放 API 审计业务摘要：只保留定位字段，绝不落令牌/文件正文/凭据。"""
+    summary = {
+        field: data.get(field)
+        for field in _OPEN_API_AUDIT_SUMMARY_FIELDS
+        if data.get(field) is not None
+    }
+    if action:
+        summary.setdefault("action", action)
+    intent_jti = extract_intent_jti(data.get("intent_token"))
+    if intent_jti:
+        summary["intent_jti"] = intent_jti
+    return summary
+
+
+def _open_api_resource_id(resource: Optional[str], data: dict) -> Optional[str]:
+    if not resource or not isinstance(data, dict):
+        return None
+    for field in _OPEN_API_RESOURCE_ID_FIELDS.get(resource, ()):
+        value = data.get(field)
+        if isinstance(value, str) and value:
+            return value
+    return None
 
 
 def _compiled_schema_audit_response_body(result: dict) -> dict:
@@ -335,6 +493,8 @@ class InvokeResult(BaseModel):
     data: Optional[Any] = None
     details: Optional[dict] = None
     params: Optional[dict] = None
+    #: 机器可读错误标识；Sidecar 只做透传，不解释语义。
+    error_key: Optional[str] = None
     latency_ms: float
 
 
@@ -602,7 +762,56 @@ def _resolve_invoke_tenant(
 
 # 系统级 invoke action：租户由能力侧（数据源记录）推导，允许无租户调用。
 # 这些 action 自身做强校验（如 ingest_push 校验 per-数据源 ingest key）。
-_SYSTEM_INVOKE_ACTIONS = {"ingest_push", "ingest_lineage_event"}
+_SYSTEM_INVOKE_ACTIONS = {
+    "ingest_push", "ingest_lineage_event", "validate_ingest_push",
+}
+
+# 用户 JWT 直连 Sidecar 时只允许调用前端公开契约；内部运行方动作（派活/上报/
+# 入库等）只接受内部 API Key 链路。capability 层还有同等校验，这里作为边界防线。
+_KB_USER_FORBIDDEN_ACTIONS = frozenset({
+    "execute", "remove_task", "task_stopped", "query_step_status",
+    "ingest_push", "ingest_lineage_event", "validate_ingest_push",
+})
+_TC_USER_ALLOWED_ACTIONS = frozenset({
+    "def.list", "def.get", "def.input_schema", "def.run_bindings",
+    "def.version_get", "def.version_list", "def.catalog_steps", "def.steps",
+    "def.create", "def.update", "def.copy", "def.delete",
+    "def.orchestration_save", "def.publish", "def.disable",
+    "def.version_create", "def.version_update", "def.version_publish",
+    "def.run",
+    "task.console_page", "task.console_subtask_list", "task.attempt_list",
+    "task.subtask_attempt_list", "task.console_detail",
+    "task.console_subtask_detail", "task.console_token_usage",
+    "task.stop", "task.console_subtask_stop", "task.console_task_retry",
+    "task.console_subtask_retry", "task.delete", "task.delete_batch",
+})
+
+
+def _assert_user_jwt_dispatch(auth: dict, capability_id: Optional[str], action: Optional[str]) -> None:
+    """用户 JWT 直连 Sidecar 时的动作边界。
+
+    正常前端请求走 Gateway（内部 API Key + body 身份），只有绕过网关直连
+    Sidecar 才会命中 ``auth_type == "user"``。这类调用不得触达运行方内部动作，
+    也不得对任务中心未登记 action 试探权限。
+    """
+    if (auth or {}).get("auth_type") != "user":
+        return
+    if capability_id == "business.knowledge_base.v1" and action in _KB_USER_FORBIDDEN_ACTIONS:
+        raise PermissionDeniedError(
+            message=translate(
+                "err.auth.internal_action_forbidden",
+                fallback="该操作仅允许内部服务调用",
+            ),
+            details={"action": action},
+        )
+    if capability_id == "business.task_center.v1" and action not in _TC_USER_ALLOWED_ACTIONS:
+        raise PermissionDeniedError(
+            message=translate(
+                "err.auth.internal_action_forbidden",
+                fallback="该操作仅允许内部服务调用",
+            ),
+            details={"action": action},
+        )
 
 # 「**没有租户是合法状态**」的能力动作（2026-11-17 补）：
 # `def.create` 是平台建 `scope='system'` 定义的口子（§3.1），那种定义本来就没有
@@ -617,13 +826,21 @@ def _resolve_invoke_tenant_optional(
     auth: dict,
     x_tenant_id: str | None = None,
 ) -> str | None:
-    """系统 action 用：尽力解析租户，缺失则返回 None（不抛异常）。"""
-    try:
-        canonical = _candidate_tenant(auth.get("tenant_id"), "auth")
-        canonical = _assert_tenant_matches(x_tenant_id, canonical, "X-Tenant-ID")
-        return canonical
-    except Exception:
-        return None
+    """系统 action 用：解析租户；**只有确实没有任何租户来源**时才返回 None。
+
+    两种语义必须分开，不得像旧实现那样用 ``except Exception: return None``
+    抹平：
+
+    * **无租户来源**：auth 与 ``X-Tenant-ID`` 都没有有效值 ⇒ ``canonical``
+      自然为 None，直接返回（系统级定义等场景合法无租户）；
+    * **解析出错**：租户冲突（``TenantIsolationError``）、禁用/非法租户
+      （``require_tenant`` 抛 ``TenantIsolationError``）、类型非法
+      （``InvalidParameterError``）一律**上抛**。回落成「无租户」会让调用方
+      转而采信报文里的 ``tenant_id``，形成跨租户隔离旁路。
+    """
+    canonical = _candidate_tenant(auth.get("tenant_id"), "auth")
+    canonical = _assert_tenant_matches(x_tenant_id, canonical, "X-Tenant-ID")
+    return canonical
 
 
 @lru_cache(maxsize=1)
@@ -1018,6 +1235,10 @@ async def _proxy_to_platform(
     cookie_header = request.headers.get("cookie")
     if cookie_header:
         headers["cookie"] = cookie_header
+    # 网关推导的公开基址用于服务接入信息与开放 API 文档的最低优先级回落。
+    public_base_url = request.headers.get(OPEN_API_PUBLIC_BASE_URL_HEADER)
+    if public_base_url:
+        headers[OPEN_API_PUBLIC_BASE_URL_HEADER] = public_base_url.strip()
 
     from jonex_core.common import transmit_locale_header
     transmit_locale_header(headers)
@@ -1229,15 +1450,7 @@ class SidecarApp:
                     raise TokenExpiredError(
                         message=translate("err.auth.user_token_required", fallback="需要用户访问令牌")
                     )
-                return {
-                    "auth_type": "user",
-                    "tenant_id": require_tenant(payload.get("tenant_id")),
-                    "user_id": int(payload["sub"]),
-                    "username": payload.get("username", ""),
-                    "impersonated": bool(payload.get("impersonated")),
-                    "original_tenant_id": payload.get("original_tenant_id"),
-                    "perms": payload.get("perms") or [],
-                }
+                return _build_user_identity(payload)
             if _gateway_api_key_matches(api_key):
                 tenant_id = require_tenant(x_tenant_id) if x_tenant_id else None
                 return {"auth_type": "apikey", "tenant_id": tenant_id}
@@ -1265,15 +1478,7 @@ class SidecarApp:
                 if not token:
                     raise
                 payload, _expired = get_user_auth().decode_impersonation_end_token(token)
-                return {
-                    "auth_type": "user",
-                    "tenant_id": require_tenant(payload.get("tenant_id")),
-                    "user_id": int(payload["sub"]),
-                    "username": payload.get("username", ""),
-                    "impersonated": bool(payload.get("impersonated")),
-                    "original_tenant_id": payload.get("original_tenant_id"),
-                    "perms": payload.get("perms") or [],
-                }
+                return _build_user_identity(payload)
 
         # ==================== 系统端点 ====================
 
@@ -1299,6 +1504,31 @@ class SidecarApp:
                 if endpoint
             ]
             return {"capabilities": capabilities}
+
+        @self.app.post("/internal/open-api-keys/invalidate")
+        async def invalidate_open_api_key_cache(
+            request: Request,
+            service_name: str = Depends(verify_internal_service),
+        ):
+            """内部端点：管理侧写授权后主动失效开放 API Key 自省缓存。"""
+            if service_name != "platform":
+                raise PermissionDeniedError(
+                    message="开放 API Key 缓存失活仅允许 platform 调用",
+                    details={"service": service_name},
+                )
+            try:
+                body = await request.json()
+            except Exception:
+                body = {}
+            key_hash = str((body or {}).get("key_hash") or "").strip()
+            if not key_hash:
+                return error_response(
+                    code=InvalidParameterError.code,
+                    message="缺少 key_hash",
+                    status_code=400,
+                )
+            invalidated = await get_open_api_key_cache().delete(key_hash)
+            return {"success": True, "data": {"invalidated": invalidated}}
 
         # ==================== 认证端点（代理到 platform 容器） ====================
 
@@ -1375,6 +1605,8 @@ class SidecarApp:
             path: str,
             auth: dict = Depends(verify_any_auth),
         ):
+            # 平台管理面只接受用户身份：开放 Key 显式 403，不把 yxa_ 透传给 platform。
+            _reject_open_api_platform(auth)
             return await _proxy_to_platform(request, f"platform/{path}", auth)
 
         # ==================== 能力调用端点 ====================
@@ -1392,7 +1624,10 @@ class SidecarApp:
             # 外部开放 API Key：只能调开放运行时的动作，租户只认 Key。
             # 反向同样生效：用户 JWT 打开放动作按 401 拒绝（见 _assert_open_api_dispatch）。
             _is_open_api = auth.get("auth_type") == "open_api"
-            _assert_open_api_dispatch(auth, _action)
+            _assert_open_api_dispatch(
+                auth, _action, invoke_request.capability_id
+            )
+            _assert_user_jwt_dispatch(auth, invoke_request.capability_id, _action)
             # 从 invoke payload 的 data 中提取 resource_id
             _resource = _ACTION_TO_RESOURCE.get(_action) if _ACTION_TO_RESOURCE else None
             _resource_id = None
@@ -1415,6 +1650,11 @@ class SidecarApp:
             if _audit_schema_action:
                 _resource_id = _payload_data.get("knowledge_base_id")
             if _is_open_api:
+                _resource_id = _open_api_resource_id(_resource, _payload_data)
+                if not _audit_schema_action:
+                    _audit_request_params = _open_api_audit_request_params(
+                        _action, _payload_data
+                    )
                 tenant_id = resolve_open_api_invoke_tenant(auth)
             elif _action in _SYSTEM_INVOKE_ACTIONS:
                 tenant_id = invoke_request.tenant_id or _resolve_invoke_tenant_optional(invoke_request, auth, x_tenant_id)
@@ -1449,19 +1689,14 @@ class SidecarApp:
                     tenant_id = require_tenant(tenant_id)
             else:
                 tenant_id = _resolve_invoke_tenant(invoke_request, auth, x_tenant_id)
-            if _trusted_body_identity(auth):
-                user_id = invoke_request.user_id or str(auth.get("user_id", ""))
-                username = invoke_request.username or auth.get("username", "")
-                impersonated = bool(invoke_request.impersonated or auth.get("impersonated", False))
-                original_tenant_id = invoke_request.original_tenant_id or auth.get("original_tenant_id")
-                perms = invoke_request.perms or auth.get("perms") or []
-            else:
-                # 用户 JWT：身份只认 token 解析结果（见 _trusted_body_identity）
-                user_id = str(auth.get("user_id", ""))
-                username = auth.get("username", "")
-                impersonated = bool(auth.get("impersonated", False))
-                original_tenant_id = auth.get("original_tenant_id")
-                perms = auth.get("perms") or []
+            # 身份只认 token 结果 / 受信报文，与 /invoke/stream 共用同一解析（见
+            # _resolve_invoke_identity），避免两条调用链的身份口径漂移。
+            identity = _resolve_invoke_identity(invoke_request, auth)
+            user_id = identity["user_id"]
+            username = identity["username"]
+            impersonated = identity["impersonated"]
+            original_tenant_id = identity["original_tenant_id"]
+            perms = identity["perms"]
             # 提取客户端 IP（优先 X-Forwarded-For）
             client_ip = request.headers.get(
                 "X-Forwarded-For",
@@ -1564,6 +1799,9 @@ class SidecarApp:
                             {
                                 "source": "open_api",
                                 "open_api_key_id": auth.get("key_id"),
+                                "open_api_key_space_id": auth.get(
+                                    "open_api_key_space_id"
+                                ),
                                 "open_api_key_prefix": auth.get("key_prefix"),
                                 "open_api_grants": auth.get("grants") or {},
                             }
@@ -1611,6 +1849,14 @@ class SidecarApp:
                         ),
                         impersonated=impersonated,
                         original_tenant_id=original_tenant_id,
+                        key_id=(
+                            str(auth.get("key_id") or "") or None
+                            if _is_open_api else None
+                        ),
+                        key_prefix=(
+                            str(auth.get("key_prefix") or "") or None
+                            if _is_open_api else None
+                        ),
                     )
 
                     # 监控采集（旁路，非阻塞）：逻辑调用主记录。失败恒不抛出。
@@ -1643,6 +1889,7 @@ class SidecarApp:
                         data=result.get("data"),
                         details=result.get("details"),
                         params=result.get("params"),
+                        error_key=result.get("error_key"),
                         latency_ms=latency,
                     )
 
@@ -1668,6 +1915,14 @@ class SidecarApp:
                         request_params=_audit_request_params,
                         impersonated=impersonated,
                         original_tenant_id=original_tenant_id,
+                        key_id=(
+                            str(auth.get("key_id") or "") or None
+                            if _is_open_api else None
+                        ),
+                        key_prefix=(
+                            str(auth.get("key_prefix") or "") or None
+                            if _is_open_api else None
+                        ),
                     )
                     # 监控采集（旁路，非阻塞）：异常路径记 failed（status_code=500）。
                     # 异常可能是 JonexException（带 code）也可能是裸异常（无 code）。
@@ -1715,17 +1970,18 @@ class SidecarApp:
 
             start_time = time.time()
             _reject_open_api_stream(auth)
+            _assert_user_jwt_dispatch(
+                auth, invoke_request.capability_id,
+                (invoke_request.payload or {}).get("action"),
+            )
             tenant_id = _resolve_invoke_tenant(invoke_request, auth, x_tenant_id)
-            if _trusted_body_identity(auth):
-                user_id = invoke_request.user_id or str(auth.get("user_id", ""))
-                impersonated = bool(invoke_request.impersonated or auth.get("impersonated", False))
-                original_tenant_id = invoke_request.original_tenant_id or auth.get("original_tenant_id")
-                perms = invoke_request.perms or auth.get("perms") or []
-            else:
-                user_id = str(auth.get("user_id", ""))
-                impersonated = bool(auth.get("impersonated", False))
-                original_tenant_id = auth.get("original_tenant_id")
-                perms = auth.get("perms") or []
+            # 与非流式 /invoke 共用同一身份解析（见 _resolve_invoke_identity）；
+            # username 不参与下游流式调用，这里只取需要的字段。
+            identity = _resolve_invoke_identity(invoke_request, auth)
+            user_id = identity["user_id"]
+            impersonated = identity["impersonated"]
+            original_tenant_id = identity["original_tenant_id"]
+            perms = identity["perms"]
             # 身份与追踪号分离，取法同 /invoke（见 _resolve_call_ids）。
             request_id, trace_id = _resolve_call_ids(request.headers)
             # call_attempt 归属同非流式：嵌套调用由 Sidecar 补（见 _owns_inbound_attempt）。
@@ -1776,6 +2032,15 @@ class SidecarApp:
 
             start_time = time.time()
             _reject_open_api_stream(auth)
+            if (auth or {}).get("auth_type") == "user":
+                # 该端点直连 atomic RAG，不经过 KB 能力层的空间/密级守卫；
+                # 网关流式路由只带内部 API Key，用户 JWT 直连必须拒绝。
+                raise PermissionDeniedError(
+                    message=translate(
+                        "err.auth.internal_action_forbidden",
+                        fallback="该操作仅允许内部服务调用",
+                    ),
+                )
             tenant_id = _assert_tenant_matches(
                 x_tenant_id,
                 _candidate_tenant(auth.get("tenant_id"), "auth"),

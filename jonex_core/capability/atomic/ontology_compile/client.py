@@ -104,7 +104,8 @@ class OntologyCompileClient(ABC):
                       chunks: list[dict[str, Any]] | None = None,
                       options: dict[str, Any] | None = None,
                       content_generation: int | None = None,
-                      ontology_model: str = "") -> dict[str, Any]:
+                      ontology_model: str = "",
+                      table_ingestion_mode: str = "") -> dict[str, Any]:
         """投递一次编译，**立刻**返回 `{"compile_id": ..., "status": "queued"}`。
 
         执行在容器内 worker 后台跑（能力 action 只入队），所以本调用**不是**长调用：
@@ -292,7 +293,8 @@ class RemoteOntologyCompileClient(OntologyCompileClient):
                       chunks: list[dict[str, Any]] | None = None,
                       options: dict[str, Any] | None = None,
                       content_generation: int | None = None,
-                      ontology_model: str = "") -> dict[str, Any]:
+                      ontology_model: str = "",
+                      table_ingestion_mode: str = "") -> dict[str, Any]:
         data: dict[str, Any] = {"document_id": document_id, "mode": mode}
         # 只带**实际给了值**的可选字段：`None` 上线路由成「对面显式置空」的歧义。
         # `chunks` 尤其致命：能力侧 `data.get("chunks")` 有值就不再自取（设计 §4.3），
@@ -311,6 +313,9 @@ class RemoteOntologyCompileClient(OntologyCompileClient):
         # 「是没配，还是显式要空」，而「没配」本来就可观测（键不出现）。
         if (ontology_model or "").strip():
             data["ontology_model"] = ontology_model.strip()
+        # [阶段 0A] 表格入库模式：空 = 不带该键（容器按现状处理）
+        if (table_ingestion_mode or "").strip():
+            data["table_ingestion_mode"] = table_ingestion_mode.strip()
         return await self._invoke("compile", data, tenant_id, knowledge_base_id)
 
     async def get_compile_status(self, *, compile_id: str, tenant_id: str,

@@ -21,8 +21,17 @@ class BaseRepository(Generic[ModelT]):
 
     model: type[ModelT]
 
+    #: 用户可读的资源名，取值是 i18n 字符串键（``err.entity.<name>``）。
+    #: 子类覆写成业务名词（知识库 / 文档 / 领域服务……），**禁止使用 ORM 类名**：
+    #: ``KnowledgeInfo`` 这类技术标识不能出现在用户可见消息里。
+    resource_label: str = "err.entity.resource"
+
     def __init__(self, session: AsyncSession):
         self.session = session
+
+    def _resource_name(self) -> str:
+        """按当前 locale 取用户可读资源名；键缺失时回落「资源」。"""
+        return translate(self.resource_label, fallback="资源")
 
     def _has_column(self, name: str) -> bool:
         return hasattr(self.model, name)
@@ -64,9 +73,17 @@ class BaseRepository(Generic[ModelT]):
     async def get_required(self, id_val: Any, tenant_id: str) -> ModelT:
         obj = await self.get_by_id(id_val, tenant_id)
         if obj is None:
+            resource = self._resource_name()
             raise ResourceNotFoundError(
-                message=translate("err.common.resource_not_found", params={"entity": self.model.__name__, "id": str(id_val)}, fallback=f"{self.model.__name__} 不存在: {id_val}"),
-                details={"id": id_val, "tenant_id": tenant_id},
+                message=translate(
+                    "err.common.resource_not_found",
+                    params={"entity": resource, "id": str(id_val)},
+                    fallback=f"{resource} 不存在: {id_val}",
+                ),
+                # 只回请求方传入的资源 id（前端用它定位）；tenant_id 属于认证上下文，
+                # 不回显到错误详情里。
+                details={"id": id_val},
+                error_key="err.common.resource_not_found",
             )
         return obj
 
@@ -169,9 +186,15 @@ class BaseRepository(Generic[ModelT]):
     async def get_required_shared(self, id_val: Any) -> ModelT:
         obj = await self.get_by_id_shared(id_val)
         if obj is None:
+            resource = self._resource_name()
             raise ResourceNotFoundError(
-                message=translate("err.common.resource_not_found", params={"entity": self.model.__name__, "id": str(id_val)}, fallback=f"{self.model.__name__} 不存在: {id_val}"),
+                message=translate(
+                    "err.common.resource_not_found",
+                    params={"entity": resource, "id": str(id_val)},
+                    fallback=f"{resource} 不存在: {id_val}",
+                ),
                 details={"id": id_val},
+                error_key="err.common.resource_not_found",
             )
         return obj
 

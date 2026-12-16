@@ -112,6 +112,8 @@ class ResourceType(str, Enum):
     HTTP = "http"
     MCP_KEY = "mcp_key"
     OPEN_API_KEY = "open_api_key"
+    OPERATION = "operation"
+    TASK = "task"
 
     @property
     def label_zh(self) -> str:
@@ -227,6 +229,8 @@ _RESOURCE_LABEL_ZH: dict[str, str] = {
     "http": "HTTP 请求",
     "mcp_key": "MCP Key",
     "open_api_key": "开放 API Key",
+    "operation": "异步操作",
+    "task": "任务",
 }
 
 _RESOURCE_LABEL_EN: dict[str, str] = {
@@ -307,6 +311,8 @@ _RESOURCE_LABEL_EN: dict[str, str] = {
     "http": "HTTP Request",
     "mcp_key": "MCP Key",
     "open_api_key": "Open API Key",
+    "operation": "Operation",
+    "task": "Task",
 }
 
 # ============ Action → ResourceType 映射 ============
@@ -726,7 +732,54 @@ _ACTION_TO_RESOURCE: dict[str, str] = {
     "identity_sync.missing_admin_credentials": "user",
     "identity_sync.upstream_user_not_found": "user",
     "identity_sync.keycloak_user_absent": "user",
+
+    # ---- 开放 API 运行时动作 → 审计资源类型 ----
+    "open_api_search": "search",
+    "open_api_submit_document": "document",
+    "open_api_request_upload": "document",
+    "open_api_get_operation": "operation",
+    "open_api_list_knowledge_bases": "knowledge_info",
+    "open_api_archive_document": "document",
+    "open_api_restore_document": "document",
+    "open_api_get_document": "document",
+    "open_api_parse_document": "document",
+    "open_api_get_document_result": "document",
+    "open_api_manage_knowledge_base": "knowledge_info",
+    "open_api_read_ontology": "ontology_graph",
+    "open_api_manage_ontology_model": "compiled_schema",
+    "open_api_manage_ontology_instance": "ontology_instance",
+    "open_api_ontology_reasoning": "ontology_query",
+    "open_api_execute_ontology_action": "skill",
+    "open_api_list_data_sources": "data_source",
+    "open_api_manage_data_source": "data_source",
+    "open_api_sync_data_source": "data_source",
+    "open_api_get_service": "service",
+    "open_api_manage_service": "service",
+    "open_api_ask_data": "search",
+    "open_api_compile_knowledge": "knowledge_info",
+    "open_api_task_read": "task",
+    "open_api_task_execute": "task",
 }
+
+#: 开放 API 运行时写动作集合（Sidecar 审计关键字白名单用；读动作不强制采集）。
+OPEN_API_AUDIT_ACTIONS: frozenset[str] = frozenset(
+    {
+        "open_api_submit_document",
+        "open_api_request_upload",
+        "open_api_archive_document",
+        "open_api_restore_document",
+        "open_api_parse_document",
+        "open_api_manage_knowledge_base",
+        "open_api_manage_ontology_model",
+        "open_api_manage_ontology_instance",
+        "open_api_execute_ontology_action",
+        "open_api_manage_data_source",
+        "open_api_sync_data_source",
+        "open_api_manage_service",
+        "open_api_compile_knowledge",
+        "open_api_task_execute",
+    }
+)
 
 # ============ ResourceType → ID 字段名映射 ============
 
@@ -783,6 +836,8 @@ _RESOURCE_TO_ID_FIELD: dict[str, str] = {
     "ontology_query": "query_id",
     "ontology_axiom": "axiom_key",
     "reasoning_rule": "rule_key",
+    "operation": "operation_id",
+    "task": "task_id",
 }
 
 # ============ ResourceType → DB 名称查询映射 ============

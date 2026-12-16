@@ -102,6 +102,11 @@ def _merge_ontology_model(data: dict) -> dict:
     model = str(data.get("ontology_model") or "").strip()
     if model:
         options["ontology_model"] = model
+    # [阶段 0A] 表格入库模式随 options 冻结（空 = 不落键，extract.py 按
+    # 「未传 = 现状」处理）。与 model 同理：提交那一刻定死，worker 重投沿用。
+    table_mode = str(data.get("table_ingestion_mode") or "").strip()
+    if table_mode:
+        options["table_ingestion_mode"] = table_mode
     return options
 
 

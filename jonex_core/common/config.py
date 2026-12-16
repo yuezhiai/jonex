@@ -568,6 +568,22 @@ class AppSettings(BaseSettings):
     # 默认空串；生产由 deploy 环境变量注入 HTTPS，本地由 .env.local 显式填，无 localhost 兜底。
     MCP_SERVER_PUBLIC_URL: str = ""
 
+    # ── 开放 API 对外公开基址（服务详情 / 服务目录的接入信息）──
+    # 只填 origin（scheme://host[:port]），不要带 /open/v1 或尾斜杠；路径部分会被
+    # `jonex_core.common.open_api_base_url.normalize_open_api_origin` 丢弃。
+    # 解析优先级：OPEN_API_PUBLIC_BASE_URL > GATEWAY_PUBLIC_BASE_URL > 请求推导基址
+    # （网关通过 X-Open-Api-Public-Base-Url 请求头传入）。
+    # 四态语义：缺失 / 显式空串 / 非法值（非 http(s)、无法解析、带凭据）一律跳过并
+    # 回落下一级；全部不可用时最终返回 None，由前端回落相对路径。
+    # 默认空串，**不写死 localhost 或任何占位域名**，避免把开发地址带进生产响应。
+    OPEN_API_PUBLIC_BASE_URL: str = ""
+    # 网关自身的公开访问地址（同 origin 规则与四态回落语义）；部署模板中已注入，
+    # 对外开放入口与网关同域时可只配它。
+    GATEWAY_PUBLIC_BASE_URL: str = ""
+    # 开放 API operation 过期凭据物理清理调度器轮询间隔（秒）。
+    # **<= 0 = 显式关闭**（不启动后台任务）；过期判据为 expires_at < now()。
+    OPEN_API_OPERATION_RETENTION_INTERVAL_SECONDS: int = 3600
+
     # Gateway 到 Sidecar 的内部认证 key
     # 默认值为哨兵字符串；生产部署必须用真实随机 key 覆盖（对齐 INTERNAL_API_KEY）。
     # Gateway 启动时在 on_event("startup") 中校验生产未覆盖则拒绝启动。
@@ -706,7 +722,7 @@ class LLMGatewaySettings(BaseSettings):
         "lightrag_extract,ontology_extract,raganything_ingest,abstract_schema_align,"
         "abstract_schema_landing_align,abstract_schema_focus,"
         "ontology_arbitration,ontology_qa_fast,rag_chunk_qa_fast,rag_fusion_fast,"
-        "image_query_caption,"
+        "image_query_caption,table_plan,"
         "nl2sql_generate,nl2sql_multiturn,nl2sql_format,nl2sql_value_map,"
         "nl2sql_probe_summary,nl2sql_candidate_select,"
         "abstract_schema_attr_names,abstract_schema_landing_agent,"
@@ -786,7 +802,7 @@ class TaskCenterSettings(BaseSettings):
     # 16.5 秒可不可接受是产品判断；要压就压这个值本身（它按值放大 3.3 倍）。
     TASK_CENTER_CLIENT_INIT_TASK_TIMEOUT: float = 5.0
 
-    # 后台循环（触发抢占 → 派活抢占 → 消化上报 → 超时巡检 → **补收口**，§7.5）。
+    # 后台循环（派活抢占 → 消化上报 → 对账 → 超时巡检 → **补收口**，§7.5）。
     # **恒开、不设开关** —— 这几趟是任务中心的心脏，关掉等于这个服务没意义；
     # 多副本下不选主、靠 CAS 抢占，所以每一份都跑。
     # 一轮扫描的间隔（秒）。
@@ -808,7 +824,7 @@ class TaskCenterSettings(BaseSettings):
     # 是否重试）。默认 60 秒 ≈ 运行方看门狗两拍。
     TASK_CENTER_TIMEOUT_RUNNING_GRACE_SEC: int = 60
     # 一轮里各扫多少条，防止一个副本一口气把整库的活都揽下。
-    # ⓪ 触发抢占 / ① 派活 / ② 消化上报各自用这个上限，默认各 15 条（不是三者相加）；
+    # ① 派活 / ② 消化上报各自用这个上限，默认各 15 条（不是两者相加）；
     # ① 里的「防僵尸」和 ③ 超时巡检**都不受它约束**（一次全清）。
     #
     # ⚠️ 对 ① 派活，这个数是**一轮真派出去几条**，**不是「一轮扫几条候选」**：扫描按
@@ -835,6 +851,17 @@ class TaskCenterSettings(BaseSettings):
     # 判据是 `现在 − 该子任务的 updated_at > 该步 timeout_seconds × 这个倍数`，
     # 所以每个子任务按自己的 timeout_seconds 算、阈值各不相同。超了就置 timeout。
     TASK_CENTER_PENDING_STUCK_TIMEOUT: int = 3
+    # 超时巡检**一趟**的处理上限与时间预算（2026-12-14 加）。
+    #
+    # 巡检判死之前要先出站问运行方（`_query_one`，单次最长 `TASK_CENTER_RUNNER_TIMEOUT`
+    # = 30 秒），而候选扫描本身不设上限；运行方卡慢时积压 N 条 = N × 30 秒串行出站，
+    # 整轮调度循环（派活 / 消化上报 / 对账 / 补收口）都会跟着停摆。这里加两道闸：
+    # - `TASK_CENTER_PATROL_MAX_ITEMS`：一趟最多处理多少条候选（<=0 = 不限）；
+    # - `TASK_CENTER_PATROL_BUDGET_SEC`：一趟最多花多少秒（<=0 = 不限）；
+    # 超了就停下，剩余候选留给下一轮（调度循环会重新扫到；`list_timed_out_for_patrol`
+    # 按 `started_at` 升序，最老的先处理）。
+    TASK_CENTER_PATROL_MAX_ITEMS: int = 10
+    TASK_CENTER_PATROL_BUDGET_SEC: float = 10.0
     # 一条上报**连续消化失败多少次就判死信**（§7.5 ②）。
     #
     # 上报收件箱的兜底出口：`_absorb` 判不出来的失败（DB 类异常）会每轮重现，而
@@ -880,6 +907,14 @@ class TaskCenterSettings(BaseSettings):
     # —— 那等于「下一次记失败就判死信」，把上面「不计数」这条设计整个抵消掉。
     TASK_CENTER_REPORT_INFRA_MAX_HOURS: float = 24.0
 
+    # 运行方查不到「本步编排超时 / 步骤清单默认值」时的最终兜底（秒，2026-12-14）。
+    #
+    # 正常路径：派活报文下发编排值 → 接管行 `step_timeout_seconds`；历史行 / 旧链路
+    # 缺值时运行方调任务中心 `catalog.step_get` 取 `task_catalog_steps.timeout_seconds`。
+    # 只有任务中心接口不可用（进程未起 / 网络故障 / 清单无该步骤）时才读本值 ——
+    # 放在任务中心配置里，是为了让运行方不持有自己的超时常数，改这里一处即可。
+    TASK_CENTER_DEFAULT_STEP_TIMEOUT: int = 3600
+
     # 派活出站调运行方的**单次 HTTP 超时**（秒）。派活是「投递 + 回执」、不等对方跑完，
     # 所以给得短；真正的执行耗时由子任务自己的 `timeout_seconds` 在超时巡检里管（§7.4）。
     TASK_CENTER_RUNNER_TIMEOUT: float = 30.0
@@ -901,9 +936,6 @@ class TaskCenterSettings(BaseSettings):
     # 问到「还在跑」就再等），唯一的成本是打扰运行方。默认 120 秒 —— 比派活的 30 秒超时宽，
     # 比谁都短的硬超时（编排 7 小时、看门狗 30 分钟）窄得多。
     TASK_CENTER_QUERY_QUIET_SEC: int = 120
-    # 触发抢占「读—算—写」撞车后的重试次数（§4.3 M5b）：这几步走的是带 `state_version`
-    # 条件的更新，命中 0 行说明别的副本刚推过、版本号 +1 了 → 重读再来；试满仍撞车就报冲突。
-    TASK_CENTER_CAS_ATTEMPTS: int = 3
 
     # 任务锁（§7.2）：Redis `SET NX PX` + UUID token，键 `task_center:lock:task:{task_id}`。
     # 这是 watchdog 的**基础租约**（毫秒）：`task_lock` 默认 lease_time=-1，每 1/3 租期
@@ -913,10 +945,6 @@ class TaskCenterSettings(BaseSettings):
     # 抢锁的**短重试**：3 次 × 50ms（§7.2 ①）。仍拿不到就按调用方分**三类**处置：
     #   ① 调度循环里「本轮跳过、下轮还会扫到」的那些（派活抢占 / 超时巡检
     #      / 消化上报）→ 本轮跳过；
-    #      ⚠️ **触发抢占不在这一组，也不在任何一组 —— 它压根不拿任务锁**：它防的是
-    #      「两个副本同时触发同一条触发器」，走的是 `task_triggers` 自己的 `state_version`
-    #      CAS（`scheduler_service`）。别照这一行去找它的锁策略 —— 从前的注释把它列在
-    #      ①里，与 `task_lock.py` 顶部那份「不拿锁的三类」直接打架。
     #   ② 调用方主动发起的写操作（retry_* / **task.stop** / task.delete）→ **绝不能跳过**，
     #      继续等（拉长窗口，走下面那对配置），仍拿不到就回「可重试」的错误码让调用方
     #      自己重试；跳过 = 调用方以为成了、事却没做。
@@ -1058,6 +1086,15 @@ class NL2SqlSettings(BaseSettings):
     #: 带“0 rows + 列样例”反馈重生成**一次**；`0`（默认）= 不重试，空结果照常返回。
     #: 合法空结果存在（问“没有 X 的公司”），所以必须开关 + A/B。
     NL2SQL_EMPTY_REPAIR: bool = False
+    #: 日期谓词口径校验（2026-12-09）：问题时间窗是单日时，日期列上的
+    #: `<=`/`<`/`>=`/`>`/BETWEEN 会纳入历史日期（日度快照表应等值）；ISO 日期列上的
+    #: `LIKE '%11月%'` 恒 0 行。命中后带反馈重写一次，二次仍违规按
+    #: `date_predicate_mismatch` 拒答（不执行）。默认开；关 = 行为与引入前相同。
+    NL2SQL_DATE_GUARD: bool = True
+    #: 复合口径校验（2026-12-09）：问题含期初/期末时 SQL 不得用 MAX-MIN 极值差
+    #: 冒充期末-期初；问题含增幅/增速时 SQL 必须含除法。命中带反馈重写一次，
+    #: 二次仍违规按 `metric_semantics_mismatch` 拒答。默认开。
+    NL2SQL_METRIC_SEMANTICS_GUARD: bool = True
     #: 指标编译影子对比（W3.3 M4，2026-11-01）：`1` = 真实提问在答案产出后**旁路**
     #: 跑一次「指标编译 SQL」，只记录不替换（`nl2sql_metric_shadow`）；
     #: `0`（默认）= 零副作用（不调度、不读 schema、不建任务）。合成流量/observe_only

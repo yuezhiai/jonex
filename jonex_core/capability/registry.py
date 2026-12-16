@@ -75,7 +75,8 @@ class CapabilityRegistry:
             return CapabilityResponse.error(
                 request_id=request.request_id,
                 code=404,
-                message=translate("err.capability.not_found", params={"capability_id": capability_id}, fallback=f"能力 {capability_id} 未找到")
+                message=translate("err.capability.not_found", params={"capability_id": capability_id}, fallback=f"能力 {capability_id} 未找到"),
+                error_key="err.capability.not_found",
             )
 
         try:
@@ -91,13 +92,15 @@ class CapabilityRegistry:
                 message=e.message,
                 details=e.details if e.details else None,
                 params=e.params if e.params else None,
+                error_key=e.error_key,
             )
         except Exception as e:
             logger.exception(f"能力 {capability_id} 调用异常: {e}")
             return CapabilityResponse.error(
                 request_id=request.request_id,
                 code=500,
-                message=translate("err.capability.invoke_exception", params={"error": str(e)}, fallback=f"能力调用异常: {str(e)}")
+                message=translate("err.capability.invoke_exception", params={"error": str(e)}, fallback=f"能力调用异常: {str(e)}"),
+                error_key="err.capability.invoke_exception",
             )
 
     def list_capabilities(self) -> List[dict]:

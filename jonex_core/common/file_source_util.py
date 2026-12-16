@@ -144,6 +144,9 @@ def parse_file_source(raw: str) -> dict[str, Any]:
         "table_cols": kv.get("table_cols") or None,
         # [jonex] §table-grid-v2 L4.1: 表前说明（notes）旁路，不进正文
         "notes": kv.get("notes") or None,
+        # [阶段 0A] 表格可信度旁路：verified / degraded / unsafe；旧 chunk
+        # 无此键 → None，检索侧按 degraded 保守处理（document_safe 不召回）
+        "table_fidelity": kv.get("tfid") or None,
         # [jonex] 第五批 改动 20（方案 C 入库通道）：表格 chunk 的主体
         # 实体提示（= 表标题 heading，写入侧 ehint= 键），检索期主体
         # 一致性过滤的信号源；旧 chunk 无此键 → None

@@ -43,7 +43,8 @@ class BaseCapability(ABC):
             return CapabilityResponse.error(
                 request_id=request.request_id,
                 code=400,
-                message=translate("err.capability.validation_failed", fallback="参数验证失败")
+                message=translate("err.capability.validation_failed", fallback="参数验证失败"),
+                error_key="err.capability.validation_failed",
             )
         return await self.execute(request)
 

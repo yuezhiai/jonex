@@ -77,6 +77,9 @@ def _tenant_from_bearer_token(token: str) -> str:
     except jwt.PyJWTError as exc:
         raise TokenExpiredError(cause=exc)  # Token 格式无效或签名校验失败
 
+    if payload.get("type") != "user":
+        # 只接受用户访问令牌；refresh token 不能当访问凭证换出租户上下文。
+        raise TokenExpiredError()
     tenant_id = payload.get("tenant_id")
     if tenant_id is not None and not isinstance(tenant_id, str):
         raise TokenExpiredError()  # Token payload 中 tenant_id 类型不合法

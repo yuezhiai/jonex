@@ -13,6 +13,8 @@ import logging
 import os
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Callable, Dict, Optional, Set, TypeVar
 
 import httpx
@@ -28,6 +30,66 @@ AUDIT_INGEST_URL = os.getenv("AUDIT_INGEST_URL", "").rstrip("/")
 
 F = TypeVar("F", bound=Callable[..., Any])
 
+#: 当前请求的开放 API 审计上下文（由能力入口从可信 request.context 设置）。
+_audit_key_context: ContextVar[Optional[Dict[str, Any]]] = ContextVar(
+    "open_api_audit_key_context", default=None
+)
+
+
+@contextmanager
+def open_api_audit_context(request: Any):
+    """把可信开放 API 上下文注入当前异步任务，供业务审计自动补 Key 标识。
+
+    仅当 ``request.context["source"] == "open_api"`` 时生效；key_id/key_prefix
+    来自 Sidecar 注入的上下文，绝不采信请求 body。
+    """
+    context = getattr(request, "context", None) or {}
+    if context.get("source") != "open_api":
+        yield
+        return
+    key_id = context.get("open_api_key_id")
+    key_prefix = context.get("open_api_key_prefix")
+    if not key_id:
+        yield
+        return
+    token = _audit_key_context.set(
+        {
+            "key_id": str(key_id),
+            "key_prefix": str(key_prefix) if key_prefix else None,
+            "intent_jti": context.get("open_api_intent_jti"),
+        }
+    )
+    try:
+        yield
+    finally:
+        _audit_key_context.reset(token)
+
+
+def set_audit_intent_jti(jti: Optional[str]) -> None:
+    """记录当前请求消费的 IntentToken jti（供业务审计附带，绝不记录令牌原文）。"""
+    if not jti:
+        return
+    current = _audit_key_context.get()
+    if current is None:
+        return
+    current["intent_jti"] = jti
+
+
+def _enrich_open_api_audit_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
+    current = _audit_key_context.get()
+    if not current:
+        return entry
+    enriched = dict(entry)
+    enriched["key_id"] = current.get("key_id")
+    if current.get("key_prefix"):
+        enriched["key_prefix"] = current.get("key_prefix")
+    jti = current.get("intent_jti")
+    if jti:
+        params = dict(enriched.get("request_params") or {})
+        params.setdefault("intent_jti", jti)
+        enriched["request_params"] = params
+    return enriched
+
 
 async def emit_audit(entry: Dict[str, Any], *, sync: bool = False):
     """发送审计条目
@@ -40,6 +102,7 @@ async def emit_audit(entry: Dict[str, Any], *, sync: bool = False):
         entry: 审计条目 dict
         sync: 是否同步发送（仅 local 模式有效，remote 始终异步）
     """
+    entry = _enrich_open_api_audit_entry(entry)
     try:
         if AUDIT_INGEST_URL:
             await _emit_remote(entry)

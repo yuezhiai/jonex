@@ -66,6 +66,9 @@ class CapabilityResponse:
     metadata: Optional[Dict[str, Any]] = None
     details: Optional[Dict[str, Any]] = None
     params: Optional[Dict[str, Any]] = None
+    #: 机器可读错误标识（i18n 字符串键），随信封原样穿过 Sidecar / Gateway，
+    #: 最终落到统一响应的 ``error_key``。成功响应保持 None。
+    error_key: Optional[str] = None
 
     @classmethod
     def ok(cls, request_id: str, data: Any = None, message: str = "success") -> "CapabilityResponse":
@@ -75,10 +78,11 @@ class CapabilityResponse:
     @classmethod
     def error(cls, request_id: str, code: int, message: str,
               details: Optional[Dict[str, Any]] = None,
-              params: Optional[Dict[str, Any]] = None) -> "CapabilityResponse":
+              params: Optional[Dict[str, Any]] = None,
+              error_key: Optional[str] = None) -> "CapabilityResponse":
         """错误响应"""
         return cls(request_id=request_id, success=False, code=code, message=message,
-                   details=details, params=params)
+                   details=details, params=params, error_key=error_key)
 
 
 @dataclass

@@ -248,6 +248,38 @@ def generate_view_token(
     return jwt.encode(payload, cfg.JWT_SECRET, algorithm=cfg.JWT_ALGORITHM)
 
 
+_WIKI_ORIGINAL_TOKEN_SCOPE = "wiki_original_view_v1"
+
+
+def generate_wiki_original_token(tenant_id: str, user_id: str, kb_id: str, document_id: str,
+                                 revision: str, ttl: int = 900) -> str:
+    import time
+
+    import jwt
+
+    cfg = get_config()
+    return jwt.encode({
+        "scope": _WIKI_ORIGINAL_TOKEN_SCOPE, "exp": int(time.time()) + ttl,
+        "tid": tenant_id, "uid": user_id, "kb": kb_id, "doc": document_id, "rev": revision,
+    }, cfg.JWT_SECRET, algorithm=cfg.JWT_ALGORITHM)
+
+
+def verify_wiki_original_token(token: str, kb_id: str, document_id: str, revision: str) -> dict | None:
+    import jwt
+
+    cfg = get_config()
+    try:
+        info = jwt.decode(token, cfg.JWT_SECRET, algorithms=[cfg.JWT_ALGORITHM], options={
+            "require": ["scope", "exp", "tid", "uid", "kb", "doc", "rev"],
+        })
+    except jwt.PyJWTError:
+        return None
+    if (info["scope"] != _WIKI_ORIGINAL_TOKEN_SCOPE or not info["tid"] or not info["uid"]
+            or (info["kb"], info["doc"], info["rev"]) != (kb_id, document_id, revision)):
+        return None
+    return info
+
+
 # ── 查询图片（以图问知识）查看短时 token ──
 # 与上面那个原文查看 token 两处关键差异，都是有意为之：
 #   ① **claims 带 user** —— 查询图片按 tenant + user 隔离（D10），只绑租户就等于

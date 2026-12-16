@@ -217,6 +217,24 @@ def build_query_image_key(
     return f"{prefix}/kb/{tenant_id}/query-images/{month}/{image_id}.{safe_ext}"
 
 
+async def discard_staging(staging_key: str, *, storage=None) -> None:
+    """尽力删除暂存对象；失败只告警 —— 孤儿由对象存储生命周期规则兜底。
+
+    ``staging_key`` 是 「先落暂存区、确认后再复制到规范键位」 链路的中间对象：
+    网关 multipart 入口、预签名直传、能力层确认三条路径都可能因早退/重放/失败
+    而遗留它。清理是**尽力而为**，任何异常都不能影响对外响应。
+
+    ``storage`` 允许调用方传入已解析的实例（测试替身或复用同一实例）；缺省取
+    平台当前后端。这样调用方模块里的 ``get_object_storage`` 仍可被替换，
+    不必为了清理再走一次工厂。
+    """
+    backend = storage if storage is not None else get_object_storage()
+    try:
+        await backend.delete(staging_key)
+    except Exception as exc:  # noqa: BLE001 - 清理失败不能影响对外响应
+        logger.warning("删除暂存对象失败 key=%s: %s", staging_key, exc)
+
+
 @lru_cache(maxsize=1)
 def get_object_storage():
     """获取对象存储实例（单例，lru_cache 保证进程内复用）。
@@ -278,6 +296,7 @@ __all__ = [
     "build_parse_md_key",
     "build_preview_key",
     "build_query_image_key",
+    "discard_staging",
     "get_object_storage",
     "get_object_storage_for",
     "normalize_asset_ext",

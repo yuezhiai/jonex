@@ -972,6 +972,9 @@ async def propose_concept_clusters(
         "column names as the semantic signal: two entities whose columns describe "
         "the same kind of record (e.g. both keyed by a user id and a phone number) "
         "are likely the same concept.\n"
+        "If an entry has `display_name`, use it as the business table name for "
+        "grouping and naming; `source_table` identifies where it came from. Still "
+        "output the exact `data_source_id` and `entity_name` strings.\n"
         "Every source mapping MUST reuse the exact `data_source_id` and "
         "`entity_name` strings given in the input — never paraphrase, translate, "
         "or invent them.\n"
@@ -1103,6 +1106,8 @@ async def resolve_focus_entities(
         "them.\n"
         "- Some entries carry `columns` instead of a description; treat those "
         "column names as the semantic signal.\n"
+        "- If an entry has `display_name`, use it as the business table name for "
+        "focus matching; still output the exact `data_source_id` and `entity_name`.\n"
         'Output strict JSON: {"groups": [{"concept": str, "members": '
         '[{"data_source_id": str, "entity_name": str}]}]}'
     )
@@ -1253,6 +1258,86 @@ async def suggest_attribute_display_names(
     return names
 
 
+async def infer_virtual_publication_columns(
+    tables: list[dict],
+    tenant_id: Optional[str] = None,
+    kb_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+    trace_id: Optional[str] = None,
+) -> list[dict]:
+    """虚拟语义发布：为列预填显示名/单位/精度/维度，并给置信度。
+
+    Args:
+        tables: `[{"table": "sem.orders", "comment": "...", "columns": [
+            {"name", "type", "comment"}]}]` —— 只传结构，不传数据样本。
+
+    Returns:
+        `[{"table", "column", "display_name", "unit", "precision",
+        "dimension", "confidence"}]`；未校验，调用方按 catalog 过滤。
+    """
+    client = _get_client()
+    model = os.getenv("ONTOLOGY_LLM_MODEL", "deepseek-v4-flash-202605")
+
+    system_prompt = (
+        "You are a data catalog assistant for a business intelligence platform. "
+        "Given database tables and columns (name, type, comment), infer concise "
+        "Chinese business metadata for EVERY column.\n"
+        "Rules:\n"
+        "- Only use the exact `table` and `column` strings from the input.\n"
+        "- display_name: 2-12 Chinese characters when the comment/name is not "
+        "already clear; otherwise repeat the comment. Never invent a different "
+        "meaning.\n"
+        "- unit: e.g. 元/万元/件/人/天/%(比率留空写 %); leave empty if unknown.\n"
+        "- precision: e.g. '2位小数', '整数'; leave empty if not numeric.\n"
+        "- dimension: one of 金额/数量/比率/时间/标识/文本/其他.\n"
+        "- confidence: high/medium/low. Use low when the name is ambiguous, "
+        "abbreviated, or the unit is a guess.\n"
+        'Output strict JSON: {"columns": [{"table": str, "column": str, '
+        '"display_name": str, "unit": str, "precision": str, '
+        '"dimension": str, "confidence": "high"|"medium"|"low"}]}'
+    )
+    user_prompt = json.dumps({"tables": tables}, ensure_ascii=False)
+    extra_headers = {
+        "X-Jonex-Tenant-Id": tenant_id or "unknown",
+        # 复用已登记的结构化命名场景：一次性 JSON 输出必须关思考，否则
+        # reasoning 会吃光输出预算（见 LLMGW_DISABLE_THINKING_SCENES）。
+        "X-Jonex-Scene": "abstract_schema_attr_names",
+    }
+    if kb_id:
+        extra_headers["X-Jonex-Kb-Id"] = kb_id
+    if user_id:
+        extra_headers["X-Jonex-User-Id"] = user_id
+    import uuid
+
+    extra_headers["X-Jonex-Trace-Id"] = (
+        trace_id or f"virtual_publication_columns:{uuid.uuid4().hex}"
+    )
+    resp = await client.chat.completions.create(
+        model=model,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        temperature=0,
+        max_tokens=8192,
+        response_format={"type": "json_object"},
+        extra_headers=extra_headers,
+    )
+    choice = resp.choices[0]
+    if getattr(choice, "finish_reason", None) == "length":
+        raise RuntimeError(
+            "列语义推断输出被截断（finish_reason=length），请缩小批次"
+        )
+    raw = (choice.message.content or "").strip()
+    if not raw:
+        raise RuntimeError("列语义推断返回空内容")
+    data = json.loads(raw)
+    columns = data.get("columns") if isinstance(data, dict) else None
+    if not isinstance(columns, list):
+        raise RuntimeError("列语义推断返回的 JSON 里没有 columns 数组")
+    return [item for item in columns if isinstance(item, dict)]
+
+
 # 规则 4 的**共享词干**：两支只差尾巴一句（单次档「不在给定清单里」/ 多轮档「没给过也没
 # resolve 过」）。词干只写一份 —— 两支各写一份的话，改单侧词干时哈希冻结用例（只钉单次档）
 # 与多轮差异护栏（只数行数、允许规则 4 不同）**都看不见**，是两条护栏之间的缝。
@@ -1287,7 +1372,10 @@ _RULE_CONCEPTS_4E = (
     "`concept_fields` lists them (each column may carry a `role`). When the question "
     "refers to such a concept, pick the column(s) whose meaning matches the "
     "question's intent (e.g. a location named in the question matches the column "
-    "whose role is the city) instead of matching every column of the concept.\n"
+    "whose role is the city) instead of matching every column of the concept. "
+    "If a concept entry carries a `description`, treat it as the library's agreed "
+    "definition/filter for that concept (e.g. a required range or a validity "
+    "condition) and apply it in the SQL.\n"
 )
 
 #: 4f（2026-10-25 P1-5「Mapping 对象化」）：**仅当本次注入的 concept_fields 里真带
@@ -1321,10 +1409,145 @@ _RULE_PLAN_4I = (
     "precedence, and never use tables or columns not listed.\n"
 )
 
+_RULE_CROSS_TABLE_4AC = (
+    "4ac. This question spans more than one table: `schema_preview` lists the extra "
+    "tables, and `cross_table_tables` names them. Join them with the main table on the "
+    "shared key columns (for example the branch-name / date columns present in both) "
+    "inside ONE SQL; do not answer from the main table alone. If the question asks "
+    "which entity has the MOST items BY COUNT (e.g. '归属最多'), GROUP BY the owning "
+    "entity column, compute COUNT(*), ORDER BY the count DESC, and return the top rows "
+    "with the count column - never pick one representative row with LIMIT 1. Typical "
+    "shape: SELECT t.<org>, t.cnt, a.<metric> FROM (SELECT <org_col>, COUNT(*) AS cnt "
+    "FROM <main> WHERE <rank_filter> GROUP BY <org_col> ORDER BY cnt DESC LIMIT 10) t "
+    "JOIN <extra> a ON a.<org_col> = t.<org> AND a.<date_col> = (SELECT MAX(<date_col>) "
+    "FROM <extra>) ORDER BY t.cnt DESC LIMIT 10 - use a generous N (10) so entities "
+    "tied at the boundary are all returned; do NOT GROUP BY again in the outer query, "
+    "and never reference an alias in ORDER BY that is not defined in SELECT.\n"
+)
+#: 问“哪家/哪个实体的 X 最高/最低/占比最高”时，SELECT 必须同时返回实体列与
+#: 指标列（题 39：只返回分公司名，漏了“系统占比 4.20%”）。
+_RULE_ENTITY_METRIC_4AD = (
+    "4ad. When the question asks which entity has the highest/lowest/most X "
+    "(e.g. '哪家…最高', '…占比最高的是哪家'), the SELECT list must contain BOTH "
+    "the entity column AND the X metric column — return the value, not only the "
+    "entity name.\n"
+)
+#: 整体聚合 + 分类差值（题：整体良率多少？颗粒和内存条差多少？）：
+#: 分组聚合放子查询/CTE，外层只引用子查询输出的别名，不引用原始列。
+_RULE_OVERALL_DIFF_4AE = (
+    "4ae. If the question asks for an overall aggregate AND a difference between "
+    "categories (e.g. '整体良率多少？颗粒和内存条差多少？'), compute the per-category "
+    "aggregate in a subquery or CTE first (GROUP BY the category column), then in "
+    "the outer query select the overall aggregate and the difference between the "
+    "category aggregate aliases. The outer SELECT must reference ONLY the subquery "
+    "output aliases — never the original table columns or aggregate expressions.\n"
+)
+
+#: AOI 缺陷类型（题 6：主要是哪类缺陷）：给出各类型缺陷数，并用中文标注主类型，
+#: 不要输出 `ball_defect` / `surface_defect` 这类英文枚举值。
+_RULE_DEFECT_TYPE_4AF = (
+    "4af. When the question asks which defect type dominates (e.g. '主要是哪类缺陷'), "
+    "return the defect counts by type (ball / surface columns) and label the dominant "
+    "type in Chinese — '锡球' or '表面' — not an English enum such as 'ball_defect'.\n"
+)
+
+#: AOI 缺陷率用百分比数值（题 6：0.0124%，不是 0.000124）；类型占比同样。
+_RULE_DEFECT_PCT_4AG = (
+    "4ag. For AOI defect-rate questions, return rates as percentage values "
+    "(e.g. ROUND(100.0 * SUM(defect_qty) / NULLIF(SUM(inspection_qty), 0), 4) "
+    "AS defect_rate_pct), and return defect-type shares as percentages as well.\n"
+)
+
+#: 计数粒度（批次=行数；量=SUM）；周维度；工单两层；过站完成/在制；
+#: 客户简称匹配；卡号关联归一。都是条件性规则，没有对应字段的库不受影响。
+_RULE_COUNT_GRAIN_4AH = (
+    "4ah. Counting grain: when the question asks for the number of batches/records "
+    "('批次有多少', '记录数'), use COUNT(*) — each row is one batch; do NOT use "
+    "COUNT(DISTINCT ...). When it asks for a quantity/volume ('订单量', '工单量', "
+    "'多少颗'), use SUM(<quantity column>), not COUNT(*). Retest (重测) means "
+    "test_type <> '正常测试', not only test_type LIKE '%重测%' (non-standard "
+    "types are still retests). Test batch counts stay COUNT(*) even after a join "
+    "to the work-order table — repeated card codes across rows are normal and must "
+    "not be de-duplicated.\n"
+)
+_RULE_WEEK_4AI = (
+    "4ai. For weekly trends use date_trunc('week', <timestamp>) or "
+    "to_char(<timestamp>, 'IYYY-\"W\"IW'); never bucket days with CEIL(day/7).\n"
+)
+_RULE_TWO_LAYER_4AJ = (
+    "4aj. Work-order tables often have TWO mutually exclusive layers via parent_id: "
+    "parent_id=0 is the order line and parent_id<>0 is the work order. Apply the "
+    "layer the question names (订单 → parent_id=0; 工单 → parent_id<>0); never add "
+    "the two layers together.\n"
+)
+_RULE_STATION_STATE_4AK = (
+    "4ak. For process in/out records: completed = out_time IS NOT NULL AND "
+    "TRIM(out_time) <> '' AND out_time >= in_time (exclude negative durations); "
+    "in-process/stuck = out_time IS NULL OR TRIM(out_time) = '' (order by in_time). "
+    "Do not count all rows as completed, and do not use only `IS NULL` when the "
+    "column may hold empty strings.\n"
+)
+_RULE_CUSTOMER_SHORT_4AL = (
+    "4al. When a customer name in the question is a short form (e.g. '东莞A'), "
+    "filter with LIKE '%东莞A%' on the customer-name column; equality on the full "
+    "registered name alone returns zero rows.\n"
+)
+_RULE_CARD_JOIN_4AM = (
+    "4am. Card codes: joining between test/AOI/QC records uses UPPER(card_code) "
+    "equality as-is; only when joining card_code to a work-order code strip the "
+    "-BIN… / -DC… / -<number> suffix after UPPER. Do not strip suffixes for "
+    "QC↔AOI matching. Equality filters on a card code also use "
+    "UPPER(card_code) = UPPER('<value>') so mixed-case rows are not missed. "
+    "Joining in/out record work_order_code to a work-order code likewise uses "
+    "UPPER(inout.work_order_code) = UPPER(wo.code). Use ONE combined regex, e.g. "
+    "REGEXP_REPLACE(UPPER(card_code), '-(BIN|DC).*$|-[0-9]+$', '') — never AND two "
+    "different REGEXP_REPLACE results together (that keeps only rows matching both).\n"
+)
+_RULE_STAY_TABLE_4AN = (
+    "4an. For process stay time ('工序停留/平均停留/中位停留') use the process "
+    "in/out record table's in_time and out_time — not the test record's in/out "
+    "timestamps. For '在制/卡单工单' use in/out records whose out_time is empty "
+    "(join to the work-order table only for the customer filter) — never a "
+    "work-order date column such as finish_date/cancel_date.\n"
+)
+_RULE_ORDER_RATIO_4AQ = (
+    "4aq. Order-to-work-order ratio = SUM(quantity where parent_id<>0) / "
+    "SUM(quantity where parent_id=0) — a quantity ratio, not a COUNT ratio.\n"
+)
+_RULE_CURRENT_PROCESS_4AR = (
+    "4ar. '当前待执行工序/当前工序' uses the work-order table's current_process "
+    "column (count work orders per current_process), not in/out records.\n"
+)
+_RULE_STATION_ANOMALY_4AS = (
+    "4as. '出站早于进站' anomalies use the in/out record's out_time < in_time — "
+    "not pause start/resume times from the pause table.\n"
+)
+_RULE_MACHINE_BATCH_4AT = (
+    "4at. Machine ranking '批次≥N' uses COUNT(DISTINCT card_code) >= N (batches), "
+    "not COUNT(*) (records).\n"
+)
+_RULE_DEFECT_GROUP_4AU = (
+    "4au. Grouping defect descriptions keeps empty/NULL values as '未填写' — "
+    "do not filter them out; use COALESCE(NULLIF(TRIM(col), ''), '未填写').\n"
+)
+_RULE_TEST_TABLE_4AV = (
+    "4av. '测试批次/测试颗数/测试良率' uses the test record table (bin columns), "
+    "not AOI inspection records (inspection_qty/defect columns). Product-type "
+    "filters for test yield ('颗粒/内存条') use the test record's own product_type "
+    "column directly — do not join the work-order table just to filter product type.\n"
+)
+_RULE_UNCOMPUTABLE_4AO = (
+    "4ao. If the question asks whether a rate can be computed directly and the "
+    "underlying columns have inconsistent grain (e.g. good_qty > sampling_qty in "
+    "QC), answer {\"not_answerable\": true, \"reason\": ...} explaining that it "
+    "cannot be computed directly; do not return a numeric rate.\n"
+)
+
 _RULE_PREVIEW_4J = (
     "4j. `schema_preview` lists other tables and their column names in this data "
     "source. You may join them when the question needs them; use only listed "
-    "tables/columns, and prefer the detailed anchor/related columns when present.\n"
+    "tables/columns, and prefer the detailed anchor/related columns when present. "
+    "Write table names exactly as listed — keep suffixes such as `_0`.\n"
 )
 
 #: 4j 明细版（2026-10-30）：预览列带 `{name, type, description}`。
@@ -1626,6 +1849,7 @@ def build_sql_system_prompt(*, engine: str, table_name: str, with_tools: bool = 
                              with_dimension_joins: bool = False,
                              with_value_aliases: bool = False,
                             with_column_semantics: bool = False,
+                            with_cross_table_hint: bool = False,
                             few_shots: Optional[list[dict]] = None,
                             with_exec_tool: bool = False,
                             tool_specs: list[tuple[str, str]] | None = None) -> str:
@@ -1735,7 +1959,8 @@ def build_sql_system_prompt(*, engine: str, table_name: str, with_tools: bool = 
                        + (_RULE_LEFT_JOIN_4AB if with_left_join_hint else "")
                        + (_RULE_DIMENSION_JOINS_4Z if with_dimension_joins else "")
                        + (_RULE_VALUE_ALIASES_4X if with_value_aliases else "")
-                       + (_RULE_COLUMN_SEMANTICS_4Y if with_column_semantics else ""))
+                       + (_RULE_COLUMN_SEMANTICS_4Y if with_column_semantics else "")
+                       + (_RULE_CROSS_TABLE_4AC if with_cross_table_hint else ""))
         if tool_specs is None and not with_exec_tool:
             tool_rules = (
                 "6. You may call the provided tools to look things up before answering: "
@@ -1830,7 +2055,8 @@ def build_sql_system_prompt(*, engine: str, table_name: str, with_tools: bool = 
                        + (_RULE_LEFT_JOIN_4AB if with_left_join_hint else "")
                        + (_RULE_DIMENSION_JOINS_4Z if with_dimension_joins else "")
                        + (_RULE_VALUE_ALIASES_4X if with_value_aliases else "")
-                       + (_RULE_COLUMN_SEMANTICS_4Y if with_column_semantics else ""))
+                       + (_RULE_COLUMN_SEMANTICS_4Y if with_column_semantics else "")
+                       + (_RULE_CROSS_TABLE_4AC if with_cross_table_hint else ""))
         tool_rules = ""
 
     return "".join([
@@ -1848,6 +2074,24 @@ def build_sql_system_prompt(*, engine: str, table_name: str, with_tools: bool = 
         "3b. On sqlserver do NOT use `WITH` CTEs — write a flat `SELECT TOP n …` "
         "instead (a CTE plus no leading TOP is rejected outright).\n",
         rule_4,
+        _RULE_ENTITY_METRIC_4AD,
+        _RULE_OVERALL_DIFF_4AE,
+        _RULE_DEFECT_TYPE_4AF,
+        _RULE_DEFECT_PCT_4AG,
+        _RULE_COUNT_GRAIN_4AH,
+        _RULE_WEEK_4AI,
+        _RULE_TWO_LAYER_4AJ,
+        _RULE_STATION_STATE_4AK,
+        _RULE_CUSTOMER_SHORT_4AL,
+        _RULE_CARD_JOIN_4AM,
+        _RULE_STAY_TABLE_4AN,
+        _RULE_ORDER_RATIO_4AQ,
+        _RULE_CURRENT_PROCESS_4AR,
+        _RULE_STATION_ANOMALY_4AS,
+        _RULE_MACHINE_BATCH_4AT,
+        _RULE_DEFECT_GROUP_4AU,
+        _RULE_TEST_TABLE_4AV,
+        _RULE_UNCOMPUTABLE_4AO,
         slot_rules,
         _format_few_shots(few_shots),
         rule_5,
@@ -1862,7 +2106,7 @@ def build_sql_system_prompt(*, engine: str, table_name: str, with_tools: bool = 
 #: 2026-11-07：新增 4y（列级 `role`/`unit`/`grain`/`values`）。该段**按需渲染**
 #: （`NL2SQL_COLUMN_SEMANTICS` 开 **且** 本次列清单真带语义），关档提示词与 payload
 #: 逐字节不变；版本仍 bump —— 同一问句在开关两侧写出的 SQL 可能不同，归因必须能区分。
-PAYLOAD_RULES_VERSION = "2026-11-07-column-semantics"
+PAYLOAD_RULES_VERSION = "2026-12-10-hh-caliber"
 
 
 def payload_fingerprint(payload: dict) -> str:
@@ -1927,7 +2171,12 @@ def build_sql_payload(question: str, *, engine: str, table_name: str, columns: l
                        dimension_joins: Optional[list[dict]] = None,
                        answer_format: Optional[list[str]] = None,
                        value_aliases: Optional[list[dict]] = None,
-                       semantics_digest: str = "") -> dict:
+                       semantics_digest: str = "",
+                       table_coverage: Optional[dict] = None,
+                       question_time: Optional[dict] = None,
+                       table_note: str = "",
+                       cross_table: Optional[list[str]] = None,
+                       cross_table_join_hint: str = "") -> dict:
     """单次/多轮共用的 user payload（**键序即契约**：`json.dumps` 按插入序输出）。
 
     ⚠️ 没有可用 join 时 payload 必须**与不带 join 的版本逐字节相同**（向后兼容的硬
@@ -2023,6 +2272,32 @@ def build_sql_payload(question: str, *, engine: str, table_name: str, columns: l
     # schema 结构下语义变了 → payload/指纹必变，评测 series 才有区分度。
     if semantics_digest:
         payload["semantics_digest"] = str(semantics_digest)[:64]
+    # 日期覆盖（2026-12-09）：只在发布 spec 有日期列覆盖时由调用方传入；不给 ⇒
+    # 键不出现，payload 与引入前逐字节相同。模型据此知道该表数据的时间边界，
+    # 问题期间落在覆盖之外时应拒答而不是拿部分数据充数。
+    if isinstance(table_coverage, dict) and table_coverage.get("from"):
+        payload["table_coverage"] = {
+            "from": str(table_coverage.get("from") or ""),
+            "to": str(table_coverage.get("to") or ""),
+        }
+    # 问题时间窗（2026-12-09）：只在问句能落成明确日期（单日/某月）时由调用方给。
+    # 单日窗口是“截至某日必须等值过滤”的判据之一；不给 ⇒ 键不出现，逐字节兼容。
+    if isinstance(question_time, dict) and question_time.get("from"):
+        payload["question_time"] = {
+            "from": str(question_time.get("from") or ""),
+            "to": str(question_time.get("to") or ""),
+            "label": str(question_time.get("label") or ""),
+        }
+    # 表级说明（2026-12-09）：实体描述（含“营业部名称='小计'为汇总行”这类业务约定）
+    # 原先只用于选表，模型在 SQL 生成时看不到。非空才追加，末尾、逐字节兼容。
+    if table_note:
+        payload["table_note"] = str(table_note)[:600]
+    # 跨表（2026-12-09）：问题点名多张表时，extra 表名进 payload 并触发 4ac 规则，
+    # 要求模型在同一 SQL 里 join；不给 ⇒ 键不出现、提示词逐字节不变。
+    if cross_table:
+        payload["cross_table_tables"] = [str(name) for name in cross_table if str(name)]
+    if cross_table_join_hint:
+        payload["cross_table_join_hint"] = str(cross_table_join_hint)[:400]
     return payload
 
 
@@ -2140,6 +2415,11 @@ async def generate_sql(
     forbidden_note: Optional[dict] = None,
     today: Optional[str] = None,
     retry_note: Optional[str] = None,
+    table_coverage: Optional[dict] = None,
+    question_time: Optional[dict] = None,
+    table_note: str = "",
+    cross_table: Optional[list[str]] = None,
+    cross_table_join_hint: str = "",
     tenant_id: Optional[str] = None,
     kb_id: Optional[str] = None,
     user_id: Optional[str] = None,
@@ -2249,6 +2529,7 @@ async def generate_sql(
          with_value_aliases=bool(aliases),
         with_column_semantics=bool(config.NL2SQL_COLUMN_SEMANTICS
                                    and has_column_semantics(columns)),
+        with_cross_table_hint=bool(cross_table),
         few_shots=few_shots)
     # ⚠️ payload 组装抽到 `build_sql_payload`（E1，2026-10-07：多轮档共用，键序契约
     # 收成单点）——传参与搬移前逐项相同，输出逐字节不变（有用例钉）。
@@ -2260,7 +2541,10 @@ async def generate_sql(
          schema_preview=schema_preview, cte_joins=cte_joins,
          dimension_joins=dimension_joins,
          answer_format=answer_format,
-         value_aliases=aliases, semantics_digest=semantics_digest)
+         value_aliases=aliases, semantics_digest=semantics_digest,
+         table_coverage=table_coverage, question_time=question_time,
+         table_note=table_note, cross_table=cross_table,
+         cross_table_join_hint=cross_table_join_hint)
     # payload 版本指纹（Task 4）：这次生成的可复现标识，随结果回带（service 层只把它
     # 送进观测 scene，不进 HTTP 响应）。算在 payload 组装之后、发请求之前。
     version = payload_fingerprint(payload)

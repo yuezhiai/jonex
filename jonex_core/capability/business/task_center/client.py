@@ -5,7 +5,7 @@
 设计出处：`docs/superpowers/specs/2026-09-09-task-center-design.md` §4.1、§4.2、§4.4。
 
 **接入方拿的是这个，不是任务中心的内部实现**：§4.3 那一整套内部函数（`def.*` /
-`trig.*` / `task.list` / `task.retry` …）**一个都不在这里** —— 它们是任务中心自己的
+`def.*` / `task.list` / `task.retry` …）**一个都不在这里** —— 它们是任务中心自己的
 service 方法，别的模块 import 不到，也不经这个 client 走（§4.4 明写）。
 
 **这个 client 是「任务中心这一个能力的双向契约」** —— 它把两个方向的约定放在同一个
@@ -245,6 +245,21 @@ class TaskCenterClient(ABC):
         """
 
     @abstractmethod
+    async def get_catalog_step(
+        self, tenant_id: str, step_code: str
+    ) -> ApiResponse[Dict[str, Any]]:
+        """读一个内置步骤的形状（`catalog.step_get`，2026-12-14 加）。**纯只读。**
+
+        运行方**历史行 / 旧链路没有下发 `timeout_seconds`** 时，用它回落到任务中心
+        步骤清单注册的默认超时。这样步骤超时的两个来源（编排下发值、清单默认值）
+        都在任务中心，运行方不直读任务中心的库。
+
+        `data` 是裸 dict（形状同 `TaskCatalogStepItem`，含 `timeout_seconds` /
+        `max_concurrency` / `input_schema` / `output_schema` …）。`tenant_id` 只用于
+        通过任务中心入口的租户校验，清单本身是全局只读的。
+        """
+
+    @abstractmethod
     async def delete_task(
         self, tenant_id: str, task_id: str, *, force: bool = False
     ) -> ApiResponse[None]:
@@ -278,6 +293,7 @@ class TaskCenterClient(ABC):
         operator_id: Optional[str] = None,
         task_id: Optional[str] = None,
         task_source: Optional[str] = None,
+        concurrency_scopes: Optional[list] = None,
     ) -> ApiResponse[TaskItemResponse]:
         """**初始化一条任务**（§4.2 ②）：`data` 是 `TaskItemResponse`。
 
@@ -552,6 +568,9 @@ _ACTION_TASK_GET = "task.get"
 # 默认严格语义（K1），`force=True` 才允许连 running 子任务一起假删。
 _ACTION_TASK_DELETE = "task.delete"
 _ACTION_TASK_DELETE_BATCH = "task.delete_batch"
+# 查单步默认超时（2026-12-14，运行方内部用）：历史行 / 旧链路没有下发值时，
+# 运行方回落到任务中心注册的默认值。**不读任务中心的库**，只走这个动作。
+_ACTION_CATALOG_STEP_GET = "catalog.step_get"
 
 
 def _timeout_for(action: str) -> float:
@@ -648,6 +667,7 @@ class _TaskCenterActions(ABC):
         operator_id=None,
         task_id=None,
         task_source=None,
+        concurrency_scopes=None,
     ):
         return await self._call(
             tenant_id,
@@ -656,6 +676,8 @@ class _TaskCenterActions(ABC):
                 "definition_id": definition_id,
                 "space_id": space_id,
                 "inputs": inputs,
+                # 运行时“同一 key 并发 = 1”范围；不传 = 不限制。
+                "concurrency_scopes": concurrency_scopes or [],
                 "version_no": version_no,
                 "name": name,
                 # 发起这次上传的人（`user_id`），管理方落 `tasks.created_by`。放在 `data`
@@ -766,6 +788,14 @@ class _TaskCenterActions(ABC):
     ) -> ApiResponse[Dict[str, Any]]:
         """读整条任务现在的状态（§4.3 `task.get`）。**纯只读、无幂等要求。**"""
         return await self._call(tenant_id, _ACTION_TASK_GET, {"task_id": task_id})
+
+    async def get_catalog_step(
+        self, tenant_id: str, step_code: str
+    ) -> ApiResponse[Dict[str, Any]]:
+        """读一个内置步骤的形状（`catalog.step_get`）。**纯只读。**"""
+        return await self._call(
+            tenant_id, _ACTION_CATALOG_STEP_GET, {"step_code": step_code}
+        )
 
     async def get_subtask(
         self,
@@ -1221,8 +1251,28 @@ class MockTaskCenterClient(_TaskCenterActions, TaskCenterClient):
         # 而用了 `isinstance(data, dict)` 守卫的调用方（知识库看门狗那条「管理方定局了吗」
         # 的探查）会把 MOCK 下的「读到了」当成「还没定局」，**一条日志都没有**。
         if action == _ACTION_TASK_GET:
+            # 桩不实际执行任务；读整条任务时按「已结束」回答，避免接入方的按钮
+            # （重新解析/重新编译）因把桩的 pending 当成真实运行中而永久被拒。
             return await self._ack(
-                self._task(data.get("task_id") or "mock-task")
+                self._task(
+                    data.get("task_id") or "mock-task",
+                    status="completed",
+                )
+            )
+        if action == _ACTION_CATALOG_STEP_GET:
+            # 桩只给形状与一个可用的超时值，供离线联调走通回调；生产判死以真表为准。
+            step_code = data.get("step_code") or "parse"
+            return await self._ack(
+                {
+                    "id": f"step-{step_code}",
+                    "step_code": step_code,
+                    "name": step_code,
+                    "runner_code": "knowledge_base",
+                    "max_concurrency": None,
+                    "timeout_seconds": 3600,
+                    "input_schema": {},
+                    "output_schema": {},
+                }
             )
         if action == _ACTION_SUBTASK_GET:
             return await self._ack(

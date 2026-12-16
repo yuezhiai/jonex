@@ -25,12 +25,21 @@ class JonexException(Exception):
     status_code: int = 500
     default_message: str = "服务器内部错误"
 
+    #: 稳定机器可读错误标识，取值是 i18n 字符串键（``err.<domain>.<semantic>``）。
+    #: 前端只凭它做分支与文案映射，**不要解析 ``message``**（message 是展示文案，
+    #: 会随语言与模板参数变化）。子类用类属性声明；未声明时由
+    #: :data:`ERROR_KEY_BY_CODE` 按 ``code`` 兜底；构造时还可用关键字参数临时覆盖
+    #: （资源级细化，如知识库不存在 → ``err.kb.not_found``）。
+    error_key: Optional[str] = None
+
     def __init__(
         self,
         message: Optional[str] = None,
         details: Optional[Dict[str, Any]] = None,
         cause: Optional[Exception] = None,
         params: Optional[Dict[str, Any]] = None,
+        *,
+        error_key: Optional[str] = None,
     ):
         """
         Args:
@@ -38,13 +47,27 @@ class JonexException(Exception):
             details: 额外的错误详情（不包含敏感信息）
             cause: 原始异常（用于链式追踪）
             params: 模板占位符实参，供 translate(code, params=...) 渲染含变量消息
+            error_key: 覆盖类默认的机器可读错误标识（资源级细化场景）
         """
         self.message = message or self.default_message
         self.details = details or {}
         self.cause = cause
         self.params = params or {}
         self._message_explicit = message is not None
+        self.error_key = error_key or self.resolve_error_key(self.code)
         super().__init__(self.message)
+
+    @classmethod
+    def resolve_error_key(cls, code: int) -> str:
+        """取该异常类的默认 ``error_key``：类声明 > 错误码映射 > 通用内部错误。
+
+        基类实例（``JonexException(code=1002)``）没有类声明，靠映射表仍能得到
+        与 ``ResourceNotFoundError`` 相同的 key —— 语义一致性与抛哪个类无关。
+        """
+        declared = cls.error_key
+        if declared:
+            return declared
+        return ERROR_KEY_BY_CODE.get(code, "err.common.internal")
 
     def to_dict(self) -> Dict[str, Any]:
         """转为字典格式（用于响应序列化）"""
@@ -52,6 +75,8 @@ class JonexException(Exception):
             "code": self.code,
             "message": self.message,
         }
+        if self.error_key:
+            result["error_key"] = self.error_key
         if self.details:
             result["details"] = self.details
         if self.params:
@@ -87,6 +112,7 @@ class JonexException(Exception):
 # ==================== 1xxx 通用错误 ====================
 class InternalError(JonexException):
     """内部错误"""
+    error_key = "err.common.internal"
     code = 1000
     status_code = 500
     default_message = "服务器内部错误"
@@ -94,6 +120,7 @@ class InternalError(JonexException):
 
 class InvalidParameterError(JonexException):
     """参数无效"""
+    error_key = "err.common.invalid_parameter"
     code = 1001
     status_code = 400
     default_message = "请求参数无效"
@@ -105,12 +132,26 @@ class PayloadTooLargeError(InvalidParameterError):
     沿用 1001 错误码，仅用 HTTP 状态区分「太大」与「格式不对」，
     让调用方知道改参重试无意义。
     """
+    error_key = "err.common.payload_too_large"
     status_code = 413
     default_message = "请求内容过大"
 
 
+class OpenApiPayloadTooLargeError(PayloadTooLargeError):
+    """开放 API 上传文件超过大小上限（HTTP 413 / 内部码 1009）。
+
+    独立错误码供开放 API 出口映射为稳定外部码 ``PAYLOAD_TOO_LARGE``，
+    避免与普通参数错误共用 1001 后在对外翻译时退化成 400。
+    """
+    code = 1009
+    status_code = 413
+    error_key = "err.open_api.payload_too_large"
+    default_message = "文件超过开放接口大小上限"
+
+
 class ResourceNotFoundError(JonexException):
     """资源未找到"""
+    error_key = "err.common.resource_not_found"
     code = 1002
     status_code = 404
     default_message = "请求的资源不存在"
@@ -118,6 +159,7 @@ class ResourceNotFoundError(JonexException):
 
 class ResourceConflictError(JonexException):
     """资源冲突"""
+    error_key = "err.common.resource_conflict"
     code = 1003
     status_code = 409
     default_message = "资源状态冲突"
@@ -125,6 +167,7 @@ class ResourceConflictError(JonexException):
 
 class OperationNotSupportedError(JonexException):
     """操作不支持"""
+    error_key = "err.common.operation_not_supported"
     code = 1004
     status_code = 405
     default_message = "操作不被支持"
@@ -139,6 +182,7 @@ class UnsafeTargetUrlError(JonexException):
     两条用户可填路径都已改走 `InvalidTargetUrlError`（1007）：数据源 `datasource_url`
     （2026-09-23 放宽）与 SSO `issuer_url`（与数据源同档放宽），故这两处不再触发 1005。
     """
+    error_key = "err.common.unsafe_target_url"
     code = 1005
     status_code = 400
     default_message = "接口地址不安全，仅支持 HTTPS 且禁止私网/回环地址"
@@ -154,6 +198,7 @@ class ResourceAlreadyExistsError(JonexException):
     典型场景：`task_center.init_task` 收下调用方自带的 `task_id`（运行方自己生成、便于
     把 id 先落到自己的行上），撞了已有任务时抛它。`details` 带 `task_id`。
     """
+    error_key = "err.common.resource_already_exists"
     code = 1006
     status_code = 409
     default_message = "资源已存在"
@@ -173,6 +218,7 @@ class InvalidTargetUrlError(JonexException):
 
     文案只讲格式、不提私网：放行私网之后再说「禁止私网」会二次误导用户。
     """
+    error_key = "err.common.invalid_target_url"
     code = 1007
     status_code = 400
     default_message = "接口地址格式错误，需以 http:// 或 https:// 开头"
@@ -190,6 +236,7 @@ class ModelNotConfiguredError(JonexException):
     方便运维直接照着改；`params` 带 `field` 供 i18n 模板渲染。
     """
 
+    error_key = "err.common.model_not_configured"
     code = 1008
     status_code = 500
     default_message = "模型名称未配置"
@@ -198,6 +245,7 @@ class ModelNotConfiguredError(JonexException):
 # ==================== 2xxx 能力相关错误 ====================
 class CapabilityError(JonexException):
     """能力错误基类"""
+    error_key = "err.capability.error"
     code = 2000
     status_code = 500
     default_message = "能力调用失败"
@@ -205,6 +253,7 @@ class CapabilityError(JonexException):
 
 class CapabilityNotFoundError(CapabilityError):
     """能力未找到"""
+    error_key = "err.capability.not_found"
     code = 2001
     status_code = 404
     default_message = "请求的能力不存在"
@@ -212,6 +261,7 @@ class CapabilityNotFoundError(CapabilityError):
 
 class CapabilityInvokeError(CapabilityError):
     """能力调用失败"""
+    error_key = "err.capability.invoke_failed"
     code = 2002
     status_code = 500
     default_message = "能力执行失败"
@@ -219,6 +269,7 @@ class CapabilityInvokeError(CapabilityError):
 
 class CapabilityTimeoutError(CapabilityError):
     """能力调用超时"""
+    error_key = "err.capability.timeout"
     code = 2003
     status_code = 504
     default_message = "能力调用超时"
@@ -226,6 +277,7 @@ class CapabilityTimeoutError(CapabilityError):
 
 class CapabilityValidationError(CapabilityError):
     """能力输入验证失败"""
+    error_key = "err.capability.validation_failed"
     code = 2004
     status_code = 400
     default_message = "能力输入参数无效"
@@ -233,6 +285,7 @@ class CapabilityValidationError(CapabilityError):
 
 class CapabilityIdFormatError(CapabilityError):
     """能力 ID 格式错误"""
+    error_key = "err.capability.invalid_id_format"
     code = 2005
     status_code = 400
     default_message = "能力 ID 格式无效"
@@ -241,6 +294,7 @@ class CapabilityIdFormatError(CapabilityError):
 # ==================== 3xxx 认证授权错误 ====================
 class AuthError(JonexException):
     """认证错误基类"""
+    error_key = "err.auth.failed"
     code = 3000
     status_code = 401
     default_message = "认证失败"
@@ -248,6 +302,7 @@ class AuthError(JonexException):
 
 class MissingApiKeyError(AuthError):
     """缺少 API Key"""
+    error_key = "err.auth.missing_api_key"
     code = 3001
     status_code = 401
     default_message = "缺少 X-API-Key 请求头"
@@ -255,6 +310,7 @@ class MissingApiKeyError(AuthError):
 
 class InvalidApiKeyError(AuthError):
     """API Key 无效"""
+    error_key = "err.auth.invalid_api_key"
     code = 3002
     status_code = 401
     default_message = "无效的 API Key"
@@ -262,6 +318,7 @@ class InvalidApiKeyError(AuthError):
 
 class InvalidCredentialsError(AuthError):
     """登录凭据无效（用户名或密码错误）"""
+    error_key = "err.auth.invalid_credentials"
     code = 3008
     status_code = 401
     default_message = "用户名或密码错误"
@@ -269,6 +326,7 @@ class InvalidCredentialsError(AuthError):
 
 class TokenExpiredError(AuthError):
     """Token 已过期"""
+    error_key = "err.auth.token_expired"
     code = 3003
     status_code = 401
     default_message = "认证 Token 已过期"
@@ -276,6 +334,7 @@ class TokenExpiredError(AuthError):
 
 class InternalAuthError(AuthError):
     """内部服务认证失败"""
+    error_key = "err.internal_auth.failed"
     code = 3004
     status_code = 403
     default_message = "内部服务认证失败"
@@ -283,6 +342,7 @@ class InternalAuthError(AuthError):
 
 class TenantIsolationError(AuthError):
     """租户隔离违规"""
+    error_key = "err.tenant.isolation_denied"
     code = 3005
     status_code = 403
     default_message = "无权访问该租户资源"
@@ -290,6 +350,7 @@ class TenantIsolationError(AuthError):
 
 class PermissionDeniedError(AuthError):
     """权限不足"""
+    error_key = "err.permission.denied"
     code = 3006
     status_code = 403
     default_message = "权限不足"
@@ -297,6 +358,7 @@ class PermissionDeniedError(AuthError):
 
 class RateLimitExceededError(AuthError):
     """限流超限"""
+    error_key = "err.auth.rate_limited"
     code = 3007
     status_code = 429
     default_message = "请求过于频繁，请稍后重试"
@@ -304,6 +366,7 @@ class RateLimitExceededError(AuthError):
 
 class AccountLockedError(AuthError):
     """账户因多次登录失败被锁定"""
+    error_key = "err.auth.account_locked"
     code = 3009
     status_code = 403
     default_message = "账户已锁定，请稍后重试"
@@ -315,6 +378,7 @@ class AccountDisabledError(AuthError):
     与 InvalidCredentialsError 区分：本异常只在密码已校验通过后抛出，
     调用方已证明知道正确凭据，据此返回明确原因不构成账号枚举泄漏。
     """
+    error_key = "err.auth.account_disabled"
     code = 3013
     status_code = 403
     default_message = "账号已停用，请联系管理员"
@@ -322,6 +386,7 @@ class AccountDisabledError(AuthError):
 
 class OidcAuthorizationCodeError(AuthError):
     """OIDC 授权码无效 / 过期 / 已用（重放），或兑换失败。"""
+    error_key = "err.auth.oidc_authorization_code_failed"
     code = 3014
     status_code = 400
     default_message = "授权码兑换失败，请重新发起登录"
@@ -329,6 +394,7 @@ class OidcAuthorizationCodeError(AuthError):
 
 class OidcStateMismatchError(AuthError):
     """OIDC state 缺失 / 不匹配 / 已消费（回调防 CSRF）。"""
+    error_key = "err.auth.oidc_state_mismatch"
     code = 3015
     status_code = 400
     default_message = "state 缺失或不匹配"
@@ -336,6 +402,7 @@ class OidcStateMismatchError(AuthError):
 
 class OidcNonceMismatchError(AuthError):
     """id_token nonce 不匹配（防重放）。"""
+    error_key = "err.auth.oidc_nonce_mismatch"
     code = 3016
     status_code = 400
     default_message = "nonce 校验失败"
@@ -343,6 +410,7 @@ class OidcNonceMismatchError(AuthError):
 
 class OidcPkceVerifierError(AuthError):
     """PKCE code_verifier 缺失或不匹配。"""
+    error_key = "err.auth.oidc_pkce_verifier_failed"
     code = 3017
     status_code = 400
     default_message = "PKCE code_verifier 校验失败"
@@ -350,6 +418,7 @@ class OidcPkceVerifierError(AuthError):
 
 class TokenValidationError(AuthError):
     """OIDC token 验签失败 / 算法混淆（HS256 走 RS256 拒收）/ iss·aud·azp 不匹配。"""
+    error_key = "err.auth.token_validation_failed"
     code = 3018
     status_code = 401
     default_message = "Token 验签失败"
@@ -357,6 +426,7 @@ class TokenValidationError(AuthError):
 
 class RealmTenantMismatchError(AuthError):
     """Realm 与租户映射不匹配（跨租户 Realm 混淆 / 禁用租户）。"""
+    error_key = "err.tenant.realm_mismatch"
     code = 3020
     status_code = 403
     default_message = "Realm 与租户映射不匹配"
@@ -364,6 +434,7 @@ class RealmTenantMismatchError(AuthError):
 
 class RefreshTokenRevokedError(AuthError):
     """refresh token 已撤销 / 重放（登出后携带已登出 refresh 续期 / rotation 旧 token 复用）。"""
+    error_key = "err.auth.refresh_token_revoked"
     code = 3019
     status_code = 401
     default_message = "refresh token 已失效，请重新登录"
@@ -374,6 +445,7 @@ class OidcShadowUserConflictError(AuthError):
 
     不对外泄露「用户名是否已存在」——message 走 i18n 兜底为模糊提示，避免账号枚举。
     """
+    error_key = "err.auth.shadow_user_conflict"
     code = 3021
     status_code = 403
     default_message = "登录失败，账号身份冲突，请联系管理员"
@@ -385,6 +457,7 @@ class OidcSyncRequiredError(AuthError):
     仅在 Keycloak token 校验通过后、影子用户供给「新建」分支抛出；命中存量
     影子用户 / username 回填不受影响，不泄露「用户是否存在」。
     """
+    error_key = "err.auth.sync_required"
     code = 3022
     status_code = 403
     default_message = "当前租户仅允许已同步用户登录，请联系管理员"
@@ -400,6 +473,7 @@ class OidcSessionConflictError(AuthError):
     语义是**会话冲突**而非授权码问题：文案须引导先登出 / 换无痕窗口，
     不能让用户按「重新发起登录」反复重试（重试必再撞同一错误）。
     """
+    error_key = "err.auth.oidc_session_conflict"
     code = 3023
     status_code = 409
     default_message = "当前浏览器已有登录会话，请先退出登录或改用无痕窗口后重试"
@@ -411,6 +485,7 @@ class OidcAuthorizationCodeExpiredError(AuthError):
     与 :class:`OidcAuthorizationCodeError`（3014，授权码兑换环节失败）区分：
     本异常由**回调参数**判定，发生在兑换请求发出之前。
     """
+    error_key = "err.auth.oidc_authorization_code_expired"
     code = 3024
     status_code = 400
     default_message = "登录链接已失效（授权码已过期或已被使用），请重新发起登录"
@@ -422,6 +497,7 @@ class OidcCallbackRejectedError(AuthError):
     原始 ``error`` 经 ``params`` 渲染进用户文案，``error`` / ``error_description``
     原值经 ``details`` 与日志透出，便于排障（不落敏感值）。
     """
+    error_key = "err.auth.oidc_callback_rejected"
     code = 3025
     status_code = 400
     default_message = "登录被身份提供方拒绝（错误：{error}），请重新发起登录"
@@ -441,6 +517,7 @@ class ImpersonationRefreshForbiddenError(AuthError):
     ``JONEX_IMPERSONATION_BACKUP_KEY``（原租户 token 的唯一副本）⇒ 管理员被登出
     **且回不到原租户**。403 既不命中 ``canAutoRetry``（要求 401）也不命中登出分支。
     """
+    error_key = "err.auth.impersonation_refresh_forbidden"
     code = 3026
     status_code = 403
     default_message = "模拟租户会话不支持续期，请退出模拟后重试"
@@ -469,6 +546,7 @@ class OidcAccessDeniedError(AuthError):
     不要「顺手补漏」把它登记进去。
     """
 
+    error_key = "err.auth.oidc_access_denied"
     code = 3027
     status_code = 403
     default_message = "当前账号无访问权限，请联系管理员"
@@ -496,6 +574,7 @@ class ServiceNotSearchableError(AuthError):
     会按通用形状 ``exc_cls(message=..., details=..., params=...)`` 重建异常（先例：
     ``3027 OidcAccessDeniedError`` 因带必填位参而刻意不登记）。
     """
+    error_key = "err.service.not_searchable"
     code = 3028
     status_code = 403
     default_message = "领域服务已停用，无法检索"
@@ -507,6 +586,7 @@ class SpaceNoEnabledServiceError(AuthError):
     与 ``SpaceNotActiveError``（空间被禁用）区分：空间本身可用，只是没有可用服务入口。
     同样必须保持无必填位置参数，以便进入 ``EXCEPTION_REGISTRY`` 反查重建。
     """
+    error_key = "err.space.no_enabled_service"
     code = 3029
     status_code = 403
     default_message = "领域空间下没有启用中的服务，无法检索"
@@ -514,6 +594,7 @@ class SpaceNoEnabledServiceError(AuthError):
 
 class ImpersonationForbiddenError(AuthError):
     """租户模拟被拒绝（无 platform:admin 或嵌套切换）"""
+    error_key = "err.auth.impersonation_forbidden"
     code = 3010
     status_code = 403
     default_message = "无权进行租户模拟"
@@ -521,6 +602,7 @@ class ImpersonationForbiddenError(AuthError):
 
 class ImpersonationTargetError(AuthError):
     """租户模拟目标非法（不存在 / default 占位 / == 当前租户）"""
+    error_key = "err.auth.impersonation_target_invalid"
     code = 3011
     status_code = 400
     default_message = "租户模拟目标非法"
@@ -528,6 +610,7 @@ class ImpersonationTargetError(AuthError):
 
 class NotImpersonatedError(AuthError):
     """非模拟态调用退出模拟端点"""
+    error_key = "err.auth.not_impersonated"
     code = 3012
     status_code = 400
     default_message = "当前未处于租户模拟态"
@@ -536,6 +619,7 @@ class NotImpersonatedError(AuthError):
 # ==================== 4xxx 数据相关错误 ====================
 class DataError(JonexException):
     """数据错误基类"""
+    error_key = "err.data.error"
     code = 4000
     status_code = 500
     default_message = "数据处理失败"
@@ -543,6 +627,7 @@ class DataError(JonexException):
 
 class DatabaseError(DataError):
     """数据库错误"""
+    error_key = "err.data.database"
     code = 4001
     status_code = 500
     default_message = "数据库操作失败"
@@ -550,6 +635,7 @@ class DatabaseError(DataError):
 
 class CacheError(DataError):
     """缓存错误"""
+    error_key = "err.data.cache"
     code = 4002
     status_code = 500
     default_message = "缓存操作失败"
@@ -557,6 +643,7 @@ class CacheError(DataError):
 
 class DataIntegrityError(DataError):
     """数据完整性错误"""
+    error_key = "err.data.integrity"
     code = 4003
     status_code = 400
     default_message = "数据完整性约束违反"
@@ -568,6 +655,7 @@ class QuotaExceededError(DataError):
     details 固定携带需求字段：
     quotaKey / used / reserved / limit / unit。
     """
+    error_key = "err.data.quota_exceeded"
     code = 4004
     status_code = 409
     default_message = "配额已用尽"
@@ -575,6 +663,7 @@ class QuotaExceededError(DataError):
 
 class SyncTaskStateError(DataError):
     """同步任务状态机非法转移（同步中重复发起 / 终态回退 / 同步中停用删除）"""
+    error_key = "err.data.sync_task_state"
     code = 4005
     status_code = 409
     default_message = "同步任务状态非法"
@@ -602,6 +691,7 @@ class MonitorDataUnavailableError(DataError):
     「超出保留期 / 自定义查询上限」**不归本码**：沿用既有 ``4004``
     （``QuotaExceededError``），``41xx`` 只此一枚。
     """
+    error_key = "err.monitor.data_unavailable"
     code = 4100
     status_code = 503
     default_message = "监控数据源缺失或历史重算未完成，请稍后重试"
@@ -610,6 +700,7 @@ class MonitorDataUnavailableError(DataError):
 # ==================== 5xxx 服务依赖错误 ====================
 class ServiceError(JonexException):
     """服务错误基类"""
+    error_key = "err.service.error"
     code = 5000
     status_code = 503
     default_message = "服务不可用"
@@ -617,6 +708,7 @@ class ServiceError(JonexException):
 
 class ServiceUnavailableError(ServiceError):
     """服务不可用"""
+    error_key = "err.service.unavailable"
     code = 5001
     status_code = 503
     default_message = "依赖服务不可用"
@@ -624,6 +716,7 @@ class ServiceUnavailableError(ServiceError):
 
 class ServiceDiscoveryError(ServiceError):
     """服务发现错误"""
+    error_key = "err.service.discovery"
     code = 5002
     status_code = 503
     default_message = "服务发现失败"
@@ -631,6 +724,7 @@ class ServiceDiscoveryError(ServiceError):
 
 class UpstreamServiceError(ServiceError):
     """上游服务错误"""
+    error_key = "err.service.upstream"
     code = 5003
     status_code = 502
     default_message = "上游服务返回错误"
@@ -638,6 +732,7 @@ class UpstreamServiceError(ServiceError):
 
 class ServiceTimeoutError(ServiceError):
     """服务调用超时"""
+    error_key = "err.service.timeout"
     code = 5004
     status_code = 504
     default_message = "服务调用超时"
@@ -645,6 +740,7 @@ class ServiceTimeoutError(ServiceError):
 
 class DataSourceConnectionError(ServiceError):
     """主数据源连接失败（DNS 解析失败 / TLS 失败 / 连接拒绝）"""
+    error_key = "err.datasource.connection_failed"
     code = 5005
     status_code = 502
     default_message = "主数据源连接失败"
@@ -652,6 +748,7 @@ class DataSourceConnectionError(ServiceError):
 
 class DataSourceAuthError(ServiceError):
     """主数据源认证失败（Token 无效 / 过期 / 被拒）"""
+    error_key = "err.datasource.auth_failed"
     code = 5006
     status_code = 502
     default_message = "主数据源认证失败"
@@ -659,6 +756,7 @@ class DataSourceAuthError(ServiceError):
 
 class DataSourceContractError(ServiceError):
     """主数据源 API 契约不符（缺字段 / 字段类型不符 / 增量游标无效）"""
+    error_key = "err.datasource.contract_violation"
     code = 5007
     status_code = 502
     default_message = "主数据源数据契约不符"
@@ -670,12 +768,83 @@ class DataSourceNotVerifiedError(ServiceError):
     `status_code=409` 与 `SyncTaskStateError`(4005) 同族 —— 都是「当前资源状态不允许
     此操作」，不是「上游出错」（5004-5007 全是 502/504）。
     """
+    error_key = "err.datasource.not_verified"
     code = 5008
     status_code = 409
     default_message = "主数据源尚未通过连接测试"
 
 
 # ==================== 异常映射工具 ====================
+#: 错误码 → 默认机器可读键。只服务两类兜底：基类实例（未声明 ``error_key`` 的
+#: 子类同样适用）与 ``get_exception_class(code)`` 重建出来的异常。
+#: **子类类属性声明始终优先**（如 ``PayloadTooLargeError`` 复用 1001 却有自己的键）。
+#: 新增异常类时必须同步这里与 ``docs/error-contract/error-key-registry.md``，
+#: 契约测试会校验两者一致。
+ERROR_KEY_BY_CODE: Dict[int, str] = {
+    400: "err.common.invalid_parameter",
+    1000: "err.common.internal",
+    1001: "err.common.invalid_parameter",
+    1002: "err.common.resource_not_found",
+    1003: "err.common.resource_conflict",
+    1004: "err.common.operation_not_supported",
+    1005: "err.common.unsafe_target_url",
+    1006: "err.common.resource_already_exists",
+    1007: "err.common.invalid_target_url",
+    1008: "err.common.model_not_configured",
+    2000: "err.capability.error",
+    2001: "err.capability.not_found",
+    2002: "err.capability.invoke_failed",
+    2003: "err.capability.timeout",
+    2004: "err.capability.validation_failed",
+    2005: "err.capability.invalid_id_format",
+    3000: "err.auth.failed",
+    3001: "err.auth.missing_api_key",
+    3002: "err.auth.invalid_api_key",
+    3003: "err.auth.token_expired",
+    3004: "err.internal_auth.failed",
+    3005: "err.tenant.isolation_denied",
+    3006: "err.permission.denied",
+    3007: "err.auth.rate_limited",
+    3008: "err.auth.invalid_credentials",
+    3009: "err.auth.account_locked",
+    3010: "err.auth.impersonation_forbidden",
+    3011: "err.auth.impersonation_target_invalid",
+    3012: "err.auth.not_impersonated",
+    3013: "err.auth.account_disabled",
+    3014: "err.auth.oidc_authorization_code_failed",
+    3015: "err.auth.oidc_state_mismatch",
+    3016: "err.auth.oidc_nonce_mismatch",
+    3017: "err.auth.oidc_pkce_verifier_failed",
+    3018: "err.auth.token_validation_failed",
+    3019: "err.auth.refresh_token_revoked",
+    3020: "err.tenant.realm_mismatch",
+    3021: "err.auth.shadow_user_conflict",
+    3022: "err.auth.sync_required",
+    3023: "err.auth.oidc_session_conflict",
+    3024: "err.auth.oidc_authorization_code_expired",
+    3025: "err.auth.oidc_callback_rejected",
+    3026: "err.auth.impersonation_refresh_forbidden",
+    3027: "err.auth.oidc_access_denied",
+    3028: "err.service.not_searchable",
+    3029: "err.space.no_enabled_service",
+    4000: "err.data.error",
+    4001: "err.data.database",
+    4002: "err.data.cache",
+    4003: "err.data.integrity",
+    4004: "err.data.quota_exceeded",
+    4005: "err.data.sync_task_state",
+    4100: "err.monitor.data_unavailable",
+    5000: "err.service.error",
+    5001: "err.service.unavailable",
+    5002: "err.service.discovery",
+    5003: "err.service.upstream",
+    5004: "err.service.timeout",
+    5005: "err.datasource.connection_failed",
+    5006: "err.datasource.auth_failed",
+    5007: "err.datasource.contract_violation",
+    5008: "err.datasource.not_verified",
+}
+
 EXCEPTION_REGISTRY: Dict[int, type] = {
     # 通用错误（支持平台错误码和 HTTP 状态码双映射）
     400: InvalidParameterError,
@@ -687,6 +856,7 @@ EXCEPTION_REGISTRY: Dict[int, type] = {
     1005: UnsafeTargetUrlError,
     1006: ResourceAlreadyExistsError,
     1007: InvalidTargetUrlError,
+    1009: OpenApiPayloadTooLargeError,
     # 能力相关
     2000: CapabilityError,
     2001: CapabilityNotFoundError,

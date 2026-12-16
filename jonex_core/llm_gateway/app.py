@@ -22,6 +22,8 @@ logger = logging.getLogger("llm_gateway")
 REQUIRED_THINKING_OFF_SCENES = frozenset(
     {
         "image_query_caption",
+        # 阶段 0B：表格问表的受限计划生成（一次性 JSON，漏登记 = 空正文）
+        "table_plan",
         "nl2sql_generate",
         "nl2sql_multiturn",
         "nl2sql_alias_suggest",

@@ -24,6 +24,9 @@ class StandardResponse:
     message: str
     data: Optional[Any] = None
     error_details: Optional[Dict] = None
+    #: 机器可读错误标识（i18n 字符串键）。**成功响应不带**（None 会被 to_dict 过滤）；
+    #: 老消费方忽略该字段即可，契约只增不改。
+    error_key: Optional[str] = None
     timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
     def to_dict(self) -> Dict:
@@ -56,6 +59,7 @@ class StandardResponse:
         code: int,
         message: str,
         details: Optional[Dict] = None,
+        error_key: Optional[str] = None,
     ) -> "StandardResponse":
         """错误响应"""
         return cls(
@@ -64,6 +68,7 @@ class StandardResponse:
             code=code,
             message=message,
             error_details=details,
+            error_key=error_key,
         )
 
 
@@ -96,6 +101,7 @@ def error_response(
     status_code: int = 500,
     details: Optional[Dict] = None,
     *,
+    error_key: Optional[str] = None,
     params: Optional[Dict] = None,
     localize: bool = True,
 ) -> JSONResponse:
@@ -108,6 +114,7 @@ def error_response(
         request_id: 请求 ID
         status_code: HTTP 状态码
         details: 错误详情
+        error_key: 机器可读错误标识（i18n 字符串键）；不传则响应中不出现该字段
         params: 模板占位符实参（与 code 对应语言包模板配合）
         localize: 是否按 code+params 取模板翻译（False=原样使用 message）
 
@@ -122,6 +129,7 @@ def error_response(
         code=code,
         message=display,
         details=details,
+        error_key=error_key,
     )
     return JSONResponse(status_code=status_code, content=response.to_dict())
 

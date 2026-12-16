@@ -8,7 +8,6 @@ Sidecar 横切关注点 hook — 限流、计量、熔断、审计采集（占�
 import asyncio
 import json
 import logging
-import os
 import re
 import time
 from typing import Any, Dict, List, Optional
@@ -18,9 +17,10 @@ import redis.asyncio as aioredis
 import httpx
 
 from jonex_core.common.config import get_config
+from jonex_core.common.env_config import env_int
 from jonex_core.security.internal_auth import get_internal_auth
 
-from jonex_core.common.audit_enums import ResourceType, _ACTION_TO_RESOURCE
+from jonex_core.common.audit_enums import OPEN_API_AUDIT_ACTIONS, ResourceType, _ACTION_TO_RESOURCE
 
 # 审计 action 枚举 & 标签词典，用于验证 collect() 写入的 action 值
 try:
@@ -161,9 +161,16 @@ class RateLimiter:
 
         与租户桶并存但互不影响：一个 Key 超限不牵连同租户的其他 Key，
         也不记账到租户配额上。阈值由 ``OPEN_API_KEY_RATE_LIMIT_PER_MINUTE``
-        控制，默认 60 次/分。
+        控制，默认 60 次/分；缺失/空串/非法/``<=0`` 一律回落默认（``<=0`` 会让
+        该 Key 全部请求被拒，属于误配置，不当作「关闭」）。
         """
-        limit = int(os.getenv("OPEN_API_KEY_RATE_LIMIT_PER_MINUTE", "60"))
+        limit = env_int(
+            "OPEN_API_KEY_RATE_LIMIT_PER_MINUTE",
+            60,
+            min_value=1,
+            allow_zero=False,
+            fail_closed=True,
+        )
         return await self.check(
             key_id,
             "open_api",
@@ -185,7 +192,8 @@ class OpenApiKeyCache:
     """开放 API Key 自省结果的 Redis 缓存。
 
     - 键：``openapi:key:{hash_prefix}``，``hash_prefix`` 取 HMAC 前 32 位；
-    - 正向 TTL 30s（``OPEN_API_KEY_CACHE_TTL``）：撤销/过期/停用的生效窗口上限；
+    - 正向 TTL 5s（``OPEN_API_KEY_CACHE_TTL``，可运维调整）：撤销/过期/停用与
+      授权收回的生效窗口上限，最坏 5 秒生效；
     - 负结果单独短 TTL（``OPEN_API_KEY_NEGATIVE_TTL``，默认 5s，且不超过正向 TTL），
       避免刚创建/刚恢复的 Key 被旧负结果挡住；
     - Redis 故障一律当作未命中（回落到真实自省），**绝不因缓存故障放行请求**。
@@ -215,11 +223,12 @@ class OpenApiKeyCache:
 
     @staticmethod
     def _positive_ttl() -> int:
-        return max(1, int(os.getenv("OPEN_API_KEY_CACHE_TTL", "30")))
+        # TTL 业务语义：<=0 夹到 1（而非回落默认）；缺失/非法仍回落默认。
+        return max(1, env_int("OPEN_API_KEY_CACHE_TTL", 5, fail_closed=True))
 
     @staticmethod
     def _negative_ttl() -> int:
-        ttl = max(1, int(os.getenv("OPEN_API_KEY_NEGATIVE_TTL", "5")))
+        ttl = max(1, env_int("OPEN_API_KEY_NEGATIVE_TTL", 5, fail_closed=True))
         return min(ttl, OpenApiKeyCache._positive_ttl())
 
     @classmethod
@@ -248,7 +257,7 @@ class OpenApiKeyCache:
         return (data if isinstance(data, dict) else None, None)
 
     async def set_positive(self, key_hash: str, data: dict) -> None:
-        """缓存自省通过的结果，TTL 为撤销生效窗口（默认 30s）。"""
+        """缓存自省通过的结果，TTL 为撤销生效窗口（默认 5s，`OPEN_API_KEY_CACHE_TTL` 可配）。"""
         await self._set(key_hash, {"data": data}, self._positive_ttl())
 
     async def set_negative(self, key_hash: str, status: str) -> None:
@@ -261,6 +270,21 @@ class OpenApiKeyCache:
             await redis.set(self._cache_key(key_hash), json.dumps(payload), ex=ttl)
         except Exception as exc:  # noqa: BLE001 - 写缓存失败只影响命中率
             logger.warning("OpenApiKeyCache 写入失败（忽略）: %s", exc)
+
+    async def delete(self, key_hash: str) -> bool:
+        """主动失效某 Key 的自省缓存（正/负结果共用同一键）。
+
+        缓存故障不抛出：管理面写入失败时由默认 TTL 兜底，不影响业务响应。
+        """
+        if not key_hash:
+            return False
+        try:
+            redis = await self._get_redis()
+            await redis.delete(self._cache_key(key_hash))
+            return True
+        except Exception as exc:  # noqa: BLE001 - 缓存失效失败由 TTL 兜底
+            logger.warning("OpenApiKeyCache 主动失效失败（由 TTL 兜底）: %s", exc)
+            return False
 
     async def close(self) -> None:
         """释放 Redis 连接池与客户端。"""
@@ -401,6 +425,8 @@ class AuditForwarder:
         """
         if not action:
             return False
+        if action in OPEN_API_AUDIT_ACTIONS:
+            return True
         tokens = re.split(r"[_\-.\s]+", action.lower())
         if tokens[0] in self._READ_ACTION_VERBS:
             return False
@@ -451,6 +477,8 @@ class AuditForwarder:
         resource_id: Optional[str] = None,
         impersonated: bool = False,
         original_tenant_id: Optional[str] = None,
+        key_id: Optional[str] = None,
+        key_prefix: Optional[str] = None,
     ):
         """采集一条审计条目
 
@@ -499,6 +527,10 @@ class AuditForwarder:
             "request_params": request_params,
             "response_body": response_body,
         }
+        if key_id:
+            entry["key_id"] = key_id
+        if key_prefix:
+            entry["key_prefix"] = key_prefix
 
         async with self._lock:
             self._buffer.append(entry)
