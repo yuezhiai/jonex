@@ -106,6 +106,7 @@ export const McpKeyDrawer = forwardRef<McpKeyDrawerHandle, McpKeyDrawerProps>(
             name: service.name,
             space_id: service.space_id,
             tool: service.tool,
+            kb_ids: service.kb_ids,
           })),
       [services],
     );

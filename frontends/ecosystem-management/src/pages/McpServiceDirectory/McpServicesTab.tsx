@@ -1,18 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Button, Empty, Modal, Result, Tooltip, message } from 'antd';
+import { Button, Empty, Result, Tooltip } from 'antd';
 import type { TableColumnsType } from 'antd';
-import { EyeOutlined, ReloadOutlined } from '@ant-design/icons';
-import { CommonTable, formatDateTime, usePermission } from '@jonex/shared-lib';
+import { ReloadOutlined } from '@ant-design/icons';
+import { CommonTable, formatDateTime } from '@jonex/shared-lib';
 import type { CommonTableRef, FilterConfig, TableQueryParams } from '@jonex/shared-lib';
-import {
-  listMcpServices,
-  publishService,
-  startService,
-  stopService,
-  unpublishService,
-} from '@/api/mcpServices';
-import { listSpaces } from '@/api/spaces';
+import { onSpaceChanged, readPersistedSpaceId } from '@jonex/shell-sdk';
+import { listMcpServices } from '@/api/mcpServices';
 import type { McpServiceItem } from '@/api/mcpServices';
 import McpServiceDetailDrawer, { type McpServiceDetailDrawerHandle } from './McpServiceDetailDrawer';
 import { useFilledTableHeight } from './useFilledTableHeight';
@@ -26,45 +20,43 @@ interface McpServicesTabProps {
 /** 必须是 type 别名而不是 interface：CommonTable 的 F 要求隐式索引签名 */
 type ServiceFilters = {
   keyword?: string;
-  space_id?: string;
 };
-
-/** 资源范围标签最多直出几个，其余折叠成 +N */
-const SCOPE_TAG_LIMIT = 3;
-
-/** 发布态动作：与后端 status 一一对应（unpublished → publish；published → stop；stopped → start） */
-type ServiceAction = 'publish' | 'unpublish' | 'stop' | 'start';
 
 /** MCP 服务目录 — 服务列表 Tab */
 export default function McpServicesTab({ onGoToKeys }: McpServicesTabProps) {
   const { t } = useTranslation();
-  // 权限（shell 下发）：与 Key 管理页同一套 usePermission，管理动作要求 mcp:service:manage
-  const { permissions: userPermissions } = usePermission();
-  const canManage = userPermissions.includes('mcp:service:manage');
   const tableRef = useRef<CommonTableRef>(null);
-  /** 正在执行状态变更的服务 ID：用于按钮级 loading，避免重复提交 */
-  const [actingId, setActingId] = useState<string | null>(null);
+  /** 当前领域空间：唯一来源是 Shell 顶部全局空间（页内不再提供空间下拉） */
+  const [spaceId, setSpaceId] = useState<string | null>(() => readPersistedSpaceId());
   const [error, setError] = useState<string | null>(null);
   /** 接口 HTTP status（403=权限不足时错误态换用权限图标，而非报错图标） */
   const [errorStatus, setErrorStatus] = useState<number | undefined>(undefined);
   /** 接口返回的全量条数：区分「本来就没有服务」与「筛选没命中」两种空态 */
   const [totalCount, setTotalCount] = useState<number | null>(null);
-  // 领域空间筛选选项（来源 GET /knowledge-base/spaces 接口，而非列表数据聚合）
-  const [spaceOptions, setSpaceOptions] = useState<{ label: string; value: string }[]>([]);
 
   const detailDrawerRef = useRef<McpServiceDetailDrawerHandle>(null);
   /** 表体宿主：高度固定，20 条/页时只有表体滚动（表头、筛选区、分页都钉住） */
   const [tableHostRef, tableBodyHeight] = useFilledTableHeight();
 
+  // 跟随 Shell 顶部全局空间切换（同窗口事件 + 跨窗口 storage 双通道）
+  useEffect(() => onSpaceChanged(setSpaceId), []);
+
   /**
    * 取数 / 过滤 / 切片全在这里 —— CommonTable 只认这一个数据出口。
-   * ⚠️ 关键词与空间都从参数取，不要读页面 state：fetch 存在 ref 里，闭包不参与重渲染。
+   * 未选空间时不发请求，直接返回空列表。
    */
   const fetchRows = useCallback(
-    async ({ page, pageSize, keyword, space_id }: TableQueryParams<ServiceFilters>) => {
+    async ({ page, pageSize, keyword }: TableQueryParams<ServiceFilters>) => {
+      if (!spaceId) {
+        setTotalCount(0);
+        setError(null);
+        setErrorStatus(undefined);
+        return { list: [], total: 0 };
+      }
       const q = (keyword ?? '').trim().toLocaleLowerCase();
       try {
-        const result = await listMcpServices();
+        // 服务目录只展示已发布（运行中）的服务：未发布与已停用不下发
+        const result = await listMcpServices({ space_id: spaceId, status: 'published' });
         const all = result.items || [];
         setTotalCount(all.length);
         setError(null);
@@ -72,13 +64,12 @@ export default function McpServicesTab({ onGoToKeys }: McpServicesTabProps) {
         const rows = all.filter((item) => {
           if (
             q &&
-            !`${item.name || ''} ${item.tool || ''} ${item.tool_description || ''} ${item.space_name || ''}`
+            !`${item.name || ''} ${item.tool || ''} ${item.tool_description || ''}`
               .toLocaleLowerCase()
               .includes(q)
           ) {
             return false;
           }
-          if (space_id && item.space_id !== space_id) return false;
           return true;
         });
         const start = (page - 1) * pageSize;
@@ -94,8 +85,22 @@ export default function McpServicesTab({ onGoToKeys }: McpServicesTabProps) {
         throw err;
       }
     },
-    [t],
+    [spaceId, t],
   );
+
+  // 空间切换后重取：spaceId 不在 CommonTable 的观测范围内，需页面显式 refresh。
+  // 首次挂载跳过——CommonTable 自己会取一次。
+  const spaceEffectMounted = useRef(false);
+  useEffect(() => {
+    if (!spaceEffectMounted.current) {
+      spaceEffectMounted.current = true;
+      return;
+    }
+    // 错误态下 CommonTable 已卸载（ref 为 null）：清掉 error 让它重挂载并自动取数
+    setError(null);
+    setErrorStatus(undefined);
+    tableRef.current?.refresh({ resetPage: true });
+  }, [spaceId]);
 
   const filters = useMemo<FilterConfig[]>(
     () => [
@@ -105,223 +110,17 @@ export default function McpServicesTab({ onGoToKeys }: McpServicesTabProps) {
         type: 'input',
         placeholder: t('mcpServiceDirectory.searchServicePlaceholder'),
       },
-      {
-        key: 'space_id',
-        label: t('mcpServiceDirectory.colSpace'),
-        type: 'select',
-        placeholder: t('mcpServiceDirectory.allSpaces'),
-        options: spaceOptions,
-      },
     ],
-    [t, spaceOptions],
-  );
-
-  /** 领域空间筛选选项（来源接口 GET /knowledge-base/spaces，失败静默为空） */
-  useEffect(() => {
-    listSpaces()
-      .then((list) => setSpaceOptions(list.map((s) => ({ label: s.name ?? s.id, value: s.id }))))
-      .catch(() => {
-        // 失败静默，下拉仅剩「全部领域空间」
-      });
-  }, []);
-
-  /** 规范化发布态：以后端 status 为准，缺省时按 is_published 回退（兼容旧数据） */
-  const publishStatusOf = (record: McpServiceItem): 'published' | 'unpublished' | 'stopped' => {
-    if (record.status === 'stopped') return 'stopped';
-    if (record.status === 'unpublished' || !record.is_published) return 'unpublished';
-    return 'published';
-  };
-
-  /** 发布状态 + 是否可调用，压成一条带圆点的状态文案 */
-  const renderStatus = (record: McpServiceItem) => {
-    const status = publishStatusOf(record);
-    if (status === 'unpublished') {
-      return <span className="mcp-status is-unpublished">{t('mcpServiceDirectory.statusUnpublished')}</span>;
-    }
-    if (status === 'stopped') {
-      return (
-        <Tooltip title={t('mcpServiceDirectory.statusStoppedTip')}>
-          <span className="mcp-status is-revoked">{t('mcpServiceDirectory.statusStopped')}</span>
-        </Tooltip>
-      );
-    }
-    if (record.enabled === 0) {
-      return (
-        <Tooltip title={t('mcpServiceDirectory.statusUnavailableTip')}>
-          <span className="mcp-status is-off">{t('mcpServiceDirectory.statusUnavailable')}</span>
-        </Tooltip>
-      );
-    }
-    return <span className="mcp-status is-active">{t('mcpServiceDirectory.statusPublished')}</span>;
-  };
-
-  /** 执行发布态变更（成功后统一刷新列表；409 按场景给出可读原因） */
-  const runAction = useCallback(
-    async (record: McpServiceItem, action: ServiceAction) => {
-      const map: Record<ServiceAction, (id: string) => Promise<unknown>> = {
-        publish: publishService,
-        unpublish: unpublishService,
-        stop: stopService,
-        start: startService,
-      };
-      setActingId(record.id);
-      try {
-        await map[action](record.id);
-        message.success(t(`mcpServiceDirectory.${action}Success`));
-        tableRef.current?.refresh();
-      } catch (err: unknown) {
-        const status = (err as { status?: number } | null)?.status;
-        // 发布前必须已保存 Tool：后端 409；这里给专门的清晰提示，不落回通用报错
-        if (action === 'publish' && status === 409) {
-          message.error(t('mcpServiceDirectory.publishNeedTool'));
-        } else {
-          message.error(err instanceof Error ? err.message : t('mcpServiceDirectory.operationFailed'));
-        }
-      } finally {
-        setActingId(null);
-      }
-    },
     [t],
   );
 
-  /** 停用：先确认（明确告知已授权 Key 会失效），再执行 */
-  const confirmStop = useCallback(
-    (record: McpServiceItem) => {
-      Modal.confirm({
-        title: t('mcpServiceDirectory.confirmStopTitle'),
-        content: t('mcpServiceDirectory.confirmStopContent', { name: record.name }),
-        okText: t('mcpServiceDirectory.actionStop'),
-        cancelText: t('common.cancel'),
-        okButtonProps: { danger: true },
-        onOk: () => runAction(record, 'stop'),
-      });
-    },
-    [runAction, t],
-  );
-
-  /** 取消发布：先确认（服务从 MCP 目录可见范围移除，已授权 Key 无法调用） */
-  const confirmUnpublish = useCallback(
-    (record: McpServiceItem) => {
-      Modal.confirm({
-        title: t('mcpServiceDirectory.confirmUnpublishTitle'),
-        content: t('mcpServiceDirectory.confirmUnpublishContent', { name: record.name }),
-        okText: t('mcpServiceDirectory.actionUnpublish'),
-        cancelText: t('common.cancel'),
-        onOk: () => runAction(record, 'unpublish'),
-      });
-    },
-    [runAction, t],
-  );
-
-  /** 默认资源范围：系统内置服务由 Key 授权决定，领域服务列出 KB（超过 3 个折叠） */
-  const renderScope = (record: McpServiceItem) => {
-    if (record.service_type === 'system') {
-      return <span className="mcp-cell-muted">{t('mcpServiceDirectory.scopeByKey')}</span>;
-    }
-    const names = record.kb_names || [];
-    if (names.length === 0) return <span className="mcp-cell-muted">-</span>;
-    const shown = names.slice(0, SCOPE_TAG_LIMIT);
-    const rest = names.slice(SCOPE_TAG_LIMIT);
-    return (
-      <div className="mcp-chip-row">
-        {shown.map((n) => (
-          <span className="mcp-chip" key={n}>
-            {n}
-          </span>
-        ))}
-        {rest.length > 0 && (
-          <Tooltip title={rest.join('、')}>
-            <span className="mcp-chip is-more">+{rest.length}</span>
-          </Tooltip>
-        )}
-      </div>
+  /** 默认资源范围：展示关联知识库数量 */
+  const renderScope = (record: McpServiceItem) =>
+    record.kb_count > 0 ? (
+      <span className="mcp-cell-text">{t('mcpServiceDirectory.kbCount', { count: record.kb_count })}</span>
+    ) : (
+      <span className="mcp-cell-muted">-</span>
     );
-  };
-
-  /**
-   * 行内操作：查看图标常显；状态动作按后端规则出按钮，且仅领域服务 + 有管理权限时可见。
-   * - unpublished：发布（未存 Tool 时禁用并提示）
-   * - published：停用（tooltip 与确认弹窗都提示已授权 Key 将失效）、取消发布
-   * - stopped：仅「启用」。不提供「取消发布」——取消发布会把 stopped_at 一并清空，
-   *   后端可用性判定随即放行，等于把已停用服务解封；要下线必须先启用再取消发布。
-   * - 系统写服务：不提供任何编辑/状态入口
-   */
-  const renderActions = (record: McpServiceItem) => {
-    const status = publishStatusOf(record);
-    // 系统写服务（固定合成 ID）不提供任何编辑 / 状态操作入口
-    const isSystem = record.service_type === 'system' || record.id === 'system.knowledge_document_write';
-    const busy = actingId === record.id;
-    const publishDisabled = !record.tool;
-
-    return (
-      <div className="mcp-row-acts">
-        <Tooltip title={t('mcpServiceDirectory.viewDetail')}>
-          <Button
-            type="text"
-            className="mcp-icon-btn"
-            icon={<EyeOutlined />}
-            onClick={() => detailDrawerRef.current?.open(record)}
-          />
-        </Tooltip>
-
-        {!isSystem && canManage && status === 'unpublished' && (
-          <Tooltip title={publishDisabled ? t('mcpServiceDirectory.publishNeedTool') : undefined}>
-            {/* 禁用按钮不触发鼠标事件，包一层 span 让 Tooltip 仍可显示原因 */}
-            <span style={{ display: 'inline-block' }}>
-              <Button
-                type="link"
-                size="small"
-                className="mcp-act-link"
-                disabled={publishDisabled}
-                loading={busy}
-                onClick={() => runAction(record, 'publish')}
-              >
-                {t('mcpServiceDirectory.actionPublish')}
-              </Button>
-            </span>
-          </Tooltip>
-        )}
-
-        {!isSystem && canManage && status === 'published' && (
-          <>
-            <Tooltip title={t('mcpServiceDirectory.stopWarning')}>
-              <Button
-                type="link"
-                size="small"
-                danger
-                className="mcp-act-link"
-                loading={busy}
-                onClick={() => confirmStop(record)}
-              >
-                {t('mcpServiceDirectory.actionStop')}
-              </Button>
-            </Tooltip>
-            <Button
-              type="link"
-              size="small"
-              className="mcp-act-link"
-              disabled={busy}
-              onClick={() => confirmUnpublish(record)}
-            >
-              {t('mcpServiceDirectory.actionUnpublish')}
-            </Button>
-          </>
-        )}
-
-        {!isSystem && canManage && status === 'stopped' && (
-          <Button
-            type="link"
-            size="small"
-            className="mcp-act-link"
-            loading={busy}
-            onClick={() => runAction(record, 'start')}
-          >
-            {t('mcpServiceDirectory.actionStart')}
-          </Button>
-        )}
-      </div>
-    );
-  };
 
   const columns: TableColumnsType<McpServiceItem> = [
     {
@@ -344,12 +143,6 @@ export default function McpServicesTab({ onGoToKeys }: McpServicesTabProps) {
       ),
     },
     {
-      title: t('mcpServiceDirectory.colStatus'),
-      key: 'is_published',
-      width: 140,
-      render: (_: unknown, record: McpServiceItem) => renderStatus(record),
-    },
-    {
       title: t('mcpServiceDirectory.colToolName'),
       key: 'tool_name',
       width: 170,
@@ -361,6 +154,12 @@ export default function McpServicesTab({ onGoToKeys }: McpServicesTabProps) {
         ) : (
           <span className="mcp-cell-muted">-</span>
         ),
+    },
+    {
+      title: t('mcpServiceDirectory.colResourceScope'),
+      key: 'resource_scope',
+      width: 160,
+      render: (_: unknown, record: McpServiceItem) => renderScope(record),
     },
     {
       title: t('mcpServiceDirectory.colToolDesc'),
@@ -380,27 +179,6 @@ export default function McpServicesTab({ onGoToKeys }: McpServicesTabProps) {
         ),
     },
     {
-      title: t('mcpServiceDirectory.colSource'),
-      key: 'source',
-      width: 150,
-      render: (_: unknown, record: McpServiceItem) =>
-        record.service_type === 'system' ? (
-          <span className="mcp-cell-text">{t('mcpServiceDirectory.sourceBuiltin')}</span>
-        ) : record.space_name ? (
-          <span className="mcp-cell-text" title={record.space_name}>
-            {record.space_name}
-          </span>
-        ) : (
-          <span className="mcp-cell-muted">-</span>
-        ),
-    },
-    {
-      title: t('mcpServiceDirectory.colResourceScope'),
-      key: 'resource_scope',
-      width: 300,
-      render: (_: unknown, record: McpServiceItem) => renderScope(record),
-    },
-    {
       title: t('mcpServiceDirectory.colLastCall'),
       dataIndex: 'last_call_at',
       key: 'last_call_at',
@@ -411,14 +189,6 @@ export default function McpServicesTab({ onGoToKeys }: McpServicesTabProps) {
         ) : (
           <span className="mcp-cell-muted">{t('mcpServiceDirectory.neverCalled')}</span>
         ),
-    },
-    {
-      title: t('mcpServiceDirectory.colActions'),
-      key: 'actions',
-      width: 210,
-      // 操作列固定在右侧：列表横向滚动时按钮始终可见（需配合 scroll.x）
-      fixed: 'right',
-      render: (_: unknown, record: McpServiceItem) => renderActions(record),
     },
   ];
 
@@ -453,9 +223,14 @@ export default function McpServicesTab({ onGoToKeys }: McpServicesTabProps) {
         columns={columns}
         fetch={fetchRows}
         size="middle"
-        scroll={{ x: 1450, y: tableBodyHeight }}
+        scroll={{ x: 920, y: tableBodyHeight }}
         emptyText={
-          totalCount === 0 ? (
+          !spaceId ? (
+            <Empty
+              image={Empty.PRESENTED_IMAGE_SIMPLE}
+              description={t('mcpServiceDirectory.selectSpaceFirst')}
+            />
+          ) : totalCount === 0 ? (
             <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('mcpServiceDirectory.emptyText')} />
           ) : (
             <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('mcpServiceDirectory.emptySearchText')} />
@@ -463,12 +238,7 @@ export default function McpServicesTab({ onGoToKeys }: McpServicesTabProps) {
         }
       />
 
-      <McpServiceDetailDrawer
-        ref={detailDrawerRef}
-        onGoToKeys={onGoToKeys}
-        // Tool 保存后同步刷新列表（发布按钮是否可用取决于 tool 是否已保存）
-        onSaved={() => tableRef.current?.refresh()}
-      />
+      <McpServiceDetailDrawer ref={detailDrawerRef} onGoToKeys={onGoToKeys} />
     </div>
   );
 }

@@ -9,6 +9,7 @@ import type { WriteGrant } from '@/api/mcpKeys';
 import { listKnowledgeBases, type KnowledgeBaseBrief } from '@/api/spaces';
 import { PermButton, usePermission, CommonTable } from '@jonex/shared-lib';
 import type { CommonTableRef, FilterConfig, TableQueryParams } from '@jonex/shared-lib';
+import { onSpaceChanged, readPersistedSpaceId } from '@jonex/shell-sdk';
 import { McpKeyDrawer, type McpKeyDrawerHandle } from './McpKeyDrawer';
 import { RecreateKeyModal, type RecreateKeyModalHandle } from './RecreateKeyModal';
 import McpKeyDetailDrawer, { type McpKeyDetailDrawerHandle } from './McpKeyDetailDrawer';
@@ -45,6 +46,8 @@ export default function McpKeysTab() {
   // 权限（shell 下发）：由共享 hook usePermission 提供，按钮级判断交给 PermButton
   const { permissions: userPermissions } = usePermission();
   const tableRef = useRef<CommonTableRef>(null);
+  /** 当前领域空间：唯一来源是 Shell 顶部全局空间（Key 列表随空间强制隔离） */
+  const [spaceId, setSpaceId] = useState<string | null>(() => readPersistedSpaceId());
   /** 表体宿主：高度固定，Key 多时只有表体滚动（表头、筛选区、按钮都钉住） */
   const [tableHostRef, tableBodyHeight] = useFilledTableHeight();
   const [error, setError] = useState<string | null>(null);
@@ -64,17 +67,26 @@ export default function McpKeysTab() {
     return m;
   }, [kbList]);
 
+  // 跟随 Shell 顶部全局空间切换（同窗口事件 + 跨窗口 storage 双通道）
+  useEffect(() => onSpaceChanged(setSpaceId), []);
+
   /**
    * 取数 / 过滤全在这里 —— CommonTable 只认这一个数据出口。
+   * 未选空间时不发请求，直接返回空列表。
    * ⚠️ 关键词与状态都从参数取，不要读页面 state：fetch 存在 ref 里，闭包不参与重渲染。
    * ⚠️ 本页不分页（见下方 pagination={false}），所以一次性返回全部过滤结果、忽略 page/pageSize ——
    *    若在这里按 pageSize 切片，超出首屏条数的 Key 会永远看不到（没有翻页可到达）。
    */
   const fetchRows = useCallback(
     async ({ keyword, status }: TableQueryParams<KeyFilters>) => {
+      if (!spaceId) {
+        setTotalCount(0);
+        setError(null);
+        return { list: [], total: 0 };
+      }
       const q = (keyword ?? '').trim().toLocaleLowerCase();
       try {
-        const result = await listMcpKeys();
+        const result = await listMcpKeys({ space_id: spaceId });
         const all = result.items || [];
         setTotalCount(all.length);
         setError(null);
@@ -89,8 +101,22 @@ export default function McpKeysTab() {
         throw err;
       }
     },
-    [t],
+    [spaceId, t],
   );
+
+  // 空间切换后重取：spaceId 不在 CommonTable 的观测范围内，需页面显式 refresh。
+  // 首次挂载跳过——CommonTable 自己会取一次。
+  const spaceEffectMounted = useRef(false);
+  useEffect(() => {
+    if (!spaceEffectMounted.current) {
+      spaceEffectMounted.current = true;
+      return;
+    }
+    // 错误态下 CommonTable 已卸载（ref 为 null）：清掉 error 让它重挂载并自动取数
+    setError(null);
+    setTotalCount(null);
+    tableRef.current?.refresh({ resetPage: true });
+  }, [spaceId]);
 
   const filters = useMemo<FilterConfig[]>(
     () => [
@@ -242,18 +268,85 @@ export default function McpKeysTab() {
     });
   };
 
-  /** 4 态状态渲染：圆点 + 文案，避免彩色 Tag 抢行内视觉 */
-  const renderStatus = (record: McpKeyItem) => {
-    switch (deriveStatus(record)) {
-      case 'disabled':
-        return <span className="mcp-status is-off">{t('mcpKeyManagement.disabledStatus')}</span>;
-      case 'expired':
-        return <span className="mcp-status is-expired">{t('mcpKeyManagement.expiredStatus')}</span>;
-      case 'revoked':
-        return <span className="mcp-status is-revoked">{t('mcpKeyManagement.revokedStatus')}</span>;
-      default:
-        return <span className="mcp-status is-active">{t('mcpKeyManagement.activeStatus')}</span>;
+  /** 不可用服务原因去重映射（disabled/stopped/unpublished → 文案，多个用「、」连接） */
+  const renderUnavailableReason = (record: McpKeyItem): string => {
+    const reasonLabels: Record<string, string> = {
+      disabled: t('mcpKeyManagement.unavailableReasonDisabled'),
+      stopped: t('mcpKeyManagement.unavailableReasonStopped'),
+      unpublished: t('mcpKeyManagement.unavailableReasonUnpublished'),
+    };
+    const reasons = Array.from(
+      new Set((record.unavailable_services || []).map((s) => s.reason).filter(Boolean)),
+    );
+    return reasons.map((r) => reasonLabels[r] ?? r).join('、');
+  };
+
+  /** Key 生命周期为 active 时的可用范围副行（双行状态：主行 4 态 + 副行可用性） */
+  const renderUsabilityLine = (record: McpKeyItem) => {
+    const usability = record.usability;
+    let text: string;
+    let warning = false;
+    if (!usability || usability === 'callable') {
+      text = t('mcpKeyManagement.usabilityCallable');
+    } else if (usability === 'partial') {
+      text = t('mcpKeyManagement.usabilityPartial');
+      warning = true;
+    } else if (usability === 'service_unavailable') {
+      text = record.write_grants?.length
+        ? t('mcpKeyManagement.usabilityServiceUnavailableWrite')
+        : t('mcpKeyManagement.usabilityServiceUnavailable');
+      warning = true;
+    } else {
+      text = t('mcpKeyManagement.usabilityWriteOnly');
     }
+    const line = (
+      <span
+        style={{
+          display: 'block',
+          marginTop: 2,
+          fontSize: 12,
+          lineHeight: 1.5,
+          color: warning ? '#a4692f' : 'var(--yx-text-muted)',
+        }}
+      >
+        {text}
+      </span>
+    );
+    const reason = warning ? renderUnavailableReason(record) : '';
+    return reason ? (
+      <Tooltip title={reason} styles={{ root: { maxWidth: 360 } }}>
+        {line}
+      </Tooltip>
+    ) : (
+      line
+    );
+  };
+
+  /** 4 态状态渲染：圆点 + 文案，避免彩色 Tag 抢行内视觉；active 时追加可用范围副行 */
+  const renderStatus = (record: McpKeyItem) => {
+    const status = deriveStatus(record);
+    let main: React.ReactNode;
+    switch (status) {
+      case 'disabled':
+        main = <span className="mcp-status is-off">{t('mcpKeyManagement.disabledStatus')}</span>;
+        break;
+      case 'expired':
+        main = <span className="mcp-status is-expired">{t('mcpKeyManagement.expiredStatus')}</span>;
+        break;
+      case 'revoked':
+        main = <span className="mcp-status is-revoked">{t('mcpKeyManagement.revokedStatus')}</span>;
+        break;
+      default:
+        main = <span className="mcp-status is-active">{t('mcpKeyManagement.activeStatus')}</span>;
+    }
+    // 只有 Key 生命周期有效时才展示副行，停用/过期/撤销不显示可用范围
+    if (status !== 'active') return main;
+    return (
+      <div>
+        {main}
+        {renderUsabilityLine(record)}
+      </div>
+    );
   };
 
   /** 操作列：查看常显，其余动作按「状态 + 权限」收进「更多」下拉 */
@@ -360,7 +453,7 @@ export default function McpKeysTab() {
     {
       title: t('mcpKeyManagement.status'),
       key: 'status',
-      width: 96,
+      width: 120,
       render: (_: unknown, record: McpKeyItem) => renderStatus(record),
     },
     {
@@ -418,7 +511,12 @@ export default function McpKeysTab() {
         scroll={{ x: 1180, y: tableBodyHeight }}
         // 「一个 Key 都没有」才给创建引导；筛选没命中只给一句提示
         emptyText={
-          totalCount === 0 ? (
+          !spaceId ? (
+            <Empty
+              image={Empty.PRESENTED_IMAGE_SIMPLE}
+              description={t('mcpKeyManagement.selectSpaceFirst')}
+            />
+          ) : totalCount === 0 ? (
             <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('mcpKeyManagement.emptyText')}>
               <PermButton
                 type="primary"

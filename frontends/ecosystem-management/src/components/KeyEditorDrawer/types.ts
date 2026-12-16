@@ -11,6 +11,8 @@ export interface KeyEditorService {
   space_id: string;
   /** MCP Tool 名称；只有 MCP 服务有值时表格才展示该列 */
   tool?: string | null;
+  /** 服务关联知识库：知识库授权选项只能落在已选服务的关联库内 */
+  kb_ids?: string[];
 }
 
 export interface KeyEditorKnowledgeBase {

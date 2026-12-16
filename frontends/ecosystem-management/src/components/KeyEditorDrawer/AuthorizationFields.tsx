@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Checkbox, Radio, Select, Switch, Table, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
@@ -43,7 +43,57 @@ export default function AuthorizationFields({
   const { t } = useTranslation();
   const showToolColumn = services.some((service) => !!service.tool);
   const selectedCount = services.filter((service) => !!selected[service.id]).length;
-  const kbOptions = knowledgeBases.map((kb) => ({ value: kb.id, label: kb.name }));
+
+  /** 已选服务关联知识库的并集：授权选项只能落在这批库里 */
+  const scopedKbIds = useMemo(() => {
+    const ids = new Set<string>();
+    services.forEach((service) => {
+      if (selected[service.id]) (service.kb_ids ?? []).forEach((id) => ids.add(id));
+    });
+    return ids;
+  }, [services, selected]);
+
+  const kbNameMap = useMemo(
+    () => new Map(knowledgeBases.map((kb) => [kb.id, kb.name])),
+    [knowledgeBases],
+  );
+
+  /**
+   * 选项 = 已选服务关联库 + 已选但越界的值。
+   * 越界值保留是给编辑历史 Key 用的：直接丢弃会让保存静默缩小授权范围，
+   * 也会让 Select 把裸 ID 当标签显示。
+   */
+  const buildKbOptions = (picked: string[]) => {
+    const options = knowledgeBases
+      .filter((kb) => scopedKbIds.has(kb.id))
+      .map((kb) => ({ value: kb.id, label: kb.name }));
+    picked
+      .filter((id) => !scopedKbIds.has(id))
+      .forEach((id) => options.push({ value: id, label: kbNameMap.get(id) ?? id }));
+    return options;
+  };
+
+  const allowedKbOptions = buildKbOptions(allowedKbIds);
+  const writeKbOptions = buildKbOptions(writeKbIds);
+
+  /** 取消服务时联动剔除它的关联库，避免提交一段运行时交集为空的授权 */
+  const handleSelectedChange = (next: Record<string, ServicePermissionLevel>) => {
+    onSelectedChange(next);
+    const removed = services.filter((service) => selected[service.id] && !next[service.id]);
+    if (removed.length === 0) return;
+    const removedKbIds = new Set(removed.flatMap((service) => service.kb_ids ?? []));
+    // 仍被其它已选服务关联的库要保留
+    const stillLinked = new Set<string>();
+    services.forEach((service) => {
+      if (next[service.id]) (service.kb_ids ?? []).forEach((id) => stillLinked.add(id));
+    });
+    const prune = (ids: string[]) =>
+      ids.filter((id) => !removedKbIds.has(id) || stillLinked.has(id));
+    const nextAllowed = prune(allowedKbIds);
+    if (nextAllowed.length !== allowedKbIds.length) onAllowedKbIdsChange(nextAllowed);
+    const nextWrite = prune(writeKbIds);
+    if (nextWrite.length !== writeKbIds.length) onWriteKbIdsChange(nextWrite);
+  };
 
   const permissionLabel = (value: ServicePermissionLevel) =>
     value === 'call' ? t('keyEditor.permissionCall') : t('keyEditor.permissionView');
@@ -60,7 +110,7 @@ export default function AuthorizationFields({
             const next = { ...selected };
             if (event.target.checked) next[service.id] = 'view';
             else delete next[service.id];
-            onSelectedChange(next);
+            handleSelectedChange(next);
           }}
         />
       ),
@@ -91,7 +141,7 @@ export default function AuthorizationFields({
           value={selected[service.id]}
           disabled={!selected[service.id]}
           onChange={(value: ServicePermissionLevel) =>
-            onSelectedChange({ ...selected, [service.id]: value })
+            handleSelectedChange({ ...selected, [service.id]: value })
           }
           options={SERVICE_PERMISSIONS.map((value) => ({
             value,
@@ -125,6 +175,9 @@ export default function AuthorizationFields({
 
       <section className="key-editor-card">
         <div className="key-editor-card-title">{t('keyEditor.kbSection')}</div>
+        <Typography.Paragraph type="secondary" className="key-editor-hint">
+          {t('keyEditor.kbScopeHint')}
+        </Typography.Paragraph>
         <Radio.Group
           value={kbScopeMode}
           onChange={(event) => onKbScopeModeChange(event.target.value)}
@@ -140,9 +193,11 @@ export default function AuthorizationFields({
             style={{ width: '100%' }}
             value={allowedKbIds}
             onChange={onAllowedKbIdsChange}
-            options={kbOptions}
+            options={allowedKbOptions}
             placeholder={t('keyEditor.kbSelectPlaceholder')}
             optionFilterProp="label"
+            // 仅在完全没有候选库时提示选服务；有候选时搜索无结果走 antd 默认文案
+            notFoundContent={scopedKbIds.size === 0 ? t('keyEditor.kbNeedService') : undefined}
           />
         ) : (
           <Typography.Paragraph type="secondary" className="key-editor-hint">
@@ -166,9 +221,10 @@ export default function AuthorizationFields({
             style={{ width: '100%' }}
             value={writeKbIds}
             onChange={onWriteKbIdsChange}
-            options={kbOptions}
+            options={writeKbOptions}
             placeholder={t('keyEditor.writeSelectPlaceholder')}
             optionFilterProp="label"
+            notFoundContent={scopedKbIds.size === 0 ? t('keyEditor.kbNeedService') : undefined}
           />
         )}
       </section>

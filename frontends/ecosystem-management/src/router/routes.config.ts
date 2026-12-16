@@ -11,6 +11,9 @@ const Skills = loadableComponent(() => import('@/pages/Skills'));
 const TemplateDomains = loadableComponent(() => import('@/pages/TemplateDomains'));
 const McpServiceDirectory = loadableComponent(() => import('@/pages/McpServiceDirectory'));
 const OpenApiKeys = loadableComponent(() => import('@/pages/OpenApiKeys'));
+const OpenApiKeyEditor = loadableComponent(() => import('@/pages/OpenApiKeys/editor'));
+const OpenApiKeyDetail = loadableComponent(() => import('@/pages/OpenApiKeys/detail'));
+const OpenApiDocs = loadableComponent(() => import('@/pages/OpenApiKeys/apiDocs'));
 const TemplateScenarios = loadableComponent(() => import('@/pages/TemplateScenarios'));
 const TemplateObjects = loadableComponent(() => import('@/pages/TemplateObjects'));
 const TemplateRelations = loadableComponent(() => import('@/pages/TemplateRelations'));
@@ -44,6 +47,27 @@ export function getRoutes(mode: 'standalone' | 'hosted' = 'standalone') {
           element: OpenApiKeys,
           title: 'navigation.openApiKeys',
           menu: { icon: 'ApiOutlined', order: 3, permissionCode: 'openapi:key:view' },
+        },
+        // 创建/编辑与接入文档走整页，不进菜单；权限在页面内再校验一次
+        {
+          path: 'open-api-keys/new',
+          element: OpenApiKeyEditor,
+          title: 'navigation.openApiKeys',
+        },
+        {
+          path: 'open-api-keys/api-docs',
+          element: OpenApiDocs,
+          title: 'navigation.openApiKeys',
+        },
+        {
+          path: 'open-api-keys/:keyId',
+          element: OpenApiKeyDetail,
+          title: 'navigation.openApiKeys',
+        },
+        {
+          path: 'open-api-keys/:keyId/edit',
+          element: OpenApiKeyEditor,
+          title: 'navigation.openApiKeys',
         },
         {
           path: 'business-marketplace',

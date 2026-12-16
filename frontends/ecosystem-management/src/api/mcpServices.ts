@@ -18,6 +18,8 @@ export interface McpServiceItem {
   status: string;
   kb_count: number; // 关联知识库数量
   kb_names: string[]; // 关联知识库名称列表
+  /** 关联知识库 ID（列表接口已聚合返回；旧后端可能缺省，缺省时前端需回退详情） */
+  kb_ids?: string[];
   is_published: boolean; // 是否已发布
   /** 服务本体是否可用（1=启用，0=停用），与 is_published 独立 */
   enabled: number;
@@ -33,15 +35,39 @@ export interface McpServiceItem {
   created_at: string | null; // 创建时间
 }
 
-/** API 接入信息（领域服务标准 REST 出口 PRD K5；endpoint 为规划路径占位，接口本次未实现） */
+/** 开放 API 单个端点的接入信息（后端由开放 API 文档元数据生成） */
+export interface ApiEndpointInfo {
+  /** 端点稳定短名（取自运行时动作，如 open_api_search） */
+  key: string;
+  title?: string | null;
+  method: string;
+  /** 已按真实 service_id 实例化的完整路径（带 /open/v1 前缀） */
+  path: string;
+  summary?: string;
+  description?: string;
+  /** 调用该端点所需的接口权限码 */
+  permission_code?: string | null;
+  /** 资源授权说明（service_scope / kb_scope / summary / checks，已本地化） */
+  resource_authorization?: Record<string, unknown> | null;
+  notes?: string[];
+  /** path 中是否保留 {operation_id} 占位 */
+  operation_id_placeholder?: boolean;
+}
+
+/** API 接入信息（领域服务标准 REST 出口） */
 export interface ApiAccessInfo {
+  /** 兼容旧前端的检索端点摘要 */
   endpoint: string;
   method: string;
   /** 认证方式：开放运行时为 'bearer'（Authorization: Bearer yxa_...） */
   auth: string;
   /** 认证头示例（后端下发，如 'Authorization: Bearer yxa_...'） */
   auth_header?: string | null;
-  sample_payload: Record<string, unknown>;
+  sample_payload?: Record<string, unknown> | null;
+  /** 全部开放运行时端点（5 条，路径已带 service_id 与 /open/v1） */
+  endpoints?: ApiEndpointInfo[];
+  /** 对外公开 origin；未配置且无法推导时为 null，展示相对路径 */
+  base_url?: string | null;
 }
 
 /** MCP 接入信息（transport 固定 streamable-http，auth_scheme 固定 bearer，server_url 由后端下发） */
@@ -84,27 +110,31 @@ export interface AuthorizedKeyItem {
 export interface AuthorizedKeyListResponse {
   items: AuthorizedKeyItem[];
   total: number;
+  /** 当前服务不可调用原因（disabled=服务停用 / stopped=已停止 / unpublished=未发布；null=可调用） */
+  service_block_reason?: string | null;
 }
 
 export interface ListMcpServicesParams {
+  space_id: string; // 领域空间（必填：服务目录按空间强制隔离）
   search?: string; // 模糊匹配服务名
-  space_id?: string; // 按领域空间筛选
   status?: string; // 'published' | 'unpublished'，不传返回全部
 }
 
 // ══ API（apiClient.get<T> 已解包，返回 data）══
 
-/** 获取 MCP 服务详情（含 API / MCP 接入信息 access） */
-export async function getMcpServiceDetail(serviceId: string): Promise<McpServiceDetail> {
-  return apiClient.get<McpServiceDetail>(`/platform/mcp-services/${serviceId}`);
+/** 获取 MCP 服务详情（含 API / MCP 接入信息 access）；space_id 与列表同口径必填 */
+export async function getMcpServiceDetail(serviceId: string, spaceId: string): Promise<McpServiceDetail> {
+  return apiClient.get<McpServiceDetail>(`/platform/mcp-services/${serviceId}`, {
+    params: { space_id: spaceId },
+  });
 }
 
-/** 领域服务列表（含发布状态、关联 KB 数量），三个筛选参数均可选 */
-export async function listMcpServices(params: ListMcpServicesParams = {}): Promise<McpServiceListResponse> {
+/** 领域服务列表（含发布状态、关联 KB 数量）；space_id 必填，服务目录按空间强制隔离 */
+export async function listMcpServices(params: ListMcpServicesParams): Promise<McpServiceListResponse> {
   return apiClient.get<McpServiceListResponse>('/platform/mcp-services', {
     params: {
+      space_id: params.space_id,
       search: params.search || undefined,
-      space_id: params.space_id || undefined,
       status: params.status || undefined,
     },
   });

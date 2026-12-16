@@ -89,6 +89,14 @@ export interface McpKeyItem {
   disabled_at?: string | null;
   /** 4 态逻辑派生：active / disabled / expired / revoked */
   status?: string;
+  /**
+   * 可用范围派生（仅 Key 生命周期为 active 时有意义）：
+   * callable=服务全部可调用；partial=部分服务不可调用；
+   * service_unavailable=服务全部不可调用；write_only=无服务授权、仅知识写入。
+   */
+  usability?: 'callable' | 'partial' | 'service_unavailable' | 'write_only';
+  /** 不可调用的服务及原因（reason: disabled | stopped | unpublished） */
+  unavailable_services?: Array<{ service_id: string; reason: string }>;
   created_by: string | null;
   created_at: string | null;
   revoked_at: string | null;
@@ -126,9 +134,11 @@ export interface McpKeyListResponse {
 
 // ══ 接口方法（各自独立，apiClient.get<T> 已解包，返回 data）══
 
-/** 全量列出当前租户下所有 MCP Key（含已撤销） */
-export async function listMcpKeys(): Promise<McpKeyListResponse> {
-  return apiClient.get<McpKeyListResponse>('/platform/mcp-keys');
+/** 列出当前领域空间下的 MCP Key（含已撤销）；space_id 必填，按空间强制隔离 */
+export async function listMcpKeys(params: { space_id: string }): Promise<McpKeyListResponse> {
+  return apiClient.get<McpKeyListResponse>('/platform/mcp-keys', {
+    params: { space_id: params.space_id },
+  });
 }
 
 /** 创建 MCP Key，返回值含一次性 plaintext（幂等命中时 plaintext=null + delivery_failed=true） */

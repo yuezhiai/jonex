@@ -1,27 +1,27 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { DatePicker, Form, Input, Radio, Select, Typography } from 'antd';
+import { DatePicker, Form, Input, Radio } from 'antd';
 import type { FormInstance } from 'antd';
 import { ClockCircleOutlined } from '@ant-design/icons';
 import type { Dayjs } from 'dayjs';
 import { EXPIRY_OPTIONS, calcExpiryDate } from './expiry';
-import type { KeyEditorSpace } from './types';
 
 export interface KeyEditorFormValues {
   name?: string;
   note?: string;
-  space_id?: string;
   expiry_type?: string;
   expiry_custom?: Dayjs;
 }
 
 interface BasicInfoFieldsProps {
   form: FormInstance<KeyEditorFormValues>;
-  spaces: KeyEditorSpace[];
 }
 
-/** 基础信息区：名称、备注、领域空间、有效期 */
-export default function BasicInfoFields({ form, spaces }: BasicInfoFieldsProps) {
+/**
+ * 基础信息区：名称、备注、有效期。
+ * 领域空间由租户 + 全局当前空间自动决定，不再在表单里展示或选择。
+ */
+export default function BasicInfoFields({ form }: BasicInfoFieldsProps) {
   const { t } = useTranslation();
   const expiryType = Form.useWatch('expiry_type', form);
   const customDate = Form.useWatch('expiry_custom', form);
@@ -40,21 +40,6 @@ export default function BasicInfoFields({ form, spaces }: BasicInfoFieldsProps) 
       <Form.Item name="note" label={t('keyEditor.noteLabel')}>
         <Input.TextArea placeholder={t('keyEditor.notePlaceholder')} rows={2} maxLength={500} />
       </Form.Item>
-
-      {spaces.length > 1 && (
-        <Form.Item
-          name="space_id"
-          label={t('keyEditor.spaceLabel')}
-          rules={[{ required: true, message: t('keyEditor.spaceRequired') }]}
-        >
-          <Select options={spaces.map((space) => ({ value: space.id, label: space.name }))} />
-        </Form.Item>
-      )}
-      {spaces.length === 1 && (
-        <Form.Item label={t('keyEditor.spaceLabel')}>
-          <Typography.Text>{spaces[0].name}</Typography.Text>
-        </Form.Item>
-      )}
 
       <Form.Item name="expiry_type" label={t('keyEditor.expiryLabel')} initialValue="12m">
         <Radio.Group>

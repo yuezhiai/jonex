@@ -34,12 +34,28 @@ export async function listSpaces(): Promise<SpaceItem[]> {
   return data?.items ?? [];
 }
 
-/** 获取知识库列表，可按领域空间过滤；spaceId 为空返回全量 */
+/** 知识库分页上限（后端 limit 最大 100） */
+const KB_PAGE_SIZE = 100;
+
+/**
+ * 获取知识库列表，可按领域空间过滤；spaceId 为空返回全量。
+ * 按 total 翻页取全：全量授权要把空间内所有库展开成明细，只取前 100 条会漏授权。
+ */
 export async function listKnowledgeBases(spaceId?: string): Promise<KnowledgeBaseBrief[]> {
-  const data = await apiClient.get<{ items: KnowledgeBaseBrief[]; total: number }>('/knowledge-base/knowledge-info', {
-    params: { space_id: spaceId || undefined, offset: 0, limit: 100 },
-  });
-  return data?.items ?? [];
+  const items: KnowledgeBaseBrief[] = [];
+  let offset = 0;
+  for (;;) {
+    const data = await apiClient.get<{ items: KnowledgeBaseBrief[]; total: number }>(
+      '/knowledge-base/knowledge-info',
+      { params: { space_id: spaceId || undefined, offset, limit: KB_PAGE_SIZE } },
+    );
+    const page = data?.items ?? [];
+    items.push(...page);
+    // 空页兜底：total 与实际条数不一致时也不能死循环
+    if (page.length === 0 || items.length >= (data?.total ?? items.length)) break;
+    offset += page.length;
+  }
+  return items;
 }
 
 /** 获取指定知识库下所有目录（平铺 folder_id 列表，无 parent_id） */

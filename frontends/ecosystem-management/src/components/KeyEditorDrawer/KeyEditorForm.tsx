@@ -32,13 +32,11 @@ interface KeyEditorFormProps {
 function buildInitialFormValues(
   mode: 'create' | 'edit',
   initial: KeyEditorInitialValue,
-  spaceId: string,
 ): KeyEditorFormValues {
   const isEdit = mode === 'edit';
   return {
     name: initial.name ?? '',
     note: initial.note ?? '',
-    space_id: spaceId || undefined,
     expiry_type: isEdit ? (initial.expires_at ? 'custom' : 'forever') : '12m',
     expiry_custom: initial.expires_at ? dayjs(initial.expires_at) : undefined,
   };
@@ -78,8 +76,7 @@ const KeyEditorForm = forwardRef<KeyEditorFormHandle, KeyEditorFormProps>(
     useEffect(() => {
       if (lastResetToken.current === resetToken) return;
       lastResetToken.current = resetToken;
-      // 外部空间切换时同步表单里的空间值，否则可见服务仍按旧空间过滤
-      form.setFieldValue('space_id', spaces[0]?.id);
+      // 外部空间切换时清空依赖该空间的选择，避免跨空间残留
       setSelected({});
       setAllowedKbIds([]);
       setKbScopeMode('specified');
@@ -87,8 +84,8 @@ const KeyEditorForm = forwardRef<KeyEditorFormHandle, KeyEditorFormProps>(
       setWriteKbIds([]);
     }, [resetToken, form, spaces]);
 
-    const watchedSpaceId = Form.useWatch('space_id', form);
-    const effectiveSpaceId = watchedSpaceId || initialSpaceId;
+    // 空间由租户 + 全局当前空间决定（编辑时沿用记录空间），不再由表单字段承载
+    const effectiveSpaceId = initialSpaceId;
     const visibleServices = useMemo(
       () => services.filter((service) => !effectiveSpaceId || service.space_id === effectiveSpaceId),
       [services, effectiveSpaceId],
@@ -97,15 +94,6 @@ const KeyEditorForm = forwardRef<KeyEditorFormHandle, KeyEditorFormProps>(
       () => knowledgeBases.filter((kb) => !effectiveSpaceId || kb.space_id === effectiveSpaceId),
       [knowledgeBases, effectiveSpaceId],
     );
-
-    /** 切换空间后清空依赖该空间的选择，避免跨空间残留 */
-    const resetDependentSelections = () => {
-      setSelected({});
-      setAllowedKbIds([]);
-      setKbScopeMode('specified');
-      setWriteEnabled(false);
-      setWriteKbIds([]);
-    };
 
     const handleSubmit = async () => {
       let values: KeyEditorFormValues;
@@ -151,12 +139,9 @@ const KeyEditorForm = forwardRef<KeyEditorFormHandle, KeyEditorFormProps>(
       <Form
         form={form}
         layout="vertical"
-        initialValues={buildInitialFormValues(mode, initial, initialSpaceId)}
-        onValuesChange={(changed) => {
-          if ('space_id' in changed) resetDependentSelections();
-        }}
+        initialValues={buildInitialFormValues(mode, initial)}
       >
-        <BasicInfoFields form={form} spaces={spaces} />
+        <BasicInfoFields form={form} />
         <AuthorizationFields
           services={visibleServices}
           knowledgeBases={visibleKnowledgeBases}
