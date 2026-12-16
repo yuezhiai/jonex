@@ -7,6 +7,7 @@ import {
   CopyOutlined, DownloadOutlined, PlayCircleOutlined, ReloadOutlined,
 } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
+import copyToClipboard from 'copy-to-clipboard';
 
 import { listContractDataSources } from '@/api/dataContracts';
 import { listKbOptions } from '@/api/dataOperations';
@@ -212,12 +213,9 @@ export default function QualityRunsPanel({ canWrite }: Props) {
   );
 
   const handleCopyCreated = async () => {
-    try {
-      await navigator.clipboard.writeText(createdSqlText());
-      message.success(t('dataGovernance.quality.run.copied'));
-    } catch {
-      message.error(t('dataGovernance.quality.run.copyFailed'));
-    }
+    // 走 copy-to-clipboard：非安全上下文（内网 http）下 navigator.clipboard 不存在，它会回落到 execCommand。
+    if (await copyToClipboard(createdSqlText())) message.success(t('dataGovernance.quality.run.copied'));
+    else message.error(t('dataGovernance.quality.run.copyFailed'));
   };
 
   const handleDownloadCreated = () => {

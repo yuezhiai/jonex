@@ -443,7 +443,10 @@
     },
     "source": {
       "platform": "Platform",
-      "manualRun": "Manual run"
+      "manualRun": "Manual run",
+      "openApiExecute": "Open API execution",
+      "semanticPublish": "Semantic table publish",
+      "semanticManaged": "Managed ingestion refresh"
     },
     "status": {
       "all": "All",
@@ -459,8 +462,7 @@
       "success": "Completed",
       "failed": "Failed",
       "timeout": "Timed out",
-      "stopped": "Stopped",
-      "skipped": "Skipped"
+      "stopped": "Stopped"
     },
     "column": {
       "name": "Task name",
@@ -627,6 +629,7 @@
         "publish": "Publish",
         "addStep": "Add business node",
         "remove": "Remove step",
+        "clearBinding": "Clear binding",
         "addInput": "Add input",
         "removeInput": "Remove input",
         "deleteNode": "Delete node",
@@ -2144,7 +2147,7 @@
       "syncPartial": "Sync completed with failures — check the record detail",
       "syncFailed": "Sync failed. Check the data source connection and credential",
       "testFailed": "Connection failed",
-      "testFailedContract": "The endpoint did not return a standard user list (contract mismatch). Make sure the endpoint points to a service that implements the Yuexi Pull API, not a portal homepage or console page.",
+      "testFailedContract": "The endpoint did not return a standard user list (contract mismatch). Make sure the endpoint points to a service that implements the Jonex Pull API, not a portal homepage or console page.",
       "testFailedWithTarget": "{{message}} (probed target: {{target}})",
       "saveFailed": "Save failed"
     },

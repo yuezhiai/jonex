@@ -443,7 +443,10 @@
     },
     "source": {
       "platform": "平台自建",
-      "manualRun": "手动执行"
+      "manualRun": "手动执行",
+      "openApiExecute": "开放API执行",
+      "semanticPublish": "语义表发布",
+      "semanticManaged": "受管入湖刷新"
     },
     "status": {
       "all": "全部",
@@ -459,8 +462,7 @@
       "success": "已完成",
       "failed": "已失败",
       "timeout": "已超时",
-      "stopped": "已停止",
-      "skipped": "已跳过"
+      "stopped": "已停止"
     },
     "column": {
       "name": "任务名称",
@@ -627,6 +629,7 @@
         "publish": "发布",
         "addStep": "添加业务节点",
         "remove": "移除步骤",
+        "clearBinding": "清除该绑定",
         "addInput": "新增输入",
         "removeInput": "删除该输入",
         "deleteNode": "删除节点",
