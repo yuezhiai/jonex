@@ -1592,6 +1592,12 @@ services:
     # 不发布宿主端口（生产）：MCP 客户端经 443 进来
     # （deploy/nginx/app-locations.conf 的 `location /mcp` 已 proxy_pass http://mcp-server:8002）。
     # 本地调试映射见 docker-compose.override.yml。
+    # ENV 必须由部署 .env 显式注入：本服务只用 env_file（.env.mcp），不加载 deploy/.env。
+    # 启动配置守卫的「仓库内公开弱默认值生产档硬拦」和 crypto 的 JWT 公开值硬拦都按
+    # ENV=prod 分档；不注入会让生产实例落到非生产档、丢掉这两层硬拦。
+    # 取值与 gateway 同源（部署 .env：开发 dev / 生产 prod），缺省倒向 prod。
+    environment:
+      ENV: ${ENV:-prod}
     env_file:
       - .env.mcp                    # 仅 mcp-server 加载此文件
     healthcheck:

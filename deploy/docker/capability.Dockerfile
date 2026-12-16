@@ -17,18 +17,18 @@ FROM ${PYTHON_BASE} AS base
 
 WORKDIR /app
 
-# 派生层：仅追加能力服务特有系统依赖 ffmpeg（不回写 base 的公共三件）
+ARG CAPABILITY_NAME
+# PDF 原生文本读取只在知识库服务中使用。
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg \
+    ffmpeg $(if [ "$CAPABILITY_NAME" = "knowledge_base" ]; then echo poppler-utils; fi) \
     && rm -rf /var/lib/apt/lists/*
 
 # 复制核心框架
 COPY jonex_core/ ./jonex_core/
 
 # 复制能力代码（通过构建参数指定）
-ARG CAPABILITY_NAME
 COPY capabilities/${CAPABILITY_NAME}/ ./capabilities/${CAPABILITY_NAME}/
 
 # W1.6：只有 knowledge-base 需要 Arrow IPC 序列化（查询结果契约 output="arrow"）。
@@ -37,8 +37,10 @@ COPY capabilities/${CAPABILITY_NAME}/ ./capabilities/${CAPABILITY_NAME}/
 #   2. 它是**可选**能力 —— 没装时契约回明确的 400（kind="format"），不会静默降级；
 #   3. 版本跟 uv.lock 对齐（`pyproject.toml` 的 `arrow` extra 解析到同一版本）。
 # 升级 pyarrow 时先 `uv lock`，再同步这里的 pin。
+# xlrd 同属 KB 表格读取的必需依赖（.xls 语义发布）：requirements.txt 已声明，
+# 这里条件补装是「只重建 KB 镜像、没重建 python-base」时的保险，避免再次漏装。
 RUN if [ "$CAPABILITY_NAME" = "knowledge_base" ]; then \
-        pip install --no-cache-dir "pyarrow==26.0.1"; \
+        pip install --no-cache-dir "pyarrow==26.0.1" "xlrd>=2.0.1,<3.0.0"; \
     fi
 
 # 复制能力启动模板

@@ -726,7 +726,7 @@ VALUES
      '["PDF","DOC","DOCX","PPT","PPTX","XLS","XLSX"]'::jsonb,
      '{"version":"v3.0.1","process_count":12890,"display_fields":[{"label":"排版保留","value":"启用"},{"label":"表格提取","value":"智能提取"}]}'::jsonb, 'active'),
     ('text_parse', '文本解析器', 'txt',
-     '["TXT","MD","MARKDOWN","JSON","JSONL"]'::jsonb,
+     '["TXT","MD","MARKDOWN","JSON","JSONL","CSV","TSV"]'::jsonb,
      '{"version":"v3.0.1","process_count":12890,"display_fields":[{"label":"排版保留","value":"启用"},{"label":"表格提取","value":"智能提取"}]}'::jsonb, 'active'),
     ('parser_demo_web', '网页解析器', 'web',
      '["HTML","HTM","XHTML"]'::jsonb,
@@ -2880,23 +2880,18 @@ INSERT INTO knowledge_base.knowledge_parser_settings (id, tenant_id, knowledge_b
 -- 全在运行方内部按 KB 的 `kb_type` 分流（parse 落 content.md 还是 content_list.json、
 -- compile 走 recompile_openkb 还是 recompile_jonex_wiki），编排不承载这个差别。
 
--- 步骤超时必须**大于知识库自己的看门狗阈值**，否则会出现「任务中心先判超时、
--- 知识库后上报却被幂等吸收」——用户看到「任务超时失败」而文档状态是另一回事，
--- 两头说法不一致。两类步骤统一取 25200（7 小时），比知识库那道晚一档。
+-- 步骤超时**唯一来源是任务中心编排**（2026-12-14 起）：`parse` / `compile` 统一
+-- 3600 秒。运行方的看门狗与两类 Wiki 编译巡逻优先读派活报文带来的
+-- `step_timeout_seconds`，不再有 `TC_STEP_HARD_TIMEOUT_SEC` / 1800 这一类本地回落
+-- 常数；历史数据 / 旧链路缺值时回落本表（`task_catalog_steps.timeout_seconds`）。
 --
 -- 知识库侧对**上传链路建的那些文档**（带任务中心标记的），对账循环那套超时巡检
 -- （`patrol_parsing_timeout`，SOFT 3600 只探活 / HARD 21600 才判死）整条跳过 ——
 -- 它那套「探活 + 自动重推」跟编排并起来会互相踩（PARSING 分支的 re-insert 等于绕开
--- 编排把一个文档解析两遍）。于是判死改由运行方自己做，读的是同一个阈值
--- `TC_STEP_HARD_TIMEOUT_SEC`（独立的环境变量，默认值与 `RAG_TASK_HARD_TIMEOUT_SEC`
--- 恰好相同、都是 21600 —— 但**两者没有联动**，改一个不会带动另一个）：超了它就上报 failed
--- 并连文档一起落
--- FAILED。25200 = 21600 + 1 小时余量，保证正常情况下知识库先判死、管理方按终态
--- 吸收，永远走不到这里；这里只是「运行方自己也彻底没动静了」的最后一层兜底。
+-- 编排把一个文档解析两遍）。判死改由运行方按编排值自己做，超了照常上报 failed。
 --
--- 两种 llm-wiki 库的编译各另有一道阈值（openkb 是 `OPENKB_COMPILE_TIMEOUT_SEC`，
--- jonex_wiki 是 `JONEX_WIKI_COMPILE_TIMEOUT_SEC`，都回落到 1800，到点**直接判死**，
--- `patrol_openkb_compile` / `patrol_jonex_wiki_compile` 都不探活），同样早于这里的 25200。
+-- 两种 llm-wiki 库的编译巡逻同样按编排值判死：running 从引擎 `started_at` 起算，
+-- pending 排队给 2 × 编排值的宽限。改超时只改编排步骤的 `timeout_seconds`。
 --
 -- max_concurrency：两类步骤默认 15；现有库中手工调整过的上限不由种子覆盖。
 --
@@ -2923,12 +2918,30 @@ INSERT INTO knowledge_base.knowledge_parser_settings (id, tenant_id, knowledge_b
 -- （见下方「数据怎么传」）：运行方上报成功时把它带回来。
 INSERT INTO task_center.task_catalog_steps
   (id, step_code, name, runner_code, max_concurrency, timeout_seconds, input_schema, output_schema) VALUES
-  ('step-parse', 'parse', '文件解析', 'knowledge_base', 15, 25200,
+  ('step-parse', 'parse', '文件解析', 'knowledge_base', 15, 3600,
    '{"document":{"type":"file","required":true},"knowledge_id":{"type":"string","required":true}}',
    '{"chunks":{"type":"object","abstract":true},"document_id":{"type":"string","required":true}}'),
-  ('step-compile', 'compile', '知识编译', 'knowledge_base', 15, 25200,
+  ('step-compile', 'compile', '知识编译', 'knowledge_base', 15, 3600,
    '{"chunks":{"type":"object","abstract":true,"required":true},"knowledge_id":{"type":"string","required":true},"document_id":{"type":"string","required":true}}',
-   '{"ontology":{"type":"object","abstract":true},"wiki":{"type":"object","abstract":true}}')
+   '{"ontology":{"type":"object","abstract":true},"wiki":{"type":"object","abstract":true}}'),
+  ('step-publish', 'publish', '语义表发布', 'knowledge_base', 15, 25200,
+   '{"document_id":{"type":"string","required":true},"knowledge_base_id":{"type":"string","required":true},"table_index":{"type":"number","required":false},"transform":{"type":"object","required":false,"abstract":true},"expected_spec_hash":{"type":"string","required":false}}',
+   '{"published":{"type":"number","required":true},"skipped":{"type":"number","required":true}}'),
+  ('step-table-parse', 'table_parse', '表格解析', 'knowledge_base', 15, 25200,
+   '{"document_id":{"type":"string","required":true},"knowledge_base_id":{"type":"string","required":true},"table_index":{"type":"number","required":false},"transform":{"type":"object","required":false,"abstract":true},"expected_spec_hash":{"type":"string","required":false}}',
+   '{"document_count":{"type":"number","required":true},"cache_hit":{"type":"boolean","required":true},"source_hash":{"type":"string","required":true}}'),
+  ('step-table-profile', 'table_profile', '表格画像', 'knowledge_base', 15, 25200,
+   '{"document_id":{"type":"string","required":true},"knowledge_base_id":{"type":"string","required":true},"table_index":{"type":"number","required":false},"transform":{"type":"object","required":false,"abstract":true},"expected_spec_hash":{"type":"string","required":false}}',
+   '{"table_count":{"type":"number","required":true},"pending_count":{"type":"number","required":true},"convertible_count":{"type":"number","required":true}}'),
+  ('step-table-curate', 'table_curate', '表格转换', 'knowledge_base', 15, 25200,
+   '{"document_id":{"type":"string","required":true},"knowledge_base_id":{"type":"string","required":true},"table_index":{"type":"number","required":false},"transform":{"type":"object","required":false,"abstract":true},"expected_spec_hash":{"type":"string","required":false}}',
+   '{"table_count":{"type":"number","required":true},"blocked_count":{"type":"number","required":true},"spec_hash":{"type":"string","required":true}}'),
+  ('step-table-publish', 'table_publish', '语义表发布', 'knowledge_base', 15, 25200,
+   '{"document_id":{"type":"string","required":true},"knowledge_base_id":{"type":"string","required":true},"table_index":{"type":"number","required":false},"transform":{"type":"object","required":false,"abstract":true},"expected_spec_hash":{"type":"string","required":false}}',
+   '{"published":{"type":"number","required":true},"skipped":{"type":"number","required":true}}'),
+  ('step-managed-publish', 'managed_publish', '受管入湖发布', 'knowledge_base', 15, 25200,
+   '{"batch_id":{"type":"string","required":true},"knowledge_base_id":{"type":"string","required":true},"data_source_id":{"type":"string","required":true}}',
+   '{"batch_id":{"type":"string","required":true},"asset_id":{"type":"string","required":true},"row_count":{"type":"number","required":true}}')
 ON CONFLICT DO NOTHING;
 
 
@@ -2960,7 +2973,7 @@ ON CONFLICT DO NOTHING;
 INSERT INTO task_center.task_definitions
   (id, scope, tenant_id, space_id, name, description, status, current_version_no) VALUES
   ('definition-kb-document-parse-compile', 'system', NULL, NULL,
-   '知识库文档解析与编译', '知识库上传文件后自动解析，并按库类型完成编译', 'published', 3)
+   '知识库文档解析与编译', '知识库上传文件后自动解析，并按库类型完成编译', 'published', 4)
 ON CONFLICT DO NOTHING;
 
 
@@ -2968,6 +2981,48 @@ INSERT INTO task_center.task_definition_versions
   (id, scope, tenant_id, definition_id, space_id, version_no, status, config, published_at) VALUES
   ('version-kb-document-parse-compile-v3', 'system', NULL, 'definition-kb-document-parse-compile', NULL, 3, 'published',
    '{"start":{"node_id":"start","inputs":{"document":{"type":"file","required":true},"knowledge_id":{"type":"string","required":true}}},"steps":[{"node_id":"parse_1","step_code":"parse","depends_on":[],"next_steps":["compile_1"],"sort":1,"timeout_seconds":25200,"max_retries":0,"on_retry_exhausted":"terminate","bind_inputs":{"document":"@task.inputs.document","knowledge_id":"@task.inputs.knowledge_id"}},{"node_id":"compile_1","step_code":"compile","depends_on":["parse_1"],"next_steps":[],"sort":2,"timeout_seconds":25200,"max_retries":0,"on_retry_exhausted":"terminate","bind_inputs":{"chunks":"@parse_1.outputs.chunks","knowledge_id":"@task.inputs.knowledge_id","document_id":"@parse_1.outputs.document_id"}}],"end":{"node_id":"end","outputs":{}}}',
+   CURRENT_TIMESTAMP)
+ON CONFLICT DO NOTHING;
+
+
+-- v4（2026-12-14）：parse / compile 超时统一 3600 秒，任务中心成为唯一超时来源。
+INSERT INTO task_center.task_definition_versions
+  (id, scope, tenant_id, definition_id, space_id, version_no, status, config, published_at) VALUES
+  ('version-kb-document-parse-compile-v4', 'system', NULL, 'definition-kb-document-parse-compile', NULL, 4, 'published',
+   '{"start":{"node_id":"start","inputs":{"document":{"type":"file","required":true},"knowledge_id":{"type":"string","required":true}}},"steps":[{"node_id":"parse_1","step_code":"parse","depends_on":[],"next_steps":["compile_1"],"sort":1,"timeout_seconds":3600,"max_retries":0,"on_retry_exhausted":"terminate","bind_inputs":{"document":"@task.inputs.document","knowledge_id":"@task.inputs.knowledge_id"}},{"node_id":"compile_1","step_code":"compile","depends_on":["parse_1"],"next_steps":[],"sort":2,"timeout_seconds":3600,"max_retries":0,"on_retry_exhausted":"terminate","bind_inputs":{"chunks":"@parse_1.outputs.chunks","knowledge_id":"@task.inputs.knowledge_id","document_id":"@parse_1.outputs.document_id"}}],"end":{"node_id":"end","outputs":{}}}',
+   CURRENT_TIMESTAMP)
+ON CONFLICT DO NOTHING;
+
+
+INSERT INTO task_center.task_definitions
+  (id, scope, tenant_id, space_id, name, description, status, current_version_no) VALUES
+  ('definition-kb-semantic-publish', 'system', NULL, NULL,
+   '知识库语义表发布', '将结构化文件表格发布为 semantic 数据资产', 'published', 2)
+ON CONFLICT DO NOTHING;
+
+
+INSERT INTO task_center.task_definition_versions
+  (id, scope, tenant_id, definition_id, space_id, version_no, status, config, published_at) VALUES
+  ('version-kb-semantic-publish-v1', 'system', NULL, 'definition-kb-semantic-publish', NULL, 1, 'published',
+   '{"start":{"node_id":"start","inputs":{"document_id":{"type":"string","required":true},"knowledge_base_id":{"type":"string","required":true},"table_index":{"type":"number","required":false},"transform":{"type":"object","required":false,"abstract":true},"expected_spec_hash":{"type":"string","required":false}}},"steps":[{"node_id":"publish_1","step_code":"publish","depends_on":[],"next_steps":[],"sort":1,"timeout_seconds":25200,"max_retries":2,"on_retry_exhausted":"terminate","bind_inputs":{"document_id":"@task.inputs.document_id","knowledge_base_id":"@task.inputs.knowledge_base_id","table_index":"@task.inputs.table_index","transform":"@task.inputs.transform","expected_spec_hash":"@task.inputs.expected_spec_hash"}}],"end":{"node_id":"end","outputs":{}}}',
+   CURRENT_TIMESTAMP),
+  ('version-kb-semantic-publish-v2', 'system', NULL, 'definition-kb-semantic-publish', NULL, 2, 'published',
+   '{"start":{"node_id":"start","inputs":{"document_id":{"type":"string","required":true},"knowledge_base_id":{"type":"string","required":true},"table_index":{"type":"number","required":false},"transform":{"type":"object","required":false,"abstract":true},"expected_spec_hash":{"type":"string","required":false}}},"steps":[{"node_id":"table_parse_1","step_code":"table_parse","depends_on":[],"next_steps":["table_profile_1"],"sort":1,"timeout_seconds":25200,"max_retries":2,"on_retry_exhausted":"terminate","bind_inputs":{"document_id":"@task.inputs.document_id","knowledge_base_id":"@task.inputs.knowledge_base_id","table_index":"@task.inputs.table_index","transform":"@task.inputs.transform","expected_spec_hash":"@task.inputs.expected_spec_hash"}},{"node_id":"table_profile_1","step_code":"table_profile","depends_on":["table_parse_1"],"next_steps":["table_curate_1"],"sort":2,"timeout_seconds":25200,"max_retries":0,"on_retry_exhausted":"terminate","bind_inputs":{"document_id":"@task.inputs.document_id","knowledge_base_id":"@task.inputs.knowledge_base_id","table_index":"@task.inputs.table_index","transform":"@task.inputs.transform","expected_spec_hash":"@task.inputs.expected_spec_hash"}},{"node_id":"table_curate_1","step_code":"table_curate","depends_on":["table_profile_1"],"next_steps":["table_publish_1"],"sort":3,"timeout_seconds":25200,"max_retries":0,"on_retry_exhausted":"terminate","bind_inputs":{"document_id":"@task.inputs.document_id","knowledge_base_id":"@task.inputs.knowledge_base_id","table_index":"@task.inputs.table_index","transform":"@task.inputs.transform","expected_spec_hash":"@task.inputs.expected_spec_hash"}},{"node_id":"table_publish_1","step_code":"table_publish","depends_on":["table_curate_1"],"next_steps":[],"sort":4,"timeout_seconds":25200,"max_retries":2,"on_retry_exhausted":"terminate","bind_inputs":{"document_id":"@task.inputs.document_id","knowledge_base_id":"@task.inputs.knowledge_base_id","table_index":"@task.inputs.table_index","transform":"@task.inputs.transform","expected_spec_hash":"@task.inputs.expected_spec_hash"}}],"end":{"node_id":"end","outputs":{}}}',
+   CURRENT_TIMESTAMP)
+ON CONFLICT DO NOTHING;
+
+
+INSERT INTO task_center.task_definitions
+  (id, scope, tenant_id, space_id, name, description, status, current_version_no) VALUES
+  ('definition-kb-managed-refresh', 'system', NULL, NULL,
+   '知识库受管入湖刷新', '对外部 PostgreSQL 源表做全量抽取并发布为 semantic 数据资产', 'published', 1)
+ON CONFLICT DO NOTHING;
+
+
+INSERT INTO task_center.task_definition_versions
+  (id, scope, tenant_id, definition_id, space_id, version_no, status, config, published_at) VALUES
+  ('version-kb-managed-refresh-v1', 'system', NULL, 'definition-kb-managed-refresh', NULL, 1, 'published',
+   '{"start":{"node_id":"start","inputs":{"batch_id":{"type":"string","required":true},"knowledge_base_id":{"type":"string","required":true},"data_source_id":{"type":"string","required":true}}},"steps":[{"node_id":"managed_publish_1","step_code":"managed_publish","depends_on":[],"next_steps":[],"sort":1,"timeout_seconds":25200,"max_retries":0,"on_retry_exhausted":"terminate","bind_inputs":{"batch_id":"@task.inputs.batch_id","knowledge_base_id":"@task.inputs.knowledge_base_id","data_source_id":"@task.inputs.data_source_id"}}],"end":{"node_id":"end","outputs":{}}}',
    CURRENT_TIMESTAMP)
 ON CONFLICT DO NOTHING;
 

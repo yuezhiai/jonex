@@ -66,6 +66,8 @@ CREATE TABLE IF NOT EXISTS platform.audit_logs (
     error_message text,
     method character varying(8),
     path character varying(512),
+    key_id character varying(64),
+    key_prefix character varying(32),
     created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
     updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP
 );
@@ -277,6 +279,18 @@ CREATE TABLE IF NOT EXISTS platform.open_api_key_service_grants (
     permission_level character varying(16) DEFAULT 'call'::character varying NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS platform.open_api_key_permissions (
+    api_key_id character varying(64) NOT NULL,
+    permission_code character varying(128) NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS platform.open_api_key_resource_permissions (
+    api_key_id character varying(64) NOT NULL,
+    resource_key character varying(200) NOT NULL,
+    permissions jsonb DEFAULT '[]'::jsonb NOT NULL,
+    is_custom boolean DEFAULT true NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS platform.open_api_keys (
     id character varying(64) NOT NULL,
     tenant_id character varying(64) NOT NULL,
@@ -286,6 +300,7 @@ CREATE TABLE IF NOT EXISTS platform.open_api_keys (
     key_hash character varying(64) NOT NULL,
     space_id character varying(64) NOT NULL,
     client_request_id character varying(64),
+    create_request_hash character varying(128),
     created_by character varying(128),
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     expires_at timestamp with time zone,
@@ -295,13 +310,15 @@ CREATE TABLE IF NOT EXISTS platform.open_api_keys (
     last_used_at timestamp with time zone,
     last_used_ip character varying(64),
     review_status character varying(16) DEFAULT 'normal'::character varying NOT NULL,
+    permissions_initialized boolean DEFAULT false NOT NULL,
+    permission_model character varying(16) DEFAULT 'legacy'::character varying NOT NULL,
     is_deleted integer DEFAULT 0 NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS platform.open_api_operations (
     operation_id character varying(64) NOT NULL,
     tenant_id character varying(64) NOT NULL,
-    service_id character varying(64) NOT NULL,
+    service_id character varying(64),
     key_id character varying(64) NOT NULL,
     idempotency_key character varying(128),
     request_hash character varying(64),
@@ -315,7 +332,13 @@ CREATE TABLE IF NOT EXISTS platform.open_api_operations (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     finished_at timestamp with time zone,
-    expires_at timestamp with time zone
+    expires_at timestamp with time zone,
+    action character varying(64),
+    required_permission character varying(128),
+    target_type character varying(32),
+    target_id character varying(64),
+    space_id character varying(64),
+    state_version integer DEFAULT 0 NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS platform.permissions (
@@ -610,8 +633,23 @@ ALTER TABLE ONLY platform.open_api_key_kb_grants
 ALTER TABLE ONLY platform.open_api_key_service_grants
     ADD CONSTRAINT open_api_key_service_grants_pkey PRIMARY KEY (api_key_id, service_id);
 
+ALTER TABLE ONLY platform.open_api_key_permissions
+    ADD CONSTRAINT open_api_key_permissions_pkey PRIMARY KEY (api_key_id, permission_code);
+
+ALTER TABLE ONLY platform.open_api_key_resource_permissions
+    ADD CONSTRAINT open_api_key_resource_permissions_pkey PRIMARY KEY (api_key_id, resource_key);
+
+ALTER TABLE ONLY platform.open_api_key_resource_permissions
+    ADD CONSTRAINT open_api_key_resource_permissions_permissions_array_check CHECK (jsonb_typeof(permissions) = 'array');
+
+ALTER TABLE ONLY platform.open_api_key_resource_permissions
+    ADD CONSTRAINT open_api_key_resource_permissions_resource_key_nonempty_check CHECK (resource_key <> '');
+
 ALTER TABLE ONLY platform.open_api_keys
     ADD CONSTRAINT open_api_keys_key_hash_key UNIQUE (key_hash);
+
+ALTER TABLE ONLY platform.open_api_keys
+    ADD CONSTRAINT open_api_keys_permission_model_check CHECK (permission_model IN ('legacy', 'resource'));
 
 ALTER TABLE ONLY platform.open_api_keys
     ADD CONSTRAINT open_api_keys_pkey PRIMARY KEY (id);
@@ -679,6 +717,10 @@ CREATE INDEX IF NOT EXISTS idx_audit_time ON platform.audit_logs USING btree (cr
 
 CREATE INDEX IF NOT EXISTS idx_audit_user ON platform.audit_logs USING btree (user_id);
 
+CREATE INDEX IF NOT EXISTS idx_audit_key_id ON platform.audit_logs USING btree (key_id);
+
+CREATE INDEX IF NOT EXISTS idx_audit_key_prefix ON platform.audit_logs USING btree (key_prefix);
+
 CREATE INDEX IF NOT EXISTS idx_identity_integration_config_auto_sync ON platform.identity_integration_config USING btree (next_sync_at NULLS FIRST) WHERE (auto_sync_enabled = true);
 
 CREATE INDEX IF NOT EXISTS idx_identity_sync_failures_task ON platform.identity_sync_failures USING btree (sync_task_id);
@@ -718,6 +760,10 @@ CREATE INDEX IF NOT EXISTS idx_mk_sv_mapping_service ON platform.mcp_key_service
 CREATE INDEX IF NOT EXISTS idx_oak_kb_grants_kb ON platform.open_api_key_kb_grants USING btree (knowledge_base_id);
 
 CREATE INDEX IF NOT EXISTS idx_oak_svc_grants_service ON platform.open_api_key_service_grants USING btree (service_id);
+
+CREATE INDEX IF NOT EXISTS idx_oak_permissions_code ON platform.open_api_key_permissions USING btree (permission_code);
+
+CREATE INDEX IF NOT EXISTS idx_oak_resource_perms_permissions ON platform.open_api_key_resource_permissions USING gin (permissions);
 
 CREATE INDEX IF NOT EXISTS idx_open_api_keys_space ON platform.open_api_keys USING btree (space_id);
 
@@ -774,3 +820,22 @@ CREATE UNIQUE INDEX IF NOT EXISTS users_tenant_id_external_id_key ON platform.us
 CREATE UNIQUE INDEX IF NOT EXISTS users_tenant_id_upstream_subject_key ON platform.users USING btree (tenant_id, upstream_subject) WHERE ((is_deleted = 0) AND (upstream_subject IS NOT NULL));
 
 CREATE UNIQUE INDEX IF NOT EXISTS users_tenant_id_username_key ON platform.users USING btree (tenant_id, username) WHERE (is_deleted = 0);
+
+-- 2026-12-16：开放 API Key ↔ 开放任务模板绑定。
+CREATE TABLE IF NOT EXISTS platform.open_api_key_task_bindings (
+    key_id character varying(64) NOT NULL,
+    template_id character varying(64) NOT NULL,
+    tenant_id character varying(64) NOT NULL,
+    space_id character varying(64) NOT NULL,
+    enabled boolean DEFAULT true NOT NULL,
+    allowed_actions jsonb DEFAULT '["read","execute","stop","retry"]'::jsonb NOT NULL,
+    input_constraints jsonb,
+    created_by character varying(128),
+    updated_by character varying(128),
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    CONSTRAINT open_api_key_task_bindings_pkey PRIMARY KEY (key_id, template_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_open_api_key_task_bindings_template
+    ON platform.open_api_key_task_bindings USING btree (tenant_id, template_id);

@@ -518,6 +518,18 @@ COMMENT ON TABLE platform.login_tickets IS '一次性登录票据表（跨域 ti
 
 COMMENT ON TABLE platform.menus IS '菜单表';
 
+COMMENT ON TABLE platform.open_api_key_resource_permissions IS '开放 API Key 每资源权限表：每资源一行，permissions 为权限码字符串数组';
+
+COMMENT ON COLUMN platform.open_api_key_resource_permissions.api_key_id IS '关联的开放 API Key ID';
+
+COMMENT ON COLUMN platform.open_api_key_resource_permissions.resource_key IS '资源键：service:<service_id> / knowledge_base:<knowledge_base_id> / service_kb:<service_id>::<knowledge_base_id>';
+
+COMMENT ON COLUMN platform.open_api_key_resource_permissions.permissions IS '该资源生效的权限码字符串数组（JSONB array）；沿用默认模式存空数组';
+
+COMMENT ON COLUMN platform.open_api_key_resource_permissions.is_custom IS '资源授权模式：true=自定义完整快照，false=沿用全局默认权限实时推导';
+
+COMMENT ON COLUMN platform.open_api_keys.permission_model IS '资源授权模型：legacy=旧三字段语义，resource=每资源权限快照';
+
 COMMENT ON TABLE platform.permissions IS 'RBAC 权限表';
 
 COMMENT ON TABLE platform.role_permissions IS '角色-权限关联表';

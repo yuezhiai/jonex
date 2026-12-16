@@ -409,6 +409,8 @@ CREATE TABLE IF NOT EXISTS knowledge_base.knowledge_document_similarity_suggesti
     CONSTRAINT ck_kb_doc_sim_similarity CHECK (((similarity >= (0)::numeric) AND (similarity <= (1)::numeric)))
 );
 
+CREATE SEQUENCE IF NOT EXISTS knowledge_base.wiki_upload_seq AS bigint START WITH 4000000000000000;
+
 CREATE TABLE IF NOT EXISTS knowledge_base.knowledge_document_versions (
     id character varying(64) NOT NULL,
     tenant_id character varying(64) NOT NULL,
@@ -422,7 +424,8 @@ CREATE TABLE IF NOT EXISTS knowledge_base.knowledge_document_versions (
     content_hash character varying(32),
     source character varying(32) DEFAULT 'upload'::character varying NOT NULL,
     created_by character varying(128),
-    created_at timestamp with time zone DEFAULT now() NOT NULL
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    upload_seq bigint
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_base.knowledge_documents (
@@ -462,7 +465,9 @@ CREATE TABLE IF NOT EXISTS knowledge_base.knowledge_documents (
     updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     is_deleted smallint DEFAULT 0 NOT NULL,
     archived_at timestamp without time zone,
-    indexes_cleaned_at timestamp with time zone
+    indexes_cleaned_at timestamp with time zone,
+    archive_origin character varying(32),
+    retention_exempt boolean DEFAULT false NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_base.knowledge_info (
@@ -481,12 +486,15 @@ CREATE TABLE IF NOT EXISTS knowledge_base.knowledge_info (
     is_deleted smallint DEFAULT 0,
     ingest_backend character varying(32),
     ontology_compile_backend character varying(32),
+    wiki_generation_requested boolean DEFAULT true NOT NULL,
     similarity_check_enabled boolean DEFAULT false NOT NULL,
     similarity_check_threshold numeric(4,3),
     procedural_extract boolean,
     structured_enabled boolean DEFAULT false NOT NULL,
+    auto_publish_verified_tables boolean DEFAULT true NOT NULL,
     ontology_enabled boolean DEFAULT true NOT NULL,
     reasoning_enabled boolean DEFAULT false NOT NULL,
+    abstract_auto_incremental boolean DEFAULT true NOT NULL,
     extract_tool_calls boolean,
     CONSTRAINT ck_kb_similarity_threshold CHECK (((similarity_check_threshold IS NULL) OR ((similarity_check_threshold >= 0.500) AND (similarity_check_threshold <= 0.999)))),
     CONSTRAINT ck_knowledge_info_kb_type CHECK (((kb_type)::text = ANY ((ARRAY['lightrag'::character varying, 'openkb'::character varying, 'jonex_wiki'::character varying])::text[])))
@@ -748,6 +756,7 @@ CREATE TABLE IF NOT EXISTS knowledge_base.nl2sql_verified_queries (
     questions jsonb DEFAULT '[]'::jsonb NOT NULL,
     sql_template text DEFAULT ''::text NOT NULL,
     params jsonb DEFAULT '[]'::jsonb NOT NULL,
+    expected_summary jsonb DEFAULT '{}'::jsonb NOT NULL,
     status character varying(16) DEFAULT 'draft'::character varying NOT NULL,
     version integer DEFAULT 1 NOT NULL,
     created_by character varying(64),
@@ -801,7 +810,11 @@ CREATE TABLE IF NOT EXISTS knowledge_base.ontology_compiled_schemas (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     data_source_id character varying(64),
-    evidence jsonb DEFAULT '{}'::jsonb NOT NULL
+    evidence jsonb DEFAULT '{}'::jsonb NOT NULL,
+    staged_spec_hash character varying(64),
+    staged_entity_types jsonb,
+    staged_relation_types jsonb,
+    staged_at timestamp with time zone
 );
 
 CREATE SEQUENCE IF NOT EXISTS knowledge_base.ontology_compiled_schemas_id_seq
@@ -1110,9 +1123,12 @@ CREATE TABLE IF NOT EXISTS knowledge_base.task_center_documents (
     rag_task_id character varying(128),
     -- 三态：NULL = 未知（升级前老行 / 老运行方），看门狗回落「compile 才算最后一步」
     last_step boolean DEFAULT NULL,
-    -- 这一步的超时秒数（2026-11-27 加）：由派活报文的 `timeout_seconds`（编排值）落下来。
-    -- NULL = 老行 / 老任务中心没带 —— 看门狗回落本地硬超时 `TC_STEP_HARD_TIMEOUT_SEC`。
-    step_timeout_seconds integer,
+    -- 这一步的超时秒数（2026-11-27 加，2026-12-14 起必填）：由派活报文的
+    -- `timeout_seconds`（编排值）落下来。任务中心是超时的唯一来源，运行方不再有
+    -- 本地回落常数；派活缺值会被运行方明确拒绝。
+    -- 默认值只服务于「派活前的占位行」（SUBMITTING / MANAGED 阶段尚未拿到编排值）；
+    -- 派活时会被真实编排值覆盖，不参与判死。
+    step_timeout_seconds integer DEFAULT 3600 NOT NULL,
     step_started_at timestamp without time zone,
     submit_attempts integer DEFAULT 0 NOT NULL,
     error_message text,
@@ -1898,3 +1914,295 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_ontology_reasoning_rules_name
 CREATE INDEX IF NOT EXISTS idx_ontology_reasoning_rules_kb
     ON knowledge_base.ontology_reasoning_rules
        (tenant_id, knowledge_base_id, enabled, status);
+
+-- ============================================================================
+-- 阶段一：结构化数据资产运行 / 转换 / 发布扩展
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS knowledge_base.kb_data_ingestion_runs (
+    id character varying(64) NOT NULL,
+    tenant_id character varying(64) NOT NULL,
+    space_id character varying(64),
+    knowledge_base_id character varying(128) NOT NULL,
+    document_id character varying(64) NOT NULL,
+    asset_type character varying(32) DEFAULT 'file_table'::character varying NOT NULL,
+    asset_id character varying(256) NOT NULL,
+    source_hash character varying(64) NOT NULL,
+    table_sig character varying(64) DEFAULT ''::character varying NOT NULL,
+    table_index integer DEFAULT 0 NOT NULL,
+    status character varying(32) DEFAULT 'draft'::character varying NOT NULL,
+    stage character varying(32),
+    error_message text,
+    profile_json jsonb DEFAULT '{}'::jsonb NOT NULL,
+    manifest_json jsonb DEFAULT '{}'::jsonb NOT NULL,
+    build_spec_hash character varying(64),
+    task_center_task_id character varying(64),
+    execution_id character varying(64),
+    lease_owner character varying(128),
+    lease_expires_at timestamp without time zone,
+    fencing_token bigint DEFAULT 0 NOT NULL,
+    cancel_requested boolean DEFAULT false NOT NULL,
+    created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    is_deleted smallint DEFAULT 0 NOT NULL,
+    PRIMARY KEY (id),
+    UNIQUE (tenant_id, knowledge_base_id, asset_id, source_hash, table_sig, table_index)
+);
+
+CREATE INDEX IF NOT EXISTS idx_kb_data_runs_kb
+    ON knowledge_base.kb_data_ingestion_runs USING btree (tenant_id, knowledge_base_id);
+CREATE INDEX IF NOT EXISTS idx_kb_data_runs_doc
+    ON knowledge_base.kb_data_ingestion_runs USING btree (tenant_id, knowledge_base_id, document_id);
+CREATE INDEX IF NOT EXISTS idx_kb_data_runs_asset
+    ON knowledge_base.kb_data_ingestion_runs USING btree (tenant_id, knowledge_base_id, asset_id);
+CREATE INDEX IF NOT EXISTS idx_kb_data_runs_task
+    ON knowledge_base.kb_data_ingestion_runs USING btree (task_center_task_id)
+    WHERE task_center_task_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS knowledge_base.kb_data_transformation_versions (
+    id character varying(64) NOT NULL,
+    tenant_id character varying(64) NOT NULL,
+    knowledge_base_id character varying(128) NOT NULL,
+    asset_id character varying(256) NOT NULL,
+    version integer NOT NULL,
+    spec_json jsonb NOT NULL,
+    build_spec_hash character varying(64) NOT NULL,
+    status character varying(32) DEFAULT 'draft'::character varying NOT NULL,
+    created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    is_deleted smallint DEFAULT 0 NOT NULL,
+    PRIMARY KEY (id),
+    UNIQUE (tenant_id, knowledge_base_id, asset_id, version)
+);
+
+CREATE INDEX IF NOT EXISTS idx_kb_data_versions_asset
+    ON knowledge_base.kb_data_transformation_versions USING btree
+    (tenant_id, knowledge_base_id, asset_id, version DESC);
+
+CREATE TABLE IF NOT EXISTS knowledge_base.kb_semantic_publications (
+    id character varying(64) NOT NULL,
+    tenant_id character varying(64) NOT NULL,
+    space_id character varying(64),
+    knowledge_base_id character varying(128) NOT NULL,
+    asset_type character varying(32) DEFAULT 'file_table'::character varying NOT NULL,
+    asset_id character varying(256) NOT NULL,
+    ingestion_run_id character varying(64),
+    transformation_version_id character varying(64),
+    semantic_schema character varying(128) NOT NULL,
+    table_name character varying(128) NOT NULL,
+    active_version integer DEFAULT 1 NOT NULL,
+    source_hash character varying(64) NOT NULL,
+    build_spec_hash character varying(64) NOT NULL,
+    row_count bigint DEFAULT 0 NOT NULL,
+    column_count integer DEFAULT 0 NOT NULL,
+    status character varying(32) DEFAULT 'active'::character varying NOT NULL,
+    published_at timestamp without time zone,
+    created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    is_deleted smallint DEFAULT 0 NOT NULL,
+    PRIMARY KEY (id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_kb_semantic_pub_kb
+    ON knowledge_base.kb_semantic_publications USING btree (tenant_id, knowledge_base_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_kb_semantic_pub_active
+    ON knowledge_base.kb_semantic_publications USING btree
+    (tenant_id, knowledge_base_id, asset_id)
+    WHERE (is_deleted = 0);
+
+-- 阶段二 B：受管入湖来源字段（文件发布保持默认 file_table）。
+ALTER TABLE knowledge_base.kb_semantic_publications
+    ADD COLUMN IF NOT EXISTS data_source_id character varying(64),
+    ADD COLUMN IF NOT EXISTS source_kind character varying(32)
+        DEFAULT 'file_table'::character varying NOT NULL,
+    ADD COLUMN IF NOT EXISTS source_batch_id character varying(64),
+    ADD COLUMN IF NOT EXISTS source_schema character varying(128),
+    ADD COLUMN IF NOT EXISTS source_table character varying(128),
+    ADD COLUMN IF NOT EXISTS source_observed_at timestamp with time zone;
+
+CREATE INDEX IF NOT EXISTS idx_kb_semantic_pub_ds
+    ON knowledge_base.kb_semantic_publications USING btree
+    (tenant_id, knowledge_base_id, data_source_id)
+    WHERE data_source_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS knowledge_base.kb_managed_ingestion_batches (
+    id character varying(64) NOT NULL,
+    tenant_id character varying(64) NOT NULL,
+    space_id character varying(64),
+    knowledge_base_id character varying(128) NOT NULL,
+    data_source_id character varying(64) NOT NULL,
+    asset_id character varying(256) NOT NULL,
+    source_schema character varying(128) NOT NULL,
+    source_table character varying(128) NOT NULL,
+    status character varying(32) DEFAULT 'pending_dispatch'::character varying NOT NULL,
+    stage character varying(32),
+    mode character varying(16) DEFAULT 'full'::character varying NOT NULL,
+    source_catalog_hash character varying(64),
+    extract_sql_hash character varying(64),
+    source_snapshot_hash character varying(64),
+    build_spec_hash character varying(64),
+    row_count bigint DEFAULT 0 NOT NULL,
+    column_count integer DEFAULT 0 NOT NULL,
+    source_observed_at timestamp with time zone,
+    task_center_task_id character varying(64),
+    execution_id character varying(64),
+    lease_owner character varying(128),
+    lease_expires_at timestamp without time zone,
+    fencing_token bigint DEFAULT 0 NOT NULL,
+    cancel_requested boolean DEFAULT false NOT NULL,
+    spec_json jsonb DEFAULT '{}'::jsonb NOT NULL,
+    raw_manifest_json jsonb DEFAULT '{}'::jsonb NOT NULL,
+    error_message text,
+    started_at timestamp without time zone,
+    finished_at timestamp without time zone,
+    created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    is_deleted smallint DEFAULT 0 NOT NULL,
+    PRIMARY KEY (id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_kb_managed_batch_kb
+    ON knowledge_base.kb_managed_ingestion_batches USING btree
+    (tenant_id, knowledge_base_id);
+CREATE INDEX IF NOT EXISTS idx_kb_managed_batch_ds
+    ON knowledge_base.kb_managed_ingestion_batches USING btree
+    (tenant_id, knowledge_base_id, data_source_id);
+CREATE INDEX IF NOT EXISTS idx_kb_managed_batch_asset
+    ON knowledge_base.kb_managed_ingestion_batches USING btree
+    (tenant_id, knowledge_base_id, asset_id);
+CREATE INDEX IF NOT EXISTS idx_kb_managed_batch_snapshot
+    ON knowledge_base.kb_managed_ingestion_batches USING btree
+    (tenant_id, knowledge_base_id, data_source_id, asset_id, source_snapshot_hash)
+    WHERE source_snapshot_hash IS NOT NULL;
+
+-- 阶段二 A：外部 PostgreSQL 虚拟语义发布（不复制数据，只登记只读契约）。
+CREATE TABLE IF NOT EXISTS knowledge_base.kb_virtual_semantic_publications (
+    id character varying(64) NOT NULL,
+    tenant_id character varying(64) NOT NULL,
+    space_id character varying(64),
+    knowledge_base_id character varying(128) NOT NULL,
+    data_source_id character varying(64) NOT NULL,
+    engine character varying(32) DEFAULT 'postgres'::character varying NOT NULL,
+    schema_name character varying(128) NOT NULL,
+    table_allowlist jsonb DEFAULT '[]'::jsonb NOT NULL,
+    column_contract jsonb DEFAULT '{}'::jsonb NOT NULL,
+    join_allowlist jsonb DEFAULT '[]'::jsonb NOT NULL,
+    reader_role character varying(128) NOT NULL,
+    limits jsonb DEFAULT '{}'::jsonb NOT NULL,
+    contract_meta jsonb DEFAULT '{}'::jsonb NOT NULL,
+    status character varying(32) DEFAULT 'active'::character varying NOT NULL,
+    version integer DEFAULT 1 NOT NULL,
+    source_catalog_hash character varying(64),
+    published_by character varying(128),
+    published_at timestamp with time zone,
+    last_tested_at timestamp with time zone,
+    reason_code character varying(64),
+    reason text,
+    created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    is_deleted smallint DEFAULT 0 NOT NULL,
+    PRIMARY KEY (id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_kb_virtual_pub_kb
+    ON knowledge_base.kb_virtual_semantic_publications USING btree
+    (tenant_id, knowledge_base_id);
+CREATE INDEX IF NOT EXISTS idx_kb_virtual_pub_ds
+    ON knowledge_base.kb_virtual_semantic_publications USING btree
+    (tenant_id, knowledge_base_id, data_source_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_kb_virtual_pub_active
+    ON knowledge_base.kb_virtual_semantic_publications USING btree
+    (tenant_id, knowledge_base_id, data_source_id)
+    WHERE (status = 'active'::character varying AND is_deleted = 0);
+
+CREATE TABLE IF NOT EXISTS knowledge_base.wiki_source_changes (
+    tenant_id varchar(128) NOT NULL,
+    knowledge_base_id varchar(128) NOT NULL,
+    change_id varchar(64) NOT NULL,
+    parent_bundle varchar(64) NOT NULL,
+    status varchar(16) NOT NULL,
+    added_sources jsonb NOT NULL,
+    removed_sources jsonb NOT NULL,
+    delivery jsonb,
+    actor_id varchar(128) NOT NULL,
+    compile_task_id varchar(128),
+    published_bundle varchar(64),
+    error text,
+    created_at timestamptz NOT NULL,
+    expires_at timestamptz NOT NULL,
+    PRIMARY KEY (tenant_id, knowledge_base_id, change_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_wiki_source_changes_open
+    ON knowledge_base.wiki_source_changes (tenant_id, knowledge_base_id)
+    WHERE status IN ('preparing', 'submitting', 'compiling');
+CREATE TABLE IF NOT EXISTS knowledge_base.wiki_authored_drafts (
+    tenant_id varchar(128) NOT NULL,
+    knowledge_base_id varchar(128) NOT NULL,
+    path varchar(512) NOT NULL,
+    revision integer NOT NULL,
+    base_revision varchar(64) NOT NULL,
+    actor_id varchar(128) NOT NULL,
+    recent_revisions jsonb,
+    change jsonb,
+    updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (tenant_id, knowledge_base_id, path)
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_base.wiki_authored_assets (
+    tenant_id varchar(128) NOT NULL,
+    knowledge_base_id varchar(128) NOT NULL,
+    asset_id varchar(64) NOT NULL,
+    filename varchar(255) NOT NULL,
+    media_type varchar(32) NOT NULL,
+    content bytea NOT NULL,
+    actor_id varchar(128) NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (tenant_id, knowledge_base_id, asset_id)
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_base.wiki_authored_publications (
+    tenant_id varchar(128) NOT NULL,
+    knowledge_base_id varchar(128) NOT NULL,
+    request_id varchar(64) NOT NULL,
+    actor_id varchar(128) NOT NULL,
+    confirmation jsonb NOT NULL,
+    payload jsonb NOT NULL,
+    result jsonb,
+    error text,
+    created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (tenant_id, knowledge_base_id, request_id)
+);
+
+
+CREATE TABLE IF NOT EXISTS knowledge_base.open_api_compile_jobs (
+    job_id character varying(64) NOT NULL,
+    tenant_id character varying(64) NOT NULL,
+    space_id character varying(64),
+    knowledge_base_id character varying(64) NOT NULL,
+    scope character varying(16) NOT NULL,
+    target_id character varying(64) NOT NULL,
+    engine character varying(32) NOT NULL,
+    status character varying(16) NOT NULL,
+    progress integer DEFAULT 0 NOT NULL,
+    idempotency_key character varying(128),
+    internal_task_id character varying(64),
+    document_id character varying(64),
+    error_code character varying(64),
+    conflict_reason character varying(128),
+    created_at timestamp with time zone NOT NULL,
+    updated_at timestamp with time zone NOT NULL,
+    finished_at timestamp with time zone,
+    expires_at timestamp with time zone,
+    CONSTRAINT open_api_compile_jobs_pkey PRIMARY KEY (job_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_open_api_compile_jobs_kb_status
+    ON knowledge_base.open_api_compile_jobs USING btree (tenant_id, knowledge_base_id, status);
+
+CREATE INDEX IF NOT EXISTS idx_open_api_compile_jobs_expires
+    ON knowledge_base.open_api_compile_jobs USING btree (expires_at);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_open_api_compile_jobs_active_target
+    ON knowledge_base.open_api_compile_jobs USING btree (tenant_id, knowledge_base_id, scope, target_id, engine)
+    WHERE (status IN ('pending', 'running'));

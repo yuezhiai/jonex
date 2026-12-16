@@ -284,6 +284,7 @@ async def invoke_capability(
         "data": result.data,
         "details": result.details,
         "params": result.params,
+        "error_key": result.error_key,
     }
 
 
