@@ -34,6 +34,27 @@ def create_platform_router() -> APIRouter:
         open_api_introspect_router, prefix="/platform", tags=["开放 API Key 自省"]
     )
 
+    from capabilities.platform.api.open_api_catalog_api import (
+        router as open_api_catalog_router,
+    )
+    router.include_router(
+        open_api_catalog_router, prefix="/platform", tags=["开放 API 服务目录"]
+    )
+
+    from capabilities.platform.api.open_api_docs_api import (
+        router as open_api_docs_router,
+    )
+    router.include_router(
+        open_api_docs_router, prefix="/platform", tags=["开放 API 接入文档"]
+    )
+
+    from capabilities.platform.api.open_api_permission_api import (
+        router as open_api_permission_router,
+    )
+    router.include_router(
+        open_api_permission_router, prefix="/platform", tags=["开放 API 接口权限"]
+    )
+
     from capabilities.platform.api.identity_integration_config import (
         router as identity_config_router,
     )

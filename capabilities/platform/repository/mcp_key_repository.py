@@ -14,8 +14,11 @@ from jonex_core.common.tenant import require_tenant
 class McpKeyRepository(BaseRepository[McpKey]):
     model = McpKey
 
-    async def list_by_tenant(self, tenant_id: str) -> list[McpKey]:
-        """全量返回租户下所有 Key（含已撤销），按创建时间降序排列。
+    async def list_by_tenant(self, tenant_id: str, space_id: str) -> list[McpKey]:
+        """返回租户下指定领域空间的所有 Key（含已撤销），按创建时间降序排列。
+
+        领域空间隔离（产品决策）：Keys 页只展示当前空间的 Key，过滤
+        ``space_id``；跨空间 Key 一律不返回。
 
         不使用 limit/offset —— D-10 决策全量返回每租户至多几十条。
         不过滤 revoked_at —— 含已撤销 Key。
@@ -26,6 +29,7 @@ class McpKeyRepository(BaseRepository[McpKey]):
             select(McpKey)
             .where(
                 McpKey.tenant_id == tenant_id,
+                McpKey.space_id == space_id,
                 McpKey.is_deleted == 0,
             )
             .order_by(McpKey.created_at.desc())
@@ -180,6 +184,97 @@ class McpKeyServiceMappingRepository:
         for row in result.fetchall():
             mapping.setdefault(row[0], []).append((row[1], row[2]))
         return mapping
+
+    async def get_service_block_reasons(
+        self, tenant_id: str, service_ids: list[str]
+    ) -> dict[str, str]:
+        """批量返回领域服务的不可调用原因（只含不可用服务）。
+
+        判定口径对齐 ``mcp_server/auth.py::service_block_reason``，platform 容器
+        不能 import mcp_server，故用跨 schema 只读 SQL 重写：
+
+        ① ``knowledge_base.services`` + 所属空间
+          - 查不到行（服务不存在 / 已软删 / 跨租户）→ ``disabled``；
+          - ``status IS DISTINCT FROM 'active'``（NULL 也判停用）
+            或 ``COALESCE(enabled, 1) = 0`` → ``disabled``；
+          - 所属空间缺失 / 已软删 / ``status != 'active'`` → ``space_disabled``
+            （与运行时 ``service_block_reason`` 反查空间的口径一致）。
+        ② ``platform.mcp_service_publish``
+          - ``stopped_at`` 非空 → ``stopped``；
+          - 有发布行且 ``is_published`` 非真 → ``unpublished``；
+          - 无发布行 → 不返回原因（视为可用，与运行时放行口径一致）。
+
+        优先级 ``disabled > space_disabled > stopped > unpublished``。``tenant_id``
+        必传，所有查询都带租户条件，避免跨租户读取服务状态。
+        """
+        tenant_id = require_tenant(tenant_id)
+        ids = [sid for sid in service_ids if sid]
+        if not ids:
+            return {}
+
+        blocked: dict[str, str] = {}
+
+        # ① 领域服务自身状态
+        service_result = await self.session.execute(
+            sa_text(
+                """
+                SELECT s.id,
+                       CASE
+                         WHEN s.status IS DISTINCT FROM 'active'
+                              OR COALESCE(s.enabled, 1) = 0
+                         THEN 'disabled'
+                         WHEN sp.status IS DISTINCT FROM 'active'
+                         THEN 'space_disabled'
+                         ELSE NULL
+                       END AS block_reason
+                  FROM knowledge_base.services s
+                  LEFT JOIN knowledge_base.spaces sp
+                    ON sp.id = s.space_id
+                   AND sp.tenant_id = s.tenant_id
+                   AND sp.is_deleted = 0
+                 WHERE s.tenant_id = :tenant_id
+                   AND s.id = ANY(:service_ids)
+                   AND s.is_deleted = 0
+                """
+            ),
+            {"tenant_id": tenant_id, "service_ids": ids},
+        )
+        found_service_ids: set[str] = set()
+        for row in service_result.fetchall():
+            sid = row[0]
+            found_service_ids.add(sid)
+            if row[1]:
+                blocked[sid] = row[1]
+        # 查不到行是确定性结论（服务不存在），按 disabled 处理。
+        for sid in ids:
+            if sid not in found_service_ids:
+                blocked[sid] = "disabled"
+
+        # ② MCP 发布表
+        publish_result = await self.session.execute(
+            sa_text(
+                """
+                SELECT service_id, is_published, stopped_at
+                  FROM platform.mcp_service_publish
+                 WHERE tenant_id = :tenant_id
+                   AND service_id = ANY(:service_ids)
+                """
+            ),
+            {"tenant_id": tenant_id, "service_ids": ids},
+        )
+        for row in publish_result.fetchall():
+            sid = row[0]
+            if sid in blocked:
+                # disabled 优先级最高，不被发布态覆盖。
+                continue
+            if row[2] is not None:
+                blocked[sid] = "stopped"
+            elif not row[1]:
+                blocked[sid] = "unpublished"
+        # 无发布行不返回原因（运行时 service_block_reason 放行，避免异常数据
+        # 把全部工具打成不可用）。
+
+        return blocked
 
     async def get_mcp_key_ids(self, service_id: str) -> list[str]:
         """按 Service 查询关联的所有 mcp_key_id（给 B2 前端筛选用）。"""

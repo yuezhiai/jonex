@@ -18,6 +18,7 @@ from fastapi import APIRouter, Body, Depends, Path, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from jonex_core.common.database import get_db
+from jonex_core.common.open_api_base_url import OPEN_API_PUBLIC_BASE_URL_HEADER
 from jonex_core.common.response import success_response
 from jonex_core.common.tenant import extract_tenant_id
 from jonex_core.security.permission import require_permission
@@ -40,7 +41,8 @@ router = APIRouter()
 async def list_mcp_services(
     request: Request,
     search: str | None = Query(default=None, max_length=255),
-    space_id: str | None = Query(default=None, max_length=64),
+    # 领域空间隔离：列表必须限定在调用方当前空间内，缺失/空值由 FastAPI 直接回 422。
+    space_id: str = Query(..., min_length=1, max_length=64),
     capability_type: str | None = Query(default=None),
     source: str | None = Query(default=None),
     status: str | None = Query(default=None),
@@ -49,7 +51,9 @@ async def list_mcp_services(
 ):
     """E6: 领域服务列表（含 MCP 发布状态、关联 KB 数量）。
 
-    支持 search / capability_type / source / status / space_id 筛选。
+    ``space_id`` 必填：列表严格限定在调用方当前领域空间（``knowledge_base.services``
+    中 ``space_id`` 匹配的服务）。空间隔离下不返回平台内置「知识写入」系统条目。
+    其余参数 search / capability_type / source / status 照常生效。
     """
     tenant_id = extract_tenant_id(request)
     req = McpServiceListRequest(
@@ -70,6 +74,7 @@ async def list_mcp_services(
 @router.get("/mcp-services/{service_id}")
 async def get_mcp_service_detail(
     service_id: str = Path(..., description="领域服务 ID (knowledge_base.services.id)"),
+    space_id: str = Query(..., min_length=1, max_length=64),
     request: Request = None,
     db: AsyncSession = Depends(get_db),
     _admin: dict = Depends(require_permission("mcp:service:view")),
@@ -77,10 +82,20 @@ async def get_mcp_service_detail(
     """查询单个领域服务详情。
 
     复用列表的跨 schema 聚合：服务基础信息 + 发布状态 + 启用状态 + 关联 KB。
+
+    ``space_id`` 必填：服务必须同时属于当前租户且位于该领域空间，否则统一回
+    ``ResourceNotFoundError``（404），不透露服务是否存在于其它空间。
     """
     tenant_id = extract_tenant_id(request)
+    request_base_url = (
+        request.headers.get(OPEN_API_PUBLIC_BASE_URL_HEADER)
+        if request is not None
+        else None
+    )
     svc = McpServiceService(db)
-    result = await svc.get_service_detail(tenant_id, service_id)
+    result = await svc.get_service_detail(
+        tenant_id, service_id, space_id, request_base_url=request_base_url
+    )
     return success_response(
         data=result.dict(),
         message="查询成功",

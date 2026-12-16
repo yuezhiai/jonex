@@ -10,7 +10,12 @@ from jonex_core.capability.models import (
     CapabilityResponse,
     CapabilityType,
 )
-from jonex_core.common.exceptions import TenantIsolationError, JonexException, PermissionDeniedError
+from jonex_core.common.exceptions import (
+    InvalidParameterError,
+    TenantIsolationError,
+    JonexException,
+    PermissionDeniedError,
+)
 from jonex_core.common.i18n import translate
 from jonex_core.common.security_guards import assert_secure_jwt_secret
 from jonex_core.common.tenant import require_tenant
@@ -58,6 +63,9 @@ _ACTION_PERMISSIONS = {
     "create_template_relation": "template:write",
     "update_template_relation": "template:write",
     "delete_template_relation": "template:write",
+    "list_prompt_templates": "prompt:read",
+    "get_prompt_template": "prompt:read",
+    "list_prompt_template_versions": "prompt:read",
     "create_prompt_template": "prompt:write",
     "update_prompt_template": "prompt:write",
     "delete_prompt_template": "prompt:write",
@@ -80,6 +88,39 @@ _ACTION_PERMISSIONS = {
     "list_publish_requests": "template:read",
     "rollback_scenario_version": "template:write",
 }
+
+
+_PROMPT_SPACE_READ_ACTIONS = frozenset({
+    "list_prompt_templates", "get_prompt_template",
+    "list_prompt_template_versions", "check_prompt_template_name",
+})
+_PROMPT_SPACE_WRITE_ACTIONS = frozenset({
+    "create_prompt_template", "update_prompt_template",
+    "delete_prompt_template", "copy_prompt_template",
+    "rollback_prompt_template",
+})
+
+
+async def _check_prompt_space_access(request, data: dict) -> None:
+    action = (request.payload or {}).get("action")
+    if action not in _PROMPT_SPACE_READ_ACTIONS and action not in _PROMPT_SPACE_WRITE_ACTIONS:
+        return
+    user_id = getattr(request, "user_id", None)
+    if not user_id or user_id == "anonymous":
+        return
+    space_id = str(data.get("domain_space_id") or "").strip()
+    write = action in _PROMPT_SPACE_WRITE_ACTIONS
+    if not space_id:
+        if write:
+            raise InvalidParameterError(
+                message=translate("err.prompt.space_id_required", fallback="必须指定领域空间ID"),
+            )
+        return
+    from capabilities.business_domain.services.prompt_template_service import (
+        require_prompt_space_access,
+    )
+
+    await require_prompt_space_access(request.tenant_id, space_id, user_id, write=write)
 
 
 async def _check_action_permission(request) -> None:
@@ -302,11 +343,11 @@ class BusinessDomainCapability(BaseCapability):
                 domain_space_id=d.get("domain_space_id"),
             ),
             "create_prompt_template":      lambda r, d: pt.create_template(
-                r.tenant_id, d, d.get("user_id"),
+                r.tenant_id, d, r.user_id,
                 domain_space_id=d.get("domain_space_id"),
             ),
             "update_prompt_template":      lambda r, d: pt.update_template(
-                d["template_id"], r.tenant_id, d, d.get("user_id"),
+                d["template_id"], r.tenant_id, d, r.user_id,
                 domain_space_id=d.get("domain_space_id"),
             ),
             "delete_prompt_template":      lambda r, d: _deleted(
@@ -314,7 +355,7 @@ class BusinessDomainCapability(BaseCapability):
                                    domain_space_id=d.get("domain_space_id")),
             ),
             "copy_prompt_template":        lambda r, d: pt.copy_template(
-                d["template_id"], r.tenant_id, d.get("user_id"),
+                d["template_id"], r.tenant_id, r.user_id,
                 domain_space_id=d.get("domain_space_id"),
             ),
             "check_prompt_template_name":  lambda r, d: pt.check_name_exists(
@@ -328,7 +369,7 @@ class BusinessDomainCapability(BaseCapability):
             ),
             "rollback_prompt_template":    lambda r, d: pt.rollback_version(
                 d["template_id"], r.tenant_id, d["target_version"],
-                d.get("user_id"), domain_space_id=d.get("domain_space_id"),
+                r.user_id, domain_space_id=d.get("domain_space_id"),
             ),
             "list_template_constraints":   lambda r, d: t.list_constraints(r.tenant_id, d["scenario_id"], d.get("offset", 0), d.get("limit", 20)),
             "create_template_constraint":  lambda r, d: t.create_constraint(r.tenant_id, d["scenario_id"], d),
@@ -414,6 +455,7 @@ class BusinessDomainCapability(BaseCapability):
         try:
             request.tenant_id = require_tenant(request.tenant_id)
             await _check_action_permission(request)   # ← 新增
+            await _check_prompt_space_access(request, data or {})
             result = await handler(request, data)
             return CapabilityResponse.ok(request.request_id, result)
         except TenantIsolationError as e:

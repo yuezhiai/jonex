@@ -139,6 +139,27 @@ class PlatformCapability(BaseCapability):
         except Exception:
             logger.exception("MonitorRetentionScheduler 启动失败（不影响平台功能）")
 
+        # 开放 API operation 过期物理清理调度器：按 expires_at < now() 删除
+        # 超过 30 天保留期的 operation 行。同上用 try/except 兜住。
+        try:
+            from capabilities.platform.services.open_api_operation_retention_scheduler import (
+                start_scheduler as start_open_api_operation_retention_scheduler,
+            )
+            open_api_operation_retention_scheduler = (
+                await start_open_api_operation_retention_scheduler()
+            )
+            if open_api_operation_retention_scheduler is None:
+                logger.info(
+                    "OpenApiOperationRetentionScheduler 已关闭"
+                    "（OPEN_API_OPERATION_RETENTION_INTERVAL_SECONDS<=0）"
+                )
+            else:
+                logger.info("OpenApiOperationRetentionScheduler 已启动")
+        except Exception:
+            logger.exception(
+                "OpenApiOperationRetentionScheduler 启动失败（不影响平台功能）"
+            )
+
         # attempt_count 周期对账调度器：call_log / call_attempt 跨进程写事务
         # 重叠时互相不可见，批内补正双双落空，由本调度器把最近窗口的
         # attempt_count 收敛到 call_attempt 实际行数。同上用 try/except 兜住 ——
@@ -180,6 +201,15 @@ class PlatformCapability(BaseCapability):
             logger.info("IdentitySyncScheduler 已停止")
         except Exception:
             logger.exception("IdentitySyncScheduler 停止失败")
+
+        try:
+            from capabilities.platform.services.open_api_operation_retention_scheduler import (
+                stop_scheduler as stop_open_api_operation_retention_scheduler,
+            )
+            await stop_open_api_operation_retention_scheduler()
+            logger.info("OpenApiOperationRetentionScheduler 已停止")
+        except Exception:
+            logger.exception("OpenApiOperationRetentionScheduler 停止失败")
 
         try:
             from capabilities.platform.services.monitor_retention_scheduler import (

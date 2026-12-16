@@ -155,6 +155,8 @@ class ApplicationService:
         base_path = app.entry_path if app.entry_path and app.entry_path.startswith("/apps/") else f"/apps/{code}"
         standalone_base = f"/{code}"
         standalone_url = f"{standalone_base}/"
+        # remoteEntry 文件名固定、内容随构建变化；shell 加载时会拼时间戳查询参数，
+        # 且 nginx 对该文件返回 no-store，浏览器不会复用旧 remote chunk。
         remote_entry = f"/remotes/{code}/assets/remoteEntry.js"
         version_url = f"/remotes/{code}/version.json"
         roles = FRONTEND_ROLES_BY_APP_CODE.get(code, [])

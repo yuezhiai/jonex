@@ -12,7 +12,7 @@ from datetime import datetime
 import re
 from typing import Any
 
-from sqlalchemy import or_
+from sqlalchemy import or_, text
 from sqlalchemy.exc import IntegrityError
 
 
@@ -33,6 +33,77 @@ from capabilities.business_domain.repository.prompt_template_repository import (
 
 # 分类枚举值（与种子 SQL + 原型 UI 保持一致）
 VALID_CATEGORIES = {"通用问答", "文档处理", "金融分析", "合同审查", "数据分析", "其他"}
+
+_SPACE_MANAGER_ROLE = "space_manager"
+_SPACE_MEMBER_ROLE = "member"
+
+
+async def _require_active_target_space(session, tenant_id: str, space_id: str) -> None:
+    row = (await session.execute(
+        text(
+            "SELECT 1 FROM knowledge_base.spaces "
+            "WHERE id = :space_id AND tenant_id = :tenant_id "
+            "AND is_deleted = 0 AND status = 'active' LIMIT 1"
+        ),
+        {"space_id": space_id, "tenant_id": tenant_id},
+    )).first()
+    if row is None:
+        raise PermissionDeniedError(
+            message=translate(
+                "err.prompt.space_mismatch",
+                params={"template_id": space_id, "space_id": space_id},
+                fallback="目标领域空间不存在、已停用或不属于当前租户",
+            ),
+            details={"space_id": space_id},
+        )
+
+
+async def require_prompt_space_access(
+    tenant_id: str, space_id: str, user_id: str | None, *, write: bool = False,
+) -> None:
+    """提示词模板能力的空间权限闸：读需空间成员/管理者，写需空间管理者。
+
+    无 user_id（内部链路/测试 token）按既有口径放行；租户管理员豁免。
+    """
+    if not user_id or user_id == "anonymous":
+        return
+    tenant_id = require_tenant(tenant_id)
+    from jonex_core.common.tenant_admin import is_tenant_admin
+
+    if await is_tenant_admin(tenant_id, user_id):
+        return
+    async with get_db_session() as session:
+        row = (await session.execute(
+            text(
+                "SELECT sp.role FROM knowledge_base.spaces s "
+                "LEFT JOIN knowledge_base.space_permissions sp "
+                "  ON sp.space_id = s.id AND sp.tenant_id = s.tenant_id "
+                " AND sp.user_id = :user_id AND sp.is_deleted = 0 "
+                "WHERE s.id = :space_id AND s.tenant_id = :tenant_id "
+                "AND s.is_deleted = 0 AND s.status = 'active' LIMIT 1"
+            ),
+            {"space_id": space_id, "tenant_id": tenant_id, "user_id": user_id},
+        )).first()
+    if row is None:
+        raise PermissionDeniedError(
+            message=translate(
+                "err.prompt.space_mismatch",
+                params={"template_id": space_id, "space_id": space_id},
+                fallback="无权访问该领域空间或空间不可用",
+            ),
+            details={"space_id": space_id},
+        )
+    role = str(row[0] or "")
+    if write and role != _SPACE_MANAGER_ROLE:
+        raise PermissionDeniedError(
+            message=translate("err.prompt.access_denied", fallback="无权管理该领域空间的提示词模板"),
+            details={"space_id": space_id, "role": role},
+        )
+    if not write and role not in (_SPACE_MANAGER_ROLE, _SPACE_MEMBER_ROLE):
+        raise PermissionDeniedError(
+            message=translate("err.prompt.access_denied", fallback="无权访问该领域空间的提示词模板"),
+            details={"space_id": space_id, "role": role},
+        )
 
 
 class PromptTemplateService:
@@ -178,6 +249,11 @@ class PromptTemplateService:
         category = data.get("category", "其他")
         space_id = domain_space_id or data.get("domain_space_id")
         description = data.get("description")
+        if not space_id:
+            raise InvalidParameterError(
+                message=translate("err.prompt.space_id_required", fallback="创建领域模板必须指定领域空间ID"),
+                details={"scope": "domain"},
+            )
 
         if not name:
             raise InvalidParameterError(message=translate("err.template.name_required", fallback="模板名称不能为空"))  # 原消息
@@ -203,6 +279,7 @@ class PromptTemplateService:
         }
 
         async with get_db_session() as session:
+            await _require_active_target_space(session, tenant_id, space_id)
             repo = PromptTemplateRepository(session)
             await self._ensure_name_available(repo, tenant_id, space_id, name)
             try:
@@ -372,6 +449,11 @@ class PromptTemplateService:
         """复制模板到当前租户。system 模板复制后变为 domain 模板。可指定目标 space_id。"""
         tenant_id = require_tenant(tenant_id)
         space_id = domain_space_id
+        if not space_id:
+            raise InvalidParameterError(
+                message=translate("err.prompt.space_id_required", fallback="复制模板必须指定领域空间ID"),
+                details={"scope": "domain"},
+            )
         async with get_db_session() as session:
             repo = PromptTemplateRepository(session)
             src = await repo.get_any(template_id)
@@ -379,6 +461,45 @@ class PromptTemplateService:
                 raise ResourceNotFoundError(
                     message=translate("err.prompt.not_found", params={"template_id": template_id}, fallback=f"提示词模板不存在: {template_id}")  # 原消息
                 )
+
+            # 源归属校验：system 全局模板仅 tenant_id=NULL；domain 模板必须属于当前租户，
+            # 且复制到当前选中的空间（防止拿着别租户/别空间的 template_id 读正文）。
+            if src.scope == "system":
+                if src.tenant_id is not None and src.tenant_id != tenant_id:
+                    raise PermissionDeniedError(
+                        message=translate("err.prompt.access_denied", fallback="无权访问该提示词模板"),
+                        details={"id": template_id},
+                    )
+            else:
+                if src.tenant_id != tenant_id:
+                    raise PermissionDeniedError(
+                        message=translate("err.prompt.access_denied", fallback="无权访问该提示词模板"),
+                        details={"id": template_id},
+                    )
+                if not space_id:
+                    raise InvalidParameterError(
+                        message=translate(
+                            "err.prompt.space_id_required",
+                            fallback="复制领域模板必须指定领域空间ID",
+                        ),
+                        details={"id": template_id, "scope": "domain"},
+                    )
+                if src.space_id != space_id:
+                    raise PermissionDeniedError(
+                        message=translate(
+                            "err.prompt.space_mismatch",
+                            params={"template_id": template_id, "space_id": src.space_id},
+                            fallback="无权访问该领域空间的提示词模板",
+                        ),
+                        details={
+                            "id": template_id,
+                            "expected_space": space_id,
+                            "actual_space": src.space_id,
+                        },
+                    )
+
+            # 目标空间必须存在、启用且属于当前租户。
+            await _require_active_target_space(session, tenant_id, space_id)
 
             now = datetime.now().strftime("%Y-%m-%d %H:%M")
             operator = user_id or "系统用户"
@@ -440,7 +561,7 @@ class PromptTemplateService:
                 tenant_id, name, domain_space_id, exclude_id=template_id,
             )
             return {"exists": exists}
-        
+
 
     # ── 版本管理（仅 domain） ──
 

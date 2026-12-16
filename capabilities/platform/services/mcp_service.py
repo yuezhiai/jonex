@@ -13,7 +13,6 @@ import logging
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from capabilities.platform.dtos.mcp_service_dto import (
-    ApiAccessInfo,
     AuthorizedKeyItem,
     AuthorizedKeyListResponse,
     AuthorizedKeySummaryResponse,
@@ -26,6 +25,9 @@ from capabilities.platform.dtos.mcp_service_dto import (
     ToolConfigRequest,
 )
 from capabilities.platform.models.mcp_key import McpKey
+from capabilities.platform.repository.mcp_key_repository import (
+    McpKeyServiceMappingRepository,
+)
 from capabilities.platform.repository.open_api_key_repository import OpenApiKeyRepository
 from capabilities.platform.repository.mcp_service_repository import (
     McpServiceRepository,
@@ -34,23 +36,32 @@ from capabilities.platform.repository.mcp_service_repository import (
     SYSTEM_SERVICE_NAME,
     SYSTEM_SERVICE_TOOL,
 )
+from capabilities.platform.services.open_api_access import build_api_access_info
+from capabilities.platform.services.tool_description_policy import (
+    ToolDescriptionViolation,
+    validate_tool_description,
+)
 from jonex_core.common import get_config
 from jonex_core.common.exceptions import (
+    InvalidParameterError,
     OperationNotSupportedError,
     ResourceConflictError,
     ResourceNotFoundError,
 )
 from jonex_core.common.i18n import translate
-from jonex_core.common.open_api_contract import (
-    AUTH_HEADER_TEMPLATE,
-    AUTH_SCHEME,
-    SEARCH_PATH,
-    with_prefix,
-)
+from jonex_core.common.mcp_tool_names import MCP_PUBLIC_TOOL_NAMES
+from jonex_core.common.open_api_base_url import resolve_open_api_base_url
 from jonex_core.common.tenant import require_tenant
 from jonex_core.security.user_auth import get_user_auth
 
 logger = logging.getLogger(__name__)
+
+#: 描述违规原因的兜底文案；正式文案在 messages/{locale}.yaml 的
+#: ``err.mcp_service.tool_description_*`` 键，这里只防消息文件缺项。
+_TOOL_DESCRIPTION_FALLBACKS = {
+    ToolDescriptionViolation.IMPERATIVE: "Tool 描述不能包含指令式文案",
+    ToolDescriptionViolation.TENANT_ID: "Tool 描述不能包含租户标识",
+}
 
 
 class McpServiceService:
@@ -166,19 +177,35 @@ class McpServiceService:
     # Business methods
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _require_space_id(space_id: str | None) -> str:
+        """空间隔离兜底校验：列表与详情都必须限定领域空间。
+
+        API 层已把 space_id 声明为必填 Query，正常请求不会走到这里；本校验
+        覆盖内部直接调用 service 的场景，缺失时抛 400（JonexException 子类），
+        不使用裸 ValueError。
+        """
+        if not space_id:
+            # 用异常类的默认文案（按 1001 错误码翻译），不新增 i18n 键。
+            raise InvalidParameterError(
+                details={"field": "space_id", "reason": "space_id is required"},
+            )
+        return space_id
+
     async def list_services(
         self, tenant_id: str, req: McpServiceListRequest
     ) -> McpServiceListResponse:
         """查询服务目录列表（跨 schema 聚合）。
 
         筛选参数通过 req.search / req.space_id / req.capability_type / req.source /
-        req.status 传入。领域服务条目赋 capability_type='domain'、source=领域空间名；
-        内置「知识写入」条目 capability_type='write'、source='platform'。
+        req.status 传入。``space_id`` 为空间隔离的必填维度，只返回该空间下的领域
+        服务；平台内置「知识写入」系统条目在空间隔离下不再展示（include_system
+        恒 False）。领域服务条目赋 capability_type='domain'、source=领域空间名。
         """
         tenant_id = require_tenant(tenant_id)
         capability_type = getattr(req, "capability_type", None)
         source = getattr(req, "source", None)
-        space_id = getattr(req, "space_id", None)
+        space_id = self._require_space_id(getattr(req, "space_id", None))
         status_filter = getattr(req, "status", None)
 
         items: list[McpServiceResponse] = []
@@ -221,6 +248,8 @@ class McpServiceService:
                     service_status=row.get("service_status") or "active",
                     kb_count=row.get("kb_count") or 0,
                     kb_names=row.get("kb_names") or [],
+                    # 仓储 SQL 已聚合出 kb_ids，这里直接映射，不再逐服务拉详情（N+1）。
+                    kb_ids=row.get("kb_ids") or [],
                     is_published=bool(row.get("is_published") or 0),
                     published_at=row.get("published_at"),
                     published_by=row.get("published_by"),
@@ -237,53 +266,35 @@ class McpServiceService:
                 )
                 items.append(item)
 
-        # WRITE-03 / DIR-02：系统服务条目懒 seed + 目录可见。
-        # 固定内置条目不受 search 过滤；无 space 归属 → space_id 过滤时排除；
-        # 已发布条目 → unpublished 视图排除；capability_type='domain' 或
-        # source 指定领域空间名时也排除（系统条目 source 恒 'platform'）。
-        include_system = (
-            capability_type != "domain"
-            and space_id is None
-            and (source is None or source == "platform")
-            and status_filter not in ("unpublished", "stopped")
-        )
-        if include_system:
-            system_row = await self.repo.ensure_system_service(tenant_id)
-            items.append(self._build_system_service_item(system_row))
-
+        # 空间隔离（产品决策）：列表恒定只展示指定领域空间下的服务，
+        # 不再追加平台内置「知识写入」系统条目（include_system 恒 False），
+        # 也不再懒 seed 该条目。capability_type / source / status 仍照常过滤
+        # 领域服务；capability_type='write' 或 source='platform' 时结果为空。
         return McpServiceListResponse(items=items, total=len(items))
 
     async def get_service_detail(
-        self, tenant_id: str, service_id: str
+        self,
+        tenant_id: str,
+        service_id: str,
+        space_id: str,
+        request_base_url: str | None = None,
     ) -> McpServiceDetailResponse:
         """查询单个领域服务详情（跨 schema 聚合）。
 
-        系统条目（system.knowledge_document_write）特殊路由：不查
-        knowledge_base.services，直接返回内置条目，避免 404。
+        空间隔离：服务必须属于当前租户且位于 ``space_id`` 指定的领域空间，
+        否则统一抛 ResourceNotFoundError（404），不泄露服务是否存在于其它空间。
 
-        服务不存在或不属于当前租户时抛 ResourceNotFoundError。
+        平台内置「知识写入」系统条目不在 ``knowledge_base.services`` 中，空间
+        隔离下同样按「不存在」处理（404），不再走特殊路由。
+
+        ``request_base_url`` 为网关透传的当前请求公开基址（请求头
+        ``X-Open-Api-Public-Base-Url``），仅作为配置缺失时的最低优先级回落。
         """
         tenant_id = require_tenant(tenant_id)
+        space_id = self._require_space_id(space_id)
+        base_url = resolve_open_api_base_url(request_base_url)
 
-        if service_id == SYSTEM_SERVICE_ID:
-            row = await self.repo.ensure_system_service(tenant_id)
-            item = self._build_system_service_item(row)
-            return McpServiceDetailResponse(
-                **item.dict(),
-                kb_ids=[],
-                updated_at=None,
-                access=ServiceAccessInfo(
-                    api=None,
-                    mcp=McpAccessInfo(
-                        transport="streamable-http",
-                        tool_name=SYSTEM_SERVICE_TOOL,
-                        auth_scheme="bearer",
-                        server_url=get_config().MCP_SERVER_PUBLIC_URL,
-                    ),
-                ),
-            )
-
-        row = await self.repo.get_service_detail(tenant_id, service_id)
+        row = await self.repo.get_service_detail(tenant_id, service_id, space_id)
         if not row:
             raise ResourceNotFoundError(
                 message=translate(
@@ -321,17 +332,7 @@ class McpServiceService:
             tool_description=row.get("tool_description"),
             service_type=row.get("service_type") or "domain",
             access=ServiceAccessInfo(
-                api=ApiAccessInfo(
-                    endpoint=with_prefix(SEARCH_PATH.format(service_id=service_id)),
-                    method="POST",
-                    auth=AUTH_SCHEME,
-                    auth_header=AUTH_HEADER_TEMPLATE,
-                    sample_payload={
-                        "query": "...",
-                        "top_k": 10,
-                        "with_answer": False,
-                    },
-                ),
+                api=build_api_access_info(service_id, base_url=base_url),
                 mcp=McpAccessInfo(
                     transport="streamable-http",
                     tool_name=row.get("tool"),
@@ -371,7 +372,17 @@ class McpServiceService:
             )
             for key, permission_level in rows
         ]
-        return AuthorizedKeyListResponse(items=items, total=len(items))
+
+        # 当前服务是否可调用（disabled / stopped / unpublished）；判定与
+        # mcp_server/auth.py::service_block_reason 同源，用跨 schema SQL 重写。
+        block_reasons = await McpKeyServiceMappingRepository(
+            self.session
+        ).get_service_block_reasons(tenant_id, [service_id])
+        return AuthorizedKeyListResponse(
+            items=items,
+            total=len(items),
+            service_block_reason=block_reasons.get(service_id),
+        )
 
     async def get_authorized_key_summary(
         self, tenant_id: str, service_id: str
@@ -411,8 +422,10 @@ class McpServiceService:
         """保存领域服务的 MCP Tool 配置（DS-03）。
 
         1. 校验 service 在 knowledge_base.services 中存在且属于当前租户
-        2. 同租户内 Tool 名唯一性校验（跨租户同名不冲突）
-        3. 落库 platform.mcp_service_publish（tool / tool_description）
+        2. tool_description 允许为空；非空时不含指令式文案与租户标识，落库前 strip
+        3. Tool 名不得与 MCP 公开工具（25 个）重名，否则拒绝（命名空间守卫）
+        4. 同租户内 Tool 名唯一性校验（跨租户同名不冲突）
+        5. 落库 platform.mcp_service_publish（tool / tool_description）
         """
         tenant_id = require_tenant(tenant_id)
         if service_id == SYSTEM_SERVICE_ID:
@@ -424,7 +437,33 @@ class McpServiceService:
                 ),
                 details={"service_id": service_id},
             )
+
+        normalized_description, violation = validate_tool_description(
+            req.tool_description, tenant_id
+        )
+        if violation is not None:
+            raise InvalidParameterError(
+                message=translate(
+                    f"err.mcp_service.tool_description_{violation.value}",
+                    fallback=_TOOL_DESCRIPTION_FALLBACKS[violation],
+                ),
+                details={"field": "tool_description", "reason": violation.value},
+            )
+
         await self._assert_service_exists(tenant_id, service_id)
+
+        # 命名空间守卫：平台发布的 tool 不得与 MCP 公开工具重名。
+        # 运行时 MCP Server 不消费 platform.mcp_service_publish.tool，
+        # 但两个名字出现在同一产品界面，重名会让管理员误以为服务覆盖了内置工具。
+        if req.tool in MCP_PUBLIC_TOOL_NAMES:
+            raise ResourceConflictError(
+                message=translate(
+                    "err.mcp_service.tool_reserved",
+                    fallback="Tool 名称与 MCP 内置工具冲突: {tool}",
+                    params={"tool": req.tool},
+                ),
+                details={"tool": req.tool},
+            )
 
         existing = await self.repo.get_by_tool(tenant_id, req.tool)
         if existing is not None and existing.service_id != service_id:
@@ -438,7 +477,7 @@ class McpServiceService:
             )
 
         record = await self.repo.save_tool_config(
-            tenant_id, service_id, req.tool, req.tool_description
+            tenant_id, service_id, req.tool, normalized_description
         )
         await self.session.flush()
 

@@ -46,8 +46,7 @@ _SERVICE_BASE_SQL = """
         s.created_at,
         s.updated_at,
         COALESCE(kb_counts.cnt, 0) AS kb_count,
-        COALESCE(ARRAY_TO_STRING(kb_counts.kb_names, ','), '') AS kb_names_raw,
-        COALESCE(ARRAY_TO_STRING(kb_counts.kb_ids, ','), '') AS kb_ids_raw,
+        COALESCE(kb_counts.kbs, '[]'::jsonb) AS kbs,
         COALESCE(p.is_published, 0) AS is_published,
         p.published_at,
         p.published_by,
@@ -60,18 +59,26 @@ _SERVICE_BASE_SQL = """
         sp.name AS space_name
     FROM knowledge_base.services s
     LEFT JOIN LATERAL (
+        -- 成对聚合：id 与 name 来自同一个 jsonb 对象，天然同序同长。
+        -- 先去重 service_knowledge_bases，避免重复关联把 kb_count 与 kbs 撑大。
         SELECT
-            skb.service_id,
-            COUNT(skb.kb_id)::int AS cnt,
-            ARRAY_AGG(ki.name) AS kb_names,
-            ARRAY_AGG(skb.kb_id) AS kb_ids
-        FROM knowledge_base.service_knowledge_bases skb
+            COUNT(*)::int AS cnt,
+            COALESCE(
+                jsonb_agg(
+                    jsonb_build_object('id', d.kb_id, 'name', ki.name)
+                    ORDER BY d.kb_id
+                ),
+                '[]'::jsonb
+            ) AS kbs
+        FROM (
+            SELECT DISTINCT skb.kb_id
+            FROM knowledge_base.service_knowledge_bases skb
+            WHERE skb.service_id = s.id
+              AND skb.tenant_id = :tenant_id
+              AND skb.is_deleted = 0
+        ) d
         JOIN knowledge_base.knowledge_info ki
-            ON skb.kb_id = ki.id AND ki.is_deleted = 0
-        WHERE skb.service_id = s.id
-          AND skb.tenant_id = :tenant_id
-          AND skb.is_deleted = 0
-        GROUP BY skb.service_id
+            ON d.kb_id = ki.id AND ki.is_deleted = 0
     ) kb_counts ON true
     LEFT JOIN platform.mcp_service_publish p
         ON s.id = p.service_id AND p.tenant_id = :tenant_id
@@ -157,26 +164,34 @@ class McpServiceRepository:
         output: list[dict] = []
         for row in result.all():
             row_dict = dict(row._mapping)
-            # kb_names_raw / kb_ids_raw 是 ARRAY_TO_STRING 产生的逗号分隔串
-            raw_names = row_dict.pop("kb_names_raw", "")
-            row_dict["kb_names"] = [n for n in raw_names.split(",") if n] if raw_names else []
-            raw_ids = row_dict.pop("kb_ids_raw", "")
-            row_dict["kb_ids"] = [i for i in raw_ids.split(",") if i] if raw_ids else []
+            # kbs 是成对结构，kb_ids / kb_names 由它派生：同序、同长，
+            # 不再经过逗号拼串，KB 名称含逗号也不会被拆开。
+            raw_kbs = row_dict.pop("kbs", None) or []
+            kbs = [
+                {"id": item.get("id") or "", "name": item.get("name") or ""}
+                for item in raw_kbs
+                if isinstance(item, dict) and item.get("id")
+            ]
+            row_dict["kbs"] = kbs
+            row_dict["kb_ids"] = [item["id"] for item in kbs]
+            row_dict["kb_names"] = [item["name"] for item in kbs]
             output.append(row_dict)
         return output
 
     async def get_service_detail(
-        self, tenant_id: str, service_id: str
+        self, tenant_id: str, service_id: str, space_id: str
     ) -> Optional[dict]:
         """查询单个领域服务详情（跨 schema 聚合）。
 
-        服务不存在或不属于该租户时返回 None。
+        空间隔离：除租户与 service_id 外，还要求 ``s.space_id = space_id``。
+        服务不存在、不属于该租户或不在指定空间时统一返回 None（由 service 层
+        抛 ResourceNotFoundError，不泄露服务是否存在于其它空间）。
         """
         tenant_id = require_tenant(tenant_id)
         rows = await self._query_services(
             tenant_id,
-            ["s.id = :service_id"],
-            {"tenant_id": tenant_id, "service_id": service_id},
+            ["s.id = :service_id", "s.space_id = :space_id"],
+            {"tenant_id": tenant_id, "service_id": service_id, "space_id": space_id},
         )
         return rows[0] if rows else None
 
@@ -415,8 +430,8 @@ class McpServiceRepository:
             sa_text("""
                 SELECT
                     skb.service_id,
-                    COUNT(skb.kb_id)::int AS cnt,
-                    ARRAY_AGG(ki.name) AS kb_names
+                    COUNT(DISTINCT skb.kb_id)::int AS cnt,
+                    ARRAY_AGG(ki.name ORDER BY skb.kb_id) AS kb_names
                 FROM knowledge_base.service_knowledge_bases skb
                 JOIN knowledge_base.knowledge_info ki
                     ON skb.kb_id = ki.id AND ki.is_deleted = 0

@@ -47,6 +47,10 @@ class AuditEntry(BaseModel):
     # 追踪
     trace_id: Optional[str] = None
 
+    # 开放 API Key 标识（普通用户/内部调用为空）
+    key_id: Optional[str] = None
+    key_prefix: Optional[str] = None
+
     # 日志级别（不填则由 outcome 推导）
     log_level: Optional[str] = None
 

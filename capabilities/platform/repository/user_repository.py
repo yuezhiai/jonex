@@ -22,6 +22,30 @@ class UserRepository(BaseRepository[User]):
         )
         return result.scalar_one_or_none()
 
+    async def get_display_names_by_usernames(
+        self, tenant_id: str, usernames: Sequence[str]
+    ) -> dict[str, str]:
+        """``{username: 展示名}``，展示名取 ``display_name``，为空回落 ``username``。
+
+        只做展示用途，读失败由调用方决定是否降级；一律带 ``tenant_id``，
+        不做跨租户查询，也不返回不在入参里的用户名。
+        """
+        names = sorted({u for u in usernames if u})
+        if not names:
+            return {}
+        tenant_id = require_tenant(tenant_id)
+        result = await self.session.execute(
+            select(User.username, User.display_name).where(
+                User.tenant_id == tenant_id,
+                User.username.in_(names),
+                User.is_deleted == 0,
+            )
+        )
+        return {
+            username: (display_name or username)
+            for username, display_name in result.fetchall()
+        }
+
     async def get_by_external_id(self, tenant_id: str, external_id: str) -> Optional[User]:
         tenant_id = require_tenant(tenant_id)
         result = await self.session.execute(

@@ -124,6 +124,12 @@ class McpKeyResponse(BaseModel):
     expires_at: datetime | None = None
     disabled_at: datetime | None = None
     status: str = "active"
+    #: Key 可用性派生（列表状态列副行用）：
+    #: callable / partial / service_unavailable / write_only
+    usability: str = "callable"
+    #: 已授权但当前不可调用的服务及原因 [{service_id, reason}]
+    #: reason ∈ disabled | stopped | unpublished
+    unavailable_services: list[dict] = []
     last_used_at: datetime | None = None
 
     class Config:

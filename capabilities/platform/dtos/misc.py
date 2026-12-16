@@ -104,6 +104,8 @@ class AuditLogResponse(BaseModel):
     error_message: Optional[str] = None
     method: Optional[str] = None
     path: Optional[str] = None
+    key_id: Optional[str] = None
+    key_prefix: Optional[str] = None
     created_at: Optional[datetime] = None
 
     class Config:

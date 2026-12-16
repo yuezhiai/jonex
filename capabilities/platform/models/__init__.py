@@ -18,6 +18,7 @@ from capabilities.platform.models.open_api_key import (
     OpenApiKey,
     OpenApiKbGrant,
     OpenApiOperation,
+    OpenApiKeyTaskBinding,
     OpenApiServiceGrant,
 )
 # 调用明细实体住在共享内核：三个采集腿（Sidecar / llm-gateway / 各 capability）多进程
@@ -67,6 +68,7 @@ __all__ = [
     "OpenApiServiceGrant",
     "OpenApiKbGrant",
     "OpenApiOperation",
+    "OpenApiKeyTaskBinding",
     "CallLog",
     "CallAttempt",
     "CallDirection",

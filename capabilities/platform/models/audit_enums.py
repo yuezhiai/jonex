@@ -288,6 +288,8 @@ _LABEL_ZH: dict[str, str] = {
     "mcp_key.recreate": "重新生成 MCP Key",
     "mcp_key.delete": "删除 MCP Key",
     "mcp_key.update": "更新 MCP Key",
+    # ---- MCP 调用 ----
+    "mcp.access_denied": "MCP 调用越权拒绝",
     # ---- 开放 API Key ----
     "openapi_key.create": "创建开放 API Key",
     "openapi_key.update": "更新开放 API Key",
@@ -617,6 +619,8 @@ _LABEL_EN: dict[str, str] = {
     "mcp_key.recreate": "Recreate MCP Key",
     "mcp_key.delete": "Delete MCP Key",
     "mcp_key.update": "Update MCP Key",
+    # ---- MCP calls ----
+    "mcp.access_denied": "MCP access denied",
     # ---- Open API Key ----
     "openapi_key.create": "Create Open API Key",
     "openapi_key.update": "Update Open API Key",

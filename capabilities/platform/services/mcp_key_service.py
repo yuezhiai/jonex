@@ -303,23 +303,70 @@ class McpKeyService:
     async def _validate_service_publish(
         self, tenant_id: str, service_ids: list[str]
     ) -> None:
-        """校验 service_ids 均已发布且未停用（platform.mcp_service_publish）。"""
+        """校验 service_ids 处于可授权状态：服务本体、所属空间、MCP 发布均可用。
+
+        判定口径对齐 ``mcp_server.auth.service_block_reason``（platform 容器不能
+        import mcp_server，故用跨 schema 只读 SQL 重写）：
+
+        - 服务不存在 / 已软删 / 跨租户 → ``disabled``；
+        - ``status != 'active'`` 或 ``COALESCE(enabled, 1) = 0`` → ``disabled``；
+        - 所属空间缺失 / 已软删 / ``status != 'active'`` → ``space_disabled``；
+        - 发布行缺失或 ``is_published != 1`` → ``unpublished``；
+        - ``stopped_at`` 非空 → ``stopped``。
+
+        调用方只传「本次新增」的授权服务（更新路径传 ``added_sids``），存量绑定
+        事后被停用不应阻塞 Key 的其它编辑动作。
+        """
         if not service_ids:
             return
         result = await self.session.execute(
             sa_text(
-                "SELECT service_id FROM platform.mcp_service_publish "
-                "WHERE service_id = ANY(:sids) AND tenant_id = :tid "
-                "AND is_published = 1 AND stopped_at IS NULL"
+                """
+                SELECT s.id,
+                       CASE
+                         WHEN s.status IS DISTINCT FROM 'active'
+                              OR COALESCE(s.enabled, 1) = 0
+                         THEN 'disabled'
+                         WHEN sp.status IS DISTINCT FROM 'active'
+                         THEN 'space_disabled'
+                         WHEN p.stopped_at IS NOT NULL
+                         THEN 'stopped'
+                         WHEN p.service_id IS NULL OR p.is_published <> 1
+                         THEN 'unpublished'
+                         ELSE NULL
+                       END AS block_reason
+                  FROM knowledge_base.services s
+                  LEFT JOIN knowledge_base.spaces sp
+                    ON sp.id = s.space_id
+                   AND sp.tenant_id = s.tenant_id
+                   AND sp.is_deleted = 0
+                  LEFT JOIN platform.mcp_service_publish p
+                    ON p.tenant_id = s.tenant_id
+                   AND p.service_id = s.id
+                 WHERE s.tenant_id = :tid
+                   AND s.id = ANY(:sids)
+                   AND s.is_deleted = 0
+                """
             ),
             {"sids": service_ids, "tid": tenant_id},
         )
-        published = {row[0] for row in result.fetchall()}
-        unpublished = set(service_ids) - published
-        if unpublished:
+        reasons: dict[str, str] = {}
+        found: set[str] = set()
+        for row in result.fetchall():
+            found.add(row[0])
+            if row[1]:
+                reasons[row[0]] = row[1]
+        # 查不到行是确定性结论（服务不存在），按 disabled 处理。
+        for sid in service_ids:
+            if sid not in found:
+                reasons[sid] = "disabled"
+        if reasons:
+            detail = ", ".join(
+                f"{sid}({reasons[sid]})" for sid in sorted(reasons)
+            )
             raise InvalidParameterError(
-                message=f"以下服务未发布或已停用: {', '.join(sorted(unpublished))}",
-                details={"unpublished_service_ids": sorted(unpublished)},
+                message=f"以下服务不可用，无法授权: {detail}",
+                details={"unavailable_services": dict(sorted(reasons.items()))},
             )
 
     async def _get_soft_deleted_service_ids(
@@ -534,19 +581,51 @@ class McpKeyService:
             "expires_at": req.expires_at,
         }
 
-    async def list_all(self, tenant_id: str) -> list[McpKeyResponse]:
-        """全量返回租户下所有 Key 元数据（含已撤销），不含 key_hash 和明文 Key。
+    @staticmethod
+    def _derive_usability(
+        key: McpKey,
+        mappings: list[tuple[str, str]],
+        unavailable_services: list[dict],
+    ) -> str:
+        """按有效映射与不可用服务派生 Key 可用性。
+
+        - 无服务映射但有写入授权 → ``write_only``（仅知识写入可用）；
+        - 有映射且全部不可用 → ``service_unavailable``；
+        - 有映射且部分不可用 → ``partial``；
+        - 其余 → ``callable``。
+        """
+        if not mappings:
+            return "write_only" if key.write_grants else "callable"
+        if len(unavailable_services) == len(mappings):
+            return "service_unavailable"
+        if unavailable_services:
+            return "partial"
+        return "callable"
+
+    async def list_all(self, tenant_id: str, space_id: str) -> list[McpKeyResponse]:
+        """返回指定领域空间下所有 Key 元数据（含已撤销），不含 key_hash 和明文 Key。
+
+        领域空间隔离：只查 ``space_id`` 匹配的 Key，跨空间 Key 不返回。
 
         委托给 self.repo.list_by_tenant()，通过 McpKeyResponse.from_orm() 转换为 DTO。
-        批量查询映射（仅有效服务：INNER JOIN 过滤已软删服务），一次 SQL 避免 N+1。
+        批量查询映射（仅有效服务：INNER JOIN 过滤已软删服务）与服务不可用原因，
+        一次 SQL 避免 N+1。
         """
         tenant_id = require_tenant(tenant_id)
-        keys = await self.repo.list_by_tenant(tenant_id)
+        keys = await self.repo.list_by_tenant(tenant_id, space_id)
 
         # 批量查询有效映射（软删服务不计入可调用/仅查看计数）
         mapping_repo = McpKeyServiceMappingRepository(self.session)
         key_ids = [k.id for k in keys]
         mappings_map = await mapping_repo.get_active_mappings_batch(key_ids)
+
+        # 批量派生授权服务的不可用原因（disabled / stopped / unpublished）
+        mapped_service_ids = sorted(
+            {sid for pairs in mappings_map.values() for sid, _pl in pairs}
+        )
+        block_reasons = await mapping_repo.get_service_block_reasons(
+            tenant_id, mapped_service_ids
+        )
 
         result = []
         for k in keys:
@@ -559,6 +638,14 @@ class McpKeyService:
             dto.status = McpKey._derive_status(k)
             dto.auth_summary = self._build_auth_summary(dto.service_permissions, dto.write_grants)
             dto.write_scope_summary = self._build_write_scope_summary(dto.write_grants)
+
+            unavailable = [
+                {"service_id": sid, "reason": block_reasons[sid]}
+                for sid, _pl in k_mappings
+                if sid in block_reasons
+            ]
+            dto.unavailable_services = unavailable
+            dto.usability = self._derive_usability(k, k_mappings, unavailable)
             result.append(dto)
         return result
 

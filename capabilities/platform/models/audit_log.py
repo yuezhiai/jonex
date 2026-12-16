@@ -31,6 +31,9 @@ class AuditLog(TenantMixin, TimestampMixin, Base):
     error_message = Column(Text)
     method = Column(String(8))
     path = Column(String(512))
+    # 开放 API 链路 Key 标识（仅开放调用写入，普通审计为空）。
+    key_id = Column(String(64), index=True)
+    key_prefix = Column(String(32), index=True)
 
     # 覆盖 TenantMixin.tenant_id：可空以支持系统事件（方案 A）
     # 注意：覆盖时必须重新声明 index=True，否则会丢失 mixin 原有的索引

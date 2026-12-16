@@ -5,7 +5,7 @@ MCP Key 管理 API 端点（platform 容器内部）
 """
 import re
 
-from fastapi import APIRouter, Body, Depends, Path, Request
+from fastapi import APIRouter, Body, Depends, Path, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from jonex_core.common.database import get_db
@@ -68,16 +68,19 @@ async def create_mcp_key(
 @router.get("/mcp-keys")
 async def list_mcp_keys(
     request: Request,
+    # 领域空间隔离：Keys 页只展示当前空间的 Key，缺失/空值由 FastAPI 回 422。
+    space_id: str = Query(..., min_length=1, max_length=64, description="领域空间 ID"),
     db: AsyncSession = Depends(get_db),
     _admin: dict = Depends(require_permission("mcp:key:view")),
 ):
-    """获取租户下所有 MCP Key 元数据（含已撤销）。
+    """获取指定领域空间下的 MCP Key 元数据（含已撤销）。
 
+    ``space_id`` 必填：只返回该空间的 Key，跨空间 Key 不返回。
     响应不含 key_hash 和明文 Key。
     """
     tenant_id = extract_tenant_id(request)
     svc = McpKeyService(db)
-    keys = await svc.list_all(tenant_id)
+    keys = await svc.list_all(tenant_id, space_id)
     items = [key.dict() for key in keys]
     return success_response(
         data=McpKeyListResponse(items=items, total=len(items)).dict(),

@@ -125,7 +125,7 @@ class DueTenant(NamedTuple):
 
     刻意在扫描事务**内部**就把 ORM 行拆成朴素值：会话一关，ORM 实体就 detached，
     之后访问它的属性可能触发对已关闭会话的惰性加载（`DetachedInstanceError`）。
-    `task_center` 的 `_fire_pass` 用的是同一手法。
+    任务中心调度器也用同一手法。
     """
 
     config_id: int

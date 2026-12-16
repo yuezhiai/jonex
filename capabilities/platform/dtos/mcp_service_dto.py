@@ -53,6 +53,9 @@ class McpServiceResponse(BaseModel):
     status: str
     kb_count: int = 0
     kb_names: list[str] = []
+    #: 关联知识库 ID，与详情接口同源（仓储 SQL 的 LATERAL 聚合已产出，列表直接映射）。
+    #: 开放 API 全量授权依赖它取全量快照，不要再挨个服务拉详情（N+1）。
+    kb_ids: list[str] = []
     enabled: int = 1
     #: 服务本体状态（knowledge_base.services.status，'active' / 'inactive'）。
     #: 注意与上方 ``status`` 区分：``status`` 是 MCP 发布态（published/unpublished/stopped）。
@@ -80,12 +83,41 @@ class McpServiceListResponse(BaseModel):
     total: int
 
 
+class ApiEndpointInfo(BaseModel):
+    """开放 API 单个端点的接入信息。
+
+    逐条对应 ``jonex_core.common.open_api_doc_metadata.DOC_ENDPOINTS``：
+    ``path`` 已用真实 ``service_id`` 实例化并带 ``/open/v1`` 前缀；任务查询端点
+    不含 service_id，保留 ``{operation_id}`` 占位（``operation_id_placeholder``
+    为真，``notes`` 中说明取值来源）。文案已按请求语言本地化。
+    """
+
+    #: 端点稳定短名（取自元数据的 action，如 open_api_search）。
+    key: str
+    title: str | None = None
+    method: str
+    path: str
+    summary: str = ""
+    description: str = ""
+    #: 调用该端点所需的接口权限码。
+    permission_code: str | None = None
+    #: 资源授权说明（service_scope / kb_scope / summary / checks，已本地化）。
+    resource_authorization: dict | None = None
+    notes: list[str] = Field(default_factory=list)
+    #: path 中是否含 ``{operation_id}`` 占位（取值来自提交响应的 Operation-Location）。
+    operation_id_placeholder: bool = False
+
+
 class ApiAccessInfo(BaseModel):
     """领域服务 API 接入信息（指向真实的开放运行时契约）。
 
-    endpoint / method / auth 与 ``jonex_core.common.open_api_contract`` 同源：
+    ``endpoint`` / ``method`` / ``auth`` 为兼容旧前端与既有测试的检索端点摘要，
+    与 ``jonex_core.common.open_api_contract`` 同源：
     ``POST /open/v1/services/{service_id}/search``，认证是
     ``Authorization: Bearer yxa_...``。前端直接展示即可，不要再自行拼路径。
+
+    ``endpoints`` 返回全部契约登记的运行时端点模板（不按 Key 权限裁剪）；
+    ``base_url`` 为对外公开 origin（未配置且无法推导时为 None，前端回落相对路径）。
     """
 
     endpoint: str
@@ -93,6 +125,8 @@ class ApiAccessInfo(BaseModel):
     auth: str = "bearer"
     auth_header: str | None = None
     sample_payload: dict | None = None
+    endpoints: list[ApiEndpointInfo] = Field(default_factory=list)
+    base_url: str | None = None
 
 
 class McpAccessInfo(BaseModel):
@@ -124,13 +158,13 @@ class McpServiceDetailResponse(McpServiceResponse):
 
     在列表项基础上补充：
     - enabled：服务本体启用状态（1=启用，0=停用），与 is_published 独立
-    - kb_ids：关联知识库 ID 列表
     - updated_at：服务最近更新时间
     - access：接入方式（api/mcp），向后兼容——旧前端忽略该字段不受影响
+
+    ``kb_ids`` 已上移到列表项基类（列表与详情同源），这里不再重复声明。
     """
 
     enabled: int = 1
-    kb_ids: list[str] = []
     updated_at: datetime | None = None
     access: ServiceAccessInfo | None = None
 
@@ -182,10 +216,17 @@ class AuthorizedKeyItem(BaseModel):
 
 
 class AuthorizedKeyListResponse(BaseModel):
-    """领域服务已授权 Key 列表响应"""
+    """领域服务已授权 Key 列表响应
+
+    ``service_block_reason`` 表示当前服务整体是否可调用（与
+    ``mcp_server/auth.py::service_block_reason`` 口径一致）：
+    ``disabled`` / ``stopped`` / ``unpublished``，可调用时为 ``None``。
+    前端详情抽屉据此提示「服务已停用/停止/未发布」。
+    """
 
     items: list[AuthorizedKeyItem]
     total: int
+    service_block_reason: str | None = None
 
 
 class AuthorizedKeySummaryResponse(BaseModel):

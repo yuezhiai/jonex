@@ -35,6 +35,8 @@ class AuditLogRepository(BaseRepository[AuditLog]):
         keyword: Optional[str] = None,
         resource: Optional[str] = None,
         resource_id: Optional[str] = None,
+        key_id: Optional[str] = None,
+        key_prefix: Optional[str] = None,
         start_time: Optional[datetime] = None,
         end_time: Optional[datetime] = None,
         offset: int = 0,
@@ -57,6 +59,10 @@ class AuditLogRepository(BaseRepository[AuditLog]):
             conditions.append(AuditLog.resource == resource)
         if resource_id:
             conditions.append(AuditLog.resource_id == resource_id)
+        if key_id:
+            conditions.append(AuditLog.key_id == key_id)
+        if key_prefix:
+            conditions.append(AuditLog.key_prefix == key_prefix)
         if keyword:
             conditions.append(
                 or_(
@@ -89,6 +95,8 @@ class AuditLogRepository(BaseRepository[AuditLog]):
         keyword: Optional[str] = None,
         resource: Optional[str] = None,
         resource_id: Optional[str] = None,
+        key_id: Optional[str] = None,
+        key_prefix: Optional[str] = None,
         start_time: Optional[datetime] = None,
         end_time: Optional[datetime] = None,
     ) -> int:
@@ -109,6 +117,10 @@ class AuditLogRepository(BaseRepository[AuditLog]):
             conditions.append(AuditLog.resource == resource)
         if resource_id:
             conditions.append(AuditLog.resource_id == resource_id)
+        if key_id:
+            conditions.append(AuditLog.key_id == key_id)
+        if key_prefix:
+            conditions.append(AuditLog.key_prefix == key_prefix)
         if keyword:
             conditions.append(
                 or_(

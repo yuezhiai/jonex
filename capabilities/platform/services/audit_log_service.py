@@ -105,6 +105,8 @@ def _build_audit_dict(
     error_stack: Optional[str] = None,
     trace_id: Optional[str] = None,
     log_level: Optional[str] = None,
+    key_id: Optional[str] = None,
+    key_prefix: Optional[str] = None,
 ) -> dict:
     """构建审计日志 dict（统一处理脱敏和截断）"""
     entry = {
@@ -128,6 +130,8 @@ def _build_audit_dict(
         "error_stack": error_stack,
         "trace_id": trace_id,
         "log_level": log_level or _derive_log_level({"outcome": outcome}),
+        "key_id": key_id,
+        "key_prefix": key_prefix,
     }
     # 移除 None 字段使模型更干净
     return {k: v for k, v in entry.items() if v is not None}
@@ -179,6 +183,8 @@ class AuditLogService:
         error_stack: Optional[str] = None,
         trace_id: Optional[str] = None,
         log_level: Optional[str] = None,
+        key_id: Optional[str] = None,
+        key_prefix: Optional[str] = None,
         sync: bool = False,
     ):
         """记录租户审计事件
@@ -209,6 +215,8 @@ class AuditLogService:
             error_stack=error_stack,
             trace_id=trace_id,
             log_level=log_level,
+            key_id=key_id,
+            key_prefix=key_prefix,
         )
         if sync:
             await self._write_sync(entry)
@@ -237,6 +245,8 @@ class AuditLogService:
         error_stack: Optional[str] = None,
         trace_id: Optional[str] = None,
         log_level: Optional[str] = None,
+        key_id: Optional[str] = None,
+        key_prefix: Optional[str] = None,
         sync: bool = False,
     ):
         """记录系统事件（tenant_id=None，不校验租户）
@@ -271,6 +281,8 @@ class AuditLogService:
             error_stack=error_stack,
             trace_id=trace_id,
             log_level=log_level,
+            key_id=key_id,
+            key_prefix=key_prefix,
         )
         if sync:
             await self._write_sync(entry)
@@ -352,6 +364,8 @@ class AuditLogService:
         keyword: Optional[str] = None,
         resource: Optional[str] = None,
         resource_id: Optional[str] = None,
+        key_id: Optional[str] = None,
+        key_prefix: Optional[str] = None,
         start_time: Optional[str] = None,
         end_time: Optional[str] = None,
         page: int = 1,
@@ -373,6 +387,8 @@ class AuditLogService:
             keyword=keyword,
             resource=resource,
             resource_id=resource_id,
+            key_id=key_id,
+            key_prefix=key_prefix,
             start_time=st,
             end_time=et,
             offset=offset,
@@ -388,6 +404,8 @@ class AuditLogService:
             keyword=keyword,
             resource=resource,
             resource_id=resource_id,
+            key_id=key_id,
+            key_prefix=key_prefix,
             start_time=st,
             end_time=et,
         )
