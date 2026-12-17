@@ -438,8 +438,11 @@ capabilities/{capability_name}/
 - Neo4j 中使用 `:OntologyEntity` 节点和 `[:ONT_REL]` 关系表达 ABox。
 - 本体图按 `tenant_id`、`knowledge_base_id`、实体类型和规范名称进行隔离与合并。
 - Neo4j 不可用时，知识库能力应降级到普通 RAG，不阻塞文档基础流程和检索能力。
-- 公理（`subClassOf / subPropertyOf` 等）与推理规则分别存 KB 级表 `knowledge_base.ontology_axioms` / `ontology_reasoning_rules`；抽象 schema 的 `axioms` 只作 Studio 往返镜像，读取以公理表为准。
-- 本体动作（抽象 schema get/save/import/merge/快照、公理、规则）由库级 `knowledge_info.ontology_enabled` 控制，独立于 `structured_enabled`；规则推理链另受进程开关 `ONTOLOGY_REASONING_ENABLED` 与库级 `reasoning_enabled` 双重控制。
+- 编译配置以定义层四张 KB 级表为权威：`ontology_object_defs`（对象，含固定内置 Skill / Action）、`ontology_attribute_defs`（属性，含内置只读属性）、`ontology_relation_defs`（关系，含启停与逆关系编码）、`ontology_constraint_defs`（约束，含启停）；写入时经 `OntologyDefinitionCompiler` 投影到 KB 级 `ontology_compiled_schemas`。数据源级 compiled schema 独立保留。
+- 对象 `parent_codes` 与属性 `parent_attributes` 是定义层独立字段，不与 `subClassOf / subPropertyOf` 公理互相同步；运行时 `ReasoningView` 对两处层级取并集去重（环检测告警），并纳入 fingerprint。旧前端整份 `PUT compiled-schema`（KB 级）已停用返回 1004，数据源级/模板/YAML/重编译/重置仍保留。
+- 公理（`subClassOf / subPropertyOf` 等）与推理规则分别存 KB 级表 `knowledge_base.ontology_axioms` / `ontology_reasoning_rules`；抽象 schema 的 `axioms` 只作 Studio 往返镜像，读取以公理表为准。公理与规则启停统一用 `status`（仅 `active / inactive`），公理表达式按 OWL Manchester 语法渲染，规则支持结构化配置与 DSL v1 双向转换。
+- 本体动作（抽象 schema get/save/import/merge/快照、公理、规则、定义层读写）由库级 `knowledge_info.ontology_enabled` 控制，独立于 `structured_enabled`；规则推理链另受进程开关 `ONTOLOGY_REASONING_ENABLED` 与库级 `reasoning_enabled` 双重控制。KB 存在 active 抽象 schema 时，定义层读写与写入均返回 1003。
+- 定义层路由集中在 `/api/v1/knowledge-base/ontology/definitions/**`（对象/属性/关系/约束 CRUD、启停与 delete-impact），公理/规则路由扩展列表筛选分页、状态切换、冲突报告；设计与前端契约见 `docs/ontology/ontology-compile-config-and-reasoning-refactor-plan.md`。
 - 编译 schema 只存声明；属性继承、`super_types`、端点扩展和约束下放由 `resolve_reasoning_context()` / `expand_compiled_schema()` 在读取时展开，不落库。检索侧层级扩展由 `ONTOLOGY_HIERARCHY_EXPANSION_ENABLED` 控制（默认关）。
 - A 档公理只展示和参与冲突检测，不执行；规则推导只进试跑/推理链，不写回 Neo4j、不进入问答作答。
 

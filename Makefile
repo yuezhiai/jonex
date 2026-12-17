@@ -281,6 +281,18 @@ init: ## 初始化环境配置
 	else \
 		echo "Ontology Compile 配置已存在: deploy/.env.ontology_compile"; \
 	fi
+	@if [ ! -f deploy/.env.logic ]; then \
+		cp deploy/.env.logic.example deploy/.env.logic; \
+		echo "已创建 Logic Engine 配置: deploy/.env.logic"; \
+	else \
+		echo "Logic Engine 配置已存在: deploy/.env.logic"; \
+	fi
+	@if [ ! -f deploy/.env.reasoner ]; then \
+		cp deploy/.env.reasoner.example deploy/.env.reasoner; \
+		echo "已创建 Reasoner 配置: deploy/.env.reasoner"; \
+	else \
+		echo "Reasoner 配置已存在: deploy/.env.reasoner"; \
+	fi
 	@# 必须在**全部文件拷齐之后**再做一次整 profile 补齐：脚本的「跨文件同值」不变式
 	@# 只对它拿到的文件生效。逐个文件单独补会制造不一致 —— 例如 INTERNAL_API_KEY 在
 	@# deploy/.env 与 deploy/.env.mcp 各生成一个随机值（mcp-server 401），
@@ -289,7 +301,7 @@ init: ## 初始化环境配置
 	@# 与 .vscode/launch.json）依赖它们，而 launch.json 里那份是写死的，承载不了随机 token。
 	@# ⚠️ 生产不要带这个开关。
 	@$(PYTHON) scripts/security/rotate_secrets.py --fill-missing --profile deploy --keep-llmgw-tokens
-	@echo "下一步: 按需修改 deploy/.env、deploy/.env.rag、deploy/.env.mcp、deploy/.env.openkb、deploy/.env.jonex_wiki、deploy/.env.jonex_anything 和 deploy/.env.ontology_compile"
+	@echo "下一步: 按需修改 deploy/.env、deploy/.env.rag、deploy/.env.mcp、deploy/.env.openkb、deploy/.env.jonex_wiki、deploy/.env.jonex_anything、deploy/.env.ontology_compile、deploy/.env.logic 和 deploy/.env.reasoner"
 	@$(MAKE) frontends-env
 
 frontends-env: ## 初始化各前端子应用 .env

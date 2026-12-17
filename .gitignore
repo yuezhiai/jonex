@@ -82,10 +82,10 @@ ignore_this.txt
 # Frontend build output (built during PyPI release)
 /lightrag/api/webui/
 
-# temporary test files in project root
+# temporary test files in project root（`/tests/` 是仓库真实测试目录，不在此列）
 /test/
+tests/
 /test_*
-/tests/
 
 # Cline files
 memory-bank
@@ -108,7 +108,6 @@ mcp_server/tests/*
 !mcp_server/tests/test_tool_manifest.py
 !mcp_server/tests/test_registration_parity.py
 # mcp_server/tool_manifest.json 已入库作版本化基线，不再忽略
-tests/unit/
 .beads
 
 # Google Jules
@@ -205,7 +204,7 @@ deploy/.env
 deploy/.env.*
 
 # Local-only scratch files
-yuexi.ps1.bak
+Jonex.ps1.bak
 frontends/dev-gateway/package-lock.json
 !deploy/.env.example
 !deploy/.env.rag.example
@@ -214,6 +213,8 @@ frontends/dev-gateway/package-lock.json
 !deploy/.env.openkb.example
 !deploy/.env.jonex_wiki.example
 !deploy/.env.ontology_compile.example
+!deploy/.env.logic.example
+!deploy/.env.reasoner.example
 
 # ===== Reference 引用项目（排除非项目文件） =====
 Reference/Rag-anything/.github/
