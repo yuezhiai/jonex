@@ -16,10 +16,9 @@
     自动调用（见 `qa_call`），不影响人工试执行。
 
 工具来源与可用性（绑定上的 tool_source）
-    platform  平台工具目录（business_domain.skill_catalog）+ 租户启用状态（tenant_skills），
-              在 business_domain schema。knowledge-base 镜像里没有 business_domain 的代码包，
-              沿用 parser_setting_service / template_schema_provider 的做法：同库直接用 SQL 读。
-              「可用」= 目录里已上架、未删除，且本租户 tenant_skills.status = 'enabled'。
+    platform  平台工具目录：**经 Sidecar 调 business_domain.list_grantable_catalog_tools**（统一工具
+              注册表 b6 起不再跨 schema 直接 SQL 读）。「可用」= 目录里已上架、未删除，
+              且本租户 tenant_skills.status = 'enabled'（由 business_domain 判定）。
     kb        本库工具（knowledge_base.kb_tools）：「可用」= 同一知识库内未删除且已启用。
 
 判定（D15，见 `decide_execution`）
@@ -53,6 +52,7 @@ from jonex_core.common.exceptions import (
 from jonex_core.common.i18n import translate
 from jonex_core.common.neo4j_client import get_neo4j_driver
 from jonex_core.common.tenant import require_tenant
+from jonex_core.common.tool_resolve import ToolResolveError
 from jonex_core.common.tool_invocation import (
     STATUS_FAILED,
     STATUS_INVALID_INPUT,
@@ -296,32 +296,35 @@ def decide_execution(
 
 
 async def _available_tools(session, tenant_id: str, tool_names: Optional[list[str]] = None) -> dict:
-    """本租户可用的工具：`{tool_name: {name, description, input_schema}}`。"""
-    sql = (
-        "SELECT sc.tool_name, sc.name, sc.description, sc.input_schema_json, "
-        "       sc.output_schema_json, "
-        # 只读声明存在 capability_json.read_only；只认字面 true，其它一律按写操作
-        "       (sc.capability_json->>'read_only') = 'true' AS read_only "
-        "FROM business_domain.skill_catalog sc "
-        "JOIN business_domain.tenant_skills ts "
-        "  ON ts.skill_id = sc.id AND ts.tenant_id = :t "
-        " AND ts.status = 'enabled' AND ts.is_deleted = 0 "
-        "WHERE sc.is_deleted = 0 AND sc.status = 'published'"
-    )
-    params: dict = {"t": tenant_id}
-    if tool_names is not None:
-        if not tool_names:
-            return {}
-        sql += " AND sc.tool_name = ANY(:names)"
-        params["names"] = list(tool_names)
-    sql += " ORDER BY sc.name"
-    rows = (await session.execute(text(sql), params)).all()
-    return {
-        r[0]: {"tool_name": r[0], "name": r[1], "description": r[2] or "",
-               "input_schema": r[3] or {}, "output_schema": r[4] or {},
-               "read_only": r[5] is True, "source": TOOL_SOURCE_PLATFORM}
-        for r in rows
-    }
+    """本租户可用的**平台**工具（b6：经 Sidecar 调 business_domain，不再跨 schema 直读）。
+
+    返回形状与旧实现保持一致：`{tool_name: {id, tool_name, name, description, input_schema,
+    output_schema, read_only, source}}`。只取 scope=platform —— tenant 自有工具走引用，
+    由 resolve_* 负责（visible resolver 的顺序：kb_tools → tenant → platform）。
+    """
+    from . import bd_tool_client
+
+    data = await bd_tool_client.list_grantable_catalog_tools(tenant_id)
+    wanted = set(tool_names) if tool_names is not None else None
+    out: dict = {}
+    for item in data.get("items") or []:
+        if item.get("scope") != "platform":
+            continue
+        name = item.get("tool_name") or ""
+        if not name or (wanted is not None and name not in wanted):
+            continue
+        out[name] = {
+            "id": item.get("tool_id"),
+            "tool_name": name,
+            "name": item.get("name") or "",
+            "description": item.get("description") or "",
+            "input_schema": item.get("input_schema") or {},
+            "output_schema": item.get("output_schema") or {},
+            "read_only": bool(item.get("read_only")),
+            "source": TOOL_SOURCE_PLATFORM,
+            "provider": "business_domain",
+        }
+    return out
 
 
 async def _available_kb_tools(
@@ -334,9 +337,11 @@ async def _available_kb_tools(
     else:
         items = await repo.list_by_names(tenant_id, kb_id, tool_names, enabled_only=True)
     return {
-        t.tool_name: {"tool_name": t.tool_name, "name": t.name, "description": t.description or "",
+        t.tool_name: {"id": t.id, "tool_name": t.tool_name, "name": t.name,
+                      "description": t.description or "",
                       "input_schema": t.input_schema or {}, "output_schema": t.output_schema or {},
-                      "read_only": t.read_only is True, "source": TOOL_SOURCE_KB}
+                      "read_only": t.read_only is True, "source": TOOL_SOURCE_KB,
+                      "provider": "knowledge_base"}
         for t in items
     }
 
@@ -359,6 +364,64 @@ async def _tools_for(session, tenant_id: str, kb_id: str, refs: list[tuple[str, 
         )).items():
             out[(TOOL_SOURCE_KB, name)] = info
     return out
+
+
+async def _resolve_binding_tool(
+    tenant_id: str, kb_id: str, provider: str, tool_id: str,
+) -> Optional[dict]:
+    """按绑定上的 (provider, tool_id) 取工具（阶段 D：不再按名字）。不可用返回 None。"""
+    if not provider or not tool_id:
+        return None
+    if provider == "knowledge_base":
+        async with get_db_session() as session:
+            obj = await KbToolRepository(session).get_in_kb(tenant_id, kb_id, tool_id)
+        if obj is None or not obj.enabled:
+            return None
+        return {
+            "tool_name": obj.tool_name, "name": obj.name or "",
+            "input_schema": obj.input_schema or {}, "output_schema": obj.output_schema or {},
+            "read_only": obj.read_only is True,
+        }
+    if provider == "business_domain":
+        from . import bd_tool_client  # noqa: PLC0415
+
+        try:
+            resolved = await bd_tool_client.resolve_catalog_tool(tenant_id, tool_id)
+        except Exception:  # noqa: BLE001 — 解析失败按不可用处理
+            return None
+        return {
+            "tool_name": resolved.get("tool_name") or "", "name": resolved.get("name") or "",
+            "input_schema": resolved.get("input_schema") or {},
+            "output_schema": resolved.get("output_schema") or {},
+            "read_only": bool(resolved.get("read_only")),
+        }
+    return None
+
+async def _ensure_ref_for_binding(
+    tenant_id: str, kb_id: str, provider: Optional[str], tool_id: Optional[str],
+) -> Optional[str]:
+    """business_domain 工具必须有 kb_tool_ref（CHECK 要求）；没有就幂等建一条。
+
+    knowledge_base 工具（本库）不需要引用 → 返回 None。
+    """
+    if provider != "business_domain" or not tool_id:
+        return None
+    from .kb_tool_ref_service import KbToolRefService  # noqa: PLC0415
+
+    svc = KbToolRefService()
+    items = (await svc.list(tenant_id, kb_id)).get("items") or []
+    ref = next((r for r in items if r.get("tool_id") == tool_id), None)
+    if ref is not None:
+        return ref["id"]
+    try:
+        created = await svc.create(
+            tenant_id, {"knowledge_base_id": kb_id, "tool_id": tool_id},
+        )
+        return created["id"]
+    except Exception:  # noqa: BLE001 — 并发下别人刚建：重读一次
+        items = (await svc.list(tenant_id, kb_id)).get("items") or []
+        ref = next((r for r in items if r.get("tool_id") == tool_id), None)
+        return ref["id"] if ref else None
 
 
 def _clean_source(value: Any) -> str:
@@ -443,17 +506,18 @@ class OntologyToolBindingService:
                 tenant_id, kb_id, offset=(page - 1) * page_size, limit=page_size,
                 entity_type=entity_type,
             )
-            tools = await _tools_for(
-                session, tenant_id, kb_id,
-                [(b.tool_source or TOOL_SOURCE_PLATFORM, b.tool_name) for b in items],
-            )
         existing = await self._existing(
             tenant_id, kb_id, [(b.entity_type, b.canonical_name) for b in items],
         )
         out = []
         for b in items:
             d = b.to_dict()
-            tool = tools.get((b.tool_source or TOOL_SOURCE_PLATFORM, b.tool_name))
+            # 阶段 D：按不可变身份（provider + tool_id）解析，不再按名字
+            tool = await _resolve_binding_tool(
+                tenant_id, kb_id, b.tool_provider or "", b.tool_id or "",
+            )
+            d["tool_name"] = tool["tool_name"] if tool else None
+            d["tool_source"] = TOOL_SOURCE_KB if (b.tool_provider or "") == "knowledge_base" else TOOL_SOURCE_PLATFORM
             d["tool_label"] = tool["name"] if tool else None
             d["tool_available"] = tool is not None
             d["tool_read_only"] = bool(tool and tool.get("read_only"))
@@ -484,8 +548,14 @@ class OntologyToolBindingService:
         kb_id = data["knowledge_base_id"]
         entity_type = str(data.get("entity_type") or "").strip()
         name = str(data.get("canonical_name") or "").strip()
-        tool_name = str(data.get("tool_name") or "").strip()
-        tool_source = _clean_source(data.get("tool_source"))
+        # 阶段 D：绑定写入按不可变身份（provider + tool_id），不再收名字
+        provider = str(data.get("tool_provider") or "").strip()
+        tool_id = str(data.get("tool_id") or "").strip()
+        if provider not in ("business_domain", "knowledge_base") or not tool_id:
+            raise InvalidParameterError(message=translate(
+                "err.tool_binding.identity_required",
+                fallback="绑定必须指定 tool_provider（business_domain / knowledge_base）与 tool_id",
+            ))
         if entity_type not in BINDABLE_ENTITY_TYPES:
             raise InvalidParameterError(message=translate(
                 "err.tool_binding.invalid_entity_type", params={"entity_type": entity_type[:32]},
@@ -516,16 +586,16 @@ class OntologyToolBindingService:
 
         async with get_db_session() as session:
             await self._ensure_kb(session, kb_id, tenant_id)
-            tools = await _tools_for(session, tenant_id, kb_id, [(tool_source, tool_name)])
-            tool = tools.get((tool_source, tool_name))
+            tool = await _resolve_binding_tool(tenant_id, kb_id, provider, tool_id)
             if tool is None:
-                raise _tool_unavailable(tool_name)
+                raise _tool_unavailable(tool_id)
             repo = OntologyToolBindingRepository(session)
             if await repo.get_active_for_entity(tenant_id, kb_id, entity_type, name):
                 raise ResourceConflictError(message=translate(
                     "err.tool_binding.duplicate", params={"entity_type": entity_type, "name": name[:60]},
                     fallback=f"该实例已有绑定：{entity_type} {name[:60]}",
                 ))
+            reference_id = await _ensure_ref_for_binding(tenant_id, kb_id, provider, tool_id)
             try:
                 obj = await repo.create(
                     id=uuid.uuid4().hex,
@@ -533,8 +603,9 @@ class OntologyToolBindingService:
                     knowledge_base_id=kb_id,
                     entity_type=entity_type,
                     canonical_name=name,
-                    tool_source=tool_source,
-                    tool_name=tool_name,
+                    tool_provider=provider,
+                    tool_id=tool_id,
+                    reference_id=reference_id,
                     param_mapping=mapping,
                     enabled=enabled,
                     qa_callable=qa_callable,
@@ -550,6 +621,7 @@ class OntologyToolBindingService:
                     fallback=f"该实例已有绑定：{entity_type} {name[:60]}",
                 ))
             d = obj.to_dict()
+        d["tool_name"] = tool["tool_name"]
         d["tool_label"] = tool["name"]
         d["tool_available"] = True
         d["tool_read_only"] = bool(tool.get("read_only"))
@@ -563,16 +635,24 @@ class OntologyToolBindingService:
         async with get_db_session() as session:
             repo = OntologyToolBindingRepository(session)
             obj = await repo.get_required(binding_id, tenant_id)
-            if "tool_name" in data or "tool_source" in data:
-                tool_name = str(data.get("tool_name", obj.tool_name) or "").strip()
-                tool_source = _clean_source(data.get("tool_source", obj.tool_source))
-                tools = await _tools_for(
-                    session, tenant_id, obj.knowledge_base_id, [(tool_source, tool_name)],
+            if "tool_provider" in data or "tool_id" in data:
+                provider = str(data.get("tool_provider", obj.tool_provider) or "").strip()
+                tool_id = str(data.get("tool_id", obj.tool_id) or "").strip()
+                if provider not in ("business_domain", "knowledge_base") or not tool_id:
+                    raise InvalidParameterError(message=translate(
+                        "err.tool_binding.identity_required",
+                        fallback="绑定必须指定 tool_provider（business_domain / knowledge_base）与 tool_id",
+                    ))
+                tool = await _resolve_binding_tool(
+                    tenant_id, obj.knowledge_base_id, provider, tool_id,
                 )
-                if (tool_source, tool_name) not in tools:
-                    raise _tool_unavailable(tool_name)
-                obj.tool_name = tool_name
-                obj.tool_source = tool_source
+                if tool is None:
+                    raise _tool_unavailable(tool_id)
+                obj.tool_provider = provider
+                obj.tool_id = tool_id
+                obj.reference_id = await _ensure_ref_for_binding(
+                    tenant_id, obj.knowledge_base_id, provider, tool_id,
+                )
             if "param_mapping" in data:
                 obj.param_mapping = validate_param_mapping(data.get("param_mapping"))
             if "enabled" in data:
@@ -605,13 +685,18 @@ class OntologyToolBindingService:
             )
             if b is None:
                 return None
-            source = b.tool_source or TOOL_SOURCE_PLATFORM
-            tools = await _tools_for(session, tenant_id, kb_id, [(source, b.tool_name)])
-        tool = tools.get((source, b.tool_name))
+            provider = b.tool_provider or ""
+            tool_id = b.tool_id or ""
+        # 阶段 D：按不可变身份解析（不再按 tool_source/tool_name）；工具不可用 → tool_available=False
+        tool = await _resolve_binding_tool(tenant_id, kb_id, provider, tool_id)
         return {
             "binding_id": b.id,
-            "tool_source": source,
-            "tool_name": b.tool_name,
+            "tool_provider": provider or None,
+            "tool_id": tool_id or None,
+            "reference_id": b.reference_id,
+            # tool_source 仅作展示/审计派生值（不再是列）：knowledge_base → kb，business_domain → platform
+            "tool_source": TOOL_SOURCE_KB if provider == "knowledge_base" else TOOL_SOURCE_PLATFORM,
+            "tool_name": tool["tool_name"] if tool else None,
             "tool_label": tool["name"] if tool else None,
             "binding_enabled": bool(b.enabled),
             "qa_callable": bool(b.qa_callable),
@@ -655,6 +740,8 @@ class OntologyToolBindingService:
             # 存量 Skill 绑定是历史数据，不参与执行：对模型一律报「不可用」
             executable = entity_type in EXECUTABLE_ENTITY_TYPES
             return {
+                "tool_provider": info.get("tool_provider"),
+                "tool_id": info.get("tool_id"),
                 "tool_source": info["tool_source"],
                 "tool_name": info["tool_name"],
                 "tool_label": info["tool_label"],
@@ -867,7 +954,8 @@ class OntologyToolBindingService:
             # input_schema 随计划下发：本库工具的定义不在 business_domain，执行器靠它组装入参
             "binding": None if binding is None else {
                 k: binding[k] for k in (
-                    "binding_id", "tool_source", "tool_name", "tool_label", "binding_enabled",
+                    "binding_id", "tool_provider", "tool_id",
+                    "tool_source", "tool_name", "tool_label", "binding_enabled",
                     "tool_available", "param_mapping", "input_schema", "read_only", "qa_callable",
                 )
             },
@@ -1156,14 +1244,39 @@ class OntologyToolBindingService:
             if not await _qa_rate_allowed(tenant_id, source, tool_name or ""):
                 return _done(QA_RATE_LIMITED)
 
-            runtime, secret_enc = await self._tool_runtime(tenant_id, kb_id, source, tool_name or "")
-            outcome = await invoke_tool(
-                runtime, secret_enc, None, arguments,
-                {"tenant_id": tenant_id, "knowledge_base_id": kb_id, "tool_name": tool_name,
-                 "tool_source": source, "action_name": action_name, "request_id": request_id},
-                timeout_cap=ONTOLOGY_TOOL_EXEC_TIMEOUT,
-                max_output_chars=QA_MAX_OUTPUT_CHARS,
-            )
+            qa_context = {"tenant_id": tenant_id, "knowledge_base_id": kb_id, "tool_name": tool_name,
+                          "action_name": action_name, "request_id": request_id,
+                          "tool_provider": binding.get("tool_provider"),
+                          "tool_id": binding.get("tool_id")}
+            provider = binding.get("tool_provider") or ""
+            tool_id = binding.get("tool_id") or ""
+            if provider == "business_domain":
+                # 平台工具：凭据在 business_domain，经 Sidecar 执行（不再跨 schema 读 runtime_secret）
+                from . import bd_tool_client
+
+                # 阶段 D：绑定必须带不可变身份；不再按名字回落
+                try:
+                    if not tool_id:
+                        return _done(STATUS_TOOL_UNAVAILABLE, error="tool_target_missing")
+                    outcome = await bd_tool_client.run_catalog_tool(
+                        tenant_id, tool_id, arguments, qa_context,
+                    )
+                except ToolResolveError as exc:
+                    return _done(
+                        STATUS_TOOL_UNAVAILABLE,
+                        error=str(exc.details.get("reason") or "tool_unavailable"),
+                    )
+            elif provider == "knowledge_base":
+                runtime, secret_enc = await self._tool_runtime(tenant_id, kb_id, tool_id)
+                if not runtime:
+                    return _done(STATUS_TOOL_UNAVAILABLE, error="tool_unavailable")
+                outcome = await invoke_tool(
+                    runtime, secret_enc, None, arguments, qa_context,
+                    timeout_cap=ONTOLOGY_TOOL_EXEC_TIMEOUT,
+                    max_output_chars=QA_MAX_OUTPUT_CHARS,
+                )
+            else:
+                return _done(STATUS_TOOL_UNAVAILABLE, error="tool_target_missing")
             extra = {k: outcome[k] for k in ("output", "output_truncated", "http_status", "error",
                                              "missing_inputs") if outcome.get(k) is not None}
             return _done(outcome["status"], **extra)
@@ -1172,24 +1285,20 @@ class OntologyToolBindingService:
             return _done(STATUS_FAILED, error=type(exc).__name__)
 
     async def _tool_runtime(
-        self, tenant_id: str, kb_id: str, source: str, tool_name: str,
+        self, tenant_id: str, kb_id: str, tool_id: str,
     ) -> tuple[Optional[dict], Optional[str]]:
-        """取工具的运行时与凭据密文（只在服务内用，不出这个进程）。"""
+        """取**本库工具**的运行时与凭据密文（只在服务内用，不出这个进程）。阶段 D：按 id。
+
+        平台工具的运行时与凭据在 business_domain：QA 调用已改经 Sidecar 的
+        run_catalog_tool 执行，这里不再读 business_domain 的表（统一工具注册表 b6）。
+        """
+        if not tool_id:
+            return None, None
         async with get_db_session() as session:
-            if source == TOOL_SOURCE_KB:
-                obj = await KbToolRepository(session).get_by_name(tenant_id, kb_id, tool_name)
-                if obj is None or not obj.enabled:
-                    return None, None
-                return obj.runtime, obj.secret_encrypted
-            row = (await session.execute(text(
-                "SELECT sc.capability_json FROM business_domain.skill_catalog sc "
-                "JOIN business_domain.tenant_skills ts "
-                "  ON ts.skill_id = sc.id AND ts.tenant_id = :t "
-                " AND ts.status = 'enabled' AND ts.is_deleted = 0 "
-                "WHERE sc.is_deleted = 0 AND sc.status = 'published' AND sc.tool_name = :n"
-            ), {"t": tenant_id, "n": tool_name})).first()
-        cap = (row[0] if row else None) or {}
-        return cap.get("runtime"), cap.get("runtime_secret")
+            obj = await KbToolRepository(session).get_in_kb(tenant_id, kb_id, tool_id)
+            if obj is None or not obj.enabled:
+                return None, None
+            return obj.runtime, obj.secret_encrypted
 
     def _emit_qa_audit(
         self, tenant_id: str, kb_id: str, action_name: str, source: Optional[str],

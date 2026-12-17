@@ -25,10 +25,19 @@ def _constraint_type(constraint: dict) -> str:
 
 
 def _should_copy_constraint(constraint: dict) -> bool:
+    """多目标 / unique / 互斥 / 基数约束只作用于显式声明，不复制到后代。"""
     ctype = _constraint_type(constraint)
-    if "unique" in ctype:
+    if "unique" in ctype or ctype in {"唯一", "唯一性"}:
         return False
-    if ctype in {"relation_cardinality", "cardinality", "cardinality_relation"}:
+    if ctype in {
+        "relation_cardinality", "cardinality", "cardinality_relation",
+        "基数限制", "关系基数",
+    }:
+        return False
+    if ctype in {"mutually_exclusive", "mutex", "互斥"}:
+        return False
+    target_codes = constraint.get("target_codes")
+    if isinstance(target_codes, list) and len([t for t in target_codes if str(t).strip()]) > 1:
         return False
     return True
 

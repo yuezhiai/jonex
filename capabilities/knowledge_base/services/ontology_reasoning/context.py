@@ -10,6 +10,7 @@ from jonex_core.common.database import get_db_session
 from jonex_core.common.tenant import require_tenant
 
 from ...repository.ontology_axiom_repository import OntologyAxiomRepository
+from ..ontology_canonical import axiom_fingerprint, schema_fingerprint
 from ..ontology_compiler import OntologyCompiler
 from .schema_context import SchemaContext
 
@@ -55,29 +56,10 @@ async def resolve_reasoning_context(
         )
     axioms = [row.to_dict() for row in rows]
 
-    schema_fp = _hash({
-        "schema_version": schema.get("schema_version"),
-        "source_hash": schema.get("source_hash"),
-        "sources": schema.get("sources"),
-        "entities": [
-            [e.get("name"), e.get("status"), e.get("aliases")]
-            for e in schema.get("entity_types") or []
-        ],
-        "relations": [
-            [r.get("name"), r.get("status"), r.get("source"), r.get("target"),
-             r.get("source_types"), r.get("target_types"), r.get("inverse_of")]
-            for r in schema.get("relation_types") or []
-        ],
-        "constraints": [
-            [c.get("name"), c.get("target_type"), c.get("target_code"),
-             c.get("constraint_type"), c.get("enabled")]
-            for c in schema.get("constraints") or []
-        ],
-    })
-    axiom_fp = _hash([
-        [a.get("axiom_key"), a.get("content_revision"), a.get("content_hash")]
-        for a in axioms
-    ])
+    # 指纹只有一个实现点：`ontology_canonical`。这里直接调用，不再自己拼投影 ——
+    # 自己拼一份的后果是「同一 KB 在推理链与审查链算出两个指纹」，快照无法互相解释。
+    schema_fp = schema_fingerprint(schema)
+    axiom_fp = axiom_fingerprint(axioms)
     return ReasoningContext(
         merged_schema=schema,
         axioms=axioms,

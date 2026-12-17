@@ -32,7 +32,9 @@ DEFAULT_KB_TYPE = "lightrag"
 
 #: 代码**认识**的类型。**声明顺序 = 前端选项顺序**（canonical order）——
 #: 故意不用 env 里手写的顺序，否则运维换个写法前端选项就重排。
-KB_TYPE_ORDER: tuple[str, ...] = ("lightrag", "openkb", "jonex_wiki")
+KB_TYPE_ORDER: tuple[str, ...] = ("lightrag", "openkb", "jonex_wiki", "jonex_logic")
+# jonex_logic（规则审查型）与其余三类并列：它的语义侧复用本体 schema/公理/规则，
+# 审查执行走 logic_engine 能力；入库链仍按 SUPPORTED_KB_TYPES 判定，未登记则走既有 rag 链。
 
 VALID_KB_TYPES = frozenset(KB_TYPE_ORDER)  # [jonex] 创建白名单（三引擎，代码级）
 # [jonex] llm-wiki 子集（两引擎：openkb/jonex_wiki）。区别于 VALID_KB_TYPES——

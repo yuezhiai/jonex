@@ -1,4 +1,5 @@
 """Knowledge Base service facade."""
+import logging
 
 from .abstract_schema_service import AbstractSchemaService
 from .answer_feedback_service import AnswerFeedbackService
@@ -8,6 +9,7 @@ from .folder_service import FolderService
 from .tag_service import TagService
 from .knowledge_info_service import KnowledgeInfoService
 from .ontology_compiler import OntologyCompiler
+from .ontology_definition_service import OntologyDefinitionService
 from .ontology_reasoning.axiom_service import AxiomService
 from .ontology_reasoning.rule_service import RuleService
 from .ontology_query_service import OntologyQueryService
@@ -33,6 +35,32 @@ from .task_watch_service import TaskWatchService
 from .execution_registry import PostgresExecutionRegistry
 
 
+logger = logging.getLogger(__name__)
+
+
+class _KnowledgeInfoServiceWithOntologySeed(KnowledgeInfoService):
+    """KB 创建成功后补种本体内置 Skill / Action 定义（延迟 import 避免环依赖）。"""
+
+    async def create(self, tenant_id: str, data: dict) -> dict:
+        result = await super().create(tenant_id, data)
+        kb_type = str(result.get("kb_type") or "lightrag").strip().lower()
+        try:
+            from .kb_type_service import LLM_WIKI_TYPES
+
+            if kb_type not in LLM_WIKI_TYPES:
+                from jonex_core.common.tenant import require_tenant
+
+                from .ontology_definition_seed import ensure_builtin_objects
+
+                await ensure_builtin_objects(require_tenant(tenant_id), result["id"])
+        except Exception:  # noqa: BLE001 — 补种失败不阻断 KB 创建，首次定义访问会懒补种
+            logger.warning(
+                "知识库创建后补种本体内置定义失败 kb=%s", result.get("id"),
+                exc_info=True,
+            )
+        return result
+
+
 class KnowledgeBaseService:
     def __init__(self):
         self.documents = DocumentService()
@@ -41,7 +69,7 @@ class KnowledgeBaseService:
         self.data_sources = DataSourceService()
         # ② NL→SQL 分源查询（spec 2026-09-28）。无状态，与其它服务同样一次构造。
         self.nl2sql = Nl2SqlService()
-        self.knowledge_infos = KnowledgeInfoService()
+        self.knowledge_infos = _KnowledgeInfoServiceWithOntologySeed()
         self.search = SearchService()
         # [jonex] 以图问知识（两步式的第一步 + 图片生命周期）：
         #   `image_query` = 图片 → 查询文本（识别完只在 Redis 暂存，不落盘）
@@ -60,6 +88,8 @@ class KnowledgeBaseService:
         self.ontology = OntologyService()
         self.reconciliation = ReconciliationService()
         self.compiler = OntologyCompiler()
+        # 本体定义层（对象 / 属性 / 关系 / 约束）CRUD + 详情聚合 + 投影
+        self.ontology_definitions = OntologyDefinitionService()
         # T4：公理表（KB 级唯一权威，D8）
         self.axioms = AxiomService()
         # T6：推理规则表

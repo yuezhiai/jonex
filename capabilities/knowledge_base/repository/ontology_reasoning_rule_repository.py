@@ -47,25 +47,29 @@ class OntologyReasoningRuleRepository(BaseRepository[OntologyReasoningRule]):
         knowledge_base_id: str,
         *,
         status: Optional[str] = None,
-        enabled: Optional[bool] = None,
         offset: int = 0,
         limit: int = 500,
     ) -> list[OntologyReasoningRule]:
         extra = [OntologyReasoningRule.knowledge_base_id == knowledge_base_id]
         if status:
             extra.append(OntologyReasoningRule.status == status)
-        if enabled is not None:
-            extra.append(OntologyReasoningRule.enabled.is_(enabled))
         return await self.list_all(
             tenant_id=tenant_id, offset=offset, limit=limit, extra_conditions=extra,
+        )
+
+    async def list_active(
+        self, tenant_id: str, knowledge_base_id: str,
+    ) -> list[OntologyReasoningRule]:
+        """生效规则集合：只按 status == active 判定（status 是唯一启停字段）。"""
+        return await self.list_by_kb(
+            tenant_id, knowledge_base_id, status="active", limit=10_000,
         )
 
     async def list_active_enabled(
         self, tenant_id: str, knowledge_base_id: str,
     ) -> list[OntologyReasoningRule]:
-        return await self.list_by_kb(
-            tenant_id, knowledge_base_id, status="active", enabled=True, limit=10_000,
-        )
+        """旧命名兼容别名，语义等同 list_active。"""
+        return await self.list_active(tenant_id, knowledge_base_id)
 
     async def count_by_kb(
         self, tenant_id: str, knowledge_base_id: str,

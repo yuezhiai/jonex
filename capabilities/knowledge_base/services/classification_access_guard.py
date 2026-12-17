@@ -105,6 +105,14 @@ _KB_ACTIONS = frozenset({
     # 规则（T6）
     "list_reasoning_rules", "get_reasoning_rule",
     "validate_reasoning_rules", "export_reasoning_rules", "preview_reasoning",
+    "get_reasoning_rule_conflicts",
+    # 本体定义读动作（对象 / 属性 / 关系 / 约束）
+    "get_ontology_definition_tree", "list_ontology_objects", "get_ontology_object",
+    "get_ontology_object_delete_impact", "list_ontology_attributes",
+    "get_ontology_attribute_delete_impact",
+    "list_ontology_relation_defs", "get_ontology_relation_def",
+    "get_ontology_relation_delete_impact",
+    "list_ontology_constraint_defs", "get_ontology_constraint_def",
     # 标签 / 文件夹（KB 组织元数据，属于该 KB 的读侧视图）
     "list_tags", "list_folders",
 })

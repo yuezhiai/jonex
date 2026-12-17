@@ -14,6 +14,7 @@ from .schema_context import SchemaContext
 
 MAX_RULE_TEXT_CHARS = 8192
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9_一-鿿]+$")
 _KEYWORDS = {"IF", "AND", "THEN", "是"}
 
 
@@ -242,4 +243,222 @@ def parse_rule_text(
     return ast, parser.issues
 
 
-__all__ = ["MAX_RULE_TEXT_CHARS", "parse_rule_text", "tokenize"]
+# ── 结构化配置 <-> AST / DSL（纯函数）───────────────────────────────
+
+def _struct_issue(
+    code: str, rule_key: str, *, field: str = "", params: Optional[dict] = None,
+) -> dict:
+    target = {"kind": "rule", "id": rule_key or ""}
+    if field:
+        target["field"] = field
+    out = {"code": code, "severity": "Violation", "target": target}
+    if params:
+        out["params"] = params
+    return out
+
+
+def _norm_struct_var(raw) -> Optional[str]:
+    """接受 `A` / `?A` / `?a`，统一去掉 `?` 后校验合法标识符。"""
+    value = str(raw or "").strip()
+    if value.startswith("?"):
+        value = value[1:]
+    if not value or not _IDENT_RE.fullmatch(value):
+        return None
+    return value
+
+
+def _struct_relation(context: SchemaContext, raw: str) -> tuple[str, bool, str]:
+    """返回 (canonical 关系名, 是否逆关系, 逆关系归属的 canonical 关系名)。"""
+    inverse_owner_key = context.inverse_names.get(context._key(raw))
+    if inverse_owner_key:
+        owner = (context.relations.get(inverse_owner_key) or {}).get("name") or raw
+        return owner, True, owner
+    key = context.resolve_relation(raw)
+    canonical = ((context.relations.get(key) or {}).get("name") or raw) if key else raw
+    return canonical, False, canonical
+
+
+def _structured_atom_to_ast(
+    raw, context: SchemaContext, rule_key: str, field: str,
+) -> tuple[Optional[dict], list[dict]]:
+    issues: list[dict] = []
+    if not isinstance(raw, dict):
+        issues.append(_struct_issue(
+            "checks.rule.syntax", rule_key, field=field, params={"reason": "not_an_object"},
+        ))
+        return None, issues
+    kind = str(raw.get("kind") or "").strip().lower()
+    if kind in {"relation", "rel"}:
+        subject = _norm_struct_var(raw.get("subject", raw.get("s")))
+        obj = _norm_struct_var(raw.get("object", raw.get("o")))
+        relation = str(raw.get("relation") or raw.get("p") or "").strip()
+        if subject is None or obj is None or not relation:
+            issues.append(_struct_issue(
+                "checks.rule.syntax", rule_key, field=field,
+                params={
+                    "reason": "invalid_structured_atom",
+                    "atom": {"kind": "relation"},
+                },
+            ))
+            return None, issues
+        canonical, is_inverse, _ = _struct_relation(context, relation)
+        if is_inverse:
+            # 逆关系按既有口径交换两端后归一。
+            return {"kind": "rel", "s": obj, "p": canonical, "o": subject}, issues
+        return {"kind": "rel", "s": subject, "p": canonical, "o": obj}, issues
+    if kind in {"type", "is_a", "isa"}:
+        subject = _norm_struct_var(raw.get("subject", raw.get("s")))
+        cls_raw = str(raw.get("type") or raw.get("cls") or "").strip()
+        if subject is None or not cls_raw:
+            issues.append(_struct_issue(
+                "checks.rule.syntax", rule_key, field=field,
+                params={"reason": "invalid_structured_atom", "atom": {"kind": "type"}},
+            ))
+            return None, issues
+        key = context.resolve_entity(cls_raw)
+        cls = ((context.entities.get(key) or {}).get("name") or cls_raw) if key else cls_raw
+        return {"kind": "type", "s": subject, "cls": cls}, issues
+    issues.append(_struct_issue(
+        "checks.rule.syntax", rule_key, field=field,
+        params={"reason": "unknown_structured_kind", "kind": kind},
+    ))
+    return None, issues
+
+
+def structured_rule_to_ast(
+    structured, context: SchemaContext, rule_key: str = "",
+) -> tuple[Optional[dict], list[dict]]:
+    """结构化配置 → canonical AST（变量不带 `?`，关系/类型做别名与逆关系归一）。"""
+    if not isinstance(structured, dict):
+        return None, [_struct_issue(
+            "checks.rule.syntax", rule_key, field="structured_rule",
+            params={"reason": "not_an_object"},
+        )]
+    issues: list[dict] = []
+    premises_raw = structured.get("premises")
+    conclusion_raw = structured.get("conclusion")
+    if not isinstance(premises_raw, list) or not premises_raw:
+        issues.append(_struct_issue(
+            "checks.rule.syntax", rule_key, field="structured_rule.premises",
+            params={"reason": "missing_or_empty"},
+        ))
+        premises_raw = []
+    premises: list[dict] = []
+    for index, atom in enumerate(premises_raw):
+        normalized, atom_issues = _structured_atom_to_ast(
+            atom, context, rule_key, f"structured_rule.premises[{index}]",
+        )
+        issues.extend(atom_issues)
+        if normalized:
+            premises.append(normalized)
+    conclusion: Optional[dict] = None
+    if not isinstance(conclusion_raw, dict) or not conclusion_raw:
+        issues.append(_struct_issue(
+            "checks.rule.syntax", rule_key, field="structured_rule.conclusion",
+            params={"reason": "missing_or_empty"},
+        ))
+    else:
+        conclusion, atom_issues = _structured_atom_to_ast(
+            conclusion_raw, context, rule_key, "structured_rule.conclusion",
+        )
+        issues.extend(atom_issues)
+    if not premises or conclusion is None:
+        return None, issues
+    return {"premises": premises, "conclusion": conclusion}, issues
+
+
+def _atom_to_structured(atom: dict) -> Optional[dict]:
+    if not isinstance(atom, dict):
+        return None
+    if atom.get("kind") == "rel":
+        return {
+            "kind": "relation",
+            "subject": f"?{atom.get('s') or ''}",
+            "relation": atom.get("p") or "",
+            "object": f"?{atom.get('o') or ''}",
+        }
+    if atom.get("kind") == "type":
+        return {
+            "kind": "type",
+            "subject": f"?{atom.get('s') or ''}",
+            "type": atom.get("cls") or "",
+        }
+    return None
+
+
+def ast_to_structured(ast: Optional[dict]) -> dict:
+    """AST → 结构化配置（变量统一带 `?` 前缀）。"""
+    ast = ast if isinstance(ast, dict) else {}
+    premises = [
+        item for item in (_atom_to_structured(a) for a in (ast.get("premises") or []))
+        if item
+    ]
+    conclusion = _atom_to_structured(ast.get("conclusion") or {}) or {}
+    return {"premises": premises, "conclusion": conclusion}
+
+
+def _quote_name(name: str) -> str:
+    text = str(name or "")
+    if text and _SAFE_NAME_RE.fullmatch(text) and text not in _KEYWORDS:
+        return text
+    escaped = (
+        text.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\r", " ")
+        .replace("\n", " ")
+    )
+    return f'"{escaped}"'
+
+
+def _render_var(var) -> str:
+    return f"?{str(var or '').strip().lstrip('?')}"
+
+
+def _render_atom(atom: dict, context: Optional[SchemaContext]) -> str:
+    if not isinstance(atom, dict):
+        return ""
+    if atom.get("kind") == "rel":
+        source = atom.get("s")
+        target = atom.get("o")
+        relation = str(atom.get("p") or "")
+        if context is not None:
+            inverse_owner_key = context.inverse_names.get(context._key(relation))
+            if inverse_owner_key:
+                source, target = target, source
+                relation = (
+                    context.relations.get(inverse_owner_key) or {}
+                ).get("name") or relation
+            else:
+                key = context.resolve_relation(relation)
+                if key:
+                    relation = (context.relations.get(key) or {}).get("name") or relation
+        return f"{_render_var(source)} {_quote_name(relation)} {_render_var(target)}"
+    if atom.get("kind") == "type":
+        source = atom.get("s")
+        cls = str(atom.get("cls") or "")
+        if context is not None:
+            key = context.resolve_entity(cls)
+            if key:
+                cls = (context.entities.get(key) or {}).get("name") or cls
+        return f"{_render_var(source)} 是 {_quote_name(cls)}"
+    return ""
+
+
+def render_rule_text(ast: dict, context: Optional[SchemaContext] = None) -> str:
+    """AST → 合法 DSL v1 文本（处理引号/转义/关键字/逆关系归一）。"""
+    ast = ast if isinstance(ast, dict) else {}
+    premises = [
+        _render_atom(atom, context) for atom in (ast.get("premises") or [])
+    ]
+    conclusion = _render_atom(ast.get("conclusion") or {}, context)
+    return f"IF {' AND '.join(premises)} THEN {conclusion}"
+
+
+__all__ = [
+    "MAX_RULE_TEXT_CHARS",
+    "ast_to_structured",
+    "parse_rule_text",
+    "render_rule_text",
+    "structured_rule_to_ast",
+    "tokenize",
+]

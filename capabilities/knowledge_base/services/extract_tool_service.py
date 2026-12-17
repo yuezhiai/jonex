@@ -43,7 +43,7 @@ import logging
 import os
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Optional
 
@@ -65,7 +65,6 @@ from jonex_core.common.tool_invocation import (
     STATUS_EXECUTED,
     STATUS_FAILED,
     Runner,
-    invoke_tool,
     tool_audit_entry,
     truncate_output,
 )
@@ -145,6 +144,13 @@ class ExtractTool:
     secret_encrypted: Optional[str]
     input_schema: Optional[dict]
     read_only: bool
+    # 统一工具注册表（b6）：identity + 是否经 Sidecar 代执行（平台工具凭据在 business_domain）
+    provider: str = "knowledge_base"
+    tool_id: Optional[str] = None
+    remote: bool = False
+    # 统一工具注册表（B'）：按 kind 分发（http/echo/model/vision/ocr）
+    kind: str = "http"
+    capability: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -165,7 +171,9 @@ ToolLoader = Callable[[str, str, str], Awaitable[Optional[ExtractTool]]]
 def _args_key(tool: ExtractTool, args: dict) -> str:
     """同一篇内去重、跨文档缓存的键：工具运行时 + 入参（改了工具定义就换键）。"""
     raw = json.dumps(
-        {"rt": tool.runtime or {}, "args": args}, ensure_ascii=False, sort_keys=True, default=str,
+        {"rt": tool.runtime or {}, "kind": tool.kind,
+         "cap": tool.capability or {}, "args": args},
+        ensure_ascii=False, sort_keys=True, default=str,
     )
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
@@ -439,32 +447,47 @@ class ExtractToolService:
         return await OntologyCompiler().get_compiled_schema(tenant_id, kb_id, auto_compile=False)
 
     @staticmethod
-    async def _load_tool(tenant_id: str, kb_id: str, tool_name: str) -> Optional[ExtractTool]:
-        """先本库已启用的工具，再本租户已启用的平台工具；都没有返回 None。"""
-        async with get_db_session() as session:
-            obj = await KbToolRepository(session).get_by_name(tenant_id, kb_id, tool_name)
-            if obj is not None and obj.enabled:
+    async def _load_tool(
+        tenant_id: str, kb_id: str, tool_name: str, target: Optional[dict] = None,
+    ) -> Optional[ExtractTool]:
+        """按统一工具身份解析抽取工具（b6：不再跨 schema 直读 business_domain）。
+
+        - 声明带 `target`（{provider, tool_id, reference_id?}）→ 按不可变身份解析：
+            knowledge_base → 本库工具（凭据留在 KB，本地执行）
+            business_domain → 经 Sidecar 代执行（credential 不出 business_domain）
+        - 声明不带 target（兼容期）→ 先按名字查本库工具，再经 Sidecar 按名字找平台工具
+        """
+        from . import bd_tool_client
+
+        if target and target.get("provider") == "knowledge_base":
+            async with get_db_session() as session:
+                obj = await KbToolRepository(session).get_by_name(tenant_id, kb_id, tool_name)
+            if obj is not None and obj.enabled and (not target.get("tool_id") or obj.id == target["tool_id"]):
                 return ExtractTool(
                     source=TOOL_SOURCE_KB, tool_name=obj.tool_name, runtime=obj.runtime,
                     secret_encrypted=obj.secret_encrypted, input_schema=obj.input_schema or {},
                     read_only=obj.read_only is True,
+                    provider="knowledge_base", tool_id=obj.id, remote=False,
+                    kind=obj.kind or "http", capability=dict(obj.capability_json or {}),
                 )
-            row = (await session.execute(text(
-                "SELECT sc.capability_json, sc.input_schema_json FROM business_domain.skill_catalog sc "
-                "JOIN business_domain.tenant_skills ts "
-                "  ON ts.skill_id = sc.id AND ts.tenant_id = :t "
-                " AND ts.status = 'enabled' AND ts.is_deleted = 0 "
-                "WHERE sc.is_deleted = 0 AND sc.status = 'published' AND sc.tool_name = :n"
-            ), {"t": tenant_id, "n": tool_name})).first()
-        if row is None:
             return None
-        cap = row[0] or {}
-        return ExtractTool(
-            source=TOOL_SOURCE_PLATFORM, tool_name=tool_name, runtime=cap.get("runtime"),
-            secret_encrypted=cap.get("runtime_secret"), input_schema=row[1] or {},
-            # 只认字面 true，其它一律按写操作
-            read_only=cap.get("read_only") is True,
-        )
+
+        tool_id = (target or {}).get("tool_id")
+        if target and target.get("provider") == "business_domain":
+            try:
+                resolved = await bd_tool_client.resolve_catalog_tool(tenant_id, tool_id)
+            except Exception:  # noqa: BLE001 — 解析失败按工具不可用处理
+                return None
+            return None if not resolved else ExtractTool(
+                source=TOOL_SOURCE_PLATFORM, tool_name=resolved.get("tool_name") or tool_name,
+                runtime=resolved.get("runtime_config"), secret_encrypted=None,
+                input_schema=resolved.get("input_schema") or {},
+                read_only=resolved.get("read_only") is True,
+                provider="business_domain", tool_id=resolved.get("tool_id"), remote=True,
+            )
+
+        # 阶段 D：声明必须带 target；不再按名字回落（设计 §5.2：阶段 C 后删除名字回退）
+        return None
 
 
 class _DocRun:
@@ -520,7 +543,7 @@ class _DocRun:
         ]
         if not targets:
             return
-        tool = await self._tool(call.tool_name)
+        tool = await self._tool(call.tool_name, call.target)
         groups: dict[str, tuple[dict, list[dict]]] = {}
         for e in targets:
             args = resolve_inputs(call.inputs, e)
@@ -543,11 +566,17 @@ class _DocRun:
 
         await asyncio.gather(*(_one(k, a, m) for k, (a, m) in groups.items()))
 
-    async def _tool(self, tool_name: str) -> Optional[ExtractTool]:
-        if tool_name in self.tools:
-            return self.tools[tool_name]
+    async def _tool(self, tool_name: str, target: Optional[dict] = None) -> Optional[ExtractTool]:
+        # 缓存键带上 target：同一 tool_name 在不同 KB 指向不同 target 时不能复用
+        cache_key = tool_name if not target else f"{tool_name}@{target.get('provider')}:{target.get('tool_id')}"
+        if cache_key in self.tools:
+            return self.tools[cache_key]
         try:
-            tool = await self.svc._tool_loader(self.tenant_id, self.kb_id, tool_name)
+            try:
+                tool = await self.svc._tool_loader(self.tenant_id, self.kb_id, tool_name, target)
+            except TypeError:
+                # 注入的 tool_loader 只有三参（旧测试 / 旧实现）：退回按名字加载
+                tool = await self.svc._tool_loader(self.tenant_id, self.kb_id, tool_name)
         except Exception as exc:  # noqa: BLE001 — 查不到工具按不可用处理
             logger.warning("[extract-tool] 读取工具失败 tool=%s err=%s", tool_name, exc)
             tool = None
@@ -556,10 +585,12 @@ class _DocRun:
         elif not tool.read_only:
             self._error(f"{tool_name}:not_read_only")
             tool = None
-        elif not tool.runtime:
+        elif not tool.remote and tool.kind in ("http", "echo") and not tool.runtime:
+            # http/echo 本地执行必须有 runtime；model/vision/ocr 用 capability（不需要 runtime）
+            # remote（business_domain 代执行）也不在本地校验：它由对方解析并执行
             self._error(f"{tool_name}:no_runtime")
             tool = None
-        self.tools[tool_name] = tool
+        self.tools[cache_key] = tool
         return tool
 
     # ── 一次（去重后的）调用 ─────────────────────────────────────
@@ -643,13 +674,33 @@ class _DocRun:
             "action_name": entity.get("canonical_name"), "request_id": request_id,
         }
         try:
-            result = await asyncio.wait_for(
-                invoke_tool(
-                    tool.runtime, tool.secret_encrypted, tool.input_schema, args, context,
-                    timeout_cap=cap, runner=self.svc._runner, max_output_chars=MAX_RAW_OUTPUT_CHARS,
-                ),
-                timeout=cap + 1.0,
-            )
+            if tool.remote:
+                from . import bd_tool_client
+
+                result = await asyncio.wait_for(
+                    bd_tool_client.run_catalog_tool(
+                        self.tenant_id, tool.tool_id or "", args, context,
+                    ),
+                    timeout=cap + 1.0,
+                )
+            else:
+                from . import kb_model_ref_runner  # noqa: PLC0415
+                from jonex_core.common.tool_kinds import run_tool_by_kind  # noqa: PLC0415
+
+                ref = (tool.capability or {}).get("model_ref")
+                model_runner = None
+                if isinstance(ref, dict):
+                    model_runner = (lambda messages, ctx: kb_model_ref_runner.run_with_model_ref(
+                        self.tenant_id, self.kb_id, ref, messages, ctx))
+                result = await asyncio.wait_for(
+                    run_tool_by_kind(
+                        tool.kind, tool.capability, tool.runtime, tool.secret_encrypted,
+                        tool.input_schema, args, context,
+                        timeout_cap=cap, max_output_chars=MAX_RAW_OUTPUT_CHARS,
+                        model_runner=model_runner, runner=self.svc._runner,
+                    ),
+                    timeout=cap + 1.0,
+                )
         except asyncio.TimeoutError:
             result = {"status": STATUS_FAILED, "ok": False, "error": "timeout",
                       "duration_ms": int(cap * 1000)}

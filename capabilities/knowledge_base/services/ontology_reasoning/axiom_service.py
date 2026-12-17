@@ -1,4 +1,4 @@
-"""公理表服务：列表 / 校验 / 导入导出 / 契约。
+"""公理表服务：CRUD / 列表筛选 / 校验 / 导入导出 / 契约。
 
 公理表是 KB 级唯一权威（D8）；本服务不读写抽象 schema 的 axioms 镜像
 （镜像同步属于 T12 merge 的职责）。
@@ -7,34 +7,106 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Optional
+import uuid
+from typing import Any, Optional
 
 from jonex_core.common.database import get_db_session
 from jonex_core.common.exceptions import (
     InvalidParameterError,
+    ResourceAlreadyExistsError,
     ResourceConflictError,
     ResourceNotFoundError,
 )
 from jonex_core.common.i18n import translate
 from jonex_core.common.tenant import require_tenant
 
-from ...models.ontology_axiom import OntologyAxiom
+from ...models.ontology_axiom import (
+    AXIOM_ORIGIN_PLATFORM,
+    AXIOM_SOURCE_MANUAL,
+    OntologyAxiom,
+)
 from ...repository.ontology_axiom_repository import OntologyAxiomRepository
 from ...repository.ontology_reasoning_rule_repository import (
     OntologyReasoningRuleRepository,
 )
-from .axiom_checks import check_axioms, has_violation
+from .axiom_checks import (
+    axiom_content_hash,
+    axiom_identity,
+    canonicalize_axiom_refs,
+    check_axioms,
+    has_violation,
+)
+from .axiom_expression import render_axiom_expression
 from .axiom_yaml import (
-    axiom_to_export_dict,
     dump_axiom_yaml,
     parse_axiom_yaml,
 )
 from .context import ReasoningContext
-from .contract import CONTRACT_VERSION, contract_payload
+from .contract import (
+    AXIOM_KINDS,
+    AXIOM_STATUS_ACTIVE,
+    AXIOM_STATUS_INACTIVE,
+    AXIOM_STATUSES,
+    CONTRACT_VERSION,
+    contract_payload,
+    normalize_axiom_status,
+)
 from .rule_checks import check_rules
 from .rule_conflicts import check_rule_conflicts
 from .schema_context import SchemaContext, load_schema_context
 from .view import build_reasoning_view
+
+_ZERO_IMPACT_SUMMARY = {
+    "entities": 0, "relations": 0, "attributes": 0, "characteristics": 0,
+}
+
+
+def _row_get(row: Any, name: str, default: Any = None) -> Any:
+    if isinstance(row, dict):
+        return row.get(name, default)
+    return getattr(row, name, default)
+
+
+def _set_row_field(row: Any, name: str, value: Any) -> None:
+    if isinstance(row, dict):
+        if name == "object_ref":
+            row["object_ref"] = value
+            row["object"] = value
+        else:
+            row[name] = value
+    else:
+        setattr(row, name, value)
+
+
+def _row_dict(row: Any) -> dict:
+    if isinstance(row, dict):
+        data = dict(row)
+        if "object" not in data and "object_ref" in data:
+            data["object"] = data.get("object_ref")
+        return data
+    to_dict = getattr(row, "to_dict", None)
+    if callable(to_dict):
+        data = to_dict()
+        if isinstance(data, dict):
+            return dict(data)
+    data: dict = {}
+    raw_dict = getattr(row, "__dict__", None)
+    if isinstance(raw_dict, dict):
+        data.update({k: v for k, v in raw_dict.items() if not k.startswith("_")})
+    if "object" not in data and "object_ref" in data:
+        data["object"] = data.get("object_ref")
+    data.pop("object_ref", None)
+    return data
+
+
+def _rule_is_active(row: Any) -> bool:
+    """规则是否生效：只看两态 status；不依赖已移除的 enabled 列。"""
+    status = str(_row_get(row, "status", "") or "").strip().lower()
+    if status != AXIOM_STATUS_ACTIVE:
+        return False
+    # 兼容尚未迁移完成的旧数据 / 旧桩对象：仅在属性存在且显式为 False 时排除。
+    enabled = _row_get(row, "enabled", None)
+    return enabled is not False
 
 
 class AxiomService:
@@ -58,7 +130,19 @@ class AxiomService:
             return SchemaContext.from_schema(schema_override)
         return await self._context_loader(tenant_id, kb_id)
 
-    async def _load_rows(self, tenant_id: str, kb_id: str) -> list[OntologyAxiom]:
+    async def _invalidate_compile_cache(self, tenant_id: str, kb_id: str) -> None:
+        """公理变化会影响读时展开，清掉 compiled/抽取侧缓存避免继续读旧层级。"""
+        try:
+            from ..ontology_compiler import OntologyCompiler
+
+            await OntologyCompiler().invalidate_cache(tenant_id, kb_id)
+        except Exception as exc:  # noqa: BLE001 — 缓存清理失败不阻断公理写入
+            logger.warning(
+                "公理变更后清编译缓存失败 tenant=%s kb=%s: %s",
+                tenant_id, kb_id, exc,
+            )
+
+    async def _load_rows(self, tenant_id: str, kb_id: str) -> list:
         async with self._session_cm() as session:
             repo = self._repo_cls(session)
             return await repo.list_by_kb(tenant_id, kb_id, limit=10_000)
@@ -69,31 +153,296 @@ class AxiomService:
             return await repo.list_by_kb(tenant_id, kb_id, limit=10_000)
 
     @staticmethod
-    def _active_rows(rows: list[OntologyAxiom]) -> list[dict]:
+    def _find_row(rows: list, axiom_key: str):
+        return next(
+            (r for r in rows if str(_row_get(r, "axiom_key", "") or "") == str(axiom_key)),
+            None,
+        )
+
+    @staticmethod
+    def _active_rows(rows: list) -> list[dict]:
+        """只取 status == active 的公理（列表 / 详情仍应返回全部含 inactive）。"""
         return [
-            row.to_dict() for row in rows
-            if str(getattr(row, "status", "") or "") == "active"
+            _row_dict(row) for row in rows
+            if normalize_axiom_status(_row_get(row, "status", ""), default="inactive")
+            == AXIOM_STATUS_ACTIVE
         ]
 
-    async def list_axioms(self, tenant_id: str, kb_id: str) -> dict:
+    @staticmethod
+    def _canonical_axiom(data: dict, context: SchemaContext, *, status=None) -> dict:
+        item = canonicalize_axiom_refs(dict(data), context)
+        effective = status if status is not None else item.get("status")
+        item["status"] = normalize_axiom_status(effective, default=AXIOM_STATUS_ACTIVE)
+        item.setdefault("subject", {})
+        item.setdefault("object", None)
+        item.setdefault("chain", [])
+        item.setdefault("facets", [])
+        return item
+
+    def _canonical_active(
+        self, rows: list, context: SchemaContext, *, exclude_key: Optional[str] = None,
+    ) -> list[dict]:
+        out: list[dict] = []
+        for row in rows:
+            data = _row_dict(row)
+            if normalize_axiom_status(data.get("status"), default="inactive") \
+                    != AXIOM_STATUS_ACTIVE:
+                continue
+            if exclude_key is not None and str(data.get("axiom_key") or "") == str(exclude_key):
+                continue
+            out.append(self._canonical_axiom(data, context, status=AXIOM_STATUS_ACTIVE))
+        return out
+
+    @staticmethod
+    def _normalize_status_input(value, *, default: Optional[str] = None) -> str:
+        raw = str(value or "").strip().lower()
+        if not raw:
+            if default is not None:
+                return normalize_axiom_status(default, default=AXIOM_STATUS_ACTIVE)
+            raise InvalidParameterError(
+                message=translate(
+                    "err.ontology_axiom.invalid_status",
+                    params={"status": raw},
+                    fallback=f"不支持的公理状态: {raw}（只允许 active / inactive）",
+                ),
+            )
+        status = normalize_axiom_status(raw, default="")
+        if status not in AXIOM_STATUSES:
+            raise InvalidParameterError(
+                message=translate(
+                    "err.ontology_axiom.invalid_status",
+                    params={"status": raw},
+                    fallback=f"不支持的公理状态: {raw}（只允许 active / inactive）",
+                ),
+            )
+        return status
+
+    @staticmethod
+    def _attribute_types(context: SchemaContext) -> dict:
+        """从 schema context 构造属性类型映射，供 datatypeFacet 的 Range 渲染。"""
+        result: dict = {}
+        attributes = getattr(context, "attributes", None) or {}
+        entities = getattr(context, "entities", None) or {}
+        for resolved, attr in attributes.items():
+            if not isinstance(resolved, tuple) or len(resolved) != 2:
+                continue
+            if not isinstance(attr, dict):
+                continue
+            owner_key, attr_key = resolved
+            owner_entity = entities.get(owner_key) or {}
+            owner_name = str(owner_entity.get("name") or owner_key)
+            attr_name = str(attr.get("name") or attr_key)
+            data_type = str(
+                attr.get("type") or attr.get("data_type") or "string"
+            ).strip().lower()
+            result[(owner_name, attr_name)] = data_type
+            result[(owner_key, attr_key)] = data_type
+            result[f"{owner_name}.{attr_name}"] = data_type
+            result[f"{owner_key}.{attr_key}"] = data_type
+        return result
+
+    def _decorate(
+        self,
+        data: dict,
+        context: SchemaContext,
+        *,
+        issues: Optional[list[dict]] = None,
+        attribute_types: Optional[dict] = None,
+    ) -> dict:
+        item = dict(data)
+        item["status"] = normalize_axiom_status(
+            item.get("status"), default=AXIOM_STATUS_ACTIVE,
+        )
+        item.setdefault("object", None)
+        item.setdefault("chain", [])
+        item.setdefault("facets", [])
+        item["expression"] = render_axiom_expression(
+            item, attribute_types if attribute_types is not None
+            else self._attribute_types(context),
+        )
+        if issues is not None:
+            item["issues"] = issues
+        return item
+
+    def _item_issues(
+        self, item: dict, context: SchemaContext, active: list[dict],
+    ) -> list[dict]:
+        canonical_item = self._canonical_axiom(item, context)
+        others = [
+            a for a in active
+            if str(a.get("axiom_key") or "") != str(canonical_item.get("axiom_key") or "")
+        ]
+        _, issues = check_axioms([canonical_item], context, others)
+        return issues
+
+    @staticmethod
+    def _issue_signature(issue: dict) -> str:
+        return json.dumps(issue, ensure_ascii=False, sort_keys=True, default=str)
+
+    @staticmethod
+    def _conflict_details(preview: dict) -> dict:
+        """1003 的 details：按契约把影响面字段放在顶层，而不是只包在 impact 里。"""
+        keys = (
+            "axiom_key", "from_status", "to_status", "has_violation",
+            "impact", "affected_rules", "new_axiom_issues", "notes",
+        )
+        return {key: preview.get(key) for key in keys if key in preview}
+
+    # ── 列表 / 详情 ─────────────────────────────────────────────
+
+    @staticmethod
+    def _keyword_haystack(
+        item: dict, context: SchemaContext, expression: str,
+    ) -> str:
+        parts: list[str] = [
+            expression,
+            str(item.get("description") or ""),
+            str(item.get("kind") or ""),
+        ]
+        refs = [item.get("subject"), item.get("object"), *(item.get("chain") or [])]
+        entities = getattr(context, "entities", None) or {}
+        relations = getattr(context, "relations", None) or {}
+        attributes = getattr(context, "attributes", None) or {}
+
+        def add_ref(ref: Any) -> None:
+            if not isinstance(ref, dict):
+                return
+            kind = str(ref.get("kind") or "").strip().lower()
+            ref_value = str(ref.get("ref") or "").strip()
+            owner = str(ref.get("owner") or "").strip()
+            if ref_value:
+                parts.append(ref_value)
+            if owner:
+                parts.append(owner)
+            try:
+                if kind == "entity":
+                    key = context.resolve_entity(ref_value)
+                    entity = entities.get(key) if key else None
+                    if isinstance(entity, dict):
+                        for field in ("name", "display_name"):
+                            if entity.get(field):
+                                parts.append(str(entity[field]))
+                        parts.extend(str(a) for a in (entity.get("aliases") or []))
+                elif kind == "relation":
+                    key = context.resolve_relation(ref_value)
+                    relation = relations.get(key) if key else None
+                    if isinstance(relation, dict):
+                        for field in ("name", "display_name"):
+                            if relation.get(field):
+                                parts.append(str(relation[field]))
+                        parts.extend(str(a) for a in (relation.get("aliases") or []))
+                elif kind == "attribute":
+                    owner_key = context.resolve_entity(owner)
+                    entity = entities.get(owner_key) if owner_key else None
+                    if isinstance(entity, dict):
+                        for field in ("name", "display_name"):
+                            if entity.get(field):
+                                parts.append(str(entity[field]))
+                        parts.extend(str(a) for a in (entity.get("aliases") or []))
+                    resolved = context.resolve_attribute(owner, ref_value)
+                    attr = attributes.get(resolved) if resolved else None
+                    if isinstance(attr, dict):
+                        for field in ("name", "display_name"):
+                            if attr.get(field):
+                                parts.append(str(attr[field]))
+            except Exception:  # noqa: BLE001 — 兼容精简 schema context 桩
+                return
+
+        for ref in refs:
+            add_ref(ref)
+        for facet in item.get("facets") or []:
+            if isinstance(facet, dict):
+                parts.append(str(facet.get("kind") or ""))
+                parts.append(str(facet.get("value") or ""))
+        return " ".join(p for p in parts if p).lower()
+
+    async def list_axioms(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        kind: Optional[str] = None,
+        status: Optional[str] = None,
+        keyword: Optional[str] = None,
+        page: Optional[int] = None,
+        page_size: Optional[int] = None,
+    ) -> dict:
         tenant_id = require_tenant(tenant_id)
         context = await self._context(tenant_id, kb_id)
         rows = await self._load_rows(tenant_id, kb_id)
-        active = self._active_rows(rows)
-        items = []
+        attribute_types = self._attribute_types(context)
+        active = self._canonical_active(rows, context)
+
+        # 左侧导航计数基于该 KB 全部未删除公理，不受筛选影响。
+        kind_counts: dict = {"all": len(rows)}
+        kind_counts.update({item: 0 for item in AXIOM_KINDS})
         for row in rows:
-            item = row.to_dict()
-            others = [a for a in active if a.get("axiom_key") != item.get("axiom_key")]
-            _, issues = check_axioms([item], context, others)
-            item["issues"] = issues
-            items.append(item)
-        return {"items": items, "total": len(items)}
+            row_kind = str(_row_get(row, "kind", "") or "")
+            if row_kind in kind_counts and row_kind != "all":
+                kind_counts[row_kind] += 1
+
+        kind_filter = str(kind or "").strip()
+        status_filter = ""
+        raw_status_filter = str(status or "").strip().lower()
+        if raw_status_filter:
+            status_filter = normalize_axiom_status(raw_status_filter, default="")
+        keyword_filter = str(keyword or "").strip().lower()
+
+        candidates: list[dict] = []
+        for row in rows:
+            data = _row_dict(row)
+            item = self._decorate(data, context, attribute_types=attribute_types)
+            if kind_filter and str(item.get("kind") or "") != kind_filter:
+                continue
+            if status_filter and item.get("status") != status_filter:
+                continue
+            if keyword_filter:
+                haystack = self._keyword_haystack(item, context, item["expression"])
+                if keyword_filter not in haystack:
+                    continue
+            candidates.append(item)
+
+        total = len(candidates)
+        paginated = page is not None or page_size is not None
+        current_page = 1
+        current_page_size = 10
+        if paginated:
+            try:
+                current_page = int(page) if page is not None else 1
+                current_page_size = int(page_size) if page_size is not None else 10
+            except (TypeError, ValueError):
+                raise InvalidParameterError(
+                    message=translate(
+                        "err.common.invalid_parameter",
+                        fallback="分页参数必须是正整数",
+                    ),
+                )
+            if current_page < 1 or current_page_size < 1:
+                raise InvalidParameterError(
+                    message=translate(
+                        "err.common.invalid_parameter",
+                        fallback="分页参数必须是正整数",
+                    ),
+                )
+            start = (current_page - 1) * current_page_size
+            candidates = candidates[start:start + current_page_size]
+
+        for item in candidates:
+            item["issues"] = self._item_issues(item, context, active)
+        result: dict = {
+            "items": candidates,
+            "total": total,
+            "kind_counts": kind_counts,
+        }
+        if paginated:
+            result["page"] = current_page
+            result["page_size"] = current_page_size
+        return result
 
     async def get_axiom(self, tenant_id: str, kb_id: str, axiom_key: str) -> dict:
         tenant_id = require_tenant(tenant_id)
         context = await self._context(tenant_id, kb_id)
         rows = await self._load_rows(tenant_id, kb_id)
-        row = next((r for r in rows if r.axiom_key == axiom_key), None)
+        row = self._find_row(rows, axiom_key)
         if row is None:
             raise ResourceNotFoundError(
                 message=translate(
@@ -102,13 +451,349 @@ class AxiomService:
                     fallback=f"公理不存在: {axiom_key}",
                 ),
             )
-        item = row.to_dict()
-        others = [a for a in self._active_rows(rows) if a.get("axiom_key") != axiom_key]
-        _, issues = check_axioms([item], context, others)
-        item["issues"] = issues
-        return item
+        active = self._canonical_active(rows, context)
+        data = _row_dict(row)
+        issues = self._item_issues(data, context, active)
+        return self._decorate(data, context, issues=issues)
 
-    # ── 状态启停（T4-UI）：preview → apply ──────────────────────
+    # ── 逐条 CRUD ──────────────────────────────────────────────
+
+    def _raise_duplicate_key(self, axiom_key: str) -> None:
+        raise ResourceAlreadyExistsError(
+            message=translate(
+                "err.ontology_axiom.key_conflict",
+                params={"axiom_key": axiom_key},
+                fallback=f"公理已存在: {axiom_key}",
+            ),
+            details={"field": "axiom_key", "value": axiom_key},
+        )
+
+    def _raise_duplicate_identity(self, existing_key: str) -> None:
+        raise ResourceAlreadyExistsError(
+            message=translate(
+                "err.ontology_axiom.identity_conflict",
+                params={"axiom_key": existing_key},
+                fallback="公理内容已存在，不能重复创建",
+            ),
+            details={
+                "field": "identity",
+                "value": existing_key,
+                "axiom_key": existing_key,
+            },
+        )
+
+    def _find_duplicate_identity(
+        self,
+        candidate: dict,
+        rows: list,
+        context: SchemaContext,
+        *,
+        exclude_key: Optional[str] = None,
+    ) -> Optional[str]:
+        identity = axiom_identity(candidate)
+        for row in rows:
+            data = _row_dict(row)
+            key = str(data.get("axiom_key") or "")
+            if exclude_key is not None and key == str(exclude_key):
+                continue
+            other = self._canonical_axiom(data, context)
+            if axiom_identity(other) == identity:
+                return key or "?"
+        return None
+
+    @staticmethod
+    def _raise_validation_violations(issues: list[dict]) -> None:
+        violations = [i for i in issues if i.get("severity") == "Violation"]
+        if not violations:
+            return
+        raise InvalidParameterError(
+            message=translate(
+                "err.ontology_axiom.validation_failed",
+                fallback="公理校验失败，未写入",
+            ),
+            details={"issues": violations[:50]},
+        )
+
+    def _raise_rule_violation(self, preview: dict) -> None:
+        raise ResourceConflictError(
+            message=translate(
+                "err.ontology_axiom.status_rule_violation",
+                fallback="公理状态变更会导致规则校验失败，请先处理受影响规则",
+            ),
+            details=self._conflict_details(preview),
+        )
+
+    async def create_axiom(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        payload: dict,
+        user_id: str = "",
+        force: bool = False,
+    ) -> dict:
+        tenant_id = require_tenant(tenant_id)
+        payload = dict(payload or {})
+        force = bool(force or payload.get("force") is True)
+        status = self._normalize_status_input(payload.get("status"), default=AXIOM_STATUS_ACTIVE)
+        context = await self._context(tenant_id, kb_id)
+        rows = await self._load_rows(tenant_id, kb_id)
+
+        axiom_key = str(payload.get("axiom_key") or "").strip() \
+            or f"ax_{uuid.uuid4().hex}"
+        if any(str(_row_get(r, "axiom_key", "") or "") == axiom_key for r in rows):
+            self._raise_duplicate_key(axiom_key)
+
+        raw = {
+            "axiom_key": axiom_key,
+            "kind": payload.get("kind"),
+            "subject": payload.get("subject"),
+            "object": payload.get("object"),
+            "chain": payload.get("chain") if payload.get("chain") is not None else [],
+            "facets": payload.get("facets") if payload.get("facets") is not None else [],
+            "status": status,
+            "source": AXIOM_SOURCE_MANUAL,
+            "origin": AXIOM_ORIGIN_PLATFORM,
+            "module": payload.get("module"),
+            "description": payload.get("description"),
+        }
+        active = self._canonical_active(rows, context)
+        normalized, issues = check_axioms([raw], context, active)
+        candidate = normalized[0]
+        candidate["source"] = AXIOM_SOURCE_MANUAL
+        candidate["origin"] = AXIOM_ORIGIN_PLATFORM
+
+        duplicate_key = self._find_duplicate_identity(candidate, rows, context)
+        if duplicate_key is not None:
+            self._raise_duplicate_identity(duplicate_key)
+        self._raise_validation_violations(issues)
+
+        if status == AXIOM_STATUS_ACTIVE:
+            next_active = [
+                *active,
+                self._canonical_axiom(candidate, context, status=AXIOM_STATUS_ACTIVE),
+            ]
+            impact = await self._evaluate_change(
+                tenant_id, kb_id, context, active, next_active,
+                axiom_key, "missing", AXIOM_STATUS_ACTIVE,
+                str(candidate.get("kind") or ""),
+            )
+            if impact.get("has_violation") and not force:
+                self._raise_rule_violation(impact)
+
+        async with self._session_cm() as session:
+            repo = self._repo_cls(session)
+            row = OntologyAxiom(
+                tenant_id=tenant_id,
+                knowledge_base_id=kb_id,
+                axiom_key=axiom_key,
+                kind=candidate.get("kind") or "",
+                subject=candidate.get("subject") or {},
+                object_ref=candidate.get("object"),
+                chain=candidate.get("chain") or [],
+                facets=candidate.get("facets") or [],
+                status=status,
+                source=AXIOM_SOURCE_MANUAL,
+                origin=AXIOM_ORIGIN_PLATFORM,
+                module=candidate.get("module"),
+                description=candidate.get("description"),
+                content_revision=1,
+                content_hash=candidate.get("content_hash"),
+                created_by=user_id or None,
+                updated_by=user_id or None,
+            )
+            await repo.create(row)
+            row_data = _row_dict(row)
+        await self._invalidate_compile_cache(tenant_id, kb_id)
+        return self._decorate(row_data, context, issues=issues)
+
+    async def update_axiom(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        axiom_key: str,
+        payload: dict,
+        user_id: str = "",
+        force: bool = False,
+    ) -> dict:
+        tenant_id = require_tenant(tenant_id)
+        payload = dict(payload or {})
+        force = bool(force or payload.get("force") is True)
+        context = await self._context(tenant_id, kb_id)
+        rows = await self._load_rows(tenant_id, kb_id)
+        row = self._find_row(rows, axiom_key)
+        if row is None:
+            raise ResourceNotFoundError(
+                message=translate(
+                    "err.ontology_axiom.not_found",
+                    params={"axiom_key": axiom_key},
+                    fallback=f"公理不存在: {axiom_key}",
+                ),
+            )
+        old_data = _row_dict(row)
+        old_revision = int(_row_get(row, "content_revision", 0) or 0)
+        expected_revision: Optional[int] = None
+        if "expected_content_revision" in payload \
+                and payload.get("expected_content_revision") is not None:
+            try:
+                expected_revision = int(payload.get("expected_content_revision"))
+            except (TypeError, ValueError):
+                raise InvalidParameterError(
+                    message=translate(
+                        "err.ontology_axiom.invalid_revision",
+                        fallback="expected_content_revision 必须是整数",
+                    ),
+                )
+            if expected_revision != old_revision:
+                raise ResourceConflictError(
+                    message=translate(
+                        "err.ontology_axiom.revision_conflict",
+                        fallback="公理内容已被修改，请刷新后重试",
+                    ),
+                    details={
+                        "expected_content_revision": expected_revision,
+                        "current_content_revision": old_revision,
+                    },
+                )
+
+        old_status = normalize_axiom_status(old_data.get("status"), default=AXIOM_STATUS_ACTIVE)
+        if "status" in payload and payload.get("status") not in (None, ""):
+            new_status = self._normalize_status_input(payload.get("status"))
+        else:
+            new_status = old_status
+
+        def pick(field: str, default=None):
+            if field in payload:
+                value = payload.get(field)
+                if field in {"chain", "facets"} and value is None:
+                    return []
+                return value
+            return old_data.get(field, default)
+
+        raw = {
+            "axiom_key": axiom_key,
+            "kind": pick("kind"),
+            "subject": pick("subject"),
+            "object": payload.get("object") if "object" in payload else old_data.get("object"),
+            "chain": pick("chain", []),
+            "facets": pick("facets", []),
+            "status": new_status,
+            "source": old_data.get("source") or AXIOM_SOURCE_MANUAL,
+            "origin": old_data.get("origin") or AXIOM_ORIGIN_PLATFORM,
+            "module": pick("module"),
+            "description": pick("description"),
+        }
+        active_others = self._canonical_active(rows, context, exclude_key=axiom_key)
+        normalized, issues = check_axioms([raw], context, active_others)
+        candidate = normalized[0]
+
+        duplicate_key = self._find_duplicate_identity(
+            candidate, rows, context, exclude_key=axiom_key,
+        )
+        if duplicate_key is not None:
+            self._raise_duplicate_identity(duplicate_key)
+
+        old_canonical = self._canonical_axiom(old_data, context)
+        old_identity = axiom_identity(old_canonical)
+        new_identity = axiom_identity(candidate)
+        self._raise_validation_violations(issues)
+
+        needs_rule_check = (
+            new_status == AXIOM_STATUS_ACTIVE
+            and (old_status != AXIOM_STATUS_ACTIVE or old_identity != new_identity)
+        )
+        if needs_rule_check:
+            current_active = self._canonical_active(rows, context)
+            next_active = list(active_others)
+            if new_status == AXIOM_STATUS_ACTIVE:
+                next_active.append(self._canonical_axiom(
+                    candidate, context, status=AXIOM_STATUS_ACTIVE,
+                ))
+            impact = await self._evaluate_change(
+                tenant_id, kb_id, context, current_active, next_active,
+                axiom_key, old_status, new_status,
+                str(candidate.get("kind") or ""),
+            )
+            if impact.get("has_violation") and not force:
+                self._raise_rule_violation(impact)
+
+        new_hash = candidate.get("content_hash") or axiom_content_hash(candidate)
+        old_hash = axiom_content_hash(old_canonical)
+        content_changed = old_hash != new_hash
+
+        async with self._session_cm() as session:
+            repo = self._repo_cls(session)
+            current = await repo.get_by_key(tenant_id, kb_id, axiom_key)
+            if current is None:
+                raise ResourceNotFoundError(
+                    message=translate(
+                        "err.ontology_axiom.not_found",
+                        params={"axiom_key": axiom_key},
+                        fallback=f"公理不存在: {axiom_key}",
+                    ),
+                )
+            if expected_revision is not None:
+                current_revision = int(_row_get(current, "content_revision", 0) or 0)
+                if current_revision != expected_revision:
+                    raise ResourceConflictError(
+                        message=translate(
+                            "err.ontology_axiom.revision_conflict",
+                            fallback="公理内容已被修改，请刷新后重试",
+                        ),
+                        details={
+                            "expected_content_revision": expected_revision,
+                            "current_content_revision": current_revision,
+                        },
+                    )
+            _set_row_field(current, "kind", candidate.get("kind") or "")
+            _set_row_field(current, "subject", candidate.get("subject") or {})
+            _set_row_field(current, "object_ref", candidate.get("object"))
+            _set_row_field(current, "chain", candidate.get("chain") or [])
+            _set_row_field(current, "facets", candidate.get("facets") or [])
+            _set_row_field(current, "status", new_status)
+            _set_row_field(current, "source", raw.get("source") or AXIOM_SOURCE_MANUAL)
+            _set_row_field(current, "origin", raw.get("origin") or AXIOM_ORIGIN_PLATFORM)
+            _set_row_field(current, "module", candidate.get("module"))
+            _set_row_field(current, "description", candidate.get("description"))
+            if content_changed:
+                _set_row_field(
+                    current, "content_revision",
+                    int(_row_get(current, "content_revision", 0) or 0) + 1,
+                )
+            _set_row_field(current, "content_hash", new_hash)
+            _set_row_field(current, "updated_by", user_id or None)
+            row_data = _row_dict(current)
+        # 部分桩对象的 to_dict 不会回读刚设置的属性，显式兜底同步关键字段。
+        row_data["status"] = new_status
+        row_data["content_hash"] = new_hash
+        await self._invalidate_compile_cache(tenant_id, kb_id)
+        return self._decorate(row_data, context, issues=issues)
+
+    async def delete_axiom(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        axiom_key: str,
+        user_id: str = "",
+    ) -> dict:
+        tenant_id = require_tenant(tenant_id)
+        async with self._session_cm() as session:
+            repo = self._repo_cls(session)
+            row = await repo.get_by_key(tenant_id, kb_id, axiom_key)
+            if row is None:
+                raise ResourceNotFoundError(
+                    message=translate(
+                        "err.ontology_axiom.not_found",
+                        params={"axiom_key": axiom_key},
+                        fallback=f"公理不存在: {axiom_key}",
+                    ),
+                )
+            if user_id and hasattr(row, "updated_by"):
+                _set_row_field(row, "updated_by", user_id or None)
+            await repo.delete_soft(row, tenant_id)
+        await self._invalidate_compile_cache(tenant_id, kb_id)
+        return {"deleted": True}
+
+    # ── 状态启停（两态）：preview → apply ────────────────────────
 
     @staticmethod
     def _status_fingerprint(active: list[dict], context: SchemaContext) -> str:
@@ -118,16 +803,14 @@ class AxiomService:
                  a.get("content_hash"), a.get("status")]
                 for a in active
             ],
-            "entities": sorted(context.entities),
-            "relations": sorted(context.relations),
-            "attributes": sorted([list(key) for key in context.attributes]),
+            "entities": sorted(getattr(context, "entities", None) or {}),
+            "relations": sorted(getattr(context, "relations", None) or {}),
+            "attributes": sorted([
+                list(key) for key in (getattr(context, "attributes", None) or {})
+            ]),
         }
         raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
-
-    @staticmethod
-    def _issue_signature(issue: dict) -> str:
-        return json.dumps(issue, ensure_ascii=False, sort_keys=True, default=str)
 
     @classmethod
     def _group_issues(cls, issues: list[dict]) -> dict[str, dict[str, dict]]:
@@ -156,72 +839,19 @@ class AxiomService:
             })
         return changes
 
-    async def preview_axiom_status(
-        self, tenant_id: str, kb_id: str, axiom_key: str, status: str,
+    async def _evaluate_change(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        context: SchemaContext,
+        current_active: list[dict],
+        next_active: list[dict],
+        axiom_key: str,
+        from_status: str,
+        to_status: str,
+        kind: str,
     ) -> dict:
-        """预览启用/停用的读时展开变化与规则校验变化；不写库。"""
-        tenant_id = require_tenant(tenant_id)
-        status = str(status or "").strip().lower()
-        if status not in {"active", "proposed"}:
-            raise InvalidParameterError(
-                message=translate(
-                    "err.ontology_axiom.invalid_status",
-                    params={"status": status},
-                    fallback=f"不支持的公理状态: {status}（只允许 active / proposed）",
-                ),
-            )
-        context = await self._context(tenant_id, kb_id)
-        rows = await self._load_rows(tenant_id, kb_id)
-        row = next((r for r in rows if r.axiom_key == axiom_key), None)
-        if row is None:
-            raise ResourceNotFoundError(
-                message=translate(
-                    "err.ontology_axiom.not_found",
-                    params={"axiom_key": axiom_key},
-                    fallback=f"公理不存在: {axiom_key}",
-                ),
-            )
-
-        from_status = str(row.status or "")
-        current_active = self._active_rows(rows)
-        next_active = []
-        for item in rows:
-            data = item.to_dict()
-            if item.axiom_key == axiom_key:
-                if status == "active":
-                    data["status"] = "active"
-                    next_active.append(data)
-                continue
-            if str(item.status or "") == "active":
-                next_active.append(data)
-
-        current_rejected = [
-            item.to_dict() for item in rows if str(item.status or "") == "rejected"
-        ]
-        next_rejected = [
-            item for item in current_rejected
-            if item.get("axiom_key") != axiom_key
-        ]
-
-        if from_status == status:
-            return {
-                "axiom_key": axiom_key,
-                "from_status": from_status,
-                "to_status": status,
-                "unchanged": True,
-                "axiom": row.to_dict(),
-                "impact": {
-                    "entities": [], "relations": [], "attributes": [],
-                    "characteristics": [],
-                    "summary": {"entities": 0, "relations": 0,
-                                "attributes": 0, "characteristics": 0},
-                },
-                "affected_rules": [],
-                "new_axiom_issues": [],
-                "has_violation": False,
-                "notes": [],
-            }
-
+        """计算读时展开变化 + 公理自身重校验 + 规则影响面（create/update/status 共用）。"""
         current_ctx = ReasoningContext(
             merged_schema=context.schema or {},
             axioms=current_active,
@@ -269,7 +899,7 @@ class AxiomService:
             },
         }
 
-        # 公理自身重校验：启用一条 proposed 公理可能引入环 / 互斥冲突。
+        # 公理自身重校验：启用 / 修改生效公理可能引入环 / 互斥冲突。
         _, current_ax_issues = check_axioms(current_active, context)
         _, next_ax_issues = check_axioms(next_active, context)
         current_ax_sigs = {
@@ -280,38 +910,29 @@ class AxiomService:
             if self._issue_signature(issue) not in current_ax_sigs
         ]
 
-        # 规则重校验：只关心 active && enabled 的规则（真正会执行的集合）。
+        # 规则重校验：只关心 active 规则（不依赖已移除的 enabled 列）。
         rule_rows = [
             r for r in await self._load_rule_rows(tenant_id, kb_id)
-            if str(getattr(r, "status", "") or "") == "active"
-            and getattr(r, "enabled", True) is not False
+            if _rule_is_active(r)
         ]
-        raw_rules = [r.to_dict() for r in rule_rows]
-        before_norm, before_issues = check_rules(
-            raw_rules, context, current_active,
-        )
-        after_norm, after_issues = check_rules(
-            raw_rules, context, next_active,
-        )
+        raw_rules = [_row_dict(r) for r in rule_rows]
+        before_norm, before_issues = check_rules(raw_rules, context, current_active)
+        after_norm, after_issues = check_rules(raw_rules, context, next_active)
         before_issues.extend(check_rule_conflicts(
-            before_norm, context,
-            active_axioms=current_active,
-            rejected_axioms=current_rejected,
+            before_norm, context, active_axioms=current_active,
         ))
         after_issues.extend(check_rule_conflicts(
-            after_norm, context,
-            active_axioms=next_active,
-            rejected_axioms=next_rejected,
+            after_norm, context, active_axioms=next_active,
         ))
         before_by_rule = self._group_issues(before_issues)
         after_by_rule = self._group_issues(after_issues)
 
         affected_rules: list[dict] = []
-        has_violation = any(
+        has_any_violation = any(
             issue.get("severity") == "Violation" for issue in new_axiom_issues
         )
         for rule in rule_rows:
-            key = rule.rule_key
+            key = str(_row_get(rule, "rule_key", "") or "")
             before = before_by_rule.get(key, {})
             after = after_by_rule.get(key, {})
             new_issues = [
@@ -323,18 +944,18 @@ class AxiomService:
             if not new_issues and not resolved_issues:
                 continue
             if any(i.get("severity") == "Violation" for i in new_issues):
-                has_violation = True
+                has_any_violation = True
             affected_rules.append({
                 "rule_key": key,
-                "name": rule.name,
-                "status": rule.status,
-                "enabled": rule.enabled is not False,
+                "name": str(_row_get(rule, "name", "") or key),
+                "status": normalize_axiom_status(
+                    _row_get(rule, "status", ""), default=AXIOM_STATUS_INACTIVE,
+                ),
                 "new_issues": new_issues,
                 "resolved_issues": resolved_issues,
             })
 
         notes: list[str] = []
-        kind = str(row.kind or "")
         if kind in {"propertyChain", "datatypeFacet"}:
             notes.append("display_only")
         if kind in {"disjointWith", "equivalentClass"}:
@@ -345,15 +966,96 @@ class AxiomService:
         return {
             "axiom_key": axiom_key,
             "from_status": from_status,
-            "to_status": status,
-            "unchanged": False,
-            "axiom": row.to_dict(),
+            "to_status": to_status,
             "impact": impact,
             "affected_rules": affected_rules,
             "new_axiom_issues": new_axiom_issues,
-            "has_violation": has_violation,
+            "has_violation": has_any_violation,
             "notes": notes,
         }
+
+    async def _preview_status_internal(
+        self, tenant_id: str, kb_id: str, axiom_key: str, status: str,
+    ):
+        tenant_id = require_tenant(tenant_id)
+        target_status = self._normalize_status_input(status)
+        context = await self._context(tenant_id, kb_id)
+        rows = await self._load_rows(tenant_id, kb_id)
+        row = self._find_row(rows, axiom_key)
+        if row is None:
+            raise ResourceNotFoundError(
+                message=translate(
+                    "err.ontology_axiom.not_found",
+                    params={"axiom_key": axiom_key},
+                    fallback=f"公理不存在: {axiom_key}",
+                ),
+            )
+
+        row_data = _row_dict(row)
+        from_status = normalize_axiom_status(
+            row_data.get("status"), default=AXIOM_STATUS_ACTIVE,
+        )
+        current_active = self._canonical_active(rows, context)
+
+        if from_status == target_status:
+            base = {**row_data, "status": from_status}
+            issues = self._item_issues(base, context, current_active)
+            axiom = self._decorate(base, context, issues=issues)
+            preview = {
+                "axiom_key": axiom_key,
+                "from_status": from_status,
+                "to_status": target_status,
+                "status": target_status,
+                "unchanged": True,
+                "axiom": axiom,
+                "impact": {
+                    "entities": [], "relations": [], "attributes": [],
+                    "characteristics": [],
+                    "summary": dict(_ZERO_IMPACT_SUMMARY),
+                },
+                "affected_rules": [],
+                "new_axiom_issues": [],
+                "has_violation": False,
+                "notes": [],
+            }
+            return context, rows, preview
+
+        next_active: list[dict] = []
+        for item_row in rows:
+            item_data = _row_dict(item_row)
+            item_key = str(item_data.get("axiom_key") or "")
+            if item_key == str(axiom_key):
+                if target_status == AXIOM_STATUS_ACTIVE:
+                    next_active.append(self._canonical_axiom(
+                        item_data, context, status=AXIOM_STATUS_ACTIVE,
+                    ))
+                continue
+            if normalize_axiom_status(item_data.get("status"), default="inactive") \
+                    == AXIOM_STATUS_ACTIVE:
+                next_active.append(self._canonical_axiom(
+                    item_data, context, status=AXIOM_STATUS_ACTIVE,
+                ))
+
+        kind = str(row_data.get("kind") or "")
+        preview = await self._evaluate_change(
+            tenant_id, kb_id, context, current_active, next_active,
+            axiom_key, from_status, target_status, kind,
+        )
+        base = {**row_data, "status": from_status}
+        issues = self._item_issues(base, context, current_active)
+        preview["axiom"] = self._decorate(base, context, issues=issues)
+        preview["unchanged"] = False
+        preview["status"] = target_status
+        return context, rows, preview
+
+    async def preview_axiom_status(
+        self, tenant_id: str, kb_id: str, axiom_key: str, status: str,
+    ) -> dict:
+        """预览启用/停用的读时展开变化与规则校验变化；不写库。"""
+        _, _, preview = await self._preview_status_internal(
+            tenant_id, kb_id, axiom_key, status,
+        )
+        return preview
 
     async def set_axiom_status(
         self,
@@ -361,19 +1063,22 @@ class AxiomService:
         kb_id: str,
         axiom_key: str,
         status: str,
-        *,
         user_id: str = "",
         force: bool = False,
         expected_status: Optional[str] = None,
     ) -> dict:
-        """启用/停用公理；有新增规则 Violation 时默认阻断，force=True 才放行。"""
-        preview = await self.preview_axiom_status(
+        """启用/停用公理；置 active 有新增规则 Violation 时默认阻断，force=True 放行。"""
+        tenant_id = require_tenant(tenant_id)
+        context, rows, preview = await self._preview_status_internal(
             tenant_id, kb_id, axiom_key, status,
         )
+        target_status = preview["to_status"]
         if preview.get("unchanged"):
             return {**preview, "applied": False}
+        # 关闭直接成功；只有置 active 才会因规则冲突被阻断。
+        if target_status == AXIOM_STATUS_ACTIVE and preview.get("has_violation") and not force:
+            self._raise_rule_violation(preview)
 
-        tenant_id = require_tenant(tenant_id)
         async with self._session_cm() as session:
             repo = self._repo_cls(session)
             row = await repo.get_by_key(tenant_id, kb_id, axiom_key)
@@ -385,27 +1090,57 @@ class AxiomService:
                         fallback=f"公理不存在: {axiom_key}",
                     ),
                 )
-            if expected_status and str(row.status or "") != str(expected_status):
-                raise ResourceConflictError(
-                    message=translate(
-                        "err.ontology_axiom.status_conflict",
-                        fallback="公理状态已被其他操作修改，请刷新后重试",
-                    ),
-                    details={"current_status": row.status},
-                )
-            if preview["has_violation"] and not force:
-                raise ResourceConflictError(
-                    message=translate(
-                        "err.ontology_axiom.status_rule_violation",
-                        fallback="公理状态变更会导致规则校验失败，请先处理受影响规则",
-                    ),
-                    details={"impact": preview},
-                )
-            row.status = (status or "").strip().lower()
-            row.updated_by = user_id or None
-            axiom = row.to_dict()
+            current_status = normalize_axiom_status(
+                _row_get(row, "status", ""), default=AXIOM_STATUS_ACTIVE,
+            )
+            if expected_status is not None:
+                expected = normalize_axiom_status(expected_status, default="")
+                if current_status != expected:
+                    raise ResourceConflictError(
+                        message=translate(
+                            "err.ontology_axiom.status_conflict",
+                            fallback="公理状态已被其他操作修改，请刷新后重试",
+                        ),
+                        details={"current_status": current_status},
+                    )
+            _set_row_field(row, "status", target_status)
+            _set_row_field(row, "updated_by", user_id or None)
+            row_data = _row_dict(row)
+        row_data["status"] = target_status
+        others = self._canonical_active(rows, context, exclude_key=axiom_key)
+        new_active = list(others)
+        if target_status == AXIOM_STATUS_ACTIVE:
+            new_active.append(self._canonical_axiom(
+                row_data, context, status=AXIOM_STATUS_ACTIVE,
+            ))
+        issues = self._item_issues(row_data, context, new_active)
+        axiom = self._decorate(row_data, context, issues=issues)
+        await self._invalidate_compile_cache(tenant_id, kb_id)
+        return {**preview, "axiom": axiom, "status": target_status, "applied": True}
 
-        return {**preview, "axiom": axiom, "applied": True}
+    # ── 校验 / 导入导出 ─────────────────────────────────────────
+
+    @staticmethod
+    def _normalized_api_dict(axiom: dict) -> dict:
+        out: dict = {
+            "axiom_key": axiom.get("axiom_key"),
+            "kind": axiom.get("kind"),
+            "subject": axiom.get("subject") or {},
+            "object": axiom.get("object"),
+            "chain": axiom.get("chain") or [],
+            "facets": axiom.get("facets") or [],
+            "status": normalize_axiom_status(
+                axiom.get("status"), default=AXIOM_STATUS_ACTIVE,
+            ),
+            "source": axiom.get("source") or "imported",
+            "origin": axiom.get("origin") or "imported",
+            "description": axiom.get("description"),
+        }
+        if axiom.get("module"):
+            out["module"] = axiom.get("module")
+        if axiom.get("base_revision") is not None:
+            out["base_revision"] = axiom.get("base_revision")
+        return out
 
     async def validate_axioms(
         self, tenant_id: str, kb_id: str, payload: dict,
@@ -422,10 +1157,27 @@ class AxiomService:
                 ),
                 details={"errors": parse_errors},
             )
-        normalized, issues = check_axioms(raw, context, self._active_rows(rows))
+        active = self._canonical_active(rows, context)
+        normalized, issues = check_axioms(raw, context, active)
+        by_key: dict[str, list[dict]] = {}
+        for issue in issues:
+            target_key = (issue.get("target") or {}).get("id") or ""
+            if target_key:
+                by_key.setdefault(target_key, []).append(issue)
+        attribute_types = self._attribute_types(context)
+        items: list[dict] = []
+        for axiom in normalized:
+            key = str(axiom.get("axiom_key") or "")
+            item = self._normalized_api_dict(axiom)
+            item = self._decorate(
+                item, context,
+                issues=by_key.get(key, []),
+                attribute_types=attribute_types,
+            )
+            items.append(item)
         return {
             "contract_version": CONTRACT_VERSION,
-            "axioms": [axiom_to_export_dict(a) for a in normalized],
+            "axioms": items,
             "issues": issues,
             "has_violation": has_violation(issues),
             "warnings": parse_warnings,
@@ -494,8 +1246,10 @@ class AxiomService:
 
         context = await self._context(tenant_id, kb_id, schema_override)
         rows = await self._load_rows(tenant_id, kb_id)
-        existing_by_key = {row.axiom_key: row for row in rows}
-        existing_active = self._active_rows(rows)
+        existing_by_key = {
+            str(_row_get(row, "axiom_key", "") or ""): row for row in rows
+        }
+        existing_active = self._canonical_active(rows, context)
         normalized, issues = check_axioms(axioms, context, existing_active)
         if has_violation(issues) and not dry_run:
             violations = [i for i in issues if i.get("severity") == "Violation"]
@@ -507,8 +1261,14 @@ class AxiomService:
                 details={"issues": violations[:50]},
             )
 
+        existing_hashes: dict[str, str] = {}
+        for key, row in existing_by_key.items():
+            canonical_row = self._canonical_axiom(_row_dict(row), context)
+            existing_hashes[key] = axiom_content_hash(canonical_row)
+
         plan = self._build_plan(
             normalized, existing_by_key, mode=mode, removed=removed,
+            existing_hashes=existing_hashes, context=context,
         )
         if dry_run:
             return {
@@ -533,10 +1293,14 @@ class AxiomService:
                 if item["action"] == "unchanged":
                     continue
                 if item["action"] == "reject":
+                    # 两态后不再写 rejected；被移除的旧公理统一置 inactive。
                     if existing is not None:
-                        existing.status = "rejected"
-                        existing.content_revision = int(existing.content_revision or 0) + 1
-                        existing.updated_by = user_id or None
+                        old_hash = axiom_content_hash(self._canonical_axiom(
+                            _row_dict(existing), context,
+                        ))
+                        _set_row_field(existing, "status", AXIOM_STATUS_INACTIVE)
+                        _set_row_field(existing, "content_hash", old_hash)
+                        _set_row_field(existing, "updated_by", user_id or None)
                     continue
                 if item["action"] == "conflict":
                     continue
@@ -551,7 +1315,7 @@ class AxiomService:
                         object_ref=axiom.get("object"),
                         chain=axiom.get("chain") or [],
                         facets=axiom.get("facets") or [],
-                        status=axiom.get("status") or "active",
+                        status=axiom.get("status") or AXIOM_STATUS_ACTIVE,
                         source=axiom.get("source") or "imported",
                         origin=axiom.get("origin") or "imported",
                         module=axiom.get("module"),
@@ -559,28 +1323,45 @@ class AxiomService:
                         content_revision=1,
                         content_hash=axiom.get("content_hash"),
                         created_by=user_id or None,
+                        updated_by=user_id or None,
                     )
                     await repo.create(row)
+                    written.append({"axiom_key": key, "content_revision": 1})
                 else:
-                    existing.kind = axiom["kind"]
-                    existing.subject = axiom.get("subject") or {}
-                    existing.object_ref = axiom.get("object")
-                    existing.chain = axiom.get("chain") or []
-                    existing.facets = axiom.get("facets") or []
-                    existing.status = axiom.get("status") or "active"
-                    existing.source = axiom.get("source") or "imported"
-                    existing.origin = axiom.get("origin") or "imported"
-                    existing.module = axiom.get("module")
-                    existing.description = axiom.get("description")
-                    existing.content_revision = int(existing.content_revision or 0) + 1
-                    existing.content_hash = axiom.get("content_hash")
-                    existing.updated_by = user_id or None
-                written.append({
-                    "axiom_key": key,
-                    "content_revision": (
-                        int(existing.content_revision) if existing is not None else 1
-                    ),
-                })
+                    old_row = _row_dict(existing)
+                    old_hash = axiom_content_hash(
+                        self._canonical_axiom(old_row, context),
+                    )
+                    new_hash = axiom.get("content_hash") \
+                        or axiom_content_hash(axiom)
+                    content_changed = old_hash != new_hash
+                    _set_row_field(existing, "kind", axiom["kind"])
+                    _set_row_field(existing, "subject", axiom.get("subject") or {})
+                    _set_row_field(existing, "object_ref", axiom.get("object"))
+                    _set_row_field(existing, "chain", axiom.get("chain") or [])
+                    _set_row_field(existing, "facets", axiom.get("facets") or [])
+                    _set_row_field(
+                        existing, "status",
+                        axiom.get("status") or AXIOM_STATUS_ACTIVE,
+                    )
+                    _set_row_field(existing, "source", axiom.get("source") or "imported")
+                    _set_row_field(existing, "origin", axiom.get("origin") or "imported")
+                    _set_row_field(existing, "module", axiom.get("module"))
+                    _set_row_field(existing, "description", axiom.get("description"))
+                    if content_changed:
+                        _set_row_field(
+                            existing, "content_revision",
+                            int(_row_get(existing, "content_revision", 0) or 0) + 1,
+                        )
+                    _set_row_field(existing, "content_hash", new_hash)
+                    _set_row_field(existing, "updated_by", user_id or None)
+                    written.append({
+                        "axiom_key": key,
+                        "content_revision": int(
+                            _row_get(existing, "content_revision", 1) or 1
+                        ),
+                    })
+        await self._invalidate_compile_cache(tenant_id, kb_id)
         return {
             "dry_run": False,
             "contract_version": CONTRACT_VERSION,
@@ -606,16 +1387,19 @@ class AxiomService:
     @staticmethod
     def _build_plan(
         normalized: list[dict],
-        existing_by_key: dict[str, OntologyAxiom],
+        existing_by_key: dict[str, Any],
         *,
         mode: str,
         removed: list[str],
+        existing_hashes: Optional[dict[str, str]] = None,
+        context: Optional[SchemaContext] = None,
     ) -> dict:
         items: list[dict] = []
         summary = {
             "create": 0, "update": 0, "unchanged": 0,
             "reject": 0, "conflict": 0,
         }
+        existing_hashes = existing_hashes or {}
         incoming_keys = set()
         for axiom in normalized:
             key = axiom["axiom_key"]
@@ -623,17 +1407,36 @@ class AxiomService:
             existing = existing_by_key.get(key)
             if existing is None:
                 action = "create"
-            elif (existing.content_hash or "") == (axiom.get("content_hash") or ""):
-                action = "unchanged"
-            elif mode == "replace":
-                action = "update"
             else:
-                base = axiom.get("base_revision")
-                if base is None or int(base) < int(existing.content_revision or 0):
-                    # 无基线或基线落后：这一条视为双侧编辑冲突，跳过待人工处理。
-                    action = "conflict"
+                existing_data = _row_dict(existing)
+                old_status = normalize_axiom_status(
+                    existing_data.get("status"), default=AXIOM_STATUS_ACTIVE,
+                )
+                if key in existing_hashes:
+                    old_hash = existing_hashes[key]
                 else:
+                    if context is not None:
+                        old_hash = axiom_content_hash(canonicalize_axiom_refs(
+                            existing_data, context,
+                        ))
+                    else:
+                        old_hash = str(existing_data.get("content_hash") or "")
+                new_hash = str(axiom.get("content_hash") or "")
+                new_status = normalize_axiom_status(
+                    axiom.get("status"), default=AXIOM_STATUS_ACTIVE,
+                )
+                if old_hash == new_hash and old_status == new_status:
+                    action = "unchanged"
+                elif mode == "replace":
                     action = "update"
+                else:
+                    base = axiom.get("base_revision")
+                    current_revision = int(existing_data.get("content_revision") or 0)
+                    if base is None or int(base) < current_revision:
+                        # 无基线或基线落后：这一条视为双侧编辑冲突，跳过待人工处理。
+                        action = "conflict"
+                    else:
+                        action = "update"
             summary[action] += 1
             items.append({"axiom_key": key, "action": action, "axiom": axiom})
 
@@ -655,7 +1458,7 @@ class AxiomService:
     async def export_axioms(self, tenant_id: str, kb_id: str) -> dict:
         tenant_id = require_tenant(tenant_id)
         rows = await self._load_rows(tenant_id, kb_id)
-        axioms = [row.to_dict() for row in rows]
+        axioms = [_row_dict(row) for row in rows]
         return {
             "filename": f"{kb_id}_ontology_axioms.yaml",
             "yaml_text": dump_axiom_yaml(axioms, kb_id),

@@ -55,6 +55,39 @@ def _redact_internal(value: Any, keys: frozenset[str]) -> Any:
 _DOCUMENT_INTERNAL_KEYS = frozenset({
     "tenant_id", "storage_key", "file_path", "raw_url", "rag_doc_ids",
 })
+#: 文档详情对外字段白名单（fail-closed）：未列出的键一律不返回。
+_PUBLIC_DOCUMENT_KEYS = frozenset({
+    "id",
+    "file_name",
+    "file_size",
+    "mime_type",
+    "knowledge_base_id",
+    "status",
+    "archived_at",
+    "error_message",
+    "error_code",
+    "error_params",
+    "ontology_status",
+    "ontology_error",
+    "ontology_retry_count",
+    "content_generation",
+    "ontology_target_schema_version",
+    "ontology_applied_schema_version",
+    "ontology_applied_schema_hash",
+    "llm_wiki_compile_status",
+    "llm_wiki_compile_error",
+    "llm_wiki_target_schema_version",
+    "llm_wiki_applied_schema_version",
+    "folder_id",
+    "data_source_type",
+    "created_at",
+    "updated_at",
+})
+#: 关系更新允许字段（与仓储 ``update_relation`` 一致）。
+_RELATION_UPDATE_FIELDS = frozenset({"relation_type", "attributes"})
+_ONTOLOGY_REASONING_LIMIT_MIN = 1
+_ONTOLOGY_REASONING_LIMIT_MAX = 1000
+_ONTOLOGY_REASONING_LIMIT_DEFAULT = 200
 _ONTOLOGY_INTERNAL_KEYS = frozenset({
     "tenant_id", "doc_ids", "raw_url", "storage_key", "file_path",
     "element_id", "neo4j_id", "internal_id",
@@ -77,6 +110,21 @@ def _require_nonblank(data: dict[str, Any], key: str, message: str) -> str:
     if not value:
         raise InvalidParameterError(message=message)
     return value
+
+
+def _require_nonblank_str(data: dict[str, Any], key: str, message: str) -> str:
+    """严格必填非空字符串：非字符串（含 list/dict/int）不做 str() 强转，直接 400。"""
+    value = data.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise InvalidParameterError(message=message)
+    return value.strip()
+
+
+def _project_document(result: Any) -> dict[str, Any]:
+    """文档详情显式白名单投影：内部存储/图/元数据字段一概不返回。"""
+    if not isinstance(result, dict):
+        return {}
+    return {k: result[k] for k in _PUBLIC_DOCUMENT_KEYS if k in result}
 
 
 def _operation_hash(action: str, target_type: str, target_id: str, payload: dict) -> str:
@@ -198,7 +246,7 @@ async def manage_knowledge_base(
     )
     kb_service = KnowledgeInfoService()
     if operation == "create":
-        name = _require_nonblank(
+        name = _require_nonblank_str(
             data, "name",
             _err("err.open_api.kb_name_required", "缺少知识库名称 name"),
         )
@@ -234,23 +282,45 @@ async def manage_knowledge_base(
         )
     else:
         by_service = grants.get("knowledge_bases")
-        granted = {
-            key
+        mappings = [
+            mapping
             for mapping in (by_service.values() if isinstance(by_service, dict) else [])
             if isinstance(mapping, dict)
-            for key in mapping
-        }
+        ]
+        granted = {key for mapping in mappings for key in mapping}
         if kb_id not in granted:
             raise ResourceNotFoundError(
                 message=_err("err.open_api.kb_not_found", "知识库不存在")
             )
+        can_write = any(
+            isinstance(mapping.get(kb_id), dict)
+            and bool(mapping[kb_id].get("can_write"))
+            for mapping in mappings
+        )
+        if not can_write:
+            raise PermissionDeniedError(
+                message=_err("err.open_api.kb_write_denied", "该开放 API Key 无写入权限")
+            )
     # 只允许编辑名称与描述；space/owner/status/ingest_backend 等一律不可改。
-    payload = {k: data[k] for k in ("name", "description") if k in data}
+    payload: dict[str, Any] = {}
+    if "name" in data:
+        payload["name"] = _require_nonblank_str(
+            data, "name",
+            _err("err.open_api.kb_name_required", "缺少知识库名称 name"),
+        )
+    if "description" in data:
+        description = data["description"]
+        if description is not None and not isinstance(description, str):
+            raise InvalidParameterError(
+                message=_err("err.open_api.invalid_argument", "请求参数无效")
+            )
+        payload["description"] = description
     if not payload:
         raise InvalidParameterError(
             message=_err("err.open_api.invalid_argument", "请求参数无效")
         )
-    return await kb_service.update(kb_id, tenant_id, payload)
+    result = await kb_service.update(kb_id, tenant_id, payload)
+    return _redact_internal(result, _DOCUMENT_INTERNAL_KEYS)
 
 
 # ---------------------------------------------------------------------------
@@ -337,6 +407,7 @@ async def manage_service(
         data, "service_id",
         _err("err.open_api.service_required", "缺少 service_id"),
     )
+    runtime._require_service_grant(grants, service_id, level="call")
     service_space_id = await runtime._service_space_id(tenant_id, service_id)
     runtime._assert_key_space_matches(service_space_id, key_space_id)
     if runtime._is_resource_model(grants):
@@ -393,7 +464,7 @@ async def get_document(
     result = await DocumentService().get_document(
         tenant_id, document_id, {"knowledge_base_id": kb_id},
     )
-    return _redact_internal(result, _DOCUMENT_INTERNAL_KEYS)
+    return _project_document(result)
 
 
 async def parse_document(
@@ -407,6 +478,7 @@ async def parse_document(
             data,
             action="open_api_parse_document",
             permission="knowledge.parse",
+            write=True,
         )
     )
     await service._load_owned_document(tenant_id, document_id, kb_id)
@@ -458,6 +530,9 @@ async def read_ontology(
             action="open_api_read_ontology",
             permission="ontology.read",
         )
+    )
+    await runtime._require_kb_ontology_features(
+        tenant_id, kb_id, action="open_api_read_ontology",
     )
     kind = str(data.get("kind") or "entity_types").strip().lower()
     payload: dict[str, Any] = {"knowledge_base_id": kb_id}
@@ -516,13 +591,59 @@ async def ontology_reasoning(
             permission="ontology.reasoning",
         )
     )
+    raw_limit = data.get("limit")
+    if raw_limit is None:
+        limit = _ONTOLOGY_REASONING_LIMIT_DEFAULT
+    elif (
+        isinstance(raw_limit, bool)
+        or not isinstance(raw_limit, int)
+        or not (
+            _ONTOLOGY_REASONING_LIMIT_MIN
+            <= raw_limit
+            <= _ONTOLOGY_REASONING_LIMIT_MAX
+        )
+    ):
+        raise InvalidParameterError(
+            message=_err("err.open_api.invalid_argument", "请求参数无效")
+        )
+    else:
+        limit = raw_limit
+
+    raw_rule_keys = data.get("rule_keys")
+    rule_keys: Optional[list[str]] = None
+    if raw_rule_keys is not None:
+        if not isinstance(raw_rule_keys, list):
+            raise InvalidParameterError(
+                message=_err("err.open_api.invalid_argument", "请求参数无效")
+            )
+        rule_keys = []
+        for item in raw_rule_keys:
+            if not isinstance(item, str) or not item.strip():
+                raise InvalidParameterError(
+                    message=_err("err.open_api.invalid_argument", "请求参数无效")
+                )
+            rule_keys.append(item.strip())
+
+    raw_anchor = data.get("anchor_entity")
+    if raw_anchor is not None and not isinstance(raw_anchor, str):
+        raise InvalidParameterError(
+            message=_err("err.open_api.invalid_argument", "请求参数无效")
+        )
+    anchor_entity = (raw_anchor or "").strip()
+
+    await runtime._require_kb_ontology_features(
+        tenant_id,
+        kb_id,
+        action="open_api_ontology_reasoning",
+        require_reasoning=True,
+    )
     result = await RuleService().preview_reasoning(
         tenant_id,
         kb_id,
-        rule_keys=data.get("rule_keys"),
+        rule_keys=rule_keys,
         rule_ast=None,
-        anchor_entity=data.get("anchor_entity") or "",
-        limit=data.get("limit") or 200,
+        anchor_entity=anchor_entity,
+        limit=limit,
         timeout=3.0,
     )
     return result
@@ -539,7 +660,11 @@ async def manage_ontology_model(
             data,
             action="open_api_manage_ontology_model",
             permission="ontology.model_manage",
+            write=True,
         )
+    )
+    await runtime._require_kb_ontology_features(
+        tenant_id, kb_id, action="open_api_manage_ontology_model",
     )
     schema = data.get("schema")
     if not isinstance(schema, dict) or not schema:
@@ -587,6 +712,7 @@ async def manage_ontology_instance(
             data,
             action="open_api_manage_ontology_instance",
             permission="ontology.instance_manage",
+            write=True,
         )
     )
     target = str(data.get("target") or "instance").strip().lower()
@@ -597,6 +723,32 @@ async def manage_ontology_instance(
         raise InvalidParameterError(
             message=_err("err.open_api.invalid_operation", "operation 不合法")
         )
+    if target == "relation" and operation == "update":
+        updates = data.get("updates")
+        if (
+            not isinstance(updates, dict)
+            or not updates
+            or not (set(updates) & _RELATION_UPDATE_FIELDS)
+        ):
+            raise InvalidParameterError(
+                message=_err("err.open_api.invalid_argument", "请求参数无效")
+            )
+        if "relation_type" in updates and (
+            not isinstance(updates["relation_type"], str)
+            or not updates["relation_type"].strip()
+        ):
+            raise InvalidParameterError(
+                message=_err("err.open_api.invalid_argument", "请求参数无效")
+            )
+        if "attributes" in updates and not isinstance(
+            updates["attributes"], dict
+        ):
+            raise InvalidParameterError(
+                message=_err("err.open_api.invalid_argument", "请求参数无效")
+            )
+    await runtime._require_kb_ontology_features(
+        tenant_id, kb_id, action="open_api_manage_ontology_instance",
+    )
     oq = OntologyQueryService()
     payload = {k: v for k, v in data.items() if k not in ("target", "operation")}
     payload["knowledge_base_id"] = kb_id
@@ -667,6 +819,10 @@ async def manage_ontology_instance(
         raise InvalidParameterError(
             message=_err("err.open_api.invalid_argument", "参数验证失败: %s" % exc)
         )
+    except ValueError as exc:
+        raise InvalidParameterError(
+            message=_err("err.open_api.invalid_argument", "参数验证失败: %s" % exc)
+        )
 
 
 async def execute_ontology_action(
@@ -682,7 +838,11 @@ async def execute_ontology_action(
             data,
             action="open_api_execute_ontology_action",
             permission="ontology.action_execute",
+            write=True,
         )
+    )
+    await runtime._require_kb_ontology_features(
+        tenant_id, kb_id, action="open_api_execute_ontology_action",
     )
     await require_intent_token(request, data, action="open_api_execute_ontology_action")
     action_name = _require_nonblank(
@@ -721,26 +881,46 @@ async def execute_ontology_action(
     if arguments is None:
         arguments = data.get("inputs")
     arguments = arguments if isinstance(arguments, dict) else {}
-    runtime_info, secret_enc = await binding_service._tool_runtime(
-        tenant_id, kb_id, binding.get("tool_source") or "",
-        binding.get("tool_name") or "",
-    )
-    if not runtime_info:
+    provider = str(binding.get("tool_provider") or "")
+    tool_id = str(binding.get("tool_id") or "")
+    context = {
+        "tenant_id": tenant_id,
+        "knowledge_base_id": kb_id,
+        "tool_name": binding.get("tool_name"),
+        "tool_source": binding.get("tool_source"),
+        "tool_provider": binding.get("tool_provider"),
+        "tool_id": binding.get("tool_id"),
+        "action_name": action_name,
+        "request_id": getattr(request, "request_id", None),
+    }
+    if provider == "knowledge_base":
+        runtime_info, secret_enc = await binding_service._tool_runtime(
+            tenant_id, kb_id, tool_id,
+        )
+        if not runtime_info:
+            return {"status": "tool_unavailable", "decision": decision}
+        outcome = await invoke_tool(
+            runtime_info,
+            secret_enc,
+            binding.get("input_schema"),
+            arguments,
+            context,
+        )
+    elif provider == "business_domain":
+        if not tool_id:
+            return {"status": "tool_unavailable", "decision": decision}
+        from jonex_core.common.tool_resolve import ToolResolveError
+
+        from . import bd_tool_client
+
+        try:
+            outcome = await bd_tool_client.run_catalog_tool(
+                tenant_id, tool_id, arguments, context,
+            )
+        except ToolResolveError:
+            return {"status": "tool_unavailable", "decision": decision}
+    else:
         return {"status": "tool_unavailable", "decision": decision}
-    outcome = await invoke_tool(
-        runtime_info,
-        secret_enc,
-        binding.get("input_schema"),
-        arguments,
-        {
-            "tenant_id": tenant_id,
-            "knowledge_base_id": kb_id,
-            "tool_name": binding.get("tool_name"),
-            "tool_source": binding.get("tool_source"),
-            "action_name": action_name,
-            "request_id": getattr(request, "request_id", None),
-        },
-    )
     return {
         k: outcome[k]
         for k in ("status", "ok", "output", "output_truncated", "http_status",
@@ -798,18 +978,38 @@ async def manage_data_source(
             data,
             action="open_api_manage_data_source",
             permission="data_source.manage",
+            write=True,
         )
     )
     await require_intent_token(request, data, action="open_api_manage_data_source")
     svc = DataSourceService()
     if operation == "create":
+        name = _require_nonblank_str(
+            data, "name",
+            _err("err.open_api.invalid_argument", "请求参数无效"),
+        )
+        access_type = data.get("access_type")
+        if not isinstance(access_type, str) or not access_type.strip():
+            raise InvalidParameterError(
+                message=_err("err.open_api.invalid_argument", "请求参数无效")
+            )
+        cfg_raw = data.get("config_json")
+        if cfg_raw is not None and not isinstance(cfg_raw, dict):
+            raise InvalidParameterError(
+                message=_err("err.open_api.invalid_argument", "请求参数无效")
+            )
         payload = dict(data)
+        payload["name"] = name
         payload["knowledge_base_id"] = kb_id
         payload.pop("operation", None)
-        result = _redact_internal(
-            await svc.create_source(tenant_id, payload),
-            _DATA_SOURCE_INTERNAL_KEYS,
-        )
+        try:
+            created = await svc.create_source(tenant_id, payload)
+        except KeyError as exc:
+            # 服务层直接下标读取必填字段；缺字段不得外泄为 500。
+            raise InvalidParameterError(
+                message=_err("err.open_api.invalid_argument", "请求参数无效")
+            ) from exc
+        result = _redact_internal(created, _DATA_SOURCE_INTERNAL_KEYS)
         return {
             "operation": "create",
             "data_source_id": str((result or {}).get("id") or ""),
@@ -855,6 +1055,7 @@ async def sync_data_source(
             data,
             action="open_api_sync_data_source",
             permission="data_source.sync",
+            write=True,
         )
     )
     await require_intent_token(request, data, action="open_api_sync_data_source")

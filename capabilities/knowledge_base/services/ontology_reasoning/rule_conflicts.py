@@ -55,10 +55,8 @@ def _transitive_form(rule: dict) -> bool:
 
 
 def _rule_active(rule: dict) -> bool:
-    return (
-        str(rule.get("status") or "") == "active"
-        and rule.get("enabled") is not False
-    )
+    # status 是唯一启停字段；旧 enabled 不再参与。
+    return str(rule.get("status") or "") == "active"
 
 
 def _disjoint_conflicts(rule: dict, context: SchemaContext, index: AxiomIndex) -> list[dict]:
@@ -193,31 +191,19 @@ def _recursion(rules: list[dict]) -> list[dict]:
 
 
 def _depends_on_inactive(
-    rule: dict, context: SchemaContext, rejected_axioms: Iterable[dict],
+    rule: dict, context: SchemaContext,
 ) -> list[dict]:
+    """规则引用了已废弃的关系时给出告警（公理引用只认 active）。"""
     issues: list[dict] = []
     key = rule.get("rule_key") or ""
-    rejected_refs: set[str] = set()
-    for axiom in rejected_axioms or []:
-        subject = axiom.get("subject") or {}
-        ref = str(subject.get("ref") or "")
-        if ref:
-            rejected_refs.add(ref)
     for atom in rule.get("premises") or []:
         if atom.get("kind") == "rel":
             relation = atom.get("p") or ""
             resolved = context.resolve_relation(relation)
-            if resolved in context.deprecated_relations or relation in rejected_refs:
+            if resolved in context.deprecated_relations:
                 issues.append(rule_issue(
                     "checks.rule.depends_on_inactive", "Warning", key,
                     params={"relation": relation},
-                ))
-        elif atom.get("kind") == "type":
-            cls = atom.get("cls") or ""
-            if cls in rejected_refs:
-                issues.append(rule_issue(
-                    "checks.rule.depends_on_inactive", "Warning", key,
-                    params={"class": cls},
                 ))
     return issues
 
@@ -229,7 +215,8 @@ def check_rule_conflicts(
     active_axioms: Iterable[dict] = (),
     rejected_axioms: Iterable[dict] = (),
 ) -> list[dict]:
-    """只对 active && enabled 的规则做冲突检测。"""
+    """只对 active 的规则做冲突检测；rejected_axioms 仅为旧调用方兼容保留。"""
+    del rejected_axioms
     active_rules = [rule for rule in rules if _rule_active(rule)]
     active_axioms = list(active_axioms)
     index = build_index(context, active_axioms)
@@ -278,7 +265,7 @@ def check_rule_conflicts(
         issues.extend(_disjoint_conflicts(rule, context, index))
         issues.extend(_characteristic_conflicts(rule, context, index))
         issues.extend(_cardinality_risk(rule, context, index))
-        issues.extend(_depends_on_inactive(rule, context, rejected_axioms))
+        issues.extend(_depends_on_inactive(rule, context))
 
     issues.extend(_recursion(active_rules))
     unique: list[dict] = []

@@ -36,12 +36,15 @@ class OntologyAxiomRepository(BaseRepository[OntologyAxiom]):
         knowledge_base_id: str,
         *,
         status: Optional[str] = None,
+        kind: Optional[str] = None,
         offset: int = 0,
         limit: int = 500,
     ) -> list[OntologyAxiom]:
         extra = [OntologyAxiom.knowledge_base_id == knowledge_base_id]
         if status:
             extra.append(OntologyAxiom.status == status)
+        if kind:
+            extra.append(OntologyAxiom.kind == kind)
         return await self.list_all(
             tenant_id=tenant_id, offset=offset, limit=limit, extra_conditions=extra,
         )
@@ -56,10 +59,13 @@ class OntologyAxiomRepository(BaseRepository[OntologyAxiom]):
     async def count_by_kb(
         self, tenant_id: str, knowledge_base_id: str,
         status: Optional[str] = None,
+        kind: Optional[str] = None,
     ) -> int:
         extra = [OntologyAxiom.knowledge_base_id == knowledge_base_id]
         if status:
             extra.append(OntologyAxiom.status == status)
+        if kind:
+            extra.append(OntologyAxiom.kind == kind)
         return await self.count(tenant_id, extra_conditions=extra)
 
 

@@ -40,6 +40,12 @@ from .kb_permission import KbPermission
 from .ontology_abstract_schema import AbstractSchemaSaveHistory
 from .ontology_axiom import OntologyAxiom
 from .ontology_data_alignment import OntologyDataAlignment
+from .ontology_definition import (
+    OntologyAttributeDef,
+    OntologyConstraintDef,
+    OntologyObjectDef,
+    OntologyRelationDef,
+)
 from .ontology_reasoning_rule import OntologyReasoningRule
 from .ontology_synonym import OntologySynonym
 from .metric_call_approval import MetricCallApproval
@@ -133,6 +139,10 @@ __all__ = [
     "Nl2SqlMetricShadow",
     "Nl2SqlObservation",
     "OntologyAxiom",
+    "OntologyAttributeDef",
+    "OntologyConstraintDef",
+    "OntologyObjectDef",
+    "OntologyRelationDef",
     "OntologyDataAlignment",
     "OntologyReasoningRule",
     "OntologyStatus",

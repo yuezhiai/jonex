@@ -4,12 +4,12 @@
 
 对应表：`knowledge_base.ontology_reasoning_rules`（T2，2026-11-17）。
 
-规则是 KB 级业务实体：AST 为权威，`text` 只作展示；`content_revision` 只随内容变化，
-启停单独留痕（`enabled_changed_at / by`），避免平台只切启停就误伤 Studio 的内容发布。
+规则是 KB 级业务实体：AST 为权威，`text` 只作展示；`status` 是唯一启停开关，
+`content_revision` / `content_hash` 只随内容变化，切换状态不制造内容修订冲突。
 """
 import uuid
 
-from sqlalchemy import Boolean, Column, DateTime, Integer, String, Text, text as sa_text
+from sqlalchemy import Column, Integer, String, Text, text as sa_text
 from sqlalchemy.dialects.postgresql import JSONB
 
 from jonex_core.common.database import Base
@@ -20,15 +20,46 @@ from jonex_core.common.entity import (
     TimestampMixin,
 )
 
-RULE_STATUS_PROPOSED = "proposed"
 RULE_STATUS_ACTIVE = "active"
-RULE_STATUS_REJECTED = "rejected"
-RULE_STATUSES = (RULE_STATUS_PROPOSED, RULE_STATUS_ACTIVE, RULE_STATUS_REJECTED)
+RULE_STATUS_INACTIVE = "inactive"
+RULE_STATUSES = (RULE_STATUS_ACTIVE, RULE_STATUS_INACTIVE)
+
+RULE_MODE_STRUCTURED = "structured"
+RULE_MODE_DSL = "dsl"
+RULE_MODES = (RULE_MODE_STRUCTURED, RULE_MODE_DSL)
 
 RULE_ORIGIN_STUDIO = "studio"
 RULE_ORIGIN_PLATFORM = "platform"
 RULE_ORIGIN_IMPORTED = "imported"
 RULE_ORIGINS = (RULE_ORIGIN_STUDIO, RULE_ORIGIN_PLATFORM, RULE_ORIGIN_IMPORTED)
+
+
+def _ast_atom_to_structured(atom) -> dict:
+    if not isinstance(atom, dict):
+        return {}
+    if atom.get("kind") == "rel":
+        return {
+            "kind": "relation",
+            "subject": f"?{atom.get('s') or ''}",
+            "relation": atom.get("p") or "",
+            "object": f"?{atom.get('o') or ''}",
+        }
+    if atom.get("kind") == "type":
+        return {
+            "kind": "type",
+            "subject": f"?{atom.get('s') or ''}",
+            "type": atom.get("cls") or "",
+        }
+    return {}
+
+
+def _derive_structured_rule(premises, conclusion) -> dict:
+    return {
+        "premises": [
+            item for item in (_ast_atom_to_structured(a) for a in (premises or [])) if item
+        ],
+        "conclusion": _ast_atom_to_structured(conclusion or {}),
+    }
 
 
 class OntologyReasoningRule(
@@ -56,17 +87,19 @@ class OntologyReasoningRule(
         String(16), nullable=False, default=RULE_STATUS_ACTIVE,
         server_default=sa_text("'active'"),
     )
-    enabled = Column(
-        Boolean, nullable=False, default=True, server_default=sa_text("true"),
+    #: 规则编辑形态：structured（结构化表单）/ dsl（DSL 文本）。
+    rule_mode = Column(
+        String(16), nullable=False, default=RULE_MODE_DSL,
+        server_default=sa_text("'dsl'"),
     )
-    enabled_changed_at = Column(DateTime(timezone=True), nullable=True)
-    enabled_changed_by = Column(String(128), nullable=True)
+    #: 结构化配置（{premises, conclusion}）；历史 / 导入行可为空，读时由 AST 派生。
+    structured_rule = Column(JSONB, nullable=True)
     origin = Column(
         String(16), nullable=False, default=RULE_ORIGIN_IMPORTED,
         server_default=sa_text("'imported'"),
     )
     module = Column(String(64), nullable=True)
-    #: 内容版本：text / premises / conclusion / status / name / description 变化时 +1。
+    #: 内容版本：name / premises / conclusion / description 变化时 +1（不含 status）。
     content_revision = Column(
         Integer, nullable=False, default=1, server_default=sa_text("1"),
     )
@@ -74,22 +107,28 @@ class OntologyReasoningRule(
     description = Column(Text, nullable=True)
 
     def to_dict(self) -> dict:
+        # 响应只暴露两态 status；历史三态（proposed/rejected）统一按关闭处理。
+        status = RULE_STATUS_ACTIVE if self.status == RULE_STATUS_ACTIVE else RULE_STATUS_INACTIVE
+        text = self.text or ""
         return {
             "id": self.id,
             "tenant_id": self.tenant_id,
             "knowledge_base_id": self.knowledge_base_id,
             "rule_key": self.rule_key,
             "name": self.name,
-            "text": self.text,
+            "text": text,
+            "dsl": text,
             "premises": self.premises or [],
             "conclusion": self.conclusion or {},
-            "status": self.status,
-            "enabled": bool(self.enabled),
-            "enabled_changed_at": (
-                self.enabled_changed_at.isoformat()
-                if self.enabled_changed_at else None
-            ),
-            "enabled_changed_by": self.enabled_changed_by,
+            "rule_mode": self.rule_mode or RULE_MODE_DSL,
+            "structured_rule": _derive_structured_rule(
+                self.premises, self.conclusion,
+            ) if not (
+                isinstance(self.structured_rule, dict)
+                and self.structured_rule.get("premises")
+                and self.structured_rule.get("conclusion")
+            ) else self.structured_rule,
+            "status": status,
             "origin": self.origin,
             "module": self.module,
             "content_revision": self.content_revision or 0,
@@ -104,12 +143,14 @@ class OntologyReasoningRule(
 
 __all__ = [
     "OntologyReasoningRule",
+    "RULE_MODES",
+    "RULE_MODE_DSL",
+    "RULE_MODE_STRUCTURED",
     "RULE_ORIGINS",
     "RULE_ORIGIN_IMPORTED",
     "RULE_ORIGIN_PLATFORM",
     "RULE_ORIGIN_STUDIO",
     "RULE_STATUSES",
     "RULE_STATUS_ACTIVE",
-    "RULE_STATUS_PROPOSED",
-    "RULE_STATUS_REJECTED",
+    "RULE_STATUS_INACTIVE",
 ]

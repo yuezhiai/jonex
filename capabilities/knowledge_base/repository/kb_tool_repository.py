@@ -59,6 +59,20 @@ class KbToolRepository(BaseRepository[KbTool]):
         )
         return result.scalar_one_or_none()
 
+    async def get_in_kb(self, tenant_id: str, knowledge_base_id: str, tool_id: str):
+        """按不可变 id 取本库工具（tenant + kb 限定）；不覆盖 BaseRepository.get_by_id。"""
+        from sqlalchemy import select as _select
+
+        result = await self.session.execute(
+            _select(self.model).where(
+                self.model.id == tool_id,
+                self.model.tenant_id == tenant_id,
+                self.model.knowledge_base_id == knowledge_base_id,
+                self.model.is_deleted == 0,
+            )
+        )
+        return result.scalars().first()
+
     async def list_by_names(
         self, tenant_id: str, knowledge_base_id: str, names: list[str], enabled_only: bool = True,
     ) -> list[KbTool]:

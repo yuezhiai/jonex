@@ -130,6 +130,53 @@ def _build_view(ctx: ReasoningContext) -> ReasoningView:
         for key in context.deprecated_relations
     }
 
+    # 定义层「父类」列：与生效 subClassOf 公理取并集（§5.1.5）。
+    for key, entity in context.entities.items():
+        child = entity.get("name") or key
+        if child in view.deprecated_types:
+            continue
+        for parent_ref in entity.get("parent_codes") or []:
+            parent_key = context.resolve_entity(parent_ref)
+            if not parent_key:
+                continue
+            parent = (context.entities.get(parent_key) or {}).get("name")
+            if not parent or parent == child or parent in view.deprecated_types:
+                continue
+            class_parents.setdefault(child, set()).add(parent)
+
+    # 定义层「父属性」列：与生效 subPropertyOf 属性公理取并集。
+    for (owner_key, attr_key), attr in context.attributes.items():
+        if not isinstance(attr, dict):
+            continue
+        owner_entity = context.entities.get(owner_key) or {}
+        owner_name = owner_entity.get("name") or owner_key
+        if owner_name in view.deprecated_types:
+            continue
+        child = (owner_name, attr.get("name") or attr_key)
+        for raw_ref in attr.get("parent_attributes") or []:
+            ref_text = str(raw_ref or "").strip()
+            if "." not in ref_text:
+                continue
+            parent_owner_ref, _, parent_attr_ref = ref_text.rpartition(".")
+            parent_owner_key = context.resolve_entity(parent_owner_ref)
+            if not parent_owner_key:
+                continue
+            parent_owner_entity = context.entities.get(parent_owner_key) or {}
+            parent_owner = parent_owner_entity.get("name") or parent_owner_key
+            if parent_owner in view.deprecated_types:
+                continue
+            resolved_attr = context.resolve_attribute(parent_owner_ref, parent_attr_ref)
+            if not resolved_attr:
+                continue
+            parent_attr = (
+                (context.attributes.get(resolved_attr) or {}).get("name")
+                or resolved_attr[1]
+            )
+            parent = (parent_owner, parent_attr)
+            if parent == child:
+                continue
+            attribute_parents.setdefault(child, set()).add(parent)
+
     for relation in context.relations.values():
         name = relation.get("name")
         inverse = relation.get("inverse_of")

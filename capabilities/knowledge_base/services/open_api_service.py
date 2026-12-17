@@ -541,6 +541,59 @@ async def _live_kbs(
     return list(dict.fromkeys(resolved))
 
 
+async def _require_kb_ontology_features(
+    tenant_id: str,
+    kb_id: str,
+    *,
+    action: str,
+    require_reasoning: bool = False,
+) -> None:
+    """本体库级闸门：读取 ``knowledge_info`` 的库级开关，关闭即 403。
+
+    五个开放本体动作都受 ``ontology_enabled`` 约束；推理试跑额外要求
+    ``reasoning_enabled``。查询失败 / 行缺失一律 fail-closed 视为关闭。
+    SQL 参数全部绑定，禁止拼接。
+    """
+    row = None
+    try:
+        async with get_db_session() as session:
+            row = (
+                await session.execute(
+                    text(
+                        "SELECT ontology_enabled, reasoning_enabled "
+                        "FROM knowledge_base.knowledge_info "
+                        "WHERE id = :kb_id AND tenant_id = :tenant_id "
+                        "AND is_deleted = 0"
+                    ),
+                    {"kb_id": kb_id, "tenant_id": tenant_id},
+                )
+            ).first()
+    except Exception:  # noqa: BLE001 - 读不到开关按关闭处理，禁止放行
+        logger.warning(
+            "开放 API 读取本体开关失败，按关闭处理: kb=%s action=%s",
+            kb_id,
+            action,
+            exc_info=True,
+        )
+        row = None
+
+    ontology_enabled = bool(row is not None and row[0] is True)
+    if not ontology_enabled:
+        raise PermissionDeniedError(
+            message=_err("err.open_api.scope_denied", "该开放 API Key 无权执行此操作"),
+            details={"reason": "ontology_disabled", "action": action},
+        )
+    if require_reasoning:
+        reasoning_enabled = bool(row is not None and row[1] is True)
+        if not reasoning_enabled:
+            raise PermissionDeniedError(
+                message=_err(
+                    "err.open_api.scope_denied", "该开放 API Key 无权执行此操作"
+                ),
+                details={"reason": "reasoning_disabled", "action": action},
+            )
+
+
 async def _filter_clearance(
     tenant_id: str, kb_ids: list[str], *, explicit_request: bool
 ) -> list[str]:
@@ -1667,12 +1720,14 @@ class OpenApiService:
         *,
         action: str,
         permission: str,
+        write: bool = False,
     ) -> tuple[str, str, str, str, str, dict[str, Any]]:
         """知识库锚定动作共用的授权与实时资源校验。
 
         返回 ``(tenant_id, key_id, service_id, kb_id, key_space_id, grants)``。
         统一链路：动作权限 → 服务/KB 授权 → 资源锚点权限 → 服务可用/空间一致/
-        实时绑定/密级。
+        实时绑定/密级。``write=True`` 在 legacy 模型下追加 KB 授权
+        ``can_write=True`` 校验；resource 模型由资源快照权限判定写入。
         """
         tenant_id = require_tenant(request.tenant_id)
         context = _require_context(request)
@@ -1690,7 +1745,12 @@ class OpenApiService:
                 )
             )
 
-        _authorize_grants(grants, service_id, level="call", kb_id=kb_id)
+        if write and not _is_resource_model(grants):
+            _authorize_grants(
+                grants, service_id, level="call", kb_id=kb_id, write=True,
+            )
+        else:
+            _authorize_grants(grants, service_id, level="call", kb_id=kb_id)
         if _is_resource_model(grants):
             _resource_require(
                 grants,
@@ -1720,6 +1780,7 @@ class OpenApiService:
         *,
         action: str,
         permission: str,
+        write: bool = False,
     ) -> tuple[str, str, str, str, str]:
         """文档级动作（归档/恢复/解析/结果读取）共用的授权与实时资源校验。
 
@@ -1728,7 +1789,7 @@ class OpenApiService:
         """
         tenant_id, key_id, service_id, kb_id, _space, _grants_map = (
             await self._require_kb_action_scope(
-                request, data, action=action, permission=permission,
+                request, data, action=action, permission=permission, write=write,
             )
         )
         document_id = str(data.get("document_id") or "").strip()
@@ -1800,6 +1861,7 @@ class OpenApiService:
                 data,
                 action="open_api_archive_document",
                 permission="document.delete",
+                write=True,
             )
         )
         await self._load_owned_document(tenant_id, document_id, kb_id)
@@ -1833,6 +1895,7 @@ class OpenApiService:
                 data,
                 action="open_api_restore_document",
                 permission="document.restore",
+                write=True,
             )
         )
         await self._load_owned_document(tenant_id, document_id, kb_id)
@@ -1991,6 +2054,7 @@ class OpenApiService:
                 data,
                 action="open_api_compile_knowledge",
                 permission="knowledge.compile",
+                write=True,
             )
         )
         scope = str(data.get("scope") or SCOPE_DOCUMENT).strip().lower()
@@ -2414,6 +2478,13 @@ class OpenApiService:
         from . import open_api_extended as extended  # noqa: PLC0415
 
         return await extended.ask_data(self, request, data)
+
+    async def issue_intent(
+        self, request: CapabilityRequest, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        from . import open_api_intent_service as intent_service  # noqa: PLC0415
+
+        return await intent_service.issue_intent(request, data)
 
     # ------------------------------------------------------------------
     # 内部辅助

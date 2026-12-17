@@ -11,7 +11,14 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Iterable, Optional
 
-from .contract import AXIOM_KINDS, AXIOM_ORIGINS, AXIOM_SOURCES, AXIOM_STATUSES
+from .contract import (
+    AXIOM_KINDS,
+    AXIOM_ORIGINS,
+    AXIOM_SOURCES,
+    AXIOM_STATUSES,
+    AXIOM_STATUS_ACTIVE,
+    normalize_axiom_status,
+)
 from .schema_context import SchemaContext
 
 ENTITY_AXIOM_KINDS = frozenset({"subClassOf", "disjointWith", "equivalentClass"})
@@ -92,11 +99,13 @@ def normalize_axiom(raw) -> tuple[dict, list[dict]]:
             params={"kind": kind},
         ))
 
-    status = _norm(raw.get("status")).lower() or "active"
+    raw_status = _norm(raw.get("status")).lower()
+    # 两态收敛：旧 proposed / rejected 兼容映射为 inactive；未知值仍报 issue。
+    status = normalize_axiom_status(raw_status, default=AXIOM_STATUS_ACTIVE)
     if status not in AXIOM_STATUSES:
         issues.append(_issue(
             "checks.axiom.status_invalid", "Violation", axiom_key,
-            params={"status": status},
+            params={"status": raw_status or status},
         ))
     source = _norm(raw.get("source")).lower() or "imported"
     if source not in AXIOM_SOURCES:
@@ -144,15 +153,13 @@ def normalize_axiom(raw) -> tuple[dict, list[dict]]:
 
 
 def axiom_content_hash(axiom: dict) -> str:
-    """内容指纹：只覆盖语义字段，不含 revision/origin 等元数据。"""
+    """内容指纹：只覆盖语义字段，不含 status/source/origin/revision 等元数据。"""
     payload = {
         "kind": axiom.get("kind"),
         "subject": axiom.get("subject"),
         "object": axiom.get("object"),
         "chain": axiom.get("chain") or [],
         "facets": axiom.get("facets") or [],
-        "status": axiom.get("status"),
-        "source": axiom.get("source"),
         "module": axiom.get("module"),
         "description": axiom.get("description"),
     }
@@ -659,25 +666,86 @@ def _check_duplicates(axioms: list[dict]) -> list[dict]:
     return issues
 
 
+def _canonical_ref(ref, context: SchemaContext):
+    """把可解析的别名引用归一到 schema 中的 canonical 名称；解析失败保持原值。"""
+    if not isinstance(ref, dict):
+        return ref
+    kind = _norm(ref.get("kind")).lower()
+    out = dict(ref)
+    try:
+        if kind == "entity":
+            resolved = context.resolve_entity(ref.get("ref"))
+            if resolved:
+                entity = (getattr(context, "entities", None) or {}).get(resolved) or {}
+                out["ref"] = _norm(entity.get("name")) or _norm(ref.get("ref"))
+        elif kind == "relation":
+            resolved = context.resolve_relation(ref.get("ref"))
+            if resolved:
+                relation = (getattr(context, "relations", None) or {}).get(resolved) or {}
+                out["ref"] = _norm(relation.get("name")) or _norm(ref.get("ref"))
+        elif kind == "attribute":
+            resolved_attr = context.resolve_attribute(ref.get("owner"), ref.get("ref"))
+            if resolved_attr:
+                owner_key, attr_key = resolved_attr
+                entities = getattr(context, "entities", None) or {}
+                attributes = getattr(context, "attributes", None) or {}
+                owner = entities.get(owner_key) or {}
+                attr = attributes.get(resolved_attr) or {}
+                out["owner"] = _norm(owner.get("name")) or _norm(ref.get("owner"))
+                out["ref"] = _norm(attr.get("name")) or _norm(ref.get("ref"))
+    except Exception:  # noqa: BLE001 — 兼容精简 schema context 桩实现
+        return ref
+    return out
+
+
+def canonicalize_axiom_refs(axiom: dict, context: SchemaContext) -> dict:
+    """归一公理中的 subject / object / chain 引用为 canonical 编码。"""
+    if not isinstance(axiom, dict):
+        return axiom
+    out = dict(axiom)
+    if out.get("subject") is not None:
+        out["subject"] = _canonical_ref(out.get("subject"), context)
+    if out.get("object") is not None:
+        out["object"] = _canonical_ref(out.get("object"), context)
+    if isinstance(out.get("chain"), list):
+        out["chain"] = [_canonical_ref(item, context) for item in out["chain"]]
+    return out
+
+
 def check_axioms(
     raw_axioms: Iterable[dict],
     context: SchemaContext,
     existing_active: Optional[Iterable[dict]] = None,
+    rejected_axioms: Optional[Iterable[dict]] = None,
 ) -> tuple[list[dict], list[dict]]:
     """规范化并校验一批公理；返回 (normalized, issues)。
 
     `existing_active` 是库里已有的 active 公理，用来检测跨批冲突/环；
     issues 只针对本批公理给出（read-time 列表会单独跑单条校验）。
+    `rejected_axioms` 仅为旧调用方保留兼容参数：两态后不再有 rejected 概念，内部忽略。
     """
     normalized: list[dict] = []
     issues: list[dict] = []
     for raw in raw_axioms:
         axiom, axiom_issues = normalize_axiom(raw)
+        # 别名归一为 canonical 编码后再做引用/冲突判断与去重指纹。
+        axiom = canonicalize_axiom_refs(axiom, context)
+        axiom["content_hash"] = axiom_content_hash(axiom)
         normalized.append(axiom)
         issues.extend(axiom_issues)
 
-    existing = [a for a in (existing_active or []) if _norm(a.get("status")) == "active"]
-    incoming_active = [a for a in normalized if _norm(a.get("status")) == "active"]
+    existing: list[dict] = []
+    for item in existing_active or []:
+        if not isinstance(item, dict):
+            continue
+        status = normalize_axiom_status(item.get("status"), default=AXIOM_STATUS_ACTIVE)
+        if status == AXIOM_STATUS_ACTIVE:
+            existing.append({**item, "status": AXIOM_STATUS_ACTIVE})
+    incoming_active = [
+        a for a in normalized
+        if normalize_axiom_status(a.get("status"), default=AXIOM_STATUS_ACTIVE)
+        == AXIOM_STATUS_ACTIVE
+    ]
 
     for axiom in normalized:
         issues.extend(_check_refs(axiom, context))
@@ -713,6 +781,7 @@ __all__ = [
     "axiom_content_hash",
     "axiom_identity",
     "build_index",
+    "canonicalize_axiom_refs",
     "check_axioms",
     "has_violation",
     "normalize_axiom",

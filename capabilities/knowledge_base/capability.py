@@ -98,6 +98,50 @@ ActionHandler = Callable[[CapabilityRequest, dict[str, Any]], Awaitable[dict]]
 _PASS_FAILED = object()
 
 # ---------------------------------------------------------------------------
+# 数据库「结构漂移」（缺列/缺表）的识别与上报
+#
+# 判据只看 PG sqlstate：`42703` undefined_column、`42P01` undefined_table。
+# 这两个是**永久**错误 —— 缺的是迁移，每 30 秒重试一万次也不会成功；而它曾和连接
+# 抖动一起落进「DB connection lost, will retry」那条 WARNING，于是既不报警也不再
+# 被人看见，静默跑了十小时才在日志里翻出来。所以单独识别、单独按 ERROR 上报。
+# ---------------------------------------------------------------------------
+_SCHEMA_DRIFT_SQLSTATES = frozenset({"42703", "42P01"})
+
+#: 同一处漂移在沉默之前，每隔多少次重报一次（30 秒一趟 ⇒ 120 次 ≈ 一小时）。
+#: 不永久静音的原因：库修好后再复发，正是最需要被看见的那种复发。
+_SCHEMA_DRIFT_RENOTIFY_EVERY = 120
+
+
+def _db_sqlstate(exc: BaseException) -> str | None:
+    """取 SQLAlchemy 包装后的 PG sqlstate（asyncpg 方言把它挂在 `orig` 上）。"""
+    for candidate in (getattr(exc, "orig", None), exc):
+        state = getattr(candidate, "sqlstate", None) or getattr(candidate, "pgcode", None)
+        if isinstance(state, str):
+            return state
+    return None
+
+
+def _report_schema_drift(label: str, exc: BaseException, seen: dict[str, int]) -> bool:
+    """结构漂移按 ERROR 上报（含迁移提示）；返回本次是否真的写了日志。
+
+    `seen` 由调用方持有（每趟、每处 SQL 键一条），用来抑制刷屏：首见必报，
+    之后每 `_SCHEMA_DRIFT_RENOTIFY_EVERY` 次重报一次。
+    """
+    key = f"{label}|{_db_sqlstate(exc)}|{str(exc)[:160]}"
+    count = seen.get(key, 0) + 1
+    seen[key] = count
+    if count != 1 and count % _SCHEMA_DRIFT_RENOTIFY_EVERY != 0:
+        return False
+    logger.error(
+        "对账→%s: 数据库结构缺列/缺表（第 %d 次），疑似迁移未应用 —— "
+        "执行 make db-migrate-yes 后重启服务: %s",
+        label,
+        count,
+        exc,
+    )
+    return True
+
+# ---------------------------------------------------------------------------
 # 模块级常量：每个 action 的必填字段（纯静态数据，避免每次调用重建 ~90 键 dict）
 # 与 _build_dispatch() 的 key 集合保持一致（`validate_input` 对缺席者当空元组，
 # 所以「dispatch 接得住但这里没登记」= **一个必填字段都不校验**）。
@@ -249,6 +293,13 @@ _REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     # **有意不注入**（避免污染查询链路）。为让 atomic-rag 摆脱对容器 REST 层的依赖，
     # 把该语义显式提成一个 action，而不是复用 get_compiled_schema。
     "get_compiled_schema_for_extraction": ("knowledge_base_id",),
+    # 语义上下文只读解析（jonex_logic 审查入口）：一次读五类语义并算指纹，不写库。
+    "get_ontology_semantic_context": ("knowledge_base_id",),
+    # logic_engine 的冻结 ABox realization：内部 invoke，必须带 snapshot 语义指纹。
+    "realize_logic_review_abox": (
+        "knowledge_base_id", "scope", "snapshot_id", "ontology_context_hash", "abox_assertions", "mode",
+    ),
+    "project_ontology_facts": ("knowledge_base_id",),
     "save_compiled_schema": ("knowledge_base_id",),
     "reseed_compiled_schema": ("knowledge_base_id", "template_scenario_id"),
     "recompile_schema": ("knowledge_base_id",),
@@ -322,7 +373,7 @@ _REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     # ── 本体实例 → 可执行工具绑定 / 执行前解析 ──
     "list_tool_bindings": ("knowledge_base_id",),
     "list_bindable_tools": ("knowledge_base_id",),
-    "create_tool_binding": ("knowledge_base_id", "entity_type", "canonical_name", "tool_name"),
+    "create_tool_binding": ("knowledge_base_id", "entity_type", "canonical_name", "tool_provider", "tool_id"),
     "update_tool_binding": ("binding_id",),
     "delete_tool_binding": ("binding_id",),
     "resolve_action_execution": ("knowledge_base_id", "action_name"),
@@ -348,7 +399,17 @@ _REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     # 编辑对象弹窗试跑抽取期工具声明（真实调用一次工具，不写图）
     "preview_extract_tool": ("knowledge_base_id", "entity_type", "group", "declaration"),
     # 内部：本体动作执行器调用本库工具（无 Gateway 路由，带用户身份的调用一律拒绝）
-    "run_kb_tool": ("knowledge_base_id", "tool_name"),
+    "run_kb_tool": ("knowledge_base_id", "tool_id"),
+    # ── 统一工具注册表：KB 引用平台/租户工具（kb_tool_refs）──
+    "list_kb_tool_refs": ("knowledge_base_id",),
+    "create_kb_tool_ref": ("knowledge_base_id", "tool_id"),
+    "update_kb_tool_ref": ("knowledge_base_id", "ref_id"),
+    "delete_kb_tool_ref": ("knowledge_base_id", "ref_id"),
+    # 内部解析（无 Gateway 路由；带用户身份的调用一律拒绝）
+    "resolve_kb_tool": ("knowledge_base_id", "tool_id"),
+    "resolve_kb_tool_ref": ("knowledge_base_id", "provider", "tool_id", "reference_id"),
+    "resolve_bound_tool": ("knowledge_base_id", "provider", "tool_id"),
+    "resolve_visible_tool": ("knowledge_base_id", "tool_name"),
     # 问答动作提案：执行器原子认领待办 / 回写执行结果（都只供内部执行器调用）
     "claim_qa_pending_action": ("qa_pending_id",),
     "record_qa_action_result": ("qa_pending_id", "status"),
@@ -466,6 +527,34 @@ _REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "export_ontology_axioms": ("knowledge_base_id",),
     "preview_axiom_status": ("knowledge_base_id", "axiom_key", "status"),
     "set_axiom_status": ("knowledge_base_id", "axiom_key", "status"),
+    "create_ontology_axiom": ("knowledge_base_id", "kind", "subject"),
+    "update_ontology_axiom": ("knowledge_base_id", "axiom_key"),
+    "delete_ontology_axiom": ("knowledge_base_id", "axiom_key"),
+    # ── 本体定义（对象 / 属性 / 关系 / 约束）──
+    "get_ontology_definition_tree": ("knowledge_base_id",),
+    "list_ontology_objects": ("knowledge_base_id",),
+    "get_ontology_object": ("knowledge_base_id", "object_code"),
+    "create_ontology_object": ("knowledge_base_id", "code", "name"),
+    "update_ontology_object": ("knowledge_base_id", "object_code"),
+    "delete_ontology_object": ("knowledge_base_id", "object_code"),
+    "get_ontology_object_delete_impact": ("knowledge_base_id", "object_code"),
+    "list_ontology_attributes": ("knowledge_base_id", "object_code"),
+    "create_ontology_attribute": ("knowledge_base_id", "object_code", "code", "name", "data_type"),
+    "update_ontology_attribute": ("knowledge_base_id", "object_code", "attribute_code"),
+    "delete_ontology_attribute": ("knowledge_base_id", "object_code", "attribute_code"),
+    "get_ontology_attribute_delete_impact": ("knowledge_base_id", "object_code", "attribute_code"),
+    "list_ontology_relation_defs": ("knowledge_base_id",),
+    "get_ontology_relation_def": ("knowledge_base_id", "relation_code"),
+    "create_ontology_relation_def": ("knowledge_base_id", "code", "name", "source_codes", "target_codes"),
+    "update_ontology_relation_def": ("knowledge_base_id", "relation_code"),
+    "delete_ontology_relation_def": ("knowledge_base_id", "relation_code"),
+    "set_ontology_relation_enabled": ("knowledge_base_id", "relation_code", "enabled"),
+    "get_ontology_relation_delete_impact": ("knowledge_base_id", "relation_code"),
+    "list_ontology_constraint_defs": ("knowledge_base_id",),
+    "get_ontology_constraint_def": ("knowledge_base_id", "constraint_id"),
+    "create_ontology_constraint_def": ("knowledge_base_id", "name", "target_type", "targets", "constraint_type"),
+    "update_ontology_constraint_def": ("knowledge_base_id", "constraint_id"),
+    "delete_ontology_constraint_def": ("knowledge_base_id", "constraint_id"),
     # 契约查询不依赖具体 KB
     "get_reasoning_contract": (),
     # ── 推理规则（T6）──
@@ -476,6 +565,8 @@ _REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "update_reasoning_rule": ("knowledge_base_id", "rule_key"),
     "delete_reasoning_rule": ("knowledge_base_id", "rule_key"),
     "set_reasoning_rule_enabled": ("knowledge_base_id", "rule_key", "enabled"),
+    "set_reasoning_rule_status": ("knowledge_base_id", "rule_key", "status"),
+    "get_reasoning_rule_conflicts": ("knowledge_base_id",),
     "export_reasoning_rules": ("knowledge_base_id",),
     "import_reasoning_rules": ("knowledge_base_id", "yaml_text"),
     "preview_reasoning": ("knowledge_base_id",),
@@ -786,16 +877,33 @@ _ONTOLOGY_ACTIONS = frozenset({
     "save_abstract_schema", "import_abstract_schema",
     "list_abstract_schema_snapshots", "get_abstract_schema_snapshot",
     "restore_abstract_schema_snapshot",
+    # logic_engine 审核冻结 ABox 的只读 realization。
+    "realize_logic_review_abox",
     # 公理（T4）
     "list_ontology_axioms", "get_ontology_axiom",
     "validate_ontology_axioms", "import_ontology_axioms",
     "export_ontology_axioms",
     "preview_axiom_status", "set_axiom_status",
+    "create_ontology_axiom", "update_ontology_axiom", "delete_ontology_axiom",
     # 规则（T6）
     "list_reasoning_rules", "get_reasoning_rule", "validate_reasoning_rules",
     "create_reasoning_rule", "update_reasoning_rule", "delete_reasoning_rule",
-    "set_reasoning_rule_enabled", "export_reasoning_rules",
+    "set_reasoning_rule_enabled", "set_reasoning_rule_status",
+    "get_reasoning_rule_conflicts", "export_reasoning_rules",
     "import_reasoning_rules", "preview_reasoning",
+    # 本体定义（对象 / 属性 / 关系 / 约束）
+    "get_ontology_definition_tree", "list_ontology_objects", "get_ontology_object",
+    "create_ontology_object", "update_ontology_object", "delete_ontology_object",
+    "get_ontology_object_delete_impact",
+    "list_ontology_attributes", "create_ontology_attribute", "update_ontology_attribute",
+    "delete_ontology_attribute", "get_ontology_attribute_delete_impact",
+    "list_ontology_relation_defs", "get_ontology_relation_def",
+    "create_ontology_relation_def", "update_ontology_relation_def",
+    "delete_ontology_relation_def", "set_ontology_relation_enabled",
+    "get_ontology_relation_delete_impact",
+    "list_ontology_constraint_defs", "get_ontology_constraint_def",
+    "create_ontology_constraint_def", "update_ontology_constraint_def",
+    "delete_ontology_constraint_def",
 })
 
 
@@ -1321,6 +1429,8 @@ _SPACE_WRITE_ACTIONS = _WIKI_EDITOR_ACTIONS | frozenset({
     # 知识库工具：登记 / 改 / 删 / 试运行都按写口径（试运行会真的调对方接口）；
     # run_kb_tool 只给内部执行器用，放在写组里是兜底（带用户身份的调用在 dispatch 里已先拒绝）
     "create_kb_tool", "update_kb_tool", "delete_kb_tool", "test_kb_tool", "run_kb_tool",
+    # KB 引用平台/租户工具（kb_tool_refs 的增改删按写口径）
+    "create_kb_tool_ref", "update_kb_tool_ref", "delete_kb_tool_ref",
     # 问答动作提案的内部认领 / 回写：只供执行器调用（带用户身份在 dispatch 里先拒）
     "claim_qa_pending_action", "record_qa_action_result",
     # 试跑抽取期工具声明：同试运行，会真的调对方接口
@@ -1338,9 +1448,17 @@ _SPACE_WRITE_ACTIONS = _WIKI_EDITOR_ACTIONS | frozenset({
     "save_compiled_schema", "import_compiled_schema_yaml", "reseed_compiled_schema",
     # 公理导入写公理表（T4）；状态启停改公理生命周期，同样按写口径
     "import_ontology_axioms", "set_axiom_status",
+    "create_ontology_axiom", "update_ontology_axiom", "delete_ontology_axiom",
     # 规则写动作（T6）
     "create_reasoning_rule", "update_reasoning_rule", "delete_reasoning_rule",
-    "set_reasoning_rule_enabled", "import_reasoning_rules",
+    "set_reasoning_rule_enabled", "set_reasoning_rule_status", "import_reasoning_rules",
+    # 本体定义写动作（对象 / 属性 / 关系 / 约束）
+    "create_ontology_object", "update_ontology_object", "delete_ontology_object",
+    "create_ontology_attribute", "update_ontology_attribute", "delete_ontology_attribute",
+    "create_ontology_relation_def", "update_ontology_relation_def",
+    "delete_ontology_relation_def", "set_ontology_relation_enabled",
+    "create_ontology_constraint_def", "update_ontology_constraint_def",
+    "delete_ontology_constraint_def",
     # 抽象 schema：生成与确认都写库，与 save_compiled_schema 同级
     "generate_abstract_schema", "save_abstract_schema", "construct_abstract_schema",
     "import_abstract_schema",
@@ -1453,7 +1571,14 @@ _SPACE_READ_ACTIONS = frozenset({
     # 规则读动作（T6）
     "list_reasoning_rules", "get_reasoning_rule",
     "validate_reasoning_rules", "export_reasoning_rules",
-    "preview_reasoning",
+    "preview_reasoning", "get_reasoning_rule_conflicts",
+    # 本体定义读动作
+    "get_ontology_definition_tree", "list_ontology_objects", "get_ontology_object",
+    "get_ontology_object_delete_impact", "list_ontology_attributes",
+    "get_ontology_attribute_delete_impact",
+    "list_ontology_relation_defs", "get_ontology_relation_def",
+    "get_ontology_relation_delete_impact",
+    "list_ontology_constraint_defs", "get_ontology_constraint_def",
     # 更新模型任务状态：只读远端任务（dry-run 也只算不写），与 schema 读同级
     "get_model_update_status",
     # KB 级 schema 生命周期读取与重编译预览（只读，不触发自动编译）：与
@@ -1470,6 +1595,9 @@ _SPACE_READ_ACTIONS = frozenset({
     "list_metric_proposals",
     "list_join_proposals",
     "get_compiled_schema_for_extraction",  # [jonex] atomic-rag 抽取入口（含同义词注入）
+    "get_ontology_semantic_context",  # 与 get_compiled_schema 同权限级：只读、不触发编译
+    "realize_logic_review_abox",  # 冻结 ABox 只读 realization；不写 KB ontology
+    "project_ontology_facts",  # 只读图谱投影，供 logic_engine 对照
     "get_llm_wiki_schema", "list_synonyms", "list_tags", "list_parser_settings",
     "list_lineage_edges",  # 血缘边读取（KB 设置 → 血缘页签）
     "list_lineage_forbidden_pairs",  # 禁止同查表对读取（血缘页签第三个视图）
@@ -1487,7 +1615,8 @@ _SPACE_READ_ACTIONS = frozenset({
     # 工具绑定读 + 执行前解析（只读；执行器经 Sidecar 无用户身份调用时不走空间判定）
     "list_tool_bindings", "list_bindable_tools", "resolve_action_execution",
     "preview_tool_binding_mapping",
-    "list_kb_tools",
+    "list_kb_tools", "list_kb_tool_refs",
+    "resolve_kb_tool", "resolve_kb_tool_ref", "resolve_bound_tool", "resolve_visible_tool",
     "list_model_settings",
     "resolve_wiki_evidence", "get_wiki_page", "list_wiki_contents", "get_wiki_outline", "get_editor_state",
     "get_wiki_compilation_state", "get_wiki_compile_history",
@@ -1628,6 +1757,21 @@ _SERVICE_ID_ACTIONS = frozenset({
 })
 
 
+async def _realize_logic_review_abox(tenant_id: str, data: dict) -> dict:
+    """供 logic_engine 调用的冻结 ABox realization，永不写 ontology。"""
+    from .services.logic_ontology_realization import realize_logic_review_abox
+
+    return await realize_logic_review_abox(
+        tenant_id,
+        data["knowledge_base_id"],
+        scope=str(data.get("scope") or ""),
+        snapshot_id=str(data.get("snapshot_id") or ""),
+        ontology_context_hash=str(data.get("ontology_context_hash") or ""),
+        abox_assertions=list(data.get("abox_assertions") or []),
+        mode=str(data.get("mode") or "shadow"),
+    )
+
+
 class KnowledgeBaseCapability(BaseCapability):
     """Knowledge Base capability adapter."""
 
@@ -1704,11 +1848,26 @@ class KnowledgeBaseCapability(BaseCapability):
         "validate_ontology_axioms", "import_ontology_axioms",
         "export_ontology_axioms",
         "preview_axiom_status", "set_axiom_status",
+        "create_ontology_axiom", "update_ontology_axiom", "delete_ontology_axiom",
         # 规则只对本体型 KB 有意义（T6）
         "list_reasoning_rules", "get_reasoning_rule", "validate_reasoning_rules",
         "create_reasoning_rule", "update_reasoning_rule", "delete_reasoning_rule",
-        "set_reasoning_rule_enabled", "export_reasoning_rules",
+        "set_reasoning_rule_enabled", "set_reasoning_rule_status",
+        "get_reasoning_rule_conflicts", "export_reasoning_rules",
         "import_reasoning_rules", "preview_reasoning",
+        # 本体定义只对本体型 KB 有意义
+        "get_ontology_definition_tree", "list_ontology_objects", "get_ontology_object",
+        "create_ontology_object", "update_ontology_object", "delete_ontology_object",
+        "get_ontology_object_delete_impact",
+        "list_ontology_attributes", "create_ontology_attribute", "update_ontology_attribute",
+        "delete_ontology_attribute", "get_ontology_attribute_delete_impact",
+        "list_ontology_relation_defs", "get_ontology_relation_def",
+        "create_ontology_relation_def", "update_ontology_relation_def",
+        "delete_ontology_relation_def", "set_ontology_relation_enabled",
+        "get_ontology_relation_delete_impact",
+        "list_ontology_constraint_defs", "get_ontology_constraint_def",
+        "create_ontology_constraint_def", "update_ontology_constraint_def",
+        "delete_ontology_constraint_def",
     }
 
     def __init__(self):
@@ -1960,6 +2119,14 @@ class KnowledgeBaseCapability(BaseCapability):
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
+            # 缺列/缺表 = 迁移没跑，重试永远不会好：按结构漂移报 ERROR（带迁移提示），
+            # 不混进下面的「连接抖动、等后重试」——那条 WARNING 把它藏了十小时。
+            if _db_sqlstate(e) in _SCHEMA_DRIFT_SQLSTATES:
+                seen = getattr(self, "_schema_drift_seen", None)
+                if seen is None:
+                    seen = self._schema_drift_seen = {}
+                _report_schema_drift(label, e, seen)
+                return _PASS_FAILED
             # 数据库连接异常（可恢复）→ 等后重试；其它异常 → 记录完整堆栈
             if isinstance(e, (OperationalError, DBAPIError)):
                 logger.warning("对账→%s: DB connection lost, will retry. %s", label, e)
@@ -2183,6 +2350,30 @@ class KnowledgeBaseCapability(BaseCapability):
             result["history_id"] = history_id
         return result
 
+    async def _project_ontology_facts(
+        self, tenant_id: str, knowledge_base_id: str, *, document_id=None, limit: int = 500,
+    ) -> dict:
+        """把当前图谱投影成事实清单（只读；不做判定、不写图）。"""
+        from .services.ontology_fact_projection import resolve_ontology_fact_projection
+
+        return await resolve_ontology_fact_projection(
+            tenant_id, knowledge_base_id, document_id=document_id, limit=limit,
+        )
+
+    async def _resolve_semantic_context(
+        self, tenant_id: str, knowledge_base_id: str, *, data_source_id: str | None = None,
+    ) -> dict:
+        """读一次本体语义并算指纹（只读；`auto_compile=False`）。"""
+        from .services.ontology_semantic_context import resolve_ontology_semantic_context
+
+        ctx = await resolve_ontology_semantic_context(
+            tenant_id,
+            knowledge_base_id,
+            data_source_id=data_source_id,
+            auto_compile=False,
+        )
+        return ctx.to_dict()
+
     def _build_dispatch(self) -> dict[str, Any]:
         docs = self.service.documents
         search = self.service.search
@@ -2207,6 +2398,9 @@ class KnowledgeBaseCapability(BaseCapability):
 
         ca = ConfigAssistService(tb)
         kt = self.service.kb_tools
+        from .services import kb_tool_resolver as kb_resolver  # noqa: PLC0415
+        from .services.kb_tool_ref_service import KbToolRefService  # noqa: PLC0415
+        ktr = KbToolRefService()
         oq = self.service.ontology_query
         ds = self.service.data_sources
         nl = self.service.nl2sql  # ② NL→SQL 分源查询
@@ -2217,6 +2411,10 @@ class KnowledgeBaseCapability(BaseCapability):
         abs_schema = self.service.abstract_schemas  # 跨数据源抽象 schema（概念对齐层）
         ax = self.service.axioms  # T4：公理表（KB 级唯一权威）
         rs = self.service.reasoning_rules  # T6：推理规则表
+        from .services.ontology_definition_service import (  # noqa: PLC0415
+            OntologyDefinitionService,
+        )
+        defs = OntologyDefinitionService()
         ms = self.service.model_settings
         s = self._space
         sv = self._domain_service
@@ -2298,6 +2496,33 @@ class KnowledgeBaseCapability(BaseCapability):
 
         # 落点后台 run（Task 12）：建单与轮询。**调度必须在会话块之外** —— 会话
         # 在块退出时才 commit，任务若先跑会按 run_id 查不到这一行。
+        async def _save_compiled_schema(r, d):
+            """KB 级整份保存已停用（新编译配置走 /ontology/definitions/*）。
+
+            数据源级（data_source_id 非空）仍保留给数据源 schema 编辑；
+            模板 / YAML / reseed / recompile 走各自的独立 action，不受此影响。
+            """
+            if not str(d.get("data_source_id") or "").strip():
+                raise OperationNotSupportedError(
+                    message=translate(
+                        "err.ontology.kb_level_write_deprecated",
+                        fallback="KB 级整份编译 Schema 保存已停用，请使用新的编译配置接口",
+                    ),
+                    details={
+                        "field": "data_source_id",
+                        "reason": "kb_level_write_deprecated",
+                        "replacement": "/ontology/definitions/*",
+                    },
+                )
+            return await compiler.save_compiled_schema(
+                r.tenant_id, d["knowledge_base_id"],
+                d.get("entity_types", []), d.get("relation_types", []),
+                edited_by=r.user_id,
+                constraints=(d["constraints"] if "constraints" in d else None),
+                expected_schema_version=d.get("expected_schema_version"),
+                data_source_id=d.get("data_source_id"),
+            )
+
         async def _start_landing_run(r, d):
             from .services.landing_agent.run_service import (  # noqa: PLC0415
                 LandingRunService,
@@ -2885,6 +3110,121 @@ class KnowledgeBaseCapability(BaseCapability):
             # ── 本体公理（T4）──
             "list_ontology_axioms": lambda r, d: ax.list_axioms(
                 r.tenant_id, d["knowledge_base_id"],
+                kind=d.get("kind"),
+                status=d.get("status"),
+                keyword=d.get("keyword"),
+                page=d.get("page"),
+                page_size=d.get("page_size"),
+            ),
+            "create_ontology_axiom": lambda r, d: ax.create_axiom(
+                r.tenant_id, d["knowledge_base_id"], d,
+                user_id=r.user_id or "",
+                force=d.get("force") is True,
+            ),
+            "update_ontology_axiom": lambda r, d: ax.update_axiom(
+                r.tenant_id, d["knowledge_base_id"], d["axiom_key"], d,
+                user_id=r.user_id or "",
+                force=d.get("force") is True,
+            ),
+            "delete_ontology_axiom": lambda r, d: ax.delete_axiom(
+                r.tenant_id, d["knowledge_base_id"], d["axiom_key"],
+                user_id=r.user_id or "",
+            ),
+            # ── 本体定义（对象 / 属性 / 关系 / 约束）──
+            "get_ontology_definition_tree": lambda r, d: defs.get_tree(
+                r.tenant_id, d["knowledge_base_id"], keyword=d.get("keyword"),
+            ),
+            "list_ontology_objects": lambda r, d: defs.list_objects(
+                r.tenant_id, d["knowledge_base_id"],
+                keyword=d.get("keyword"), page=d.get("page"),
+                page_size=d.get("page_size"), category=d.get("category"),
+            ),
+            "get_ontology_object": lambda r, d: defs.get_object_detail(
+                r.tenant_id, d["knowledge_base_id"], d["object_code"],
+            ),
+            "create_ontology_object": lambda r, d: defs.create_object(
+                r.tenant_id, d["knowledge_base_id"], d,
+                user_id=r.user_id or None,
+            ),
+            "update_ontology_object": lambda r, d: defs.update_object(
+                r.tenant_id, d["knowledge_base_id"], d["object_code"], d,
+                user_id=r.user_id or None,
+            ),
+            "delete_ontology_object": lambda r, d: defs.delete_object(
+                r.tenant_id, d["knowledge_base_id"], d["object_code"],
+                user_id=r.user_id or None,
+            ),
+            "get_ontology_object_delete_impact": lambda r, d: defs.get_object_delete_impact(
+                r.tenant_id, d["knowledge_base_id"], d["object_code"],
+            ),
+            "list_ontology_attributes": lambda r, d: defs.list_attributes(
+                r.tenant_id, d["knowledge_base_id"], d["object_code"],
+            ),
+            "create_ontology_attribute": lambda r, d: defs.create_attribute(
+                r.tenant_id, d["knowledge_base_id"], d["object_code"], d,
+                user_id=r.user_id or None,
+            ),
+            "update_ontology_attribute": lambda r, d: defs.update_attribute(
+                r.tenant_id, d["knowledge_base_id"], d["object_code"],
+                d["attribute_code"], d, user_id=r.user_id or None,
+            ),
+            "delete_ontology_attribute": lambda r, d: defs.delete_attribute(
+                r.tenant_id, d["knowledge_base_id"], d["object_code"],
+                d["attribute_code"], user_id=r.user_id or None,
+            ),
+            "get_ontology_attribute_delete_impact": lambda r, d: defs.get_attribute_delete_impact(
+                r.tenant_id, d["knowledge_base_id"], d["object_code"],
+                d["attribute_code"],
+            ),
+            "list_ontology_relation_defs": lambda r, d: defs.list_relations(
+                r.tenant_id, d["knowledge_base_id"],
+                keyword=d.get("keyword"), object_code=d.get("object_code"),
+                object_role=d.get("object_role"), enabled=d.get("enabled"),
+                page=d.get("page"), page_size=d.get("page_size"),
+            ),
+            "get_ontology_relation_def": lambda r, d: defs.get_relation(
+                r.tenant_id, d["knowledge_base_id"], d["relation_code"],
+            ),
+            "create_ontology_relation_def": lambda r, d: defs.create_relation(
+                r.tenant_id, d["knowledge_base_id"], d,
+                user_id=r.user_id or None,
+            ),
+            "update_ontology_relation_def": lambda r, d: defs.update_relation(
+                r.tenant_id, d["knowledge_base_id"], d["relation_code"], d,
+                user_id=r.user_id or None,
+            ),
+            "delete_ontology_relation_def": lambda r, d: defs.delete_relation(
+                r.tenant_id, d["knowledge_base_id"], d["relation_code"],
+                user_id=r.user_id or None,
+            ),
+            "set_ontology_relation_enabled": lambda r, d: defs.set_relation_enabled(
+                r.tenant_id, d["knowledge_base_id"], d["relation_code"],
+                d.get("enabled"), user_id=r.user_id or None,
+            ),
+            "get_ontology_relation_delete_impact": lambda r, d: defs.get_relation_delete_impact(
+                r.tenant_id, d["knowledge_base_id"], d["relation_code"],
+            ),
+            "list_ontology_constraint_defs": lambda r, d: defs.list_constraints(
+                r.tenant_id, d["knowledge_base_id"],
+                keyword=d.get("keyword"), target_type=d.get("target_type"),
+                target=d.get("target"), constraint_type=d.get("constraint_type"),
+                status=d.get("status"), page=d.get("page"),
+                page_size=d.get("page_size"),
+            ),
+            "get_ontology_constraint_def": lambda r, d: defs.get_constraint(
+                r.tenant_id, d["knowledge_base_id"], d["constraint_id"],
+            ),
+            "create_ontology_constraint_def": lambda r, d: defs.create_constraint(
+                r.tenant_id, d["knowledge_base_id"], d,
+                user_id=r.user_id or None,
+            ),
+            "update_ontology_constraint_def": lambda r, d: defs.update_constraint(
+                r.tenant_id, d["knowledge_base_id"], d["constraint_id"], d,
+                user_id=r.user_id or None,
+            ),
+            "delete_ontology_constraint_def": lambda r, d: defs.delete_constraint(
+                r.tenant_id, d["knowledge_base_id"], d["constraint_id"],
+                user_id=r.user_id or None,
             ),
             "get_ontology_axiom": lambda r, d: ax.get_axiom(
                 r.tenant_id, d["knowledge_base_id"], d["axiom_key"],
@@ -2917,6 +3257,12 @@ class KnowledgeBaseCapability(BaseCapability):
             # ── 推理规则（T6）──
             "list_reasoning_rules": lambda r, d: rs.list_rules(
                 r.tenant_id, d["knowledge_base_id"],
+                keyword=d.get("keyword"),
+                status=d.get("status"),
+                validation_result=d.get("validation_result"),
+                rule_mode=d.get("rule_mode"),
+                page=d.get("page"),
+                page_size=d.get("page_size"),
             ),
             "get_reasoning_rule": lambda r, d: rs.get_rule(
                 r.tenant_id, d["knowledge_base_id"], d["rule_key"],
@@ -2939,6 +3285,16 @@ class KnowledgeBaseCapability(BaseCapability):
                 r.tenant_id, d["knowledge_base_id"], d["rule_key"],
                 d.get("enabled"),
                 user_id=r.user_id or "",
+                force=d.get("force") is True,
+            ),
+            "set_reasoning_rule_status": lambda r, d: rs.set_rule_status(
+                r.tenant_id, d["knowledge_base_id"], d["rule_key"],
+                d.get("status"),
+                force=d.get("force") is True,
+                user_id=r.user_id or "",
+            ),
+            "get_reasoning_rule_conflicts": lambda r, d: rs.get_rule_conflicts(
+                r.tenant_id, d["knowledge_base_id"],
             ),
             "export_reasoning_rules": lambda r, d: rs.export_rules(
                 r.tenant_id, d["knowledge_base_id"],
@@ -2956,6 +3312,11 @@ class KnowledgeBaseCapability(BaseCapability):
                 r.tenant_id, d["knowledge_base_id"],
                 rule_keys=d.get("rule_keys"),
                 rule_ast=d.get("rule"),
+                rule=d.get("rule"),
+                rule_mode=d.get("rule_mode"),
+                structured_rule=d.get("structured_rule"),
+                dsl=d.get("dsl"),
+                text=d.get("text"),
                 anchor_entity=d.get("anchor_entity") or "",
                 limit=d.get("limit") or 200,
                 timeout=3.0,
@@ -2975,14 +3336,19 @@ class KnowledgeBaseCapability(BaseCapability):
             "get_compiled_schema_for_extraction": lambda r, d: self._get_compiled_schema_for_extraction(
                 r.tenant_id, d["knowledge_base_id"],
             ),
-            "save_compiled_schema": lambda r, d: compiler.save_compiled_schema(
-                r.tenant_id, d["knowledge_base_id"],
-                d.get("entity_types", []), d.get("relation_types", []),
-                edited_by=r.user_id,
-                constraints=(d["constraints"] if "constraints" in d else None),
-                expected_schema_version=d.get("expected_schema_version"),
-                data_source_id=d.get("data_source_id"),
+            # 语义上下文：审查侧（logic_engine）经 Sidecar /invoke 取一份不可变语义 + 指纹。
+            # `auto_compile=False` 硬编码，审查读语义不得触发写库编译。
+            "get_ontology_semantic_context": lambda r, d: self._resolve_semantic_context(
+                r.tenant_id, d["knowledge_base_id"], data_source_id=d.get("data_source_id"),
             ),
+            "realize_logic_review_abox": lambda r, d: _realize_logic_review_abox(
+                r.tenant_id, d,
+            ),
+            "project_ontology_facts": lambda r, d: self._project_ontology_facts(
+                r.tenant_id, d["knowledge_base_id"],
+                document_id=d.get("document_id"), limit=int(d.get("limit") or 500),
+            ),
+            "save_compiled_schema": _save_compiled_schema,
             "reseed_compiled_schema": lambda r, d: compiler.reseed_from_template(
                 r.tenant_id, d["knowledge_base_id"],
                 d["template_scenario_id"], d.get("template_domain_id"),
@@ -3225,6 +3591,30 @@ class KnowledgeBaseCapability(BaseCapability):
             "create_kb_tool": lambda r, d: kt.create(r.tenant_id, d, user_id=r.user_id),
             "update_kb_tool": lambda r, d: kt.update(r.tenant_id, d["tool_id"], d, user_id=r.user_id),
             "delete_kb_tool": lambda r, d: _deleted(kt.delete(r.tenant_id, d["tool_id"])),
+            # ── 统一工具注册表：KB 引用平台/租户工具（kb_tool_refs）──
+            "list_kb_tool_refs": lambda r, d: ktr.list(r.tenant_id, d["knowledge_base_id"]),
+            "create_kb_tool_ref": lambda r, d: ktr.create(r.tenant_id, d, user_id=r.user_id),
+            "update_kb_tool_ref": lambda r, d: ktr.update(
+                r.tenant_id, d["ref_id"], d, user_id=r.user_id,
+            ),
+            "delete_kb_tool_ref": lambda r, d: _deleted(ktr.delete(
+                r.tenant_id, d["ref_id"], d["knowledge_base_id"],
+            )),
+            # 统一工具解析（内部；带用户身份的调用一律拒绝）
+            "resolve_kb_tool": lambda r, d: _internal_only(r, lambda: kb_resolver.resolve_kb_tool(
+                r.tenant_id, d["knowledge_base_id"], d["tool_id"],
+            )),
+            "resolve_kb_tool_ref": lambda r, d: _internal_only(r, lambda: kb_resolver.resolve_kb_tool_ref(
+                r.tenant_id, d["knowledge_base_id"], d["provider"], d["tool_id"],
+                d.get("reference_id"),
+            )),
+            "resolve_visible_tool": lambda r, d: _internal_only(r, lambda: kb_resolver.resolve_visible_tool(
+                r.tenant_id, d["knowledge_base_id"], d["tool_name"],
+            )),
+            "resolve_bound_tool": lambda r, d: _internal_only(r, lambda: kb_resolver.resolve_bound_tool(
+                r.tenant_id, d["knowledge_base_id"], d["provider"], d["tool_id"],
+                d.get("reference_id"),
+            )),
             "test_kb_tool": lambda r, d: kt.test(
                 r.tenant_id, d["tool_id"], d, user_id=r.user_id, username=r.username,
                 request_id=getattr(r, "request_id", None),
@@ -3366,6 +3756,7 @@ class KnowledgeBaseCapability(BaseCapability):
             "open_api_manage_service": open_api.manage_service,
             "open_api_ask_data": open_api.ask_data,
             "open_api_compile_knowledge": open_api.compile_knowledge,
+            "open_api_issue_intent": open_api.issue_intent,
             # ── 引用富化 ──
             "resolve_references": lambda r, d: search.resolve_references(
                 r.tenant_id,

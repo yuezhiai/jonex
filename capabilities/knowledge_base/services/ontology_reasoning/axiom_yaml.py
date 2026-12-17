@@ -8,7 +8,7 @@ from typing import Any, Optional
 
 import yaml
 
-from .contract import CONTRACT_VERSION
+from .contract import CONTRACT_VERSION, normalize_axiom_status
 
 MAX_AXIOM_YAML_CHARS = 2_000_000
 
@@ -49,11 +49,31 @@ def parse_axiom_yaml(yaml_text: str) -> tuple[Optional[dict], list[str], list[st
     removed = [str(item) for item in removed if str(item or "").strip()]
     if errors:
         return None, errors, warnings
+    axioms = [_normalize_yaml_axiom(item) for item in axioms]
     return {
         "knowledge_base": raw.get("knowledge_base"),
         "axioms": axioms,
         "removed_axiom_keys": removed,
     }, errors, warnings
+
+
+def _normalize_yaml_axiom(axiom: Any) -> Any:
+    """YAML 入参状态映射：缺省 active，旧 proposed/rejected → inactive。"""
+    if not isinstance(axiom, dict):
+        return axiom
+    out = dict(axiom)
+    raw_status = str(out.get("status") or "").strip().lower()
+    if not raw_status:
+        out["status"] = "active"
+    else:
+        out["status"] = normalize_axiom_status(raw_status, default="active")
+    return out
+
+
+def _yaml_export_status(status: Any) -> str:
+    """平台两态 → YAML v1 合法枚举：active 保持 active，inactive 写回 proposed。"""
+    normalized = normalize_axiom_status(status, default="active")
+    return "active" if normalized == "active" else "proposed"
 
 
 def axiom_to_export_dict(axiom: dict) -> dict:
@@ -69,7 +89,8 @@ def axiom_to_export_dict(axiom: dict) -> dict:
         out["chain"] = axiom.get("chain")
     if axiom.get("facets"):
         out["facets"] = axiom.get("facets")
-    out["status"] = axiom.get("status") or "active"
+    # 导出边界沿用 YAML v1 枚举；expression 只作读取时生成，不写入 YAML。
+    out["status"] = _yaml_export_status(axiom.get("status"))
     out["source"] = axiom.get("source") or "imported"
     out["origin"] = axiom.get("origin") or "imported"
     if axiom.get("module"):

@@ -51,14 +51,16 @@ def parse_rule_yaml(yaml_text: str) -> tuple[Optional[dict], list[str], list[str
 
 
 def rule_to_export_dict(rule: dict) -> dict:
+    # 平台内部两态 → Studio 文件契约（旧枚举映射，不写出 structured_rule）。
+    active = str(rule.get("status") or "") == "active"
     out: dict[str, Any] = {
         "rule_key": rule.get("rule_key"),
         "name": rule.get("name"),
         "text": rule.get("text") or "",
         "premises": rule.get("premises") or [],
         "conclusion": rule.get("conclusion") or {},
-        "status": rule.get("status") or "active",
-        "enabled": rule.get("enabled") is not False,
+        "status": "active" if active else "proposed",
+        "enabled": active,
         "origin": rule.get("origin") or "imported",
     }
     if rule.get("module"):

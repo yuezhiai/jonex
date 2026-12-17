@@ -31,8 +31,12 @@ class OntologyToolBinding(TenantMixin, TimestampMixin, SoftDeleteMixin, Base):
     knowledge_base_id = Column(String(128), nullable=False, index=True)
     entity_type = Column(String(32), nullable=False)
     canonical_name = Column(String(512), nullable=False)
-    tool_source = Column(String(16), nullable=False, default=TOOL_SOURCE_PLATFORM)
-    tool_name = Column(String(128), nullable=False)
+    # ── 统一工具身份（阶段 D 起为唯一寻址方式，旧 tool_source/tool_name 已删）──
+    # provider: business_domain（平台/租户工具）| knowledge_base（本库工具）
+    # reference_id: provider=business_domain 时指向 knowledge_base.kb_tool_refs
+    tool_provider = Column(String(32), nullable=True)
+    tool_id = Column(String(64), nullable=True)
+    reference_id = Column(String(64), nullable=True)
     param_mapping = Column(JSONB, nullable=False, default=dict)
     enabled = Column(Boolean, nullable=False, default=True)
     # 允许知识库问答自动调用（默认关；另需总闸开启、判定 allow、工具声明只读）
@@ -47,8 +51,9 @@ class OntologyToolBinding(TenantMixin, TimestampMixin, SoftDeleteMixin, Base):
             "knowledge_base_id": self.knowledge_base_id,
             "entity_type": self.entity_type,
             "canonical_name": self.canonical_name,
-            "tool_source": self.tool_source or TOOL_SOURCE_PLATFORM,
-            "tool_name": self.tool_name,
+            "tool_provider": self.tool_provider,
+            "tool_id": self.tool_id,
+            "reference_id": self.reference_id,
             "param_mapping": self.param_mapping or {},
             "enabled": bool(self.enabled),
             "qa_callable": bool(self.qa_callable),

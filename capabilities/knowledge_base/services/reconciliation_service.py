@@ -1999,6 +1999,9 @@ class ReconciliationService:
         # 抽取期工具（catalog: 声明）的执行摘要；只有真正走到写图那一步才改写 extra_metadata
         enrich_summary = None
         enrich_ran = False
+        # 观察态校验摘要（只记录，不阻断写图/检索/问答）
+        validation_summary = None
+        validation_ran = False
         if not schema_fenced and ont_status == "completed" and ont_data:
             _t_neo4j = time.perf_counter()
             try:
@@ -2041,6 +2044,13 @@ class ReconciliationService:
                         doc.tenant_id, kb_id, doc.id, ont_data,
                     )
                     enrich_ran = True
+                    # [jonex] 观察态知识校验：在工具补充之后、写图之前，仅做确定性检查
+                    # 并产出摘要（服务内部吞异常、绝不修改 ont_data/不阻断主链）。
+                    validation_ran = True
+                    from .ontology_validation_service import OntologyValidationService
+                    validation_summary = await OntologyValidationService().observe(
+                        doc.tenant_id, kb_id, ont_data,
+                    )
                     # [jonex] 「先删后 merge」整段重试 + 耗尽清理——单条 transient
                     # 已在仓储层兜住，这里兜整段中途失败；终态只允许「完整的本轮
                     # 产出」或「零贡献」，不留会被检索召回的残缺图。
@@ -2135,6 +2145,13 @@ class ReconciliationService:
                     fm["ontology_enrich"] = enrich_summary
                 else:
                     fm.pop("ontology_enrich", None)
+            # 观察态校验摘要：与 enrich 同构，走到写图才覆盖写；开关关闭/无结果时清旧值，
+            # 退化闸门拒绝或未走到写图时保留上一轮摘要。
+            if validation_ran:
+                if validation_summary:
+                    fm["ontology_validation"] = validation_summary
+                else:
+                    fm.pop("ontology_validation", None)
             # [jonex] §table-grid-v2 O7: 新旧格式 chunk 残留扫描（读操作，失败不
             # 阻塞收尾）。残留 > 0 → extra_metadata 留警告（前端文档详情可见）；
             # 无残留 → 清掉旧 key（reparse 成功后旧警告不残留）。llm-wiki 跳过。

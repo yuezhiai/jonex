@@ -14,20 +14,123 @@ from jonex_core.common.exceptions import (
 from jonex_core.common.i18n import translate
 from jonex_core.common.tenant import require_tenant
 
-from ...models.ontology_reasoning_rule import OntologyReasoningRule
+from ...models.ontology_reasoning_rule import (
+    RULE_MODES,
+    RULE_MODE_DSL,
+    RULE_STATUS_ACTIVE,
+    RULE_STATUS_INACTIVE,
+    OntologyReasoningRule,
+)
 from ...repository.ontology_axiom_repository import OntologyAxiomRepository
 from ...repository.ontology_reasoning_rule_repository import (
     OntologyReasoningRuleRepository,
 )
 from .context import ReasoningContext, resolve_reasoning_context
-from .rule_checks import check_rules, has_violation
+from .rule_checks import (
+    RULE_MODE_CONFLICT_CODE,
+    check_rules,
+    has_violation,
+    normalize_rule_status,
+    prepare_import_rule,
+    validation_result_from_issues,
+)
 from .rule_conflicts import check_rule_conflicts
-from .rule_yaml import dump_rule_yaml, parse_rule_yaml, rule_to_export_dict
+from .rule_parse import ast_to_structured
+from .rule_yaml import dump_rule_yaml, parse_rule_yaml
 
 
 def _plan_hash(items: list[dict]) -> str:
     raw = json.dumps(items, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _issue_signature(issue: dict) -> str:
+    return json.dumps(issue, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _dedupe_issues(issues: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    seen: set[str] = set()
+    for item in issues:
+        sig = _issue_signature(item)
+        if sig not in seen:
+            seen.add(sig)
+            out.append(item)
+    return out
+
+
+def _active_axioms(ctx: ReasoningContext) -> list[dict]:
+    # 规则引用公理只认 active；旧 rejected 分支已废弃。
+    return [
+        axiom for axiom in (ctx.axioms or [])
+        if str(axiom.get("status") or RULE_STATUS_ACTIVE) == RULE_STATUS_ACTIVE
+    ]
+
+
+def _violations(issues: list[dict]) -> list[dict]:
+    return [item for item in issues if item.get("severity") == "Violation"]
+
+
+def _rule_status(value) -> str:
+    return RULE_STATUS_ACTIVE if str(value or "") == RULE_STATUS_ACTIVE else RULE_STATUS_INACTIVE
+
+
+def _serialize_rule(row_or_dict) -> dict:
+    """统一响应形状：canonical 规则字段 + 两态 status，不暴露旧 enabled。"""
+    data = row_or_dict.to_dict() if hasattr(row_or_dict, "to_dict") else dict(row_or_dict)
+    for legacy_key in ("enabled", "enabled_changed_at", "enabled_changed_by"):
+        data.pop(legacy_key, None)
+    text = data.get("text")
+    if text is None:
+        text = data.get("dsl") or ""
+    text = str(text or "")
+    premises = data.get("premises") or []
+    conclusion = data.get("conclusion") or {}
+    structured = data.get("structured_rule")
+    if not isinstance(structured, dict) or not structured.get("premises") or not structured.get("conclusion"):
+        derived = ast_to_structured({"premises": premises, "conclusion": conclusion})
+        if derived.get("premises") and derived.get("conclusion"):
+            structured = derived
+        elif not isinstance(structured, dict):
+            structured = derived
+    mode = data.get("rule_mode")
+    data["rule_mode"] = mode if mode in RULE_MODES else RULE_MODE_DSL
+    data["structured_rule"] = structured if isinstance(structured, dict) else {}
+    data["text"] = text
+    data["dsl"] = text
+    data["premises"] = premises
+    data["conclusion"] = conclusion
+    data["status"] = _rule_status(data.get("status"))
+    return data
+
+
+def _normalized_item(rule: dict) -> dict:
+    text = rule.get("text") or rule.get("dsl") or ""
+    return {
+        "rule_key": rule.get("rule_key"),
+        "name": rule.get("name"),
+        "description": rule.get("description"),
+        "rule_mode": rule.get("rule_mode") or RULE_MODE_DSL,
+        "structured_rule": rule.get("structured_rule") or ast_to_structured(rule),
+        "dsl": text,
+        "text": text,
+        "premises": rule.get("premises") or [],
+        "conclusion": rule.get("conclusion") or {},
+        "status": _rule_status(rule.get("status")),
+        "origin": rule.get("origin"),
+        "module": rule.get("module"),
+        "content_hash": rule.get("content_hash"),
+    }
+
+
+def _issues_by_rule(issues: list[dict]) -> dict[str, list[dict]]:
+    by_key: dict[str, list[dict]] = {}
+    for item in issues:
+        target = item.get("target") or {}
+        key = target.get("id")
+        if key:
+            by_key.setdefault(str(key), []).append(item)
+    return by_key
 
 
 class RuleService:
@@ -53,40 +156,163 @@ class RuleService:
             return await repo.list_by_kb(tenant_id, kb_id, limit=10_000)
 
     async def _load_axioms(self, tenant_id: str, kb_id: str) -> list[dict]:
+        """保留旧辅助方法；新逻辑统一用上下文里的 active 公理。"""
         async with self._session_cm() as session:
             repo = self._axiom_repo_cls(session)
             rows = await repo.list_by_kb(tenant_id, kb_id, limit=10_000)
         return [row.to_dict() for row in rows]
 
-    async def list_rules(self, tenant_id: str, kb_id: str) -> dict:
-        tenant_id = require_tenant(tenant_id)
+    @staticmethod
+    def _raise_mode_conflict(issues: list[dict]) -> None:
+        conflicts = [
+            item for item in issues
+            if item.get("code") == RULE_MODE_CONFLICT_CODE
+        ]
+        if conflicts:
+            raise InvalidParameterError(
+                message="同时提供 structured_rule 与 dsl/text 时必须指定 rule_mode",
+                details={"field": "rule_mode", "issues": conflicts},
+            )
+
+    @staticmethod
+    def _new_conflict_issues(
+        others: list[dict], candidate: dict, ctx: ReasoningContext,
+    ) -> list[dict]:
+        """只返回启用该候选规则新引入的冲突（不误伤其它规则的历史问题）。"""
+        if candidate.get("status") != RULE_STATUS_ACTIVE:
+            return []
+        active_axioms = _active_axioms(ctx)
+        before = check_rule_conflicts(
+            others, ctx.schema_context, active_axioms=active_axioms,
+        )
+        after = check_rule_conflicts(
+            [*others, candidate], ctx.schema_context, active_axioms=active_axioms,
+        )
+        before_sigs = {_issue_signature(item) for item in before}
+        return [
+            item for item in after if _issue_signature(item) not in before_sigs
+        ]
+
+    def _validate_candidate(
+        self, raw: dict, others: list[dict], ctx: ReasoningContext,
+    ) -> tuple[dict, list[dict]]:
+        """规范化候选规则并返回单条校验 + 新引入冲突 issues。"""
+        normalized, own_issues = check_rules(
+            [raw], ctx.schema_context, _active_axioms(ctx),
+        )
+        rule = normalized[0]
+        issues = list(own_issues)
+        issues.extend(self._new_conflict_issues(others, rule, ctx))
+        return rule, _dedupe_issues(issues)
+
+    async def _collect_rule_report(
+        self, tenant_id: str, kb_id: str,
+    ) -> tuple[ReasoningContext, list[OntologyReasoningRule], list[dict], list[dict]]:
+        """一次计算全部规则的 canonical 表示与校验/冲突 issues。"""
         ctx = await self._context(tenant_id, kb_id)
         rows = await self._load_rules(tenant_id, kb_id)
-        all_axioms = await self._load_axioms(tenant_id, kb_id)
-        raw_rules = [row.to_dict() for row in rows]
-        normalized, issues = check_rules(raw_rules, ctx.schema_context, ctx.axioms)
-        all_issues = list(issues)
-        all_issues.extend(check_rule_conflicts(
-            normalized, ctx.schema_context,
-            active_axioms=[a for a in all_axioms if a.get("status") == "active"],
-            rejected_axioms=[a for a in all_axioms if a.get("status") == "rejected"],
+        raw_rules = [_serialize_rule(row) for row in rows]
+        active_axioms = _active_axioms(ctx)
+        normalized, issues = check_rules(
+            raw_rules, ctx.schema_context, active_axioms,
+        )
+        issues.extend(check_rule_conflicts(
+            normalized, ctx.schema_context, active_axioms=active_axioms,
         ))
-        by_key: dict[str, list[dict]] = {}
-        for item in all_issues:
-            target = item.get("target") or {}
-            key = target.get("id")
-            if key:
-                by_key.setdefault(key, []).append(item)
-        items = []
+        return ctx, rows, normalized, _dedupe_issues(issues)
+
+    async def list_rules(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        keyword: Optional[str] = None,
+        status: Optional[str] = None,
+        validation_result: Optional[str] = None,
+        rule_mode: Optional[str] = None,
+        page: Optional[int] = None,
+        page_size: Optional[int] = None,
+    ) -> dict:
+        tenant_id = require_tenant(tenant_id)
+        filter_status: Optional[str] = None
+        if status is not None and str(status).strip():
+            filter_status = normalize_rule_status({"status": status})
+            if filter_status is None:
+                raise InvalidParameterError(
+                    message="status 只能是 active 或 inactive",
+                    details={"field": "status"},
+                )
+        filter_result: Optional[str] = None
+        if validation_result is not None and str(validation_result).strip():
+            filter_result = str(validation_result).strip().lower()
+            if filter_result not in {"pass", "warning", "error"}:
+                raise InvalidParameterError(
+                    message="validation_result 只能是 pass / warning / error",
+                    details={"field": "validation_result"},
+                )
+        filter_mode: Optional[str] = None
+        if rule_mode is not None and str(rule_mode).strip():
+            filter_mode = str(rule_mode).strip().lower()
+            if filter_mode not in RULE_MODES:
+                raise InvalidParameterError(
+                    message="rule_mode 只能是 structured 或 dsl",
+                    details={"field": "rule_mode"},
+                )
+
+        _, rows, normalized, all_issues = await self._collect_rule_report(tenant_id, kb_id)
+        by_key = _issues_by_rule(all_issues)
+        normalized_by_key = {rule.get("rule_key"): rule for rule in normalized}
+
+        items: list[dict] = []
+        keyword_lower = str(keyword or "").strip().lower()
         for row in rows:
-            item = row.to_dict()
-            item["issues"] = by_key.get(item["rule_key"], [])
+            item = _serialize_rule(row)
+            canonical = normalized_by_key.get(row.rule_key)
+            if canonical:
+                for field in (
+                    "rule_mode", "structured_rule", "dsl", "text",
+                    "premises", "conclusion", "status", "content_hash",
+                ):
+                    item[field] = canonical.get(field)
+            rule_issues = by_key.get(row.rule_key, [])
+            item["issues"] = rule_issues
+            item["validation_result"] = validation_result_from_issues(rule_issues)
+            if keyword_lower and keyword_lower not in str(item.get("name") or "").lower():
+                continue
+            if filter_status and item.get("status") != filter_status:
+                continue
+            if filter_result and item.get("validation_result") != filter_result:
+                continue
+            if filter_mode and item.get("rule_mode") != filter_mode:
+                continue
             items.append(item)
-        return {"items": items, "total": len(items)}
+
+        total = len(items)
+        if page is not None or page_size is not None:
+            try:
+                page_num = int(page if page is not None else 1)
+                size_num = int(page_size if page_size is not None else 20)
+            except (TypeError, ValueError):
+                raise InvalidParameterError(
+                    message="page / page_size 必须是正整数",
+                    details={"field": "page"},
+                )
+            if page_num < 1 or size_num < 1:
+                raise InvalidParameterError(
+                    message="page / page_size 必须是正整数",
+                    details={"field": "page"},
+                )
+            start = (page_num - 1) * size_num
+            return {
+                "items": items[start:start + size_num],
+                "total": total,
+                "page": page_num,
+                "page_size": size_num,
+            }
+        return {"items": items, "total": total}
 
     async def get_rule(self, tenant_id: str, kb_id: str, rule_key: str) -> dict:
         tenant_id = require_tenant(tenant_id)
-        rows = await self._load_rules(tenant_id, kb_id)
+        _, rows, normalized, all_issues = await self._collect_rule_report(tenant_id, kb_id)
         row = next((r for r in rows if r.rule_key == rule_key), None)
         if row is None:
             raise ResourceNotFoundError(
@@ -96,17 +322,57 @@ class RuleService:
                     fallback=f"规则不存在: {rule_key}",
                 ),
             )
-        ctx = await self._context(tenant_id, kb_id)
-        all_axioms = await self._load_axioms(tenant_id, kb_id)
-        item = row.to_dict()
-        _, issues = check_rules([item], ctx.schema_context, ctx.axioms)
-        item["issues"] = issues
+        by_key = _issues_by_rule(all_issues)
+        item = _serialize_rule(row)
+        canonical = next(
+            (rule for rule in normalized if rule.get("rule_key") == rule_key), None,
+        )
+        if canonical:
+            for field in (
+                "rule_mode", "structured_rule", "dsl", "text",
+                "premises", "conclusion", "status", "content_hash",
+            ):
+                item[field] = canonical.get(field)
+        rule_issues = by_key.get(rule_key, [])
+        item["issues"] = rule_issues
+        item["validation_result"] = validation_result_from_issues(rule_issues)
         return item
+
+    async def get_rule_conflicts(self, tenant_id: str, kb_id: str) -> dict:
+        """冲突报告：只读汇总全部规则 issues，不写库。"""
+        tenant_id = require_tenant(tenant_id)
+        _, rows, _, all_issues = await self._collect_rule_report(tenant_id, kb_id)
+        by_key = _issues_by_rule(all_issues)
+        summary = {"error": 0, "warning": 0, "pass": 0, "total": 0}
+        ranked: list[tuple[int, int, dict]] = []
+        for index, row in enumerate(rows):
+            rule_issues = by_key.get(row.rule_key, [])
+            result = validation_result_from_issues(rule_issues)
+            summary[result] = summary.get(result, 0) + 1
+            summary["total"] += 1
+            if not rule_issues:
+                continue
+            ranked.append((
+                0 if result == "error" else 1,
+                index,
+                {
+                    "rule_key": row.rule_key,
+                    "name": row.name,
+                    "status": _rule_status(row.status),
+                    "validation_result": result,
+                    "issues": rule_issues,
+                },
+            ))
+        ranked.sort(key=lambda entry: (entry[0], entry[1]))
+        return {
+            "contract_version": 1,
+            "summary": summary,
+            "items": [entry[2] for entry in ranked],
+        }
 
     async def validate_rules(self, tenant_id: str, kb_id: str, payload: dict) -> dict:
         tenant_id = require_tenant(tenant_id)
         ctx = await self._context(tenant_id, kb_id)
-        all_axioms = await self._load_axioms(tenant_id, kb_id)
         raw, parse_errors, warnings = self._extract_payload(payload)
         if parse_errors:
             raise InvalidParameterError(
@@ -116,15 +382,24 @@ class RuleService:
                 ),
                 details={"errors": parse_errors},
             )
-        normalized, issues = check_rules(raw, ctx.schema_context, ctx.axioms)
+        active_axioms = _active_axioms(ctx)
+        normalized, issues = check_rules(raw, ctx.schema_context, active_axioms)
+        self._raise_mode_conflict(issues)
         issues.extend(check_rule_conflicts(
-            normalized, ctx.schema_context,
-            active_axioms=[a for a in all_axioms if a.get("status") == "active"],
-            rejected_axioms=[a for a in all_axioms if a.get("status") == "rejected"],
+            normalized, ctx.schema_context, active_axioms=active_axioms,
         ))
+        issues = _dedupe_issues(issues)
+        by_key = _issues_by_rule(issues)
+        rule_items: list[dict] = []
+        for rule in normalized:
+            item = _normalized_item(rule)
+            rule_issues = by_key.get(rule.get("rule_key"), [])
+            item["issues"] = rule_issues
+            item["validation_result"] = validation_result_from_issues(rule_issues)
+            rule_items.append(item)
         return {
             "contract_version": 1,
-            "rules": [rule_to_export_dict(rule) for rule in normalized],
+            "rules": rule_items,
             "issues": issues,
             "has_violation": has_violation(issues),
             "warnings": warnings,
@@ -137,21 +412,17 @@ class RuleService:
         ctx = await self._context(tenant_id, kb_id)
         raw = dict(payload or {})
         raw.setdefault("origin", "platform")
-        normalized, issues = check_rules([raw], ctx.schema_context, ctx.axioms)
-        rule = normalized[0]
         existing_rows = await self._load_rules(tenant_id, kb_id)
-        existing = [r.to_dict() for r in existing_rows]
-        issues.extend(check_rule_conflicts(
-            [*existing, rule], ctx.schema_context,
-            active_axioms=ctx.axioms,
-        ))
+        others = [_serialize_rule(row) for row in existing_rows]
+        rule, issues = self._validate_candidate(raw, others, ctx)
+        self._raise_mode_conflict(issues)
         if has_violation(issues):
             raise InvalidParameterError(
                 message=translate(
                     "err.reasoning_rule.validation_failed",
                     fallback="规则校验失败，未写入",
                 ),
-                details={"issues": [i for i in issues if i.get("severity") == "Violation"][:50]},
+                details={"issues": _violations(issues)[:50]},
             )
         if any(r.rule_key == rule["rule_key"] for r in existing_rows):
             raise ResourceConflictError(message=translate(
@@ -159,7 +430,7 @@ class RuleService:
                 params={"name": rule["rule_key"]},
                 fallback=f"规则已存在: {rule['rule_key']}",
             ))
-        if any(r.rule_key != rule["rule_key"] and r.name == rule["name"] for r in existing_rows):
+        if any(r.name == rule["name"] for r in existing_rows):
             raise ResourceConflictError(message=translate(
                 "err.reasoning_rule.name_conflict",
                 params={"name": rule["name"]},
@@ -175,8 +446,9 @@ class RuleService:
                 text=rule["text"],
                 premises=rule.get("premises") or [],
                 conclusion=rule.get("conclusion") or {},
-                status=rule.get("status") or "active",
-                enabled=rule.get("enabled") is not False,
+                rule_mode=rule.get("rule_mode") or RULE_MODE_DSL,
+                structured_rule=rule.get("structured_rule") or {},
+                status=rule.get("status") or RULE_STATUS_ACTIVE,
                 origin=rule.get("origin") or "platform",
                 module=rule.get("module"),
                 description=rule.get("description"),
@@ -185,8 +457,9 @@ class RuleService:
                 created_by=user_id or None,
             )
             await repo.create(row)
-        result = row.to_dict()
+        result = _serialize_rule(row)
         result["issues"] = issues
+        result["validation_result"] = validation_result_from_issues(issues)
         return result
 
     async def update_rule(
@@ -205,28 +478,51 @@ class RuleService:
                     fallback=f"规则不存在: {rule_key}",
                 ),
             )
-        expected = (payload or {}).get("expected_content_revision")
+        payload = dict(payload or {})
+        expected = payload.get("expected_content_revision")
         if expected is not None and int(expected) != int(row.content_revision or 0):
             raise ResourceConflictError(message=translate(
                 "err.reasoning_rule.revision_conflict",
                 fallback="规则内容已被修改，请刷新后重试",
             ))
-        merged = {**row.to_dict(), **(payload or {}), "rule_key": rule_key}
-        merged["origin"] = row.origin
-        merged["enabled"] = row.enabled
-        normalized, issues = check_rules([merged], ctx.schema_context, ctx.axioms)
-        rule = normalized[0]
-        others = [r.to_dict() for r in rows if r.rule_key != rule_key]
-        issues.extend(check_rule_conflicts(
-            [*others, rule], ctx.schema_context, active_axioms=ctx.axioms,
-        ))
+
+        # 规则内容整体按 payload 归一，避免旧行 text / premises / conclusion 残留。
+        existing = _serialize_rule(row)
+        content_keys = ("rule_mode", "structured_rule", "dsl", "text", "premises", "conclusion")
+        content_payload = {key: payload[key] for key in content_keys if key in payload}
+        raw: dict = {}
+        if content_payload:
+            raw.update(content_payload)
+        else:
+            raw.update({
+                "rule_mode": existing["rule_mode"],
+                "structured_rule": existing["structured_rule"],
+                "text": existing["text"],
+                "premises": existing["premises"],
+                "conclusion": existing["conclusion"],
+            })
+        raw["rule_key"] = rule_key
+        raw["name"] = payload["name"] if "name" in payload else row.name
+        raw["description"] = payload["description"] if "description" in payload else row.description
+        raw["module"] = payload["module"] if "module" in payload else row.module
+        raw["origin"] = row.origin
+        if payload.get("status") is not None:
+            raw["status"] = payload["status"]
+        elif "enabled" in payload:
+            raw["enabled"] = payload["enabled"]
+        else:
+            raw["status"] = existing["status"]
+
+        others = [_serialize_rule(r) for r in rows if r.rule_key != rule_key]
+        rule, issues = self._validate_candidate(raw, others, ctx)
+        self._raise_mode_conflict(issues)
         if has_violation(issues):
             raise InvalidParameterError(
                 message=translate(
                     "err.reasoning_rule.validation_failed",
                     fallback="规则校验失败，未写入",
                 ),
-                details={"issues": [i for i in issues if i.get("severity") == "Violation"][:50]},
+                details={"issues": _violations(issues)[:50]},
             )
         if any(r.name == rule["name"] for r in rows if r.rule_key != rule_key):
             raise ResourceConflictError(message=translate(
@@ -239,17 +535,25 @@ class RuleService:
             current = await repo.get_by_key(tenant_id, kb_id, rule_key)
             if current is None:
                 raise ResourceNotFoundError(message="规则不存在")
+            new_hash = rule.get("content_hash")
+            content_changed = new_hash != (current.content_hash or "")
             current.name = rule["name"]
             current.text = rule["text"]
             current.premises = rule.get("premises") or []
             current.conclusion = rule.get("conclusion") or {}
-            current.status = rule.get("status") or "active"
+            current.rule_mode = rule.get("rule_mode") or RULE_MODE_DSL
+            current.structured_rule = rule.get("structured_rule") or {}
+            current.status = rule.get("status") or RULE_STATUS_ACTIVE
             current.module = rule.get("module")
             current.description = rule.get("description")
-            current.content_revision = int(current.content_revision or 0) + 1
-            current.content_hash = rule.get("content_hash")
+            if content_changed:
+                current.content_revision = int(current.content_revision or 0) + 1
+            current.content_hash = new_hash
             current.updated_by = user_id or None
-        return {**current.to_dict(), "issues": issues}
+        result = _serialize_rule(current)
+        result["issues"] = issues
+        result["validation_result"] = validation_result_from_issues(issues)
+        return result
 
     async def delete_rule(
         self, tenant_id: str, kb_id: str, rule_key: str,
@@ -263,53 +567,83 @@ class RuleService:
             await repo.delete_soft(current, tenant_id)
         return {"rule_key": rule_key, "deleted": True}
 
-    async def set_enabled(
-        self, tenant_id: str, kb_id: str, rule_key: str, enabled: bool,
-        *, user_id: str = "",
+    async def set_rule_status(
+        self, tenant_id: str, kb_id: str, rule_key: str, status: str,
+        force: bool = False, user_id: str = "",
     ) -> dict:
         tenant_id = require_tenant(tenant_id)
-        if not isinstance(enabled, bool):
-            raise InvalidParameterError(message="enabled 必须是布尔值")
+        target_status = normalize_rule_status({"status": status})
+        if target_status is None:
+            raise InvalidParameterError(
+                message="status 只能是 active 或 inactive",
+                details={"field": "status"},
+            )
         ctx = await self._context(tenant_id, kb_id)
         rows = await self._load_rules(tenant_id, kb_id)
         row = next((r for r in rows if r.rule_key == rule_key), None)
         if row is None:
             raise ResourceNotFoundError(message="规则不存在")
-        if enabled:
-            candidate = row.to_dict()
-            candidate["enabled"] = True
-            others = [r.to_dict() for r in rows if r.rule_key != rule_key]
-            issues = check_rule_conflicts(
-                [*others, candidate], ctx.schema_context, active_axioms=ctx.axioms,
-            )
-            if has_violation(issues):
-                raise InvalidParameterError(
+
+        issues: list[dict] = []
+        if target_status == RULE_STATUS_ACTIVE:
+            candidate_payload = _serialize_rule(row)
+            candidate_payload["status"] = RULE_STATUS_ACTIVE
+            others = [_serialize_rule(r) for r in rows if r.rule_key != rule_key]
+            rule, issues = self._validate_candidate(candidate_payload, others, ctx)
+            self._raise_mode_conflict(issues)
+            violations = _violations(issues)
+            if violations and not force:
+                raise ResourceConflictError(
                     message=translate(
                         "err.reasoning_rule.enable_conflict",
                         fallback="启用失败：存在规则冲突",
                     ),
-                    details={"issues": [i for i in issues if i.get("severity") == "Violation"][:50]},
+                    details={"issues": issues[:50]},
                 )
         async with self._session_cm() as session:
-            from datetime import datetime, timezone
             repo = self._rule_repo_cls(session)
             current = await repo.get_by_key(tenant_id, kb_id, rule_key)
             if current is None:
                 raise ResourceNotFoundError(message="规则不存在")
-            current.enabled = enabled
-            current.enabled_changed_at = datetime.now(timezone.utc)
-            current.enabled_changed_by = user_id or None
-        return {**current.to_dict()}
+            current.status = target_status
+            current.updated_by = user_id or None
+        result = _serialize_rule(current)
+        result["issues"] = issues
+        result["validation_result"] = validation_result_from_issues(issues)
+        result["applied"] = True
+        result["has_violation"] = bool(_violations(issues))
+        return result
+
+    async def set_enabled(
+        self, tenant_id: str, kb_id: str, rule_key: str, enabled: bool,
+        *, user_id: str = "", force: bool = False,
+    ) -> dict:
+        """旧启停接口兼容别名：enabled 映射到两态 status。"""
+        if not isinstance(enabled, bool):
+            raise InvalidParameterError(message="enabled 必须是布尔值")
+        return await self.set_rule_status(
+            tenant_id, kb_id, rule_key,
+            RULE_STATUS_ACTIVE if enabled else RULE_STATUS_INACTIVE,
+            force=force, user_id=user_id,
+        )
 
     async def preview_reasoning(
         self, tenant_id: str, kb_id: str, *,
         rule_keys: Optional[list[str]] = None,
         rule_ast: Optional[dict] = None,
+        rule: Optional[dict] = None,
+        rule_mode: Optional[str] = None,
+        structured_rule: Optional[dict] = None,
+        dsl: Optional[str] = None,
+        text: Optional[str] = None,
         anchor_entity: str = "",
         limit: int = 200,
         timeout: float = 3.0,
     ) -> dict:
-        """只执行规则表（B 档）；结果不写回图、不进作答。"""
+        """只执行规则表（B 档）；结果不写回图、不进作答。
+
+        试跑不受进程总闸 / 库级 reasoning_enabled 限制（本方法本就不读取这两个开关）。
+        """
         from .executor import execute_rule
         from .view import build_reasoning_view
 
@@ -318,12 +652,31 @@ class RuleService:
         view = build_reasoning_view(ctx)
         limit = max(1, min(int(limit or 200), 1000))
 
+        ast_input = rule_ast if rule_ast is not None else rule
+        explicit_input = any(
+            value is not None
+            for value in (rule_mode, structured_rule, dsl, text)
+        )
+        if ast_input is None and explicit_input:
+            raw: dict = {}
+            if rule_mode is not None:
+                raw["rule_mode"] = rule_mode
+            if structured_rule is not None:
+                raw["structured_rule"] = structured_rule
+            if dsl is not None:
+                raw["dsl"] = dsl
+            if text is not None:
+                raw["text"] = text
+            ast_input = raw
+
         selected: list[dict] = []
         skipped: list[dict] = []
-        if rule_ast is not None:
+        active_axioms = _active_axioms(ctx)
+        if ast_input is not None:
             normalized, issues = check_rules(
-                [rule_ast], ctx.schema_context, ctx.axioms,
+                [ast_input], ctx.schema_context, active_axioms,
             )
+            self._raise_mode_conflict(issues)
             if has_violation(issues):
                 return {
                     "contract_version": 1,
@@ -334,13 +687,14 @@ class RuleService:
             selected = normalized
         else:
             rows = await self._load_rules(tenant_id, kb_id)
-            wanted = set(rule_keys or [])
+            raw_rows = [_serialize_rule(row) for row in rows]
             normalized, issues = check_rules(
-                [row.to_dict() for row in rows], ctx.schema_context, ctx.axioms,
+                raw_rows, ctx.schema_context, active_axioms,
             )
             by_key = {rule["rule_key"]: rule for rule in normalized}
+            wanted = set(rule_keys or [])
             for row in rows:
-                if not (row.status == "active" and row.enabled is not False):
+                if _rule_status(row.status) != RULE_STATUS_ACTIVE:
                     continue
                 if wanted and row.rule_key not in wanted:
                     continue
@@ -355,9 +709,9 @@ class RuleService:
                         "issues": rule_issues,
                     })
                     continue
-                rule = by_key.get(row.rule_key)
-                if rule:
-                    selected.append(rule)
+                rule_item = by_key.get(row.rule_key)
+                if rule_item:
+                    selected.append(rule_item)
 
         # T9：按依赖图分层；上游规则结论作为下游规则的额外事实。
         layers = self._rule_layers(selected)
@@ -366,9 +720,9 @@ class RuleService:
         results: list[dict] = []
         for layer_index, layer in enumerate(layers, start=1):
             layer_results = []
-            for rule in layer:
+            for rule_item in layer:
                 out = await execute_rule(
-                    rule, view,
+                    rule_item, view,
                     tenant_id=tenant_id, kb_id=kb_id,
                     limit=limit, timeout=timeout,
                     anchor_entity=(anchor_entity or "").strip(),
@@ -452,7 +806,7 @@ class RuleService:
     async def export_rules(self, tenant_id: str, kb_id: str) -> dict:
         tenant_id = require_tenant(tenant_id)
         rows = await self._load_rules(tenant_id, kb_id)
-        rules = [row.to_dict() for row in rows]
+        rules = [_serialize_rule(row) for row in rows]
         return {
             "filename": f"{kb_id}_reasoning_rules.yaml",
             "yaml_text": dump_rule_yaml(rules, kb_id),
@@ -495,30 +849,34 @@ class RuleService:
         warnings: Optional[list[str]] = None,
     ) -> dict:
         tenant_id = require_tenant(tenant_id)
+        del override_enabled  # status 已是唯一启停字段，YAML 导入直接按 status 落库
         mode = (mode or "merge").strip().lower()
         if mode not in {"merge", "replace"}:
             raise InvalidParameterError(message=f"不支持的导入模式: {mode}")
         ctx = await self._context(tenant_id, kb_id)
         rows = await self._load_rules(tenant_id, kb_id)
         existing_by_key = {row.rule_key: row for row in rows}
-        normalized, issues = check_rules(rules, ctx.schema_context, ctx.axioms)
-        all_axioms = await self._load_axioms(tenant_id, kb_id)
+        prepared = [prepare_import_rule(raw) for raw in rules]
+        active_axioms = _active_axioms(ctx)
+        normalized, issues = check_rules(
+            prepared, ctx.schema_context, active_axioms,
+        )
         incoming_keys = {rule["rule_key"] for rule in normalized}
         conflict_base = [
-            row.to_dict() for row in rows if row.rule_key not in incoming_keys
+            _serialize_rule(row) for row in rows if row.rule_key not in incoming_keys
         ]
         issues.extend(check_rule_conflicts(
             conflict_base + normalized, ctx.schema_context,
-            active_axioms=[a for a in all_axioms if a.get("status") == "active"],
-            rejected_axioms=[a for a in all_axioms if a.get("status") == "rejected"],
+            active_axioms=active_axioms,
         ))
+        issues = _dedupe_issues(issues)
         if has_violation(issues) and not dry_run:
             raise InvalidParameterError(
                 message=translate(
                     "err.reasoning_rule.validation_failed",
                     fallback="规则校验失败，未写入",
                 ),
-                details={"issues": [i for i in issues if i.get("severity") == "Violation"][:50]},
+                details={"issues": _violations(issues)[:50]},
             )
         plan = self._build_plan(
             normalized, existing_by_key, mode=mode,
@@ -550,19 +908,20 @@ class RuleService:
                     continue
                 if action == "reject":
                     if current is not None:
-                        current.status = "rejected"
-                        current.content_revision = int(current.content_revision or 0) + 1
+                        # 旧 rejected 状态并入 inactive；切换状态不递增内容修订。
+                        current.status = RULE_STATUS_INACTIVE
                         current.updated_by = user_id or None
                     continue
-                rule = item["axiom"] if "axiom" in item else item["rule"]
+                rule = item["rule"]
                 if current is None:
                     row = OntologyReasoningRule(
                         tenant_id=tenant_id, knowledge_base_id=kb_id,
                         rule_key=key, name=rule["name"], text=rule["text"],
                         premises=rule.get("premises") or [],
                         conclusion=rule.get("conclusion") or {},
-                        status=rule.get("status") or "active",
-                        enabled=rule.get("enabled") is not False,
+                        rule_mode=rule.get("rule_mode") or RULE_MODE_DSL,
+                        structured_rule=rule.get("structured_rule") or {},
+                        status=rule.get("status") or RULE_STATUS_ACTIVE,
                         origin=rule.get("origin") or "imported",
                         module=rule.get("module"),
                         description=rule.get("description"),
@@ -572,17 +931,20 @@ class RuleService:
                     )
                     await repo.create(row)
                 else:
+                    new_hash = rule.get("content_hash")
+                    content_changed = new_hash != (current.content_hash or "")
                     current.name = rule["name"]
                     current.text = rule["text"]
                     current.premises = rule.get("premises") or []
                     current.conclusion = rule.get("conclusion") or {}
-                    current.status = rule.get("status") or "active"
+                    current.rule_mode = rule.get("rule_mode") or RULE_MODE_DSL
+                    current.structured_rule = rule.get("structured_rule") or {}
+                    current.status = rule.get("status") or RULE_STATUS_ACTIVE
                     current.module = rule.get("module")
                     current.description = rule.get("description")
-                    if override_enabled:
-                        current.enabled = rule.get("enabled") is not False
-                    current.content_revision = int(current.content_revision or 0) + 1
-                    current.content_hash = rule.get("content_hash")
+                    if content_changed:
+                        current.content_revision = int(current.content_revision or 0) + 1
+                    current.content_hash = new_hash
                     current.updated_by = user_id or None
         return {
             "dry_run": False, "contract_version": 1,
@@ -600,7 +962,8 @@ class RuleService:
             parsed, errors, warnings = parse_rule_yaml(yaml_text)
             if parsed is None:
                 return [], errors, warnings
-            return parsed.get("rules") or [], [], warnings
+            raw_rules = [prepare_import_rule(r) for r in (parsed.get("rules") or [])]
+            return raw_rules, [], warnings
         return [], ["缺少 rules 或 yaml_text"], []
 
     @staticmethod
@@ -615,18 +978,25 @@ class RuleService:
             key = rule["rule_key"]
             incoming_keys.add(key)
             existing = existing_by_key.get(key)
+            incoming_status = rule.get("status") or RULE_STATUS_ACTIVE
             if existing is None:
                 action = "create"
-            elif (existing.content_hash or "") == (rule.get("content_hash") or ""):
-                action = "unchanged"
-            elif mode == "replace":
-                action = "update"
             else:
-                base = rule.get("base_revision")
-                if base is None or int(base) < int(existing.content_revision or 0):
-                    action = "conflict"
-                else:
+                same_content = (existing.content_hash or "") == (rule.get("content_hash") or "")
+                same_status = _rule_status(existing.status) == incoming_status
+                if same_content and same_status:
+                    action = "unchanged"
+                elif same_content:
+                    # 仅状态变化，无需 base_revision 冲突检查。
                     action = "update"
+                elif mode == "replace":
+                    action = "update"
+                else:
+                    base = rule.get("base_revision")
+                    if base is None or int(base) < int(existing.content_revision or 0):
+                        action = "conflict"
+                    else:
+                        action = "update"
             summary[action] += 1
             items.append({"rule_key": key, "action": action, "rule": rule})
         for key in removed:

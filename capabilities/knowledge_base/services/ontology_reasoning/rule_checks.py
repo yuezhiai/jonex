@@ -7,12 +7,21 @@ import uuid
 from typing import Iterable, Optional
 
 from .axiom_checks import AxiomIndex, build_index
-from .contract import AXIOM_ORIGINS, AXIOM_STATUSES
-from .rule_parse import parse_rule_text
+from .rule_parse import (
+    ast_to_structured,
+    parse_rule_text,
+    render_rule_text,
+    structured_rule_to_ast,
+)
 from .schema_context import SchemaContext
 
-RULE_STATUSES = AXIOM_STATUSES
-RULE_ORIGINS = AXIOM_ORIGINS
+#: 规则启停只有两态，不依赖 contract 模块（公理侧状态枚举独立维护）。
+RULE_STATUS_ACTIVE = "active"
+RULE_STATUS_INACTIVE = "inactive"
+RULE_STATUSES = (RULE_STATUS_ACTIVE, RULE_STATUS_INACTIVE)
+RULE_MODES = ("structured", "dsl")
+RULE_ORIGINS = ("studio", "platform", "imported")
+RULE_MODE_CONFLICT_CODE = "checks.rule.mode_ambiguous"
 
 
 def rule_issue(
@@ -106,15 +115,73 @@ def canonical_ast(ast: dict, *, rename_vars: bool = False) -> dict:
 
 
 def rule_content_hash(rule: dict) -> str:
+    """只覆盖规则内容（name / premises / conclusion / description），不含 status。"""
     payload = {
         "name": rule.get("name"),
-        "text": rule.get("text"),
         "premises": rule.get("premises") or [],
         "conclusion": rule.get("conclusion") or {},
-        "status": rule.get("status"),
         "description": rule.get("description"),
     }
     return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
+
+
+def normalize_rule_status(raw, default: str = RULE_STATUS_ACTIVE) -> Optional[str]:
+    """把任意兼容入参（旧三态 / enabled）归一为 active / inactive。
+
+    显式 `status` 优先；旧 `proposed / rejected` 视作 inactive。
+    返回值 None 表示 status 非法，由调用方决定报错。
+    """
+    status_raw = raw.get("status") if isinstance(raw, dict) else None
+    if status_raw is not None and str(status_raw).strip() != "":
+        value = str(status_raw).strip().lower()
+        if value in RULE_STATUSES:
+            return value
+        if value in {"proposed", "rejected"}:
+            return RULE_STATUS_INACTIVE
+        return None
+    if isinstance(raw, dict) and "enabled" in raw:
+        enabled = raw.get("enabled")
+        if isinstance(enabled, bool):
+            return RULE_STATUS_ACTIVE if enabled else RULE_STATUS_INACTIVE
+        return None
+    return default
+
+
+def _first_dsl_text(raw: dict) -> Optional[str]:
+    for field in ("dsl", "text"):
+        value = raw.get(field)
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
+
+
+def _resolve_rule_mode(raw: dict, key: str, issues: list[dict]) -> str:
+    """显式 rule_mode 优先；省略时按 payload 形状推断。
+
+    两者同时出现且未指定模式属于 payload 错误，返回冲突 issue 供服务层映射 1001。
+    """
+    mode_raw = raw.get("rule_mode")
+    mode = str(mode_raw or "").strip().lower()
+    structured = raw.get("structured_rule")
+    has_structured = isinstance(structured, dict) and bool(structured)
+    dsl_text = _first_dsl_text(raw)
+    if mode:
+        if mode not in RULE_MODES:
+            issues.append(rule_issue(
+                "checks.rule.syntax", "Violation", key,
+                field="rule_mode", params={"rule_mode": mode},
+            ))
+            return "dsl"
+        return mode
+    if has_structured and dsl_text is not None:
+        issues.append(rule_issue(
+            RULE_MODE_CONFLICT_CODE, "Violation", key,
+            field="rule_mode", params={"reason": "structured_and_dsl_both_present"},
+        ))
+        return "structured"
+    if has_structured:
+        return "structured"
+    return "dsl"
 
 
 def normalize_rule(
@@ -123,71 +190,109 @@ def normalize_rule(
     issues: list[dict] = []
     if not isinstance(raw, dict):
         key = f"r_{uuid.uuid4().hex}"
-        return {"rule_key": key, "name": "", "text": "", "premises": [], "conclusion": {},
-                "status": "active", "enabled": True, "origin": "imported"}, [
+        return {"rule_key": key, "name": "", "text": "", "dsl": "", "premises": [],
+                "conclusion": {}, "rule_mode": "dsl",
+                "structured_rule": {"premises": [], "conclusion": {}},
+                "status": RULE_STATUS_ACTIVE, "origin": "imported"}, [
             rule_issue("checks.rule.syntax", "Violation", key, params={"reason": "not_an_object"}),
         ]
     key = str(raw.get("rule_key") or raw.get("id") or "").strip() or f"r_{uuid.uuid4().hex}"
     name = str(raw.get("name") or "").strip()
-    text = str(raw.get("text") or "")
-    status = str(raw.get("status") or "active").strip().lower()
-    enabled = raw.get("enabled") is not False
     if "enabled" in raw and not isinstance(raw.get("enabled"), bool):
         issues.append(rule_issue("checks.rule.syntax", "Violation", key,
                                  field="enabled", params={"enabled": raw.get("enabled")}))
-    origin = str(raw.get("origin") or "imported").strip().lower()
-    if status not in RULE_STATUSES:
+    status = normalize_rule_status(raw)
+    if status is None:
         issues.append(rule_issue("checks.rule.syntax", "Violation", key,
-                                 params={"status": status}))
+                                 field="status", params={"status": raw.get("status")}))
+        status = RULE_STATUS_INACTIVE
+    origin = str(raw.get("origin") or "imported").strip().lower()
     if origin not in RULE_ORIGINS:
         issues.append(rule_issue("checks.rule.syntax", "Violation", key,
                                  params={"origin": origin}))
 
-    parsed_ast: Optional[dict] = None
-    if text.strip():
-        parsed_ast, parse_issues = parse_rule_text(text, context, rule_key=key)
-        issues.extend(parse_issues)
+    mode = _resolve_rule_mode(raw, key, issues)
+    text = ""
+    premises: list[dict] = []
+    conclusion: dict = {}
+    ast: dict = {"premises": [], "conclusion": {}}
 
-    premise_raw = raw.get("premises")
-    conclusion_raw = raw.get("conclusion")
-    if isinstance(premise_raw, list) and isinstance(conclusion_raw, dict):
-        premises: list[dict] = []
-        for atom in premise_raw:
-            normalized, atom_issues = _normalize_atom(atom, context, key)
+    if mode == "structured":
+        # structured 模式忽略旧 text / premises / conclusion，只认 structured_rule。
+        structured_raw = raw.get("structured_rule")
+        if not isinstance(structured_raw, dict) or not structured_raw:
+            issues.append(rule_issue(
+                "checks.rule.syntax", "Violation", key,
+                field="structured_rule", params={"reason": "missing"},
+            ))
+        else:
+            struct_ast, struct_issues = structured_rule_to_ast(
+                structured_raw, context, rule_key=key,
+            )
+            issues.extend(struct_issues)
+            if struct_ast:
+                # structured → text → parse → AST，保证文本与 AST 永远等价。
+                rendered = render_rule_text(struct_ast, context)
+                parsed_ast, parse_issues = parse_rule_text(rendered, context, rule_key=key)
+                issues.extend(parse_issues)
+                ast = parsed_ast or struct_ast
+                text = rendered
+            else:
+                ast = struct_ast or {"premises": [], "conclusion": {}}
+        premises = ast.get("premises") or []
+        conclusion = ast.get("conclusion") or {}
+    else:
+        text = _first_dsl_text(raw) or ""
+        parsed_ast: Optional[dict] = None
+        if text.strip():
+            parsed_ast, parse_issues = parse_rule_text(text, context, rule_key=key)
+            issues.extend(parse_issues)
+        premise_raw = raw.get("premises")
+        conclusion_raw = raw.get("conclusion")
+        has_ast_input = (
+            isinstance(premise_raw, list)
+            and isinstance(conclusion_raw, dict)
+            and (bool(premise_raw) or bool(conclusion_raw))
+        )
+        if has_ast_input:
+            for atom in premise_raw:
+                normalized, atom_issues = _normalize_atom(atom, context, key)
+                issues.extend(atom_issues)
+                if normalized:
+                    premises.append(normalized)
+            conclusion, atom_issues = _normalize_atom(conclusion_raw, context, key)
             issues.extend(atom_issues)
-            if normalized:
-                premises.append(normalized)
-        conclusion, atom_issues = _normalize_atom(conclusion_raw, context, key)
-        issues.extend(atom_issues)
-        if conclusion is None:
-            conclusion = {}
-        if not premises and not conclusion and parsed_ast:
+            if conclusion is None:
+                conclusion = {}
+            if not premises and not conclusion and parsed_ast:
+                premises = parsed_ast["premises"]
+                conclusion = parsed_ast["conclusion"]
+        elif parsed_ast:
             premises = parsed_ast["premises"]
             conclusion = parsed_ast["conclusion"]
-    elif parsed_ast:
-        premises = parsed_ast["premises"]
-        conclusion = parsed_ast["conclusion"]
-    else:
-        premises, conclusion = [], {}
-        issues.append(rule_issue("checks.rule.syntax", "Violation", key,
-                                 field="premises", params={"reason": "missing"}))
+        else:
+            premises, conclusion = [], {}
+            issues.append(rule_issue("checks.rule.syntax", "Violation", key,
+                                     field="premises", params={"reason": "missing"}))
+        ast = {"premises": premises, "conclusion": conclusion}
+        if parsed_ast and premises and conclusion:
+            if canonical_ast(parsed_ast) != canonical_ast(ast):
+                issues.append(rule_issue(
+                    "checks.rule.text_ast_drift", "Warning", key,
+                    params={"reason": "text_and_ast_differ"},
+                ))
 
-    ast = {"premises": premises, "conclusion": conclusion}
-    if parsed_ast and premises and conclusion:
-        if canonical_ast(parsed_ast) != canonical_ast(ast):
-            issues.append(rule_issue(
-                "checks.rule.text_ast_drift", "Warning", key,
-                params={"reason": "text_and_ast_differ"},
-            ))
-
+    structured_rule = ast_to_structured(ast)
     rule = {
         "rule_key": key,
         "name": name or key,
         "text": text,
+        "dsl": text,
         "premises": premises,
         "conclusion": conclusion,
+        "rule_mode": mode,
+        "structured_rule": structured_rule,
         "status": status,
-        "enabled": enabled,
         "origin": origin,
         "module": str(raw.get("module") or "").strip() or None,
         "description": str(raw.get("description") or "").strip() or None,
@@ -200,6 +305,33 @@ def normalize_rule(
     # 单条校验
     issues.extend(_check_one(rule, context, existing_active))
     return rule, _dedupe(issues)
+
+
+def validation_result_from_issues(issues: Iterable[dict]) -> str:
+    """由 issues 派生校验结果：Violation→error，Warning→warning，其余→pass。"""
+    severities = {str(item.get("severity") or "") for item in issues or []}
+    if "Violation" in severities:
+        return "error"
+    if "Warning" in severities:
+        return "warning"
+    return "pass"
+
+
+def prepare_import_rule(raw):
+    """YAML 导入边界：旧枚举并入两态 status，丢弃 enabled / 结构化字段。"""
+    if not isinstance(raw, dict):
+        return raw
+    out = dict(raw)
+    status_raw = str(out.get("status") or "").strip().lower()
+    enabled = out.get("enabled")
+    if status_raw == "active" and enabled is not False:
+        out["status"] = RULE_STATUS_ACTIVE
+    else:
+        out["status"] = RULE_STATUS_INACTIVE
+    out.pop("enabled", None)
+    out.pop("structured_rule", None)
+    out.pop("rule_mode", None)
+    return out
 
 
 def _dedupe(issues: list[dict]) -> list[dict]:
@@ -312,7 +444,11 @@ def check_rules(
 ) -> tuple[list[dict], list[dict]]:
     normalized: list[dict] = []
     issues: list[dict] = []
-    existing_active = list(existing_active)
+    # 规则类型校验只引用 active 公理；调用方误传全量时在此兜底过滤。
+    existing_active = [
+        axiom for axiom in (existing_active or [])
+        if str(axiom.get("status") or RULE_STATUS_ACTIVE) == RULE_STATUS_ACTIVE
+    ]
     for raw in raw_rules:
         rule, rule_issues = normalize_rule(raw, context, existing_active=existing_active)
         normalized.append(rule)
@@ -325,6 +461,8 @@ def has_violation(issues: Iterable[dict]) -> bool:
 
 
 __all__ = [
+    "RULE_MODES",
+    "RULE_MODE_CONFLICT_CODE",
     "RULE_ORIGINS",
     "RULE_STATUSES",
     "ast_variables",
@@ -332,6 +470,9 @@ __all__ = [
     "check_rules",
     "has_violation",
     "normalize_rule",
+    "normalize_rule_status",
+    "prepare_import_rule",
     "rule_content_hash",
     "rule_issue",
+    "validation_result_from_issues",
 ]
