@@ -2,6 +2,8 @@
 平台管理路由 — 纯反代到 Sidecar，零业务逻辑。
 """
 import json
+from urllib.parse import quote
+
 import httpx
 from fastapi import APIRouter, Query, Request
 
@@ -9,8 +11,19 @@ from jonex_core.common.config import get_config
 from jonex_core.common import transmit_locale_header
 from jonex_core.common.open_api_base_url import OPEN_API_PUBLIC_BASE_URL_HEADER
 from api_gateway.deps import raise_from_capability_result
+from api_gateway.client_ip import get_client_ip
 
 router = APIRouter()
+
+
+def _encode_proxy_path(path: str) -> str:
+    """逐段 URL 编码上游路径，避免路径参数中的 ``?``/``#``/``%`` 改变下游端点。
+
+    路径模板由路由自身拼接（如 ``open-api-keys/{key_id}``），这里只做编码，
+    不改变正常字符（字母、数字、``-``、``_``、``.``）；真正的格式校验由平台
+    路由的 fullmatch 兜底。
+    """
+    return "/".join(quote(segment, safe="") for segment in path.split("/"))
 
 
 async def _proxy_platform(request: Request, path: str):
@@ -32,7 +45,7 @@ async def _proxy_platform(request: Request, path: str):
     headers = {
         "X-API-Key": config.GATEWAY_API_KEY,
         "X-Request-ID": getattr(request.state, "request_id", ""),
-        "X-Forwarded-For": request.client.host if request.client else "",
+        "X-Forwarded-For": get_client_ip(request),
         # 请求推导基址作为开放 API 对外基址的最低优先级回落（不信任客户端同名头）。
         OPEN_API_PUBLIC_BASE_URL_HEADER: str(request.base_url).rstrip("/"),
     }
@@ -48,7 +61,7 @@ async def _proxy_platform(request: Request, path: str):
     transmit_locale_header(headers)
 
     # 拼接 query string
-    target = f"{sidecar_url}/platform/{path}"
+    target = f"{sidecar_url}/platform/{_encode_proxy_path(path)}"
     if request.query_params:
         target += f"?{request.query_params}"
 
@@ -484,12 +497,6 @@ async def recreate_mcp_key(key_id: str, request: Request):
 @router.put("/mcp-keys/{key_id}", summary="编辑 MCP Key")
 async def update_mcp_key(key_id: str, request: Request):
     """编辑 MCP Key 元数据（不重置 Key，不生成新明文）"""
-    return await _proxy_platform(request, f"mcp-keys/{key_id}")
-
-
-@router.delete("/mcp-keys/{key_id}", summary="删除 MCP Key")
-async def delete_mcp_key(key_id: str, request: Request):
-    """软删除 MCP Key（设置 is_deleted=1）"""
     return await _proxy_platform(request, f"mcp-keys/{key_id}")
 
 

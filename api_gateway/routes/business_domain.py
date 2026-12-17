@@ -29,6 +29,7 @@ from jonex_core.common.tenant import extract_tenant_id
 from jonex_core.common.i18n import translate
 from jonex_core.common.monitor_collector import attempt_span
 from api_gateway.deps import require_auth_header, raise_from_capability_result
+from api_gateway.client_ip import get_client_ip
 # 身份解析统一在 `api_gateway/identity.py`（原先这里和 knowledge_base.py 各抄了一份）。
 # 用别名导入是为了不动下面 20 多处既有的 `_extract_*` 调用点 —— 换名字只是噪音。
 from api_gateway.identity import (
@@ -74,7 +75,7 @@ async def _call_bd_capability(request: Request, action: str, payload: dict):
         "X-API-Key": config.GATEWAY_API_KEY,
         "X-Request-ID": request_id,
         "X-Tenant-ID": tenant_id,
-        "X-Forwarded-For": request.client.host if request.client else "",
+        "X-Forwarded-For": get_client_ip(request),
     }
     transmit_locale_header(headers)
 
@@ -196,10 +197,12 @@ async def list_skills(
     limit: int = Query(20, ge=1, le=100, description="每页条数"),
     category: str | None = Query(None, description="技能分类过滤"),
     keyword: str | None = Query(None, description="搜索关键词"),
+    kind: str | None = Query(None, description="工具类型过滤（skill/http/echo/model/vision/ocr）"),
 ):
     """获取生态技能分页列表"""
     result = await _call_bd_capability(request, "list_skills", {
         "offset": offset, "limit": limit, "category": category, "keyword": keyword,
+        "kind": kind,
     })
     return success_response(data=result)
 
@@ -244,9 +247,11 @@ async def list_skill_catalog(
     limit: int = Query(20, ge=1, le=200, description="每页条数"),
     status: str | None = Query(None, description="published / disabled"),
     keyword: str | None = Query(None, description="搜索关键词（名称 / 工具名 / 描述）"),
+    kind: str | None = Query(None, description="工具类型过滤（skill/http/echo/model/vision/ocr）"),
 ):
     result = await _call_bd_capability(request, "list_skill_catalog", {
         "offset": offset, "limit": limit, "status": status, "keyword": keyword,
+        "kind": kind,
     })
     return success_response(data=result)
 
@@ -267,6 +272,13 @@ async def get_skill_catalog(request: Request, skill_id: str):
 async def update_skill_catalog(request: Request, skill_id: str, payload: dict = Body(...)):
     payload["skill_id"] = skill_id
     result = await _call_bd_capability(request, "update_skill_catalog", payload)
+    return success_response(data=result)
+
+
+@ecosystem_router.post("/skill-catalog/{skill_id}/test", summary="连通性测试（按 kind 分发）")
+async def test_skill_catalog(request: Request, skill_id: str, payload: dict = Body(default={}) or {}):
+    payload = {**(payload or {}), "skill_id": skill_id}
+    result = await _call_bd_capability(request, "test_skill_catalog", payload)
     return success_response(data=result)
 
 

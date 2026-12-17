@@ -27,6 +27,7 @@ from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse,
 
 
 from api_gateway.deps import require_auth_header, raise_from_capability_result
+from api_gateway.client_ip import get_client_ip
 # 身份解析统一在 `api_gateway/identity.py`（原先这里和 business_domain.py 各抄了一份）。
 # 别名导入，是为了不动下面 20 多处既有的 `_extract_*` 调用点。
 from api_gateway.identity import (
@@ -202,7 +203,7 @@ async def _invoke_sidecar_capability(
         "X-API-Key": config.GATEWAY_API_KEY,
         "X-Request-ID": request_id,
         "X-Tenant-ID": tenant_id,
-        "X-Forwarded-For": request.client.host if request.client else "",
+        "X-Forwarded-For": get_client_ip(request),
     }
     transmit_locale_header(headers)
 
@@ -248,7 +249,11 @@ async def _invoke_sidecar_capability(
                 result = response.json()
                 if response.status_code != 200 or not result.get("success", False):
                     raise_from_capability_result(result)
-                return result.get("data") or {}
+                # 只把 None 兜成 {}：`or {}` 会把**空数组 / 0 / ""** 一起吃掉，
+                # 让「能力返回 [] 」在网关变成 {}，前端 `data.map` 直接抛
+                # “(intermediate value) ?? []).map is not a function”。
+                data = result.get("data")
+                return {} if data is None else data
             except httpx.TimeoutException as e:
                 att.fail(error_code=504, error_message=e)
                 timeout_key, _ = _capability_error_keys(capability_id)
@@ -295,6 +300,28 @@ async def _invoke_sidecar_capability(
                     message=translate(unavailable_key, fallback="能力不可用"),
                     details={"action": action, "capability_id": capability_id},
                 )
+
+
+#: 规则引擎能力 ID（logic 库的上传要落到 logic_engine 自己的文件表）
+_LOGIC_CAPABILITY_ID = "business.logic_engine.v1"
+
+
+async def _is_logic_kb(request: Request, knowledge_base_id: str) -> bool:
+    """按 kb_type 决定上传落到哪张表。
+
+    多一次轻读是刻意的：上传不频繁，而缓存"这个库是什么类型"会在改类型后长期走错分支。
+    读不到就按 knowledge_base 处理（保持原行为，不让一次读失败挡掉上传）。
+    """
+    try:
+        detail = await _call_kb_capability(
+            request, "get_knowledge_info", {"kb_id": knowledge_base_id},
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("读取知识库类型失败（按 KB 处理）: kb=%s %s", knowledge_base_id, exc)
+        return False
+    if isinstance(detail, dict):
+        return str(detail.get("kb_type") or "") == "jonex_logic"
+    return False
 
 
 async def _call_kb_capability(
@@ -421,159 +448,6 @@ def _parse_upload_metadata(raw: str | None) -> dict[str, Any]:
             details={"field": "modality_enrich", "expected": "boolean"},
         )
     return parsed
-
-
-@router.post("/documents/upload", summary="上传知识文档")
-async def upload_document(
-    request: Request,
-    file: UploadFile = File(None, description="上传的文件（COS 直传模式可不传）"),
-    knowledge_base_id: str = Form(..., min_length=1, max_length=128, description="知识库 ID"),
-    storage_key: Optional[str] = Form(None, description="COS 预上传后的对象键（COS 直传模式）"),
-    storage_backend: Optional[str] = Form(None, description="存储后端，cos 或 local"),
-    doc_id: Optional[str] = Form(None, description="文档 ID（COS 直传模式，与 generate-upload-url 返回一致）"),
-    file_name: Optional[str] = Form(None, description="文件名（COS 直传模式必传）"),
-    mime_type: Optional[str] = Form(None, description="文件 MIME 类型"),
-    folder_id: Optional[str] = Form(None, description="文件夹 ID（归属到指定文件夹）"),
-    metadata: Optional[str] = Form(None, description="额外元数据（JSON 字符串）"),
-):
-    """上传文档到知识库。
-
-    两种模式：
-    - 传统模式：Gateway 接收文件字节，保存到本地后传路径给能力层
-    - COS 直传：客户端先通过 generate-upload-url 上传到 COS，再传 storage_key 确认
-    """
-    tenant_id = extract_tenant_id(request)
-    # 先解析再落对象（仅 multipart 模式）：metadata 非法时不应该把文件写进存储留下孤儿对象。
-    # COS 直传模式下对象在本次请求前已存在，这里拒绝不会自动清理，需调用方自行处理。
-    parsed_metadata = _parse_upload_metadata(metadata)
-
-    payload: dict[str, Any] = {
-        "knowledge_base_id": knowledge_base_id,
-    }
-    if folder_id:
-        payload["folder_id"] = folder_id
-
-    if storage_key:
-        # 对象存储直传模式（cos/s3）：文件已在对象存储上，只需确认
-        if doc_id:
-            payload["doc_id"] = doc_id
-        payload["file_name"] = file_name or storage_key.rsplit("/", 1)[-1]
-        payload["file_path"] = storage_key
-        payload["storage_key"] = storage_key
-        # [jonex] S3 兼容：前端未显式指定时跟随平台全局配置，不硬编码 cos——
-        # 否则 S3 部署下直传确认会把文档标成 cos，后续取原文用错客户端。
-        _env_backend = (os.getenv("OBJECT_STORAGE_BACKEND", "local") or "local").strip().lower()
-        payload["storage_backend"] = storage_backend or (
-            _env_backend if _env_backend in ("cos", "s3") else "local"
-        )
-        if mime_type:
-            payload["mime_type"] = mime_type
-    else:
-        # 传统模式：Gateway 接收文件字节，统一写入对象存储（local / cos 同一套 key 方案）
-        if file is None:
-            raise InvalidParameterError(message=translate("err.kb.cos_upload_or_storage_key", fallback="传统模式必须上传文件，或 COS 直传模式请传入 storage_key"))
-        content = await file.read()
-        if not content:
-            raise InvalidParameterError(message=translate("err.kb.upload_file_required", fallback="上传文件不能为空"))
-
-        backend = os.getenv("OBJECT_STORAGE_BACKEND", "local").strip().lower()
-        doc_id = str(uuid4())
-        new_key = build_object_key(tenant_id, knowledge_base_id, doc_id, file.filename)
-        await get_object_storage().put_bytes(
-            new_key, content, content_type=_media_type_with_charset(file.content_type)
-        )
-
-        payload["doc_id"] = doc_id
-        payload["file_name"] = file.filename or "unnamed"
-        payload["mime_type"] = file.content_type
-        payload["file_size"] = len(content)
-        payload["storage_key"] = new_key
-        payload["storage_backend"] = backend
-        # file_path 不在网关计算：由能力层 upload_document 按后端推导
-        #   （local=共享卷绝对路径 / 对象存储=storage_key）
-        logger.info("Gateway 上传文件: backend=%s key=%s (%d bytes)", backend, new_key, len(content))
-
-    if parsed_metadata:
-        payload["metadata"] = parsed_metadata
-
-    result = await _call_kb_capability(request, "upload_document", payload)
-    return success_response(data=result)
-
-
-@router.post("/documents/upload-only", summary="上传知识文档（只落文件、不触发处理）")
-async def upload_document_only(
-    request: Request,
-    file: UploadFile = File(None, description="上传的文件（COS 直传模式可不传）"),
-    knowledge_base_id: str = Form(..., min_length=1, max_length=128, description="知识库 ID"),
-    storage_key: Optional[str] = Form(None, description="COS 预上传后的对象键（COS 直传模式）"),
-    storage_backend: Optional[str] = Form(None, description="存储后端，cos 或 local"),
-    doc_id: Optional[str] = Form(None, description="文档 ID（COS 直传模式）"),
-    file_name: Optional[str] = Form(None, description="文件名（COS 直传模式必传）"),
-    mime_type: Optional[str] = Form(None, description="文件 MIME 类型"),
-    folder_id: Optional[str] = Form(None, description="文件夹 ID"),
-    metadata: Optional[str] = Form(None, description="额外元数据（JSON 字符串）"),
-):
-    """**只落文件、不触发解析/编译**（2026-11-18 加，需求 16 的配套）。
-
-    与 `/documents/upload` 的唯一区别：能力层收到 `trigger_processing=false`，
-    文档行停在 `PENDING`，不建接管行、不提交任务。任务定义执行时，前端先调本接口
-    拿到 `{document_id, file_name}`，再作为 `inputs.document` 传给执行接口。
-
-    ⚠️ 不能复用 `/documents/upload`：那条会在上传时立刻提交系统定义的处理任务，
-    同一份文件会被处理两遍。
-    """
-    tenant_id = extract_tenant_id(request)
-    parsed_metadata = _parse_upload_metadata(metadata)
-
-    payload: dict[str, Any] = {"knowledge_base_id": knowledge_base_id}
-    if folder_id:
-        payload["folder_id"] = folder_id
-
-    if storage_key:
-        if doc_id:
-            payload["doc_id"] = doc_id
-        payload["file_name"] = file_name or storage_key.rsplit("/", 1)[-1]
-        payload["file_path"] = storage_key
-        payload["storage_key"] = storage_key
-        _env_backend = (os.getenv("OBJECT_STORAGE_BACKEND", "local") or "local").strip().lower()
-        payload["storage_backend"] = storage_backend or (
-            _env_backend if _env_backend in ("cos", "s3") else "local"
-        )
-        if mime_type:
-            payload["mime_type"] = mime_type
-    else:
-        if file is None:
-            raise InvalidParameterError(message=translate("err.kb.cos_upload_or_storage_key", fallback="传统模式必须上传文件，或 COS 直传模式请传入 storage_key"))
-        content = await file.read()
-        if not content:
-            raise InvalidParameterError(message=translate("err.kb.upload_file_required", fallback="上传文件不能为空"))
-
-        backend = os.getenv("OBJECT_STORAGE_BACKEND", "local").strip().lower()
-        doc_id = str(uuid4())
-        new_key = build_object_key(tenant_id, knowledge_base_id, doc_id, file.filename)
-        await get_object_storage().put_bytes(
-            new_key, content, content_type=_media_type_with_charset(file.content_type)
-        )
-        payload["doc_id"] = doc_id
-        payload["file_name"] = file.filename or "unnamed"
-        payload["mime_type"] = file.content_type
-        payload["file_size"] = len(content)
-        payload["storage_key"] = new_key
-        payload["storage_backend"] = backend
-
-    if parsed_metadata:
-        payload["metadata"] = parsed_metadata
-
-    result = await _call_kb_capability(request, "upload_document_only", payload)
-    # 对外契约用 `document_id`（执行接口的 `inputs.document` 就取这个键）；
-    # 能力层返回的是文档行 `to_dict()`，主键叫 `id` —— 审计发现两处不一致，
-    # 前端照文档取 `document_id` 会拿到 undefined。
-    data = dict(result or {})
-    if "document_id" not in data and data.get("id"):
-        data["document_id"] = data["id"]
-    return success_response(data=data)
-
-
 @router.post("/documents/generate-upload-url", summary="生成预签名上传 URL（COS 直传）")
 async def generate_upload_url(
     request: Request,
@@ -5042,10 +4916,20 @@ async def get_reasoning_contract(request: Request):
 async def list_ontology_axioms(
     request: Request,
     knowledge_base_id: str = Query(..., min_length=1, max_length=128, description="知识库 ID"),
+    kind: Optional[str] = Query(None, description="公理类型"),
+    status: Optional[str] = Query(None, description="状态 active/inactive"),
+    keyword: Optional[str] = Query(None, description="搜索表达式 / 关联资源 / 说明"),
+    page: Optional[int] = Query(None, ge=1, description="页码（1 起）"),
+    page_size: Optional[int] = Query(None, ge=1, le=200, description="每页条数"),
 ):
-    result = await _call_kb_capability(
-        request, "list_ontology_axioms", {"knowledge_base_id": knowledge_base_id},
-    )
+    payload = {"knowledge_base_id": knowledge_base_id}
+    for key, value in (
+        ("kind", kind), ("status", status), ("keyword", keyword),
+        ("page", page), ("page_size", page_size),
+    ):
+        if value is not None:
+            payload[key] = value
+    result = await _call_kb_capability(request, "list_ontology_axioms", payload)
     return success_response(data=result)
 
 
@@ -5068,6 +4952,35 @@ async def get_ontology_axiom(
 ):
     result = await _call_kb_capability(
         request, "get_ontology_axiom",
+        {"knowledge_base_id": knowledge_base_id, "axiom_key": axiom_key},
+    )
+    return success_response(data=result)
+
+
+@router.post("/ontology/axioms", summary="新建公理")
+async def create_ontology_axiom(request: Request, payload: dict = Body(...)):
+    result = await _call_kb_capability(request, "create_ontology_axiom", payload)
+    return success_response(data=result)
+
+
+@router.put("/ontology/axioms/{axiom_key}", summary="更新公理")
+async def update_ontology_axiom(
+    request: Request, axiom_key: str, payload: dict = Body(...),
+):
+    body = dict(payload or {})
+    body["axiom_key"] = axiom_key
+    result = await _call_kb_capability(request, "update_ontology_axiom", body)
+    return success_response(data=result)
+
+
+@router.delete("/ontology/axioms/{axiom_key}", summary="删除公理（软删）")
+async def delete_ontology_axiom(
+    request: Request,
+    axiom_key: str,
+    knowledge_base_id: str = Query(..., min_length=1, max_length=128, description="知识库 ID"),
+):
+    result = await _call_kb_capability(
+        request, "delete_ontology_axiom",
         {"knowledge_base_id": knowledge_base_id, "axiom_key": axiom_key},
     )
     return success_response(data=result)
@@ -5112,6 +5025,335 @@ async def set_axiom_status(
 
 
 # ════════════════════════════════════════════════════════════
+# 本体定义（对象 / 属性 / 关系 / 约束）
+# ════════════════════════════════════════════════════════════
+
+@router.get("/ontology/definitions/tree", summary="本体定义左侧层级树")
+async def get_ontology_definition_tree(
+    request: Request,
+    knowledge_base_id: str = Query(..., min_length=1, max_length=128, description="知识库 ID"),
+    keyword: Optional[str] = Query(None, description="搜索层级节点"),
+):
+    payload = {"knowledge_base_id": knowledge_base_id}
+    if keyword:
+        payload["keyword"] = keyword
+    result = await _call_kb_capability(request, "get_ontology_definition_tree", payload)
+    return success_response(data=result)
+
+
+@router.get("/ontology/definitions/objects", summary="对象定义列表")
+async def list_ontology_objects(
+    request: Request,
+    knowledge_base_id: str = Query(..., min_length=1, max_length=128, description="知识库 ID"),
+    keyword: Optional[str] = Query(None),
+    page: Optional[int] = Query(None, ge=1),
+    page_size: Optional[int] = Query(None, ge=1, le=200),
+):
+    payload = {"knowledge_base_id": knowledge_base_id}
+    for k, v in (("keyword", keyword), ("page", page), ("page_size", page_size)):
+        if v is not None:
+            payload[k] = v
+    result = await _call_kb_capability(request, "list_ontology_objects", payload)
+    return success_response(data=result)
+
+
+@router.get("/ontology/definitions/objects/{object_code}", summary="对象定义详情（四块聚合）")
+async def get_ontology_object(
+    request: Request,
+    object_code: str,
+    knowledge_base_id: str = Query(..., min_length=1, max_length=128, description="知识库 ID"),
+):
+    result = await _call_kb_capability(
+        request, "get_ontology_object",
+        {"knowledge_base_id": knowledge_base_id, "object_code": object_code},
+    )
+    return success_response(data=result)
+
+
+@router.post("/ontology/definitions/objects", summary="新建对象定义")
+async def create_ontology_object(request: Request, payload: dict = Body(...)):
+    body = dict(payload or {})
+    # 供 Sidecar 审计提取 resource_id（创建请求体字段为 code，无 object_code 路径参数）
+    body.setdefault("object_code", body.get("code"))
+    result = await _call_kb_capability(request, "create_ontology_object", body)
+    return success_response(data=result)
+
+
+@router.put("/ontology/definitions/objects/{object_code}", summary="更新对象定义")
+async def update_ontology_object(
+    request: Request, object_code: str, payload: dict = Body(...),
+):
+    body = dict(payload or {})
+    body["object_code"] = object_code
+    result = await _call_kb_capability(request, "update_ontology_object", body)
+    return success_response(data=result)
+
+
+@router.delete("/ontology/definitions/objects/{object_code}", summary="删除对象定义（级联）")
+async def delete_ontology_object(
+    request: Request,
+    object_code: str,
+    knowledge_base_id: str = Query(..., min_length=1, max_length=128, description="知识库 ID"),
+):
+    result = await _call_kb_capability(
+        request, "delete_ontology_object",
+        {"knowledge_base_id": knowledge_base_id, "object_code": object_code},
+    )
+    return success_response(data=result)
+
+
+@router.get("/ontology/definitions/objects/{object_code}/delete-impact", summary="删对象影响查询")
+async def get_ontology_object_delete_impact(
+    request: Request,
+    object_code: str,
+    knowledge_base_id: str = Query(..., min_length=1, max_length=128, description="知识库 ID"),
+):
+    result = await _call_kb_capability(
+        request, "get_ontology_object_delete_impact",
+        {"knowledge_base_id": knowledge_base_id, "object_code": object_code},
+    )
+    return success_response(data=result)
+
+
+@router.get("/ontology/definitions/objects/{object_code}/attributes", summary="对象属性列表")
+async def list_ontology_attributes(
+    request: Request,
+    object_code: str,
+    knowledge_base_id: str = Query(..., min_length=1, max_length=128, description="知识库 ID"),
+):
+    result = await _call_kb_capability(
+        request, "list_ontology_attributes",
+        {"knowledge_base_id": knowledge_base_id, "object_code": object_code},
+    )
+    return success_response(data=result)
+
+
+@router.post("/ontology/definitions/objects/{object_code}/attributes", summary="新建对象属性")
+async def create_ontology_attribute(
+    request: Request, object_code: str, payload: dict = Body(...),
+):
+    body = dict(payload or {})
+    body["object_code"] = object_code
+    body.setdefault("attribute_code", body.get("code"))
+    result = await _call_kb_capability(request, "create_ontology_attribute", body)
+    return success_response(data=result)
+
+
+@router.put(
+    "/ontology/definitions/objects/{object_code}/attributes/{attribute_code}",
+    summary="更新对象属性",
+)
+async def update_ontology_attribute(
+    request: Request, object_code: str, attribute_code: str, payload: dict = Body(...),
+):
+    body = dict(payload or {})
+    body["object_code"] = object_code
+    body["attribute_code"] = attribute_code
+    result = await _call_kb_capability(request, "update_ontology_attribute", body)
+    return success_response(data=result)
+
+
+@router.delete(
+    "/ontology/definitions/objects/{object_code}/attributes/{attribute_code}",
+    summary="删除对象属性（级联）",
+)
+async def delete_ontology_attribute(
+    request: Request,
+    object_code: str,
+    attribute_code: str,
+    knowledge_base_id: str = Query(..., min_length=1, max_length=128, description="知识库 ID"),
+):
+    result = await _call_kb_capability(
+        request, "delete_ontology_attribute",
+        {
+            "knowledge_base_id": knowledge_base_id,
+            "object_code": object_code,
+            "attribute_code": attribute_code,
+        },
+    )
+    return success_response(data=result)
+
+
+@router.get(
+    "/ontology/definitions/objects/{object_code}/attributes/{attribute_code}/delete-impact",
+    summary="删属性影响查询",
+)
+async def get_ontology_attribute_delete_impact(
+    request: Request,
+    object_code: str,
+    attribute_code: str,
+    knowledge_base_id: str = Query(..., min_length=1, max_length=128, description="知识库 ID"),
+):
+    result = await _call_kb_capability(
+        request, "get_ontology_attribute_delete_impact",
+        {
+            "knowledge_base_id": knowledge_base_id,
+            "object_code": object_code,
+            "attribute_code": attribute_code,
+        },
+    )
+    return success_response(data=result)
+
+
+@router.get("/ontology/definitions/relations", summary="关系定义列表")
+async def list_ontology_relation_defs(
+    request: Request,
+    knowledge_base_id: str = Query(..., min_length=1, max_length=128, description="知识库 ID"),
+    keyword: Optional[str] = Query(None),
+    object_code: Optional[str] = Query(None),
+    object_role: Optional[str] = Query(None, description="all/source/target"),
+    enabled: Optional[bool] = Query(None),
+    page: Optional[int] = Query(None, ge=1),
+    page_size: Optional[int] = Query(None, ge=1, le=200),
+):
+    payload = {"knowledge_base_id": knowledge_base_id}
+    for k, v in (
+        ("keyword", keyword), ("object_code", object_code), ("object_role", object_role),
+        ("enabled", enabled), ("page", page), ("page_size", page_size),
+    ):
+        if v is not None:
+            payload[k] = v
+    result = await _call_kb_capability(request, "list_ontology_relation_defs", payload)
+    return success_response(data=result)
+
+
+@router.get("/ontology/definitions/relations/{relation_code}", summary="关系定义详情")
+async def get_ontology_relation_def(
+    request: Request,
+    relation_code: str,
+    knowledge_base_id: str = Query(..., min_length=1, max_length=128, description="知识库 ID"),
+):
+    result = await _call_kb_capability(
+        request, "get_ontology_relation_def",
+        {"knowledge_base_id": knowledge_base_id, "relation_code": relation_code},
+    )
+    return success_response(data=result)
+
+
+@router.post("/ontology/definitions/relations", summary="新建关系定义")
+async def create_ontology_relation_def(request: Request, payload: dict = Body(...)):
+    body = dict(payload or {})
+    body.setdefault("relation_code", body.get("code"))
+    result = await _call_kb_capability(request, "create_ontology_relation_def", body)
+    return success_response(data=result)
+
+
+@router.put("/ontology/definitions/relations/{relation_code}", summary="更新关系定义")
+async def update_ontology_relation_def(
+    request: Request, relation_code: str, payload: dict = Body(...),
+):
+    body = dict(payload or {})
+    body["relation_code"] = relation_code
+    result = await _call_kb_capability(request, "update_ontology_relation_def", body)
+    return success_response(data=result)
+
+
+@router.delete("/ontology/definitions/relations/{relation_code}", summary="删除关系定义（级联）")
+async def delete_ontology_relation_def(
+    request: Request,
+    relation_code: str,
+    knowledge_base_id: str = Query(..., min_length=1, max_length=128, description="知识库 ID"),
+):
+    result = await _call_kb_capability(
+        request, "delete_ontology_relation_def",
+        {"knowledge_base_id": knowledge_base_id, "relation_code": relation_code},
+    )
+    return success_response(data=result)
+
+
+@router.put("/ontology/definitions/relations/{relation_code}/enabled", summary="启停关系定义")
+async def set_ontology_relation_enabled(
+    request: Request, relation_code: str, payload: dict = Body(...),
+):
+    body = dict(payload or {})
+    body["relation_code"] = relation_code
+    result = await _call_kb_capability(request, "set_ontology_relation_enabled", body)
+    return success_response(data=result)
+
+
+@router.get(
+    "/ontology/definitions/relations/{relation_code}/delete-impact",
+    summary="删关系影响查询",
+)
+async def get_ontology_relation_delete_impact(
+    request: Request,
+    relation_code: str,
+    knowledge_base_id: str = Query(..., min_length=1, max_length=128, description="知识库 ID"),
+):
+    result = await _call_kb_capability(
+        request, "get_ontology_relation_delete_impact",
+        {"knowledge_base_id": knowledge_base_id, "relation_code": relation_code},
+    )
+    return success_response(data=result)
+
+
+@router.get("/ontology/definitions/constraints", summary="约束定义列表")
+async def list_ontology_constraint_defs(
+    request: Request,
+    knowledge_base_id: str = Query(..., min_length=1, max_length=128, description="知识库 ID"),
+    keyword: Optional[str] = Query(None),
+    target_type: Optional[str] = Query(None),
+    target: Optional[str] = Query(None),
+    constraint_type: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
+    page: Optional[int] = Query(None, ge=1),
+    page_size: Optional[int] = Query(None, ge=1, le=200),
+):
+    payload = {"knowledge_base_id": knowledge_base_id}
+    for k, v in (
+        ("keyword", keyword), ("target_type", target_type), ("target", target),
+        ("constraint_type", constraint_type), ("status", status),
+        ("page", page), ("page_size", page_size),
+    ):
+        if v is not None:
+            payload[k] = v
+    result = await _call_kb_capability(request, "list_ontology_constraint_defs", payload)
+    return success_response(data=result)
+
+
+@router.get("/ontology/definitions/constraints/{constraint_id}", summary="约束定义详情")
+async def get_ontology_constraint_def(
+    request: Request,
+    constraint_id: str,
+    knowledge_base_id: str = Query(..., min_length=1, max_length=128, description="知识库 ID"),
+):
+    result = await _call_kb_capability(
+        request, "get_ontology_constraint_def",
+        {"knowledge_base_id": knowledge_base_id, "constraint_id": constraint_id},
+    )
+    return success_response(data=result)
+
+
+@router.post("/ontology/definitions/constraints", summary="新建约束定义")
+async def create_ontology_constraint_def(request: Request, payload: dict = Body(...)):
+    result = await _call_kb_capability(request, "create_ontology_constraint_def", payload)
+    return success_response(data=result)
+
+
+@router.put("/ontology/definitions/constraints/{constraint_id}", summary="更新约束定义")
+async def update_ontology_constraint_def(
+    request: Request, constraint_id: str, payload: dict = Body(...),
+):
+    body = dict(payload or {})
+    body["constraint_id"] = constraint_id
+    result = await _call_kb_capability(request, "update_ontology_constraint_def", body)
+    return success_response(data=result)
+
+
+@router.delete("/ontology/definitions/constraints/{constraint_id}", summary="删除约束定义")
+async def delete_ontology_constraint_def(
+    request: Request,
+    constraint_id: str,
+    knowledge_base_id: str = Query(..., min_length=1, max_length=128, description="知识库 ID"),
+):
+    result = await _call_kb_capability(
+        request, "delete_ontology_constraint_def",
+        {"knowledge_base_id": knowledge_base_id, "constraint_id": constraint_id},
+    )
+    return success_response(data=result)
+
+
+# ════════════════════════════════════════════════════════════
 # 推理规则（T6）
 # ════════════════════════════════════════════════════════════
 
@@ -5119,9 +5361,33 @@ async def set_axiom_status(
 async def list_reasoning_rules(
     request: Request,
     knowledge_base_id: str = Query(..., min_length=1, max_length=128, description="知识库 ID"),
+    keyword: Optional[str] = Query(None, description="搜索规则名称"),
+    status: Optional[str] = Query(None, description="状态 active/inactive"),
+    validation_result: Optional[str] = Query(None, description="校验结果 pass/warning/error"),
+    rule_mode: Optional[str] = Query(None, description="规则模式 structured/dsl"),
+    page: Optional[int] = Query(None, ge=1, description="页码（1 起）"),
+    page_size: Optional[int] = Query(None, ge=1, le=200, description="每页条数"),
+):
+    payload = {"knowledge_base_id": knowledge_base_id}
+    for key, value in (
+        ("keyword", keyword), ("status", status),
+        ("validation_result", validation_result), ("rule_mode", rule_mode),
+        ("page", page), ("page_size", page_size),
+    ):
+        if value is not None:
+            payload[key] = value
+    result = await _call_kb_capability(request, "list_reasoning_rules", payload)
+    return success_response(data=result)
+
+
+@router.get("/ontology/reasoning-rules/conflicts", summary="规则冲突报告")
+async def get_reasoning_rule_conflicts(
+    request: Request,
+    knowledge_base_id: str = Query(..., min_length=1, max_length=128, description="知识库 ID"),
 ):
     result = await _call_kb_capability(
-        request, "list_reasoning_rules", {"knowledge_base_id": knowledge_base_id},
+        request, "get_reasoning_rule_conflicts",
+        {"knowledge_base_id": knowledge_base_id},
     )
     return success_response(data=result)
 
@@ -5199,14 +5465,69 @@ async def delete_reasoning_rule(
 
 @router.post(
     "/ontology/reasoning-rules/{rule_key}/enabled",
-    summary="启用 / 停用推理规则",
+    summary="启用 / 停用推理规则（兼容旧路径）",
 )
 async def set_reasoning_rule_enabled(
     request: Request, rule_key: str, payload: dict = Body(...),
 ):
     body = dict(payload or {})
     body["rule_key"] = rule_key
-    result = await _call_kb_capability(request, "set_reasoning_rule_enabled", body)
+    # 旧 enabled 布尔映射为新 status 两态（显式 status 优先）
+    if "status" not in body and "enabled" in body:
+        body["status"] = "active" if body.get("enabled") else "inactive"
+    result = await _call_kb_capability(request, "set_reasoning_rule_status", body)
+    return success_response(data=result)
+
+
+@router.put(
+    "/ontology/reasoning-rules/{rule_key}/status",
+    summary="启用 / 停用推理规则（status 两态）",
+)
+async def set_reasoning_rule_status(
+    request: Request, rule_key: str, payload: dict = Body(...),
+):
+    body = dict(payload or {})
+    body["rule_key"] = rule_key
+    result = await _call_kb_capability(request, "set_reasoning_rule_status", body)
+    return success_response(data=result)
+
+
+# ════════════════════════════════════════════════════════════
+# KB 引用平台/租户工具（unified tool registry · kb_tool_refs）
+# 不含凭据；resolve_* 是内部 action，不开路由。
+# ════════════════════════════════════════════════════════════
+
+@router.get("/ontology/kb-tool-refs", summary="本库引用的平台/租户工具")
+async def list_kb_tool_refs(
+    request: Request,
+    knowledge_base_id: str = Query(..., description="知识库 ID"),
+):
+    result = await _call_kb_capability(request, "list_kb_tool_refs", {
+        "knowledge_base_id": knowledge_base_id,
+    })
+    return success_response(data=result)
+
+
+@router.post("/ontology/kb-tool-refs", summary="引用一个平台/租户工具")
+async def create_kb_tool_ref(request: Request, payload: dict = Body(...)):
+    result = await _call_kb_capability(request, "create_kb_tool_ref", payload)
+    return success_response(data=result)
+
+
+@router.patch("/ontology/kb-tool-refs/{ref_id}", summary="改引用（参数覆盖 / 启停）")
+async def update_kb_tool_ref(request: Request, ref_id: str, payload: dict = Body(...)):
+    payload["ref_id"] = ref_id
+    result = await _call_kb_capability(request, "update_kb_tool_ref", payload)
+    return success_response(data=result)
+
+
+@router.delete("/ontology/kb-tool-refs/{ref_id}", summary="删除引用")
+async def delete_kb_tool_ref(
+    request: Request, ref_id: str, knowledge_base_id: str = Query(..., description="知识库 ID"),
+):
+    result = await _call_kb_capability(request, "delete_kb_tool_ref", {
+        "ref_id": ref_id, "knowledge_base_id": knowledge_base_id,
+    })
     return success_response(data=result)
 
 

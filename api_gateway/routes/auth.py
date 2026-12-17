@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 from jonex_core.common.config import get_config
 from jonex_core.common import transmit_locale_header, passthrough_upstream_response
 from api_gateway.deps import raise_from_capability_result
+from api_gateway.client_ip import get_client_ip
 
 router = APIRouter()
 
@@ -35,7 +36,7 @@ async def _proxy_auth(request: Request, path: str):
     headers = {
         "X-API-Key": config.GATEWAY_API_KEY,
         "X-Request-ID": getattr(request.state, "request_id", ""),
-        "X-Forwarded-For": request.client.host if request.client else "",
+        "X-Forwarded-For": get_client_ip(request),
     }
     # 透传用户 Authorization header（如已认证）
     auth_header = request.headers.get("Authorization")

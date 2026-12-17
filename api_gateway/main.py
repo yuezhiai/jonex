@@ -295,6 +295,8 @@ def register_routes(app: FastAPI):
         from api_gateway.routes import task_center_router
         from api_gateway.routes import open_api_router
         from api_gateway.routes.data_governance import router as data_governance_router
+        from api_gateway.routes.logic_engine import router as logic_engine_router
+
         # 开放 API 运行时：对外入口 /open/v1，认证与租户全部由 Sidecar 的 yxa_ 链负责。
         # 前缀与各端点路径都取自 ``jonex_core.common.open_api_contract``，与平台侧
         # 「API 接入」描述同源（守卫见 tests/unit/test_open_api_contract.py）。
@@ -306,6 +308,14 @@ def register_routes(app: FastAPI):
         app.include_router(knowledge_base_lineage_ingest_router, prefix="/api/v1/knowledge-base", tags=["知识库-血缘事件"])
         app.include_router(task_center_router, prefix="/api/v1/task-center", tags=["任务中心"])
         app.include_router(data_governance_router, prefix="/api/v1", tags=["数据治理"])
+        # 规则引擎是独立能力（可单独拆出去部署），对外前缀不能挂在 knowledge-base 下：
+        # 引擎的接口与知识库接口是两套契约，共用一个前缀会让"拆出去"这件事在路由上无处表达
+        app.include_router(logic_engine_router, prefix="/api/v1/logic-engine", tags=["规则引擎"])
+
+        # 上传入口：字节由网关收，按 kb_type 分发（logic → 引擎文件表，其余 → 知识库）
+        from api_gateway.routes.documents import router as documents_router
+
+        app.include_router(documents_router, prefix="/api/v1", tags=["文档"])
         app.include_router(ecosystem_router, tags=["生态管理"])
         app.include_router(internal_router, prefix="/internal", tags=["内部"])
         app.include_router(tcadp_router)

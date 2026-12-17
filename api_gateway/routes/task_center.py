@@ -34,6 +34,7 @@ import httpx
 from fastapi import APIRouter, Body, Depends, File, Form, Query, Request, UploadFile
 
 from api_gateway.deps import raise_from_capability_result, require_auth_header
+from api_gateway.client_ip import get_client_ip
 from api_gateway.routes.knowledge_base import _call_kb_capability
 from api_gateway.identity import identity_fields
 from jonex_core.common import (
@@ -109,7 +110,7 @@ async def _call_tc_capability(
         "X-API-Key": config.GATEWAY_API_KEY,
         "X-Request-ID": request_id,
         "X-Tenant-ID": tenant_id,
-        "X-Forwarded-For": request.client.host if request.client else "",
+        "X-Forwarded-For": get_client_ip(request),
     }
     transmit_locale_header(headers)
 
@@ -321,7 +322,7 @@ async def run_definition(
       「重新解析 / 重新编译」。
     - 文件 / 知识库对应哪个开始变量由任务中心按 parse 节点的 `bind_inputs` 反推
       （`def.run_bindings`），变量名由编排作者自定义，这里**不硬编码**。
-    - 落库走与 `/documents/upload-only` 同一条内部路径（文档 PENDING、不触发处理）；
+    - 落库走与 `POST /api/v1/documents/upload-only` 同一条内部路径（文档 PENDING、不触发处理）；
       **执行失败会补偿删除**刚落的文档（best-effort，残留由巡检按长保留期回收）。
     """
     raw_inputs = (inputs or "").strip() or "{}"
@@ -595,6 +596,79 @@ async def disable_definition(request: Request, definition_id: str):
     result = await _call_tc_capability(
         request, "def.disable", {"definition_id": definition_id}
     )
+    return success_response(data=result)
+
+
+# ============================================================
+# 开放任务模板与 Key 绑定管理（管理端入口）
+# ============================================================
+#
+# 复用能力层已登记的 `open_task.*` action（`business.task_center.v1`）：
+# 读走 `task_center:read`、写走 `task_center:write`，服务层再校验空间归属与
+# 空间管理者身份（`identity_fields(request)` 随 invoke 一并下发）。网关这里只做
+# REST 薄适配，不自行判权；租户始终取自当前访问令牌，请求体不接受 `tenant_id`。
+
+
+def _reject_body_tenant_id(body: dict[str, Any]) -> None:
+    """拒绝请求体里显式携带的 `tenant_id`（租户只认认证上下文）。"""
+    if "tenant_id" in body:
+        raise InvalidParameterError(
+            message=translate(
+                "err.task_center.body_tenant_id_forbidden",
+                fallback="请求体不接受 tenant_id，租户取自当前访问令牌",
+            ),
+            details={"field": "tenant_id"},
+        )
+
+
+@router.get("/open-task-templates", summary="开放任务模板列表")
+async def list_open_task_templates(
+    request: Request,
+    space_id: str = Query(..., min_length=1, max_length=64, description="空间 ID"),
+):
+    """按空间查询开放任务模板（`open_task.template_list`，要求该空间读权限）。"""
+    result = await _call_tc_capability(
+        request, "open_task.template_list", {"space_id": space_id}
+    )
+    return success_response(data=result)
+
+
+@router.post("/open-task-templates", summary="创建开放任务模板")
+async def create_open_task_template(request: Request, body: dict[str, Any]):
+    """创建开放任务模板（`open_task.template_create`，需空间管理者 + 写权限）。"""
+    _reject_body_tenant_id(body)
+    result = await _call_tc_capability(request, "open_task.template_create", dict(body))
+    return success_response(data=result)
+
+
+@router.patch("/open-task-templates/{template_id}", summary="编辑开放任务模板")
+async def update_open_task_template(
+    request: Request, template_id: str, body: dict[str, Any]
+):
+    """编辑开放任务模板（`open_task.template_update`，路径参数为准）。"""
+    _reject_body_tenant_id(body)
+    payload = {**body, "template_id": template_id}
+    result = await _call_tc_capability(request, "open_task.template_update", payload)
+    return success_response(data=result)
+
+
+@router.get("/open-task-bindings", summary="开放任务 Key 绑定列表")
+async def list_open_task_bindings(
+    request: Request,
+    key_id: str = Query(..., min_length=1, max_length=64, description="API Key ID"),
+):
+    """按 Key 查询开放任务模板绑定（`open_task.binding_list`）。"""
+    result = await _call_tc_capability(
+        request, "open_task.binding_list", {"key_id": key_id}
+    )
+    return success_response(data=result)
+
+
+@router.post("/open-task-bindings", summary="创建开放任务 Key 绑定")
+async def create_open_task_binding(request: Request, body: dict[str, Any]):
+    """创建 Key 与开放任务模板的绑定（`open_task.binding_create`，需空间管理者 + 写权限）。"""
+    _reject_body_tenant_id(body)
+    result = await _call_tc_capability(request, "open_task.binding_create", dict(body))
     return success_response(data=result)
 
 

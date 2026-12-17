@@ -28,6 +28,7 @@ from fastapi.responses import JSONResponse
 from starlette.datastructures import UploadFile
 
 from jonex_core.common import get_config, get_logger, transmit_locale_header
+from api_gateway.client_ip import get_client_ip
 from jonex_core.common.env_config import env_float, env_int
 from jonex_core.common.i18n import translate
 from jonex_core.common.object_storage import (
@@ -44,6 +45,7 @@ from jonex_core.common.open_api_contract import (
     COMPILE_KNOWLEDGE_PATH,
     DOCUMENT_RESULT_PATH,
     GET_OPERATION_PATH,
+    INTENTS_PATH,
     LIST_KNOWLEDGE_BASES_PATH,
     MANAGE_DATA_SOURCE_PATH,
     MANAGE_KNOWLEDGE_BASE_PATH,
@@ -156,12 +158,7 @@ _ip_limiter = _IpRateLimiter()
 
 
 def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("X-Forwarded-For")
-    if forwarded:
-        first = forwarded.split(",")[0].strip()
-        if first:
-            return first
-    return request.client.host if request.client else "unknown"
+    return get_client_ip(request) or "unknown"
 
 
 def _request_id(request: Request) -> str:
@@ -231,9 +228,9 @@ async def _invoke(request: Request, action: str, data: dict[str, Any]) -> dict[s
     headers = {
         "X-API-Key": config.GATEWAY_API_KEY,
         "X-Request-ID": request_id,
-        # 只报 TCP 对端，不把客户端可伪造的 X-Forwarded-For 原样往上带
+        # 经受信前置代理时取真实客户端 IP；伪造的转发头不会被无条件采信
         # （Sidecar 用它写 Key 的 last_used_ip）。
-        "X-Forwarded-For": request.client.host if request.client else "",
+        "X-Forwarded-For": get_client_ip(request),
     }
     authorization = request.headers.get("Authorization")
     if authorization:
@@ -666,6 +663,24 @@ async def _read_json_object(request: Request) -> dict[str, Any] | None:
     return body if isinstance(body, dict) else None
 
 
+def _inject_intent_token(
+    data: dict[str, Any],
+    request: Request,
+    body_token: Any = None,
+) -> None:
+    """注入意图令牌：显式请求体值优先，其次 ``X-Intent-Token`` 头，均不覆盖已有值。
+
+    能力层 ``CapabilityRequest`` 不携带请求头，令牌必须随 ``data`` 下传；
+    令牌原文不写日志。``intent_payload_hash`` 忽略顶层 ``intent_token``，
+    因此注入不改变载荷哈希语义。
+    """
+    if body_token and not data.get("intent_token"):
+        data["intent_token"] = body_token
+    header_token = request.headers.get(INTENT_HEADER_NAME)
+    if header_token and not data.get("intent_token"):
+        data["intent_token"] = header_token
+
+
 @router.post(ARCHIVE_DOCUMENT_PATH, summary="开放 API 归档文档")
 async def open_api_archive_document(
     request: Request, service_id: str, document_id: str
@@ -687,6 +702,7 @@ async def open_api_archive_document(
         }
         if body.get("knowledge_base_id") is not None:
             data["knowledge_base_id"] = body.get("knowledge_base_id")
+        _inject_intent_token(data, request, body.get("intent_token"))
         result = await _invoke(request, "open_api_archive_document", data)
         return JSONResponse(status_code=200, content=result)
     except _OpenApiError as exc:
@@ -717,6 +733,7 @@ async def open_api_restore_document(
         idempotency_key = request.headers.get("Idempotency-Key")
         if idempotency_key:
             data["idempotency_key"] = idempotency_key
+        _inject_intent_token(data, request, body.get("intent_token"))
         result = await _invoke(request, "open_api_restore_document", data)
         operation_id = result.get("operation_id") or ""
         return JSONResponse(
@@ -759,9 +776,7 @@ def _make_route_handler(action: str, method: str, path: str):
                     data[name] = request.path_params.get(name)
                 for key, value in request.query_params.items():
                     data.setdefault(key, value)
-                intent_token = request.headers.get(INTENT_HEADER_NAME)
-                if intent_token and not data.get("intent_token"):
-                    data["intent_token"] = intent_token
+                _inject_intent_token(data, request)
             else:
                 body = await _read_json_object(request)
                 if body is None:
@@ -773,9 +788,7 @@ def _make_route_handler(action: str, method: str, path: str):
                 idempotency_key = request.headers.get("Idempotency-Key")
                 if idempotency_key and not data.get("idempotency_key"):
                     data["idempotency_key"] = idempotency_key
-                intent_token = request.headers.get(INTENT_HEADER_NAME)
-                if intent_token and not data.get("intent_token"):
-                    data["intent_token"] = intent_token
+                _inject_intent_token(data, request)
 
             result = await _invoke(request, action, data)
             if runtime_action_spec(action).async_operation:
@@ -817,6 +830,7 @@ _EXTENDED_ROUTES: tuple[tuple[str, str, str], ...] = (
     ("open_api_compile_knowledge", "POST", COMPILE_KNOWLEDGE_PATH),
     ("open_api_task_read", "GET", TASK_READ_PATH),
     ("open_api_task_execute", "POST", TASK_EXECUTE_PATH),
+    ("open_api_issue_intent", "POST", INTENTS_PATH),
 )
 
 for _action, _method, _path in _EXTENDED_ROUTES:
