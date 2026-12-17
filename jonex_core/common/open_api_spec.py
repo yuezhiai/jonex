@@ -195,10 +195,10 @@ def _build_operation(
 ) -> Dict[str, Any]:
     localized = localize_doc(endpoint, resolved_locale)
     description_parts: List[str] = [localized["description"]]
-    permission_label = _pick(resolved_locale, _PERMISSION_LABEL_BY_LOCALE)
-    description_parts.append(
-        f"{permission_label}{localized['permission_code']}"
-    )
+    permission_code = localized.get("permission_code")
+    if permission_code is not None:
+        permission_label = _pick(resolved_locale, _PERMISSION_LABEL_BY_LOCALE)
+        description_parts.append(f"{permission_label}{permission_code}")
     for note in localized.get("notes", []) or []:
         if note:
             description_parts.append(str(note))
@@ -217,7 +217,7 @@ def _build_operation(
         },
         "security": [{SECURITY_SCHEME_NAME: []}],
         "x-group": localized["group"],
-        "x-permission-code": localized["permission_code"],
+        "x-permission-code": permission_code,
     }
     if localized.get("resource_authorization") is not None:
         operation["x-resource-authorization"] = localized["resource_authorization"]

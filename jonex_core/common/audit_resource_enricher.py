@@ -10,12 +10,30 @@
     await enricher.enrich_batch(items)  # 原地设置 item.resource_name
 """
 
+import re
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import text as sa_text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from jonex_core.common.audit_enums import _RESOURCE_NAME_LOOKUP
+
+#: SQL 标识符白名单（schema / table / 列名）。
+#: ``_RESOURCE_NAME_LOOKUP`` 是唯一来源，禁止从请求或外部注册表扩展；即使映射表
+#: 被误改，非标识符值也会被这里拒绝（fail-closed，跳过富化而不是拼进 SQL）。
+_SQL_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _safe_lookup(resource_type: Optional[str]) -> Optional[tuple]:
+    lookup = _RESOURCE_NAME_LOOKUP.get(resource_type or "")
+    if not lookup or len(lookup) != 4:
+        return None
+    if not all(
+        isinstance(part, str) and _SQL_IDENTIFIER_RE.fullmatch(part)
+        for part in lookup
+    ):
+        return None
+    return lookup
 
 
 class ResourceNameEnricher:
@@ -44,7 +62,7 @@ class ResourceNameEnricher:
         if not resource_type or not resource_id:
             return None
 
-        lookup = _RESOURCE_NAME_LOOKUP.get(resource_type)
+        lookup = _safe_lookup(resource_type)
         if not lookup:
             return None
 
@@ -84,7 +102,7 @@ class ResourceNameEnricher:
                 groups.setdefault(rt, []).append(item)
 
         for resource_type, group in groups.items():
-            lookup = _RESOURCE_NAME_LOOKUP.get(resource_type)
+            lookup = _safe_lookup(resource_type)
             if not lookup:
                 continue
 

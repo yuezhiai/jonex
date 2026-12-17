@@ -8,7 +8,26 @@ D3/D5：凭证集中在业务侧配置，atomic 不直连 COS。
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
+
+
+@dataclass(frozen=True)
+class ObjectMeta:
+    """对象身份：判定「是不是同一个对象」所需要的全部信息。"""
+
+    backend: str
+    key: str
+    size: int
+    version: str | None = None  # ETag / 对象版本号；local 后端为 None
+
+
+@dataclass(frozen=True)
+class PutIfAbsentResult:
+    """条件写结果：`created=True` 表示本次写入生效；`False` 表示键已存在、内容未被改动。"""
+
+    created: bool
+    meta: ObjectMeta
 
 
 @runtime_checkable
@@ -53,5 +72,19 @@ class ObjectStorage(Protocol):
         """删除指定对象。"""
         ...
 
+    async def head(self, key: str) -> ObjectMeta | None:
+        """读取对象元数据；对象不存在返回 None。"""
+        ...
 
-__all__ = ["ObjectStorage"]
+    async def put_if_absent(
+        self, key: str, data: bytes, *, content_type: str | None = None
+    ) -> PutIfAbsentResult:
+        """条件创建：键不存在才写入。
+
+        已存在时不覆盖、不改内容，返回 `created=False` 与现有对象元数据；
+        调用方必须再回读一次内容做 SHA-256 校验，不能只信 `created`。
+        """
+        ...
+
+
+__all__ = ["ObjectMeta", "ObjectStorage", "PutIfAbsentResult"]

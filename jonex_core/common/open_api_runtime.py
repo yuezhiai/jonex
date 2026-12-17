@@ -160,6 +160,13 @@ def require_action_permission(grants: dict[str, Any], action: str) -> None:
             message=_err("err.open_api.scope_denied", "该开放 API Key 无权执行此操作"),
             details={"reason": "permission_unknown_action", "action": action},
         )
+    if required is None:
+        # 动态权限动作必须由调用方解析目标动作后直接走 require_permission_code；
+        # 误用本函数时 fail-closed，绝不把 None 当成「无需权限」。
+        raise PermissionDeniedError(
+            message=_err("err.open_api.scope_denied", "该开放 API Key 无权执行此操作"),
+            details={"reason": "permission_dynamic", "action": action},
+        )
     require_permission_code(grants, required, action=action)
 
 

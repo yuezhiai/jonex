@@ -19,6 +19,9 @@ from sqlalchemy import func
 
 #: 单服务可用性谓词（SQL 版，参数名固定为 ``:t`` = tenant_id）。
 #: 依赖它的模块改口径时必须重跑各自闸门测试。
+#: ⚠️ 本常量会被 f-string 直接拼进 ``text()`` SQL：只允许静态字面量，禁止插入
+#: 任何请求参数、外部注册表或格式化占位符；防漂移测试见
+#: ``tests/unit/test_dynamic_sql_whitelist_lock.py``。
 SERVICE_SEARCHABLE_WHERE = (
     "tenant_id=:t AND is_deleted=0 AND status='active' "
     "AND COALESCE(enabled,1)<>0"

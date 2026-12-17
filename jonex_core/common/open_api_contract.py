@@ -98,6 +98,10 @@ TASK_READ_PATH = "/tasks"
 #: 开放任务执行/停止/重试（POST，JSON）：按模板发起或控制本 Key 任务（task.execute）。
 TASK_EXECUTE_PATH = "/tasks/execute"
 
+#: 自助签发一次性 IntentToken（POST，JSON：``action`` 与 ``payload``）。
+#: 只允许为 7 个强制动作签发，权限按目标动作权限码动态校验。
+INTENTS_PATH = "/intents"
+
 #: 全部运行时路径；守卫测试按它逐条比对，新增端点记得加进来。
 ALL_PATHS: tuple[str, ...] = (
     SEARCH_PATH,
@@ -125,6 +129,7 @@ ALL_PATHS: tuple[str, ...] = (
     COMPILE_KNOWLEDGE_PATH,
     TASK_READ_PATH,
     TASK_EXECUTE_PATH,
+    INTENTS_PATH,
 )
 
 #: 认证方式：``Authorization: Bearer yxa_...``（与 MCP 的 ``mcp_`` 前缀区分）。
@@ -139,7 +144,9 @@ AUTH_HEADER_TEMPLATE = "Authorization: Bearer yxa_..."
 class RuntimeActionSpec:
     action: str
     capability_id: str
-    permission_code: str
+    #: 所需接口权限码；仅 ``open_api_issue_intent`` 为 ``None``（动态按请求里的
+    #: 目标动作权限码校验）。其余 25 个动作必须有具体权限码。
+    permission_code: str | None
     path: str | None = None
     required_fields: tuple[str, ...] = ()
     async_operation: bool = False
@@ -349,6 +356,13 @@ RUNTIME_ACTION_SPECS: Mapping[str, RuntimeActionSpec] = MappingProxyType({
         async_operation=True,
         confirmation="intent",
     ),
+    "open_api_issue_intent": RuntimeActionSpec(
+        "open_api_issue_intent",
+        KNOWLEDGE_BASE_CAPABILITY_ID,
+        None,  # 动态：按目标动作权限码校验，本身不新增权限项
+        path=INTENTS_PATH,
+        required_fields=("action", "payload"),
+    ),
 })
 
 #: 开放运行时允许的动作名 —— Sidecar 白名单、能力层必填声明 / 空间豁免 /
@@ -398,6 +412,7 @@ __all__ = [
     "DOCUMENT_DETAIL_PATH",
     "DOCUMENT_RESULT_PATH",
     "GET_OPERATION_PATH",
+    "INTENTS_PATH",
     "KB_RUNTIME_ACTIONS",
     "KNOWLEDGE_BASE_CAPABILITY_ID",
     "LIST_KNOWLEDGE_BASES_PATH",

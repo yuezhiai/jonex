@@ -60,6 +60,10 @@ class ResourceType(str, Enum):
     ONTOLOGY_QUERY = "ontology_query"
     ONTOLOGY_AXIOM = "ontology_axiom"
     REASONING_RULE = "reasoning_rule"
+    ONTOLOGY_OBJECT_DEF = "ontology_object_def"
+    ONTOLOGY_ATTRIBUTE_DEF = "ontology_attribute_def"
+    ONTOLOGY_RELATION_DEF = "ontology_relation_def"
+    ONTOLOGY_CONSTRAINT_DEF = "ontology_constraint_def"
 
     # ---- 解析/编译 ----
     PARSER_SETTING = "parser_setting"
@@ -185,6 +189,10 @@ _RESOURCE_LABEL_ZH: dict[str, str] = {
     "ontology_query": "本体查询",
     "ontology_axiom": "本体公理",
     "reasoning_rule": "推理规则",
+    "ontology_object_def": "本体对象定义",
+    "ontology_attribute_def": "本体属性定义",
+    "ontology_relation_def": "本体关系定义",
+    "ontology_constraint_def": "本体约束定义",
     # ---- 解析/编译 ----
     "parser_setting": "解析器设置",
     "chunk": "切片",
@@ -267,6 +275,10 @@ _RESOURCE_LABEL_EN: dict[str, str] = {
     "ontology_query": "Ontology Query",
     "ontology_axiom": "Ontology Axiom",
     "reasoning_rule": "Reasoning Rule",
+    "ontology_object_def": "Ontology Object Definition",
+    "ontology_attribute_def": "Ontology Attribute Definition",
+    "ontology_relation_def": "Ontology Relation Definition",
+    "ontology_constraint_def": "Ontology Constraint Definition",
     # ---- 解析/编译 ----
     "parser_setting": "Parser Setting",
     "chunk": "Chunk",
@@ -559,6 +571,9 @@ _ACTION_TO_RESOURCE: dict[str, str] = {
     "export_ontology_axioms": "ontology_axiom",
     "preview_axiom_status": "ontology_axiom",
     "set_axiom_status": "ontology_axiom",
+    "create_ontology_axiom": "ontology_axiom",
+    "update_ontology_axiom": "ontology_axiom",
+    "delete_ontology_axiom": "ontology_axiom",
     "list_reasoning_rules": "reasoning_rule",
     "get_reasoning_rule": "reasoning_rule",
     "validate_reasoning_rules": "reasoning_rule",
@@ -566,9 +581,36 @@ _ACTION_TO_RESOURCE: dict[str, str] = {
     "update_reasoning_rule": "reasoning_rule",
     "delete_reasoning_rule": "reasoning_rule",
     "set_reasoning_rule_enabled": "reasoning_rule",
+    "set_reasoning_rule_status": "reasoning_rule",
+    "get_reasoning_rule_conflicts": "reasoning_rule",
     "export_reasoning_rules": "reasoning_rule",
     "import_reasoning_rules": "reasoning_rule",
     "preview_reasoning": "reasoning_rule",
+    # ---- 本体定义（对象 / 属性 / 关系 / 约束）----
+    "get_ontology_definition_tree": "ontology_object_def",
+    "list_ontology_objects": "ontology_object_def",
+    "get_ontology_object": "ontology_object_def",
+    "create_ontology_object": "ontology_object_def",
+    "update_ontology_object": "ontology_object_def",
+    "delete_ontology_object": "ontology_object_def",
+    "get_ontology_object_delete_impact": "ontology_object_def",
+    "list_ontology_attributes": "ontology_attribute_def",
+    "create_ontology_attribute": "ontology_attribute_def",
+    "update_ontology_attribute": "ontology_attribute_def",
+    "delete_ontology_attribute": "ontology_attribute_def",
+    "get_ontology_attribute_delete_impact": "ontology_attribute_def",
+    "list_ontology_relation_defs": "ontology_relation_def",
+    "get_ontology_relation_def": "ontology_relation_def",
+    "create_ontology_relation_def": "ontology_relation_def",
+    "update_ontology_relation_def": "ontology_relation_def",
+    "delete_ontology_relation_def": "ontology_relation_def",
+    "set_ontology_relation_enabled": "ontology_relation_def",
+    "get_ontology_relation_delete_impact": "ontology_relation_def",
+    "list_ontology_constraint_defs": "ontology_constraint_def",
+    "get_ontology_constraint_def": "ontology_constraint_def",
+    "create_ontology_constraint_def": "ontology_constraint_def",
+    "update_ontology_constraint_def": "ontology_constraint_def",
+    "delete_ontology_constraint_def": "ontology_constraint_def",
     "get_parse_result_documents": "document",
     "get_parse_result_entities": "document",
     "get_parse_result_graph": "document",
@@ -759,6 +801,7 @@ _ACTION_TO_RESOURCE: dict[str, str] = {
     "open_api_compile_knowledge": "knowledge_info",
     "open_api_task_read": "task",
     "open_api_task_execute": "task",
+    "open_api_issue_intent": "open_api_key",
 }
 
 #: 开放 API 运行时写动作集合（Sidecar 审计关键字白名单用；读动作不强制采集）。
@@ -778,6 +821,7 @@ OPEN_API_AUDIT_ACTIONS: frozenset[str] = frozenset(
         "open_api_manage_service",
         "open_api_compile_knowledge",
         "open_api_task_execute",
+        "open_api_issue_intent",
     }
 )
 
@@ -836,6 +880,10 @@ _RESOURCE_TO_ID_FIELD: dict[str, str] = {
     "ontology_query": "query_id",
     "ontology_axiom": "axiom_key",
     "reasoning_rule": "rule_key",
+    "ontology_object_def": "object_code",
+    "ontology_attribute_def": "attribute_code",
+    "ontology_relation_def": "relation_code",
+    "ontology_constraint_def": "constraint_id",
     "operation": "operation_id",
     "task": "task_id",
 }
@@ -868,6 +916,10 @@ _RESOURCE_NAME_LOOKUP: dict[str, tuple[str, str, str, str]] = {
     "kb_tool": ("knowledge_base", "kb_tools", "id", "name"),
     "ontology_axiom": ("knowledge_base", "ontology_axioms", "id", "axiom_key"),
     "reasoning_rule": ("knowledge_base", "ontology_reasoning_rules", "id", "name"),
+    "ontology_object_def": ("knowledge_base", "ontology_object_defs", "code", "name"),
+    "ontology_attribute_def": ("knowledge_base", "ontology_attribute_defs", "code", "name"),
+    "ontology_relation_def": ("knowledge_base", "ontology_relation_defs", "code", "name"),
+    "ontology_constraint_def": ("knowledge_base", "ontology_constraint_defs", "id", "name"),
     "service": ("knowledge_base", "services", "id", "name"),
     "service_api_key": ("knowledge_base", "service_api_keys", "id", "key_prefix"),
     "parser_setting": ("knowledge_base", "knowledge_parser_settings", "id", "parser_type"),

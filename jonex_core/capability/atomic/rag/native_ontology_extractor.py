@@ -174,9 +174,11 @@ NATIVE_SYSTEM_PROMPT = """你是本体抽取助手。从输入的原文 chunk �
 
 ## 实体类型体系（两层，必须遵守）
 1. 领域类型（优先）：{tbox_types}
-   每项含 name（类型名）、aliases（中文同义表述：原文用词命中 aliases
-   即归入该类型，不得落兜底类型）、attributes（该类型可提取的属性表：
-   属性名 → 语义说明；未列出的属性禁止编造）。
+   每项含 name（类型名）、display_name（显示名）、aliases（中文同义表述：原文用词命中 aliases
+   即归入该类型，不得落兜底类型）、description（类型说明）、requirement
+   （该类型的额外抽取要求，必须遵守）、attributes（该类型可提取的属性表：
+   属性名 → 语义说明；方括号内可能标注「类型 / 必填 / 可选值」；未列出的属性
+   禁止编造）。
    实体能归入领域类型时，type 必须填领域类型名。
 2. 兜底类型（次选）：{fallback_types}
    无法归入任何领域类型时，从兜底类型中选择最接近的一个。
@@ -184,6 +186,9 @@ NATIVE_SYSTEM_PROMPT = """你是本体抽取助手。从输入的原文 chunk �
 
 ## 领域关系定义（JSON）
 {relations_json}
+
+## 本体约束（若提供，必须遵守）
+{constraints_section}
 
 ## 抽取要求
 0. 无条件出口：若原文内容与上述领域类型及其关系定义完全不对口（如歌词、
@@ -201,7 +206,11 @@ NATIVE_SYSTEM_PROMPT = """你是本体抽取助手。从输入的原文 chunk �
 7. 数值负例（[jonex] P10 批 2.6）：纯数字/规格值本身（如「309B」「256K」
    「12.3%」「v2.1」）不单独抽成实体——它们是属性值，应填入所属实体
    （如 Product）的 attributes（params/context_length 等）；除非该数值串
-   是产品的正式名称且被原文作为独立对象指称（如「小米14」「GPT-4」）。"""
+   是产品的正式名称且被原文作为独立对象指称（如「小米14」「GPT-4」）。
+8. 类型 requirement 与「本体约束」是硬性抽取规则：原文出现对应信息时按规则
+   填写；标注「必填」的属性原文有值时不得遗漏，原文没有时不得编造；标注
+   「可选值」的属性必须取枚举之一；标注「类型」的属性按该类型输出（数值 / 布尔
+   不要输出成无意义字符串）。"""
 
 NATIVE_USER_PROMPT = """## 原文 chunk（本批 {n} 个，[C编号] 开头）
 {chunks_json}
@@ -1031,31 +1040,124 @@ class NativeOntologyExtractor:
     # 属性说明渲染上限（P0）：属性行只保留 name + description，截断控制
     # system prompt 体积（default.yaml Action 12 属性全量渲染会反挤输出空间）。
     _ATTR_DESC_MAX = 40
+    _ATTR_LINE_MAX = 120
+    _TYPE_TEXT_MAX = 200
+    _CONSTRAINT_MAX_ITEMS = 30
+    _CONSTRAINT_MAX_CHARS = 2000
 
     @staticmethod
     def _render_type_def(et: Dict[str, Any]) -> Dict[str, Any]:
-        """[jonex] P0 类型定义渲染：name + 中文 aliases + 裁剪属性表。
+        """类型定义渲染：name + aliases + description/requirement + 裁剪属性表。
 
-        - aliases 是中文语料的语义入口（丢 → 中文实体被兜底中文粗类型池
-          吸引、档位判出本体，P6 后 30 vs 107 的独立主因之一）；
-        - attributes 不进 prompt 则属性 schema 对 LLM 不可见，属性必然全空；
-        - 属性行只保留 name + description（截断 _ATTR_DESC_MAX 字），
-          且仅属性非空的类型携带 attributes 键。
+        - aliases 是中文语料的语义入口；
+        - description / requirement 来自编译配置的对象描述与「更多要求」，必须进
+          prompt 才实际约束抽取；
+        - attributes 渲染语义说明并标注类型 / 必填 / 枚举可选值（旧 schema 缺少
+          这些键时保持纯说明文本，零回归）。
         """
         item: Dict[str, Any] = {
             "name": et.get("name", ""),
             "aliases": [str(a).strip() for a in et.get("aliases", []) if str(a).strip()],
         }
+        display_name = str(et.get("display_name") or "").strip()
+        if display_name and display_name != str(et.get("name") or ""):
+            item["display_name"] = display_name[:NativeOntologyExtractor._TYPE_TEXT_MAX]
+        desc = str(et.get("description") or "").strip()
+        if desc:
+            item["description"] = desc[:NativeOntologyExtractor._TYPE_TEXT_MAX]
+        requirement = str(et.get("requirement") or "").strip()
+        if requirement:
+            item["requirement"] = requirement[:NativeOntologyExtractor._TYPE_TEXT_MAX]
+        super_types = [str(v).strip() for v in (et.get("super_types") or []) if str(v).strip()]
+        if super_types:
+            item["super_types"] = super_types[:20]
         rendered: Dict[str, str] = {}
         for a in et.get("attributes") or []:
+            if not isinstance(a, dict):
+                continue
             name = str(a.get("name") or "").strip()
             if not name:
                 continue
-            desc = str(a.get("description") or "").strip() or name
-            rendered[name] = desc[:NativeOntologyExtractor._ATTR_DESC_MAX]
+            desc_text = str(a.get("description") or "").strip() or name
+            display_name = str(a.get("display_name") or "").strip()
+            if display_name and display_name != name and display_name not in desc_text:
+                desc_text = f"{display_name}：{desc_text}"
+            notes: List[str] = []
+            attr_type = str(a.get("type") or "").strip().lower()
+            if attr_type:
+                notes.append(f"类型:{attr_type}")
+            if a.get("required") is True:
+                notes.append("必填")
+            enum_values = [
+                str(v).strip() for v in (a.get("enum_values") or a.get("values") or [])
+                if str(v).strip()
+            ]
+            if enum_values:
+                notes.append("可选值:" + "/".join(enum_values[:20]))
+            parents: List[str] = []
+            for raw_parent in [
+                *(a.get("parent_attributes") or []),
+                *(a.get("super_attributes") or []),
+            ]:
+                value = str(raw_parent or "").strip()
+                if value and value not in parents:
+                    parents.append(value)
+            if parents:
+                notes.append("父属性:" + "/".join(parents[:5]))
+            line = desc_text[:NativeOntologyExtractor._ATTR_DESC_MAX]
+            if notes:
+                line = f"{line} [{'；'.join(notes)}]"
+            rendered[name] = line[:NativeOntologyExtractor._ATTR_LINE_MAX]
         if rendered:
             item["attributes"] = rendered
         return item
+
+    @staticmethod
+    def _render_constraints(schema: Dict[str, Any]) -> str:
+        """渲染编译配置中 active 约束为提示词段落（无约束返回空串）。"""
+        constraints = schema.get("constraints") or []
+        if not isinstance(constraints, list):
+            return ""
+        lines: List[str] = []
+        total = 0
+        for constraint in constraints:
+            if not isinstance(constraint, dict):
+                continue
+            if constraint.get("enabled") is False:
+                continue
+            if str(constraint.get("status") or "").strip().lower() == "inactive":
+                continue
+            name = str(constraint.get("name") or "").strip()
+            ctype = str(constraint.get("constraint_type") or constraint.get("type") or "").strip()
+            target_type = str(constraint.get("target_type") or "").strip()
+            targets = (
+                constraint.get("targets")
+                or constraint.get("target_codes")
+                or ([constraint.get("target_code")] if constraint.get("target_code") else [])
+            )
+            target_text = ", ".join(str(t).strip() for t in targets if str(t).strip())
+            expression = str(constraint.get("expression") or "").strip()
+            suggestion = str(constraint.get("suggestion") or "").strip()
+            text = expression or suggestion or name
+            if not text:
+                continue
+            label = name or ctype or "约束"
+            meta = "，".join(x for x in (
+                ctype,
+                f"target_type:{target_type}" if target_type else "",
+                f"目标:{target_text}" if target_text else "",
+            ) if x)
+            line = f"- {label}{f'（{meta}）' if meta else ''}：{text}"
+            if expression and suggestion and suggestion not in expression:
+                line += f"；建议：{suggestion}"
+            line = line[:300]
+            if total + len(line) > NativeOntologyExtractor._CONSTRAINT_MAX_CHARS:
+                break
+            lines.append(line)
+            total += len(line)
+            if len(lines) >= NativeOntologyExtractor._CONSTRAINT_MAX_ITEMS:
+                break
+        return "\n".join(lines)
 
     def _build_prompts(
         self,
@@ -1068,10 +1170,12 @@ class NativeOntologyExtractor:
         relations_json = json.dumps(
             schema.get("relation_types", []), ensure_ascii=False,
         )
+        constraints_section = self._render_constraints(schema) or "（无）"
         system = NATIVE_SYSTEM_PROMPT.format(
             tbox_types=json.dumps(tbox_types, ensure_ascii=False),
             fallback_types=json.dumps(load_fallback_types(), ensure_ascii=False),
             relations_json=relations_json,
+            constraints_section=constraints_section,
             synonym_rule=_build_synonym_rule(schema),
         )
         chunk_items = [

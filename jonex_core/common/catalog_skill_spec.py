@@ -48,9 +48,13 @@ _PATH_RE = re.compile(r"^\$(\.[^.\[\]\s]+|\[\d+\])*$")
 _ENTITY_REFS = ("$entity.name", "$entity.type")
 _MAX_ENTRIES = 20
 _ALLOWED_KEYS = {
-    "refine": {"skill", "description", "inputs", "writes", "on_error"},
-    "constrain": {"skill", "description", "inputs", "reject_when", "on_error"},
+    "refine": {"skill", "description", "inputs", "writes", "on_error", "target"},
+    "constrain": {"skill", "description", "inputs", "reject_when", "on_error", "target"},
 }
+
+# 统一工具身份（设计 §5.2）：{provider, tool_id, reference_id?}
+_TARGET_KEYS = {"provider", "tool_id", "reference_id"}
+_TARGET_PROVIDERS = {"business_domain", "knowledge_base"}
 
 
 @dataclass
@@ -62,6 +66,8 @@ class CatalogSkillCall:
     writes: dict = field(default_factory=dict)
     on_error: str = "keep"
     reject_when: Optional[dict] = None
+    # 运行期唯一依据（v2.2）：缺省时仍按 tool_name 解析（兼容期，记 compat_read）
+    target: Optional[dict] = None
 
 
 def is_catalog_skill(name: Any) -> bool:
@@ -126,6 +132,37 @@ def _check_reject_when(raw: Any, where: str, errors: list[str]) -> Optional[dict
     return {"path": path.strip(), "equals": equals}
 
 
+def _check_target(raw: Any, where: str, errors: list[str]) -> Optional[dict]:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        errors.append(f"{where}.target 必须是对象")
+        return None
+    unknown = set(raw.keys()) - _TARGET_KEYS
+    if unknown:
+        errors.append(f"{where}.target 不支持的字段: {', '.join(sorted(unknown))}")
+        return None
+    provider = str(raw.get("provider") or "").strip()
+    tool_id = str(raw.get("tool_id") or "").strip()
+    reference_id = raw.get("reference_id")
+    if provider not in _TARGET_PROVIDERS:
+        errors.append(f"{where}.target.provider 只能是 business_domain 或 knowledge_base")
+        return None
+    if not tool_id:
+        errors.append(f"{where}.target.tool_id 必填")
+        return None
+    if provider == "business_domain" and not reference_id:
+        errors.append(f"{where}.target.reference_id 对 business_domain 工具必填")
+        return None
+    if provider == "knowledge_base" and reference_id:
+        errors.append(f"{where}.target.reference_id 对 knowledge_base 工具必须为空")
+        return None
+    out = {"provider": provider, "tool_id": tool_id}
+    if reference_id:
+        out["reference_id"] = str(reference_id)
+    return out
+
+
 def parse_catalog_item(group: str, item: dict, where: str = "") -> tuple[Optional[CatalogSkillCall], list[str]]:
     """校验一条 `catalog:` 声明；返回 (调用, 错误列表)，有错误时调用为 None。"""
     errors: list[str] = []
@@ -139,6 +176,7 @@ def parse_catalog_item(group: str, item: dict, where: str = "") -> tuple[Optiona
     if unknown:
         errors.append(f"{where} 不支持的字段: {', '.join(sorted(unknown))}")
     inputs = _check_inputs(item.get("inputs"), where, errors)
+    target = _check_target(item.get("target"), where, errors)
     on_error = str(item.get("on_error") or "keep").strip()
     writes: dict = {}
     reject_when = None
@@ -155,6 +193,7 @@ def parse_catalog_item(group: str, item: dict, where: str = "") -> tuple[Optiona
     return CatalogSkillCall(
         group=group, tool_name=tool_name, description=str(item.get("description") or ""),
         inputs=inputs, writes=writes, on_error=on_error, reject_when=reject_when,
+        target=target,
     ), []
 
 

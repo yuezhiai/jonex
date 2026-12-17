@@ -53,6 +53,8 @@ class CapabilityProxy:
             "business_domain": self.config.BUSINESS_DOMAIN_URL,
             "data_governance": self.config.DATA_GOVERNANCE_URL,
             "task_center": self.config.TASK_CENTER_URL,
+            "logic_engine": self.config.LOGIC_ENGINE_URL,
+            "code_runner": self.config.CODE_RUNNER_URL,
             "rag.lightrag": self.config.ATOMIC_RAG_URL,
             "platform": self.config.PLATFORM_URL,
             "openkb": self.config.OPENKB_URL,  # [jonex]

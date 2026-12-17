@@ -558,7 +558,7 @@ class AppSettings(BaseSettings):
     AUDIT_KEY_ACTION_KEYWORDS: str = (
         "create,update,delete,remove,save,publish,modify,edit,import,"
         "review,retry,cancel,approve,reject,bind,unbind,enable,disable,reset,upload,"
-        "recompile,reseed,ontology_axiom,reasoning_rule"
+        "recompile,reseed,ontology_axiom,reasoning_rule,status"
     )
 
     # Sidecar 服务地址
@@ -762,6 +762,10 @@ class TaskCenterSettings(BaseSettings):
 
     # 能力服务地址：Sidecar 的静态端点表里 `task_center` 指向它（§4.1）。
     TASK_CENTER_URL: str = "http://localhost:8007"
+    # 规则审查能力地址：Sidecar 静态端点表 `logic_engine` 指向它。
+    # 缺这条时 Sidecar 只能靠服务发现兜底，未注册环境会 502。
+    LOGIC_ENGINE_URL: str = "http://localhost:8010"
+    CODE_RUNNER_URL: str = "http://code-runner-service:8000"  # Sidecar → 代码工具沙箱容器
     # 接入方（知识库等）调任务中心的 HTTP 超时（秒）。跟下面的 `_RUNNER_TIMEOUT`
     # 是**两个方向**：这个是「接入方 → 任务中心」，那个是「任务中心 → 运行方」。
     #

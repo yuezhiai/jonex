@@ -22,6 +22,8 @@ import os
 
 from jonex_core.common import get_logger
 
+from .base import ObjectMeta, PutIfAbsentResult
+
 logger = get_logger("object_storage.s3")
 
 
@@ -239,6 +241,50 @@ class S3ObjectStorage:
             Bucket=self._bucket, Key=key,
         )
         return True
+
+    async def head(self, key: str) -> ObjectMeta | None:
+        """读取对象元数据（ContentLength / ETag）；不存在或失败返回 None。"""
+        try:
+            resp = await asyncio.to_thread(
+                self._client.head_object,
+                Bucket=self._bucket, Key=key,
+            )
+        except Exception:
+            return None
+        size = resp.get("ContentLength")
+        if size is None:
+            return None
+        return ObjectMeta(backend="s3", key=key, size=int(size), version=resp.get("ETag"))
+
+    async def put_if_absent(
+        self, key: str, data: bytes, *, content_type: str | None = None
+    ) -> PutIfAbsentResult:
+        """条件创建：键已存在则不写入，原样返回现有元数据。
+
+        优先用 `IfNoneMatch="*"` 做条件 PUT；boto3/S3 组合不支持时退化为
+        「先 head 再 put」。退化路径在并发窗口内可能互相覆盖，调用方必须回读内容
+        做 SHA-256 校验。
+        """
+        existing = await self.head(key)
+        if existing is not None:
+            logger.debug("s3_storage: put_if_absent 跳过已存在对象 %s", key)
+            return PutIfAbsentResult(created=False, meta=existing)
+        kw = {"Bucket": self._bucket, "Key": key, "Body": data}
+        if content_type:
+            kw["ContentType"] = content_type
+        try:
+            await asyncio.to_thread(self._client.put_object, IfNoneMatch="*", **kw)
+        except TypeError:
+            await asyncio.to_thread(self._client.put_object, **kw)
+        except Exception:
+            meta = await self.head(key)
+            if meta is not None:
+                return PutIfAbsentResult(created=False, meta=meta)
+            raise
+        meta = await self.head(key)
+        if meta is None:
+            raise RuntimeError(f"条件写成功但读不到对象: {key}")
+        return PutIfAbsentResult(created=True, meta=meta)
 
 
 __all__ = ["S3ObjectStorage"]

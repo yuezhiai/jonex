@@ -131,6 +131,11 @@ def _first_client_ip(*values: Optional[str]) -> Optional[str]:
 async def _introspect_open_api_key(key_hash: str, client_ip: Optional[str]) -> dict:
     """调 platform 自省端点，返回 ``{key_id, tenant_id, space_id, status, grants}``。
 
+    ``status`` 除 ``active`` 外还包括 Key 侧拒绝态（``KEY_MISSING`` / ``KEY_INVALID`` /
+    ``KEY_REVOKED`` / ``KEY_EXPIRED`` / ``KEY_DISABLED``）与租户不可用态
+    ``TENANT_DISABLED``（租户停用/软删，自省第 6 步）；调用方统一按「非 active 即 401」
+    处理，不对外暴露具体原因。
+
     platform 能力没有 invoke dispatch，自省与登录代理走同一通道：Sidecar →
     platform 内部 REST（内部服务 JWT，短超时）。**任何失败都 fail-closed**：
     超时、连接失败、非 2xx、返回体不符合契约，一律 503，绝不放行业务请求。
@@ -183,7 +188,9 @@ async def _introspect_open_api_key(key_hash: str, client_ip: Optional[str]) -> d
 def _raise_open_api_key_denied(status: str) -> None:
     """统一 401：对外不区分「不存在」与「已撤销/过期/停用」，避免枚举探测。
 
-    拒绝原因只落服务端日志；日志里不出现 Key 明文、哈希或 Authorization 原文。
+    拒绝原因包括 Key 侧状态与 ``TENANT_DISABLED``（租户不可用），一律映射为同一个
+    401，不向外暴露原因；原因只落服务端日志，日志里不出现 Key 明文、哈希或
+    Authorization 原文。
     """
     logger.warning("开放 API Key 认证被拒绝: reason=%s", status)
     raise InvalidApiKeyError()
@@ -192,8 +199,10 @@ def _raise_open_api_key_denied(status: str) -> None:
 async def _resolve_open_api_auth(token: str, client_ip: Optional[str]) -> dict:
     """``Authorization: Bearer yxa_...`` → 内部身份。
 
-    缓存 5s（正向，可配置）/ 短 TTL（负结果）；未命中才调自省。租户只来自 Key，
-    客户端传的 ``X-Tenant-ID`` 与 body ``tenant_id`` 一律丢弃。
+    缓存 5s（正向，可配置）/ 短 TTL（负结果）；未命中才调自省。自省结果
+    ``status != "active"``（含租户停用/软删的 ``TENANT_DISABLED``）一律走统一 401
+    并写负缓存；租户只来自 Key，客户端传的 ``X-Tenant-ID`` 与 body ``tenant_id``
+    一律丢弃。
     """
     key_hash = hash_mcp_key(token)
     cache = get_open_api_key_cache()
@@ -1224,9 +1233,17 @@ async def _proxy_to_platform(
         resp.headers["Retry-After"] = str(retry_after)
         return resp
 
+    # 提取客户端 IP（优先 X-Forwarded-For），并透传给 platform 用于审计
+    client_ip = request.headers.get(
+        "X-Forwarded-For",
+        request.client.host if request.client else "",
+    ).split(",")[0].strip()
+
     headers = {
         "X-Request-ID": getattr(request.state, "request_id", ""),
     }
+    if client_ip:
+        headers["X-Forwarded-For"] = client_ip
     if auth_header:
         headers["Authorization"] = auth_header
     if tenant_id:
@@ -1247,11 +1264,6 @@ async def _proxy_to_platform(
 
     start = time.time()
     status_code = 200
-    # 提取客户端 IP（优先 X-Forwarded-For）
-    client_ip = request.headers.get(
-        "X-Forwarded-For",
-        request.client.host if request.client else "",
-    ).split(",")[0].strip()
     audit_user_id = str(auth.get("user_id")) if auth and auth.get("user_id") else ""
     audit_username = auth.get("username", "") if auth else ""
     impersonated = bool(auth.get("impersonated")) if auth else False

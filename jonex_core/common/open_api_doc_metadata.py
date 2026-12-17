@@ -29,6 +29,7 @@ from jonex_core.common.open_api_contract import (
     DOCUMENT_DETAIL_PATH,
     DOCUMENT_RESULT_PATH,
     GET_OPERATION_PATH,
+    INTENTS_PATH,
     LIST_KNOWLEDGE_BASES_PATH,
     MANAGE_DATA_SOURCE_PATH,
     MANAGE_KNOWLEDGE_BASE_PATH,
@@ -41,6 +42,7 @@ from jonex_core.common.open_api_contract import (
     PARSE_DOCUMENT_PATH,
     REQUEST_UPLOAD_PATH,
     RESTORE_DOCUMENT_PATH,
+    RUNTIME_ACTION_SPECS,
     SEARCH_PATH,
     SERVICE_DETAIL_PATH,
     SUBMIT_DOCUMENT_PATH,
@@ -49,10 +51,10 @@ from jonex_core.common.open_api_contract import (
 from jonex_core.common.open_api_permissions import RUNTIME_ACTION_PERMISSIONS
 
 #: 文档元数据版本。
-DOC_VERSION: str = "1.0.0"
+DOC_VERSION: str = "1.1.0"
 
 #: 文档元数据更新时间（ISO 8601 UTC）。
-DOC_UPDATED_AT: str = "2026-12-14T00:00:00Z"
+DOC_UPDATED_AT: str = "2026-12-17T00:00:00Z"
 
 #: 支持的语言列表；第一个为本地化失败时的最终回落。
 DOC_LOCALES: tuple[str, ...] = ("zh-CN", "en-US")
@@ -1107,8 +1109,8 @@ def _build_submit_document_endpoint() -> Dict[str, Any]:
                 "Multipart uploads default to a 50 MiB limit (OPEN_API_MAX_UPLOAD_BYTES), checked via both Content-Length early exit and actual bytes; exceeding returns 413 PAYLOAD_TOO_LARGE and empty files return 400.",
             ),
             _b(
-                "预签名暂存对象默认上限 1 GiB（OPEN_API_MAX_PRESIGNED_BYTES），以对象存储实际大小复核；超限返回 400 INVALID_ARGUMENT。",
-                "Presigned staging objects default to a 1 GiB limit (OPEN_API_MAX_PRESIGNED_BYTES), re-checked against the actual object size; exceeding returns 400 INVALID_ARGUMENT.",
+                "预签名暂存对象默认上限 1 GiB（OPEN_API_MAX_PRESIGNED_BYTES），以对象存储实际大小复核；超限返回 413 PAYLOAD_TOO_LARGE。",
+                "Presigned staging objects default to a 1 GiB limit (OPEN_API_MAX_PRESIGNED_BYTES), re-checked against the actual object size; exceeding returns 413 PAYLOAD_TOO_LARGE.",
             ),
             _b(
                 "file_name 最大 512 字符，mime_type 最大 128 字符，Idempotency-Key 最大 128 字符，均去除首尾空白。",
@@ -1119,8 +1121,8 @@ def _build_submit_document_endpoint() -> Dict[str, Any]:
                 "JSON mode requires content_sha256 to be a 64-character hexadecimal digest (normalized lowercase); multipart computes it in the gateway. Staging keys must use the documented prefixes and must not contain ..",
             ),
             _b(
-                "幂等窗口为 24 小时；同一键同载荷（service_id、knowledge_base_id、file_name、mime_type、content_sha256）重放返回原操作。同步提交失败会释放幂等键，失败任务记录仍保留。",
-                "The idempotency window is 24 hours; replays with the same key and payload (service_id, knowledge_base_id, file_name, mime_type, content_sha256) return the original operation. A synchronous failure releases the key while keeping the failed operation record.",
+                "幂等窗口为 24 小时；同一键同载荷（service_id、knowledge_base_id、file_name、mime_type、content_sha256）重放返回原操作。失败 operation 在 24 小时窗口内固定为 failed，不释放幂等键；同键重放返回该 failed 结果，重试需更换新的 Idempotency-Key。",
+                "The idempotency window is 24 hours; replays with the same key and payload (service_id, knowledge_base_id, file_name, mime_type, content_sha256) return the original operation. A failed operation stays fixed as failed within the 24-hour window and does not release the key; replaying the same key returns that failed result, so retries must use a new Idempotency-Key.",
             ),
             _b(
                 "任务记录保留 30 天，过期后查询返回 404；Operation-Location 是相对路径 ``/open/v1/operations/{operation_id}``。",
@@ -1256,6 +1258,7 @@ def _build_request_upload_endpoint() -> Dict[str, Any]:
             _error_response("401"),
             _error_response("403"),
             _error_response("404"),
+            _error_response("413"),
             _error_response("429", retry_after=True),
             _error_response("501"),
             _error_response("503"),
@@ -1267,8 +1270,8 @@ def _build_request_upload_endpoint() -> Dict[str, Any]:
                 "The presigned URL is valid for a fixed 300 seconds and signs Content-Length; the uploaded byte count must exactly equal file_size.",
             ),
             _b(
-                "file_size 缺失、非整数或 <= 0 返回 400；超过默认 1 GiB 上限返回 400 INVALID_ARGUMENT。",
-                "Missing, non-integer or non-positive file_size returns 400; exceeding the 1 GiB default limit returns 400 INVALID_ARGUMENT.",
+                "file_size 缺失、非整数或 <= 0 返回 400；超过默认 1 GiB 上限返回 413 PAYLOAD_TOO_LARGE。",
+                "Missing, non-integer or non-positive file_size returns 400; exceeding the 1 GiB default limit returns 413 PAYLOAD_TOO_LARGE.",
             ),
             _b(
                 "file_name 最大 512 字符，mime_type 最大 128 字符。",
@@ -1863,7 +1866,6 @@ def _build_parse_document_endpoint() -> Dict[str, Any]:
         notes=[
             _KB_ARGS_NOTE,
             _b("已有在途解析任务的文档返回 409，不重复提交。", "Documents with an in-flight parse task return 409 without submitting a duplicate."),
-            _b("该动作会触发解析写入，运行时需要一次性 IntentToken（请求头 X-Intent-Token）。", "This action triggers parse writes and requires a one-time IntentToken at runtime (header X-Intent-Token)."),
         ],
         request_example={"method": "POST", "path": with_prefix("/services/svc_demo/knowledge-bases/kb_demo/documents/doc_demo/parse"), "headers": {"Authorization": "Bearer yxa_..."}, "body": {"force": False}},
     )
@@ -1884,17 +1886,47 @@ def _build_get_document_result_endpoint() -> Dict[str, Any]:
         success_description=_b("解析成果查询成功。", "Parse result retrieved."),
         success_schema=_obj_schema(
             {
-                "document_id": _str_schema("文档 ID。", "Document ID."),
-                "status": _str_schema("解析状态。", "Parse status."),
-                "data": {"type": "object", "nullable": True, "description": _b("解析成果主体，结构随文档类型变化。", "Parse output body whose shape varies by document type.")},
+                "document_id": _str_schema("文档 ID（校验通过后回填或保留）。", "Document ID (backfilled or retained after validation)."),
+                "documents": {"type": "object", "description": _b("文档解析记录（RAG 透传形状，含 documents / pagination / status_counts），内部字段已递归剔除。", "Document parse records (RAG pass-through shape with documents / pagination / status_counts); internal fields are recursively stripped.")},
+                "entities": {"type": "object", "description": _b("文档抽取的实体分页结果（RAG 透传形状，含 items / total / page / page_size），内部字段已递归剔除。", "Paginated entities extracted from the document (RAG pass-through shape with items / total / page / page_size); internal fields are recursively stripped.")},
+                "relationships": {"type": "object", "description": _b("文档抽取的关系分页结果（RAG 透传形状，含 items / total / page / page_size），内部字段已递归剔除。", "Paginated relationships extracted from the document (RAG pass-through shape with items / total / page / page_size); internal fields are recursively stripped.")},
             },
-            required=["document_id"],
+            required=["document_id", "documents", "entities", "relationships"],
         ),
-        success_example={"document_id": "doc_demo", "status": "ready", "data": {}},
-        errors=["400", "401", "403", "404", "409", "429", "503", "504"],
+        success_example={
+            "document_id": "doc_demo",
+            "documents": {
+                "documents": [
+                    {
+                        "id": "doc_demo",
+                        "content_summary": "设备手册",
+                        "content_length": 1024,
+                        "status": "processed",
+                        "created_at": "2026-12-14T00:00:00",
+                        "updated_at": "2026-12-14T00:01:00",
+                        "track_id": None,
+                        "chunks_count": 1,
+                        "error_msg": None,
+                        "metadata": None,
+                    }
+                ],
+                "pagination": {
+                    "page": 1,
+                    "page_size": 20,
+                    "total_count": 1,
+                    "total_pages": 1,
+                    "has_next": False,
+                    "has_prev": False,
+                },
+                "status_counts": {"processed": 1},
+            },
+            "entities": {"items": [], "total": 0, "page": 1, "page_size": 50},
+            "relationships": {"items": [], "total": 0, "page": 1, "page_size": 50},
+        },
+        errors=["400", "401", "403", "404", "429", "503", "504"],
         notes=[
             _KB_ARGS_NOTE,
-            _b("文档尚未产出解析成果时返回 409 或空结果。", "Documents without completed parse output return 409 or an empty result."),
+            _b("响应为 RAG 解析结果聚合（documents / entities / relationships）的透传形状，递归剔除 tenant_id、storage_key、file_path、raw_url、rag_doc_ids 等内部字段并补/保留 document_id；无独立的 wiki 分支或未就绪状态判断。", "The response is a pass-through of the RAG aggregated parse result (documents / entities / relationships) with internal fields such as tenant_id, storage_key, file_path, raw_url and rag_doc_ids recursively stripped and document_id backfilled/retained; there is no separate wiki branch or not-ready state check."),
         ],
         request_example={"method": "GET", "path": with_prefix("/services/svc_demo/knowledge-bases/kb_demo/documents/doc_demo/result"), "headers": {"Authorization": "Bearer yxa_..."}},
     )
@@ -2008,7 +2040,7 @@ def _build_manage_ontology_model_endpoint() -> Dict[str, Any]:
         group="ontology", group_name=_b("本体管理", "Ontology"),
         title=_b("保存本体模型", "Save Ontology Model"),
         summary=_b("保存知识库抽象本体模型（schema）。", "Save the abstract ontology model (schema) for a knowledge base."),
-        description=_b("提交 v2 schema（entities/relations）并保存为 proposed 或 active 版本；expected_schema_version 用于乐观锁校验。", "Submit a v2 schema (entities/relations) saved as proposed or active; expected_schema_version enforces optimistic locking."),
+        description=_b("提交 v2 schema（entities/relations）并保存为 proposed 或 active 版本；expected_schema_version 必填用于乐观锁校验，schema.entities 归一化后必须非空。", "Submit a v2 schema (entities/relations) saved as proposed or active; expected_schema_version is required for optimistic locking and schema.entities must be non-empty after normalization."),
         service_scope=service_scope, kb_scope=kb_scope, auth_summary=auth_summary,
         auth_checks=_KB_AUTH_CHECKS,
         parameters=[_p_service(), _p_kb()],
@@ -2016,13 +2048,36 @@ def _build_manage_ontology_model_endpoint() -> Dict[str, Any]:
             "content_types": ["application/json"],
             "schema": _obj_schema(
                 {
-                    "schema": {"type": "object", "description": _b("本体模型定义（entities / relations）。", "Ontology model definition (entities / relations).")},
+                    "schema": {
+                        "type": "object",
+                        "description": _b("本体模型定义（v2：entities / relations）；entities 归一化后必须至少包含一个带 name 的实体。", "Ontology model definition (v2: entities / relations); entities must contain at least one named entity after normalization."),
+                        "required": ["entities"],
+                        "properties": {
+                            "entities": {"type": "array", "items": {"type": "object"}, "description": _b("实体定义列表，至少一个带 name 的实体；归一化后为空返回 400。", "Entity definitions; at least one named entity is required and an empty result after normalization returns 400.")},
+                            "relations": {"type": "array", "items": {"type": "object"}, "description": _b("关系定义列表；source / target 必须指向 entities 中的实体名。", "Relation definitions; source / target must reference entity names in entities.")},
+                        },
+                    },
                     "status": _str_schema("保存状态：proposed 或 active。", "Save status: proposed or active.", enum=["proposed", "active"]),
-                    "expected_schema_version": {"type": "integer", "description": _b("期望的当前 schema 版本号。", "Expected current schema version.")},
+                    "expected_schema_version": {"type": "integer", "description": _b("期望的当前 schema 版本号，必填（首次保存可传 0）；与当前版本不一致返回 409。", "Expected current schema version, required (0 is accepted for the first save); a mismatch with the current version returns 409.")},
                 },
-                required=["schema"],
+                required=["schema", "expected_schema_version"],
             ),
-            "example": {"schema": {"entities": [], "relations": []}, "status": "proposed", "expected_schema_version": 1},
+            "example": {
+                "schema": {
+                    "entities": [
+                        {
+                            "name": "Equipment",
+                            "description": "设备",
+                            "aliases": ["设备"],
+                            "sources": [],
+                            "attributes": [{"name": "model", "type": "string", "description": "型号"}],
+                        }
+                    ],
+                    "relations": [],
+                },
+                "status": "proposed",
+                "expected_schema_version": 1,
+            },
         },
         success_status="200",
         success_description=_b("本体模型已保存。", "Ontology model saved."),
@@ -2037,10 +2092,10 @@ def _build_manage_ontology_model_endpoint() -> Dict[str, Any]:
         errors=["400", "401", "403", "404", "409", "429", "503", "504"],
         notes=[
             _KB_ARGS_NOTE,
-            _b("版本冲突返回 409；schema 结构与公理校验失败返回 400。", "Version conflicts return 409; schema or axiom validation failures return 400."),
-            _b("该动作会写入本体模型，运行时需要一次性 IntentToken（请求头 X-Intent-Token）。", "This action writes the ontology model and requires a one-time IntentToken at runtime (header X-Intent-Token)."),
+            _b("expected_schema_version 必填且须为整数（首次保存可传 0）；与当前版本不一致返回 409。", "expected_schema_version is required and must be an integer (0 is accepted for the first save); a mismatch with the current version returns 409."),
+            _b("schema.entities 归一化后必须非空（至少包含一个带 name 的实体），否则返回 400；relations 的 source / target 必须指向 entities 中的实体名。", "schema.entities must be non-empty after normalization (at least one named entity) or 400 is returned; relation source / target must reference entity names in entities."),
         ],
-        request_example={"method": "POST", "path": with_prefix("/services/svc_demo/knowledge-bases/kb_demo/ontology/model"), "headers": {"Authorization": "Bearer yxa_..."}, "body": {"schema": {"entities": [], "relations": []}, "expected_schema_version": 1}},
+        request_example={"method": "POST", "path": with_prefix("/services/svc_demo/knowledge-bases/kb_demo/ontology/model"), "headers": {"Authorization": "Bearer yxa_..."}, "body": {"schema": {"entities": [{"name": "Equipment", "description": "设备", "aliases": ["设备"], "sources": [], "attributes": [{"name": "model", "type": "string", "description": "型号"}]}], "relations": []}, "status": "proposed", "expected_schema_version": 1}},
     )
 
 
@@ -2391,43 +2446,83 @@ def _build_ask_data_endpoint() -> Dict[str, Any]:
         group="search", group_name=_b("检索与问答", "Search & QA"),
         title=_b("知识库数据问答", "Ask Knowledge Base Data"),
         summary=_b("对知识库结构化数据源执行自然语言问数。", "Ask a natural-language question over structured data sources of a knowledge base."),
-        description=_b("调用 NL2SQL 链路生成并执行数据查询；可选 data_source_id 限定数据源，entity_name 与 hints 辅助实体与查询提示。", "Uses the NL2SQL pipeline to generate and run data queries; optional data_source_id, entity_name and hints guide the target and query."),
+        description=_b("调用 NL2SQL 链路生成并执行数据查询；knowledge_base_id 与 question 在请求体中必填，可选 data_source_id 限定数据源，entity_name、hints 与 offset 辅助实体、查询提示与分页。", "Uses the NL2SQL pipeline to generate and run data queries; knowledge_base_id and question are required in the request body, while optional data_source_id, entity_name, hints and offset guide the target, query hints and pagination."),
         service_scope=service_scope, kb_scope=kb_scope, auth_summary=auth_summary,
         auth_checks=_KB_AUTH_CHECKS,
-        parameters=[_p_service(), _p_kb()],
+        parameters=[_p_service()],
         request_body={
             "content_types": ["application/json"],
             "schema": _obj_schema(
                 {
+                    "knowledge_base_id": _str_schema("必填的目标知识库 ID（请求体字段）。", "Required target knowledge base ID (request body field)."),
                     "question": _str_schema("自然语言问题。", "Natural-language question.", minLength=1),
                     "data_source_id": _str_schema("可选数据源 ID，须属于该知识库。", "Optional data source ID that must belong to the knowledge base."),
                     "entity_name": _str_schema("可选实体名提示。", "Optional entity name hint."),
                     "hints": {"type": "array", "items": {"type": "string"}, "description": _b("可选查询提示。", "Optional query hints.")},
+                    "offset": {"type": "integer", "minimum": 0, "maximum": 1000000, "description": _b("可选结果偏移量，用于分页。", "Optional result offset for pagination.")},
                 },
-                required=["question"],
+                required=["knowledge_base_id", "question"],
             ),
-            "example": {"question": "共有多少台设备？", "data_source_id": "ds_demo"},
+            "example": {"knowledge_base_id": "kb_demo", "question": "共有多少台设备？", "data_source_id": "ds_demo"},
         },
         success_status="200",
         success_description=_b("问数完成并返回结果。", "Data question answered."),
         success_schema=_obj_schema(
             {
-                "ok": {"type": "boolean", "description": _b("是否成功得到回答。", "Whether an answer was produced.")},
-                "answer": {"type": "string", "nullable": True, "description": _b("自然语言回答。", "Natural-language answer.")},
-                "sql": _str_schema("执行的 SQL（如有）。", "Executed SQL, if any.", nullable=True),
-                "reason_code": _str_schema("软失败原因码（如有）。", "Soft-failure reason code, if any.", nullable=True),
-                "rows": {"type": "array", "items": {"type": "object"}, "description": _b("查询结果行（如有）。", "Query rows, if any.")},
+                "ok": {"type": "boolean", "description": _b("是否成功执行。", "Whether the query succeeded.")},
+                "not_answerable": {"type": "boolean", "description": _b("是否为可解释的答不了结果。", "Whether the request is an explainable unanswerable result.")},
+                "data_source_id": _str_schema("命中的数据源 ID。", "Matched data source ID."),
+                "source_name": _str_schema("数据源名称。", "Data source name."),
+                "entity_name": _str_schema("命中的实体名。", "Matched entity name."),
+                "sql": _str_schema("执行的 SQL。", "Executed SQL."),
+                "columns": {"type": "array", "items": {"type": "string"}, "description": _b("结果列名列表。", "Result column names.")},
+                "column_meta": {"type": "array", "items": {"type": "object"}, "description": _b("列级展示元数据（名称、展示名、单位等）。", "Column display metadata (name, display name, unit, etc.).")},
+                "rows": {"type": "array", "items": {"type": "array"}, "description": _b("查询结果行，二维数组（每行按 columns 顺序排列）。", "Query result rows as a two-dimensional array (each row ordered by columns).")},
+                "row_count": {"type": "integer", "description": _b("返回行数。", "Number of returned rows.")},
+                "truncated": {"type": "boolean", "description": _b("结果是否触达行数上限被截断。", "Whether the result was truncated at the row limit.")},
+                "offset": {"type": "integer", "description": _b("本次结果偏移量。", "Result offset.")},
+                "next_offset": {"type": "integer", "nullable": True, "description": _b("下一页偏移量；无更多结果时为 null。", "Next page offset; null when there are no more results.")},
+                "contract_version": _str_schema("结果契约版本。", "Result contract version."),
+                "blocks": {"type": "array", "items": {"type": "object"}, "description": _b("统一结果块（table / chart / text）。", "Unified result blocks (table / chart / text).")},
+                "reason_code": _str_schema("软失败原因码（ok=false 时给出）。", "Soft-failure reason code (present when ok=false).", nullable=True),
+                "reason": _str_schema("软失败说明（ok=false 时给出）。", "Soft-failure reason text (present when ok=false).", nullable=True),
+                "caliber_compare": {"type": "object", "nullable": True, "description": _b("可选双口径对照结果。", "Optional dual-caliber comparison result.")},
             },
-            required=["ok"],
+            required=["ok", "not_answerable"],
         ),
-        success_example={"ok": True, "answer": "共 12 台设备。", "sql": "SELECT COUNT(*) FROM devices", "reason_code": None, "rows": []},
+        success_example={
+            "ok": True,
+            "not_answerable": False,
+            "data_source_id": "ds_demo",
+            "source_name": "设备台账",
+            "entity_name": "Equipment",
+            "sql": "SELECT COUNT(*) FROM devices",
+            "columns": ["count"],
+            "column_meta": [{"name": "count", "display_name": "数量", "unit": ""}],
+            "rows": [[12]],
+            "row_count": 1,
+            "truncated": False,
+            "offset": 0,
+            "next_offset": None,
+            "contract_version": "1",
+            "blocks": [
+                {
+                    "type": "table",
+                    "columns": [{"name": "count", "type": "integer"}],
+                    "rows": [[12]],
+                    "row_count": 1,
+                    "truncated": False,
+                }
+            ],
+        },
         errors=["400", "401", "403", "404", "429", "503", "504"],
         notes=[
             _KB_ARGS_NOTE,
-            _b("知识库未启用结构化数据支持或没有可用样本时可能返回 ok=false 与 reason_code。", "Knowledge bases without structured data enabled or matching samples may return ok=false with a reason_code."),
+            _b("成功响应的 rows 为二维数组并附带 blocks（table / chart / text），不提供自然语言 answer 字段。", "Successful responses return rows as a two-dimensional array plus blocks (table / chart / text) and do not provide a natural-language answer field."),
+            _b("知识库未启用结构化数据支持或没有可用样本时可能返回 ok=false、not_answerable=true 与 reason_code。", "Knowledge bases without structured data enabled or matching samples may return ok=false, not_answerable=true and a reason_code."),
             _b("问题为空返回 400。", "An empty question returns 400."),
         ],
-        request_example={"method": "POST", "path": with_prefix("/services/svc_demo/ask-data"), "headers": {"Authorization": "Bearer yxa_..."}, "body": {"question": "共有多少台设备？", "knowledge_base_id": "kb_demo"}},
+        request_example={"method": "POST", "path": with_prefix("/services/svc_demo/ask-data"), "headers": {"Authorization": "Bearer yxa_..."}, "body": {"knowledge_base_id": "kb_demo", "question": "共有多少台设备？"}},
     )
 
 
@@ -2640,6 +2735,162 @@ _EXTENDED_ENDPOINT_BUILDERS = (
     _build_task_execute_endpoint,
 )
 
+#: 需要一次性 IntentToken 的强制动作（从契约的 confirmation 语义派生）。
+_INTENT_REQUIRED_ACTIONS: Tuple[str, ...] = tuple(
+    action
+    for action, spec in RUNTIME_ACTION_SPECS.items()
+    if spec.confirmation == "intent"
+)
+
+_INTENT_ISSUE_REQUEST_SCHEMA: Dict[str, Any] = _obj_schema(
+    {
+        "action": _str_schema(
+            "目标动作名，必须是需要一次性确认令牌的 7 个动作之一："
+            + ", ".join(_INTENT_REQUIRED_ACTIONS)
+            + "。",
+            "Target action name; must be one of the 7 actions requiring a one-time "
+            "IntentToken: "
+            + ", ".join(_INTENT_REQUIRED_ACTIONS)
+            + ".",
+            enum=list(_INTENT_REQUIRED_ACTIONS),
+        ),
+        "payload": {
+            "type": "object",
+            "description": _b(
+                "目标动作执行时网关转发后的完整 data（路径参数 + 转发 body 字段 + 路由注入的 idempotency_key 等）。顶层 intent_token / X-Intent-Token / x-intent-token 计算哈希时被忽略，嵌套同名键不忽略；与目标动作最终 data 不一致时执行返回 403 INTENT_INVALID，且令牌已被消费。",
+                "Full data forwarded to the target action (path parameters, body fields and route-injected idempotency_key etc.). Top-level intent_token / X-Intent-Token / x-intent-token are ignored when hashing; nested same-name keys are not. Any mismatch with the final target data returns 403 INTENT_INVALID and the token has already been consumed.",
+            ),
+        },
+    },
+    required=["action", "payload"],
+)
+_INTENT_ISSUE_REQUEST_EXAMPLE: Dict[str, Any] = {
+    "action": "open_api_manage_service",
+    "payload": {"operation": "create", "name": "Demo Service"},
+}
+_INTENT_ISSUE_RESPONSE_SCHEMA: Dict[str, Any] = _obj_schema(
+    {
+        "intent_token": _str_schema(
+            "一次性确认令牌原文，形如 yxi_<jti>.<随机段>；仅在本次响应返回一次。",
+            "One-time intent token in the form yxi_<jti>.<random>; returned only once in this response.",
+        ),
+        "action": _str_schema(
+            "签发绑定的目标动作。",
+            "Target action bound to the token.",
+        ),
+        "expires_at": _str_schema(
+            "令牌过期时间（ISO 8601 UTC）。",
+            "Token expiry time (ISO 8601 UTC).",
+            format="date-time",
+        ),
+        "ttl_seconds": {
+            "type": "integer",
+            "description": _b(
+                "实际使用的有效期（秒）。",
+                "Effective TTL in seconds.",
+            ),
+        },
+        "jti": _str_schema(
+            "令牌唯一标识 jti，用于审计关联。",
+            "Token identifier jti used for audit correlation.",
+        ),
+    },
+    required=["intent_token", "action", "expires_at", "ttl_seconds", "jti"],
+)
+_INTENT_ISSUE_RESPONSE_EXAMPLE: Dict[str, Any] = {
+    "intent_token": "yxi_<jti>.<random-segment>",
+    "action": "open_api_manage_service",
+    "expires_at": "2026-12-17T00:05:00Z",
+    "ttl_seconds": 300,
+    "jti": "<jti>",
+}
+
+
+def _build_issue_intent_endpoint() -> Dict[str, Any]:
+    actions_text = ", ".join(_INTENT_REQUIRED_ACTIONS)
+    return _extended_endpoint(
+        action="open_api_issue_intent",
+        method="POST",
+        path=INTENTS_PATH,
+        group="intents",
+        group_name=_b("确认令牌", "Confirmation Tokens"),
+        title=_b("签发一次性确认令牌", "Issue One-Time IntentToken"),
+        summary=_b(
+            "为目标动作自助签发一次性 IntentToken，供后续请求头 X-Intent-Token 使用。",
+            "Self-issue a one-time IntentToken for a target action, used via the X-Intent-Token header.",
+        ),
+        description=_b(
+            "仅可为 7 个强制动作签发：以目标动作执行时网关转发后的完整 data 作为 payload 计算绑定哈希；令牌一次性消费，默认 300 秒有效。权限按目标动作对应的接口权限码动态校验，不新增权限项；资源、空间与密级校验仍由目标动作执行时完成。",
+            "Tokens can only be issued for the 7 intent-required actions. The hash binds the full data forwarded by the gateway to the target action; tokens are consumed once and default to 300 seconds. Permissions are checked dynamically against the target action's interface permission code without adding a new permission item; resource, space and clearance checks still run in the target action.",
+        ),
+        service_scope="target_action",
+        kb_scope="target_action",
+        auth_summary=_b(
+            "不要求固定资源授权：按请求 action 对应的目标动作权限码动态校验（遵守 OPEN_API_PERMISSION_ENFORCE）。Key 所属空间必须可用；目标资源、空间与密级授权在目标动作执行时校验。",
+            "No fixed resource grant is required: permission is checked dynamically against the permission code of the requested target action (respecting OPEN_API_PERMISSION_ENFORCE). The key space must be active; target resource, space and clearance authorization are checked when the target action executes.",
+        ),
+        auth_checks=[
+            _b(
+                "目标动作权限不足返回 403 SCOPE_DENIED（details 带目标动作与所需权限码）。",
+                "Insufficient permission for the target action returns 403 SCOPE_DENIED with the target action and required permission code in details.",
+            ),
+            _b(
+                "Key 所属空间停用返回 503。",
+                "A disabled key space returns 503.",
+            ),
+            _b(
+                "签发存储不可用返回 503，绝不返回半成品令牌。",
+                "Unavailable intent storage returns 503 and never yields a partial token.",
+            ),
+        ],
+        parameters=[],
+        request_body={
+            "content_types": ["application/json"],
+            "schema": _INTENT_ISSUE_REQUEST_SCHEMA,
+            "example": _INTENT_ISSUE_REQUEST_EXAMPLE,
+        },
+        success_status="200",
+        success_description=_b(
+            "一次性确认令牌签发成功；令牌原文仅在本响应返回一次。",
+            "One-time IntentToken issued; the plaintext token is returned only once in this response.",
+        ),
+        success_schema=_INTENT_ISSUE_RESPONSE_SCHEMA,
+        success_example=_INTENT_ISSUE_RESPONSE_EXAMPLE,
+        errors=["400", "401", "403", "429", "503", "504"],
+        notes=[
+            _b(
+                "仅 7 个强制动作可签发："
+                + actions_text
+                + "；其余动作返回 400。",
+                "Only the 7 intent-required actions can be issued: "
+                + actions_text
+                + "; other actions return 400.",
+            ),
+            _b(
+                "payload 必须是 JSON 对象，等于目标动作执行时网关转发后的完整 data（路径参数 + 转发 body 字段 + 路由注入的 idempotency_key 等）。顶层 intent_token / X-Intent-Token / x-intent-token 计算哈希时被忽略，嵌套同名键不忽略；少键或多键会在目标动作执行时返回 403 INTENT_INVALID，且令牌已被消费。",
+                "payload must be a JSON object equal to the full data forwarded by the gateway to the target action (path parameters + body fields + route-injected idempotency_key etc.). Top-level intent_token / X-Intent-Token / x-intent-token are ignored when hashing, nested same-name keys are not; missing or extra keys return 403 INTENT_INVALID when the target action executes, and the token has already been consumed.",
+            ),
+            _b(
+                "令牌一次性消费（Redis GET+DEL），重放返回 403 INTENT_INVALID；默认 TTL 300 秒，由 OPEN_API_INTENT_TTL_SECONDS 配置（缺失 / 空串 / 非法 / <=0 回落默认 300）。",
+                "Tokens are consumed once (Redis GET+DEL); replays return 403 INTENT_INVALID. The default TTL is 300 seconds via OPEN_API_INTENT_TTL_SECONDS (missing / blank / invalid / <=0 falls back to 300).",
+            ),
+            _b(
+                "权限按目标动作权限码动态校验，不新增权限项；资源、空间与密级校验仍由目标动作执行时完成。",
+                "Permissions are checked dynamically against the target action permission code without adding a new permission item; resource, space and clearance checks still run when the target action executes.",
+            ),
+            _b(
+                "审计只记录 jti 与目标动作，绝不记录 payload 内容或令牌原文。",
+                "Audit records only the jti and target action, never payload contents or the plaintext token.",
+            ),
+        ],
+        request_example={
+            "method": "POST",
+            "path": with_prefix(INTENTS_PATH),
+            "headers": {"Authorization": "Bearer yxa_..."},
+            "body": _INTENT_ISSUE_REQUEST_EXAMPLE,
+        },
+    )
+
 
 DOC_ENDPOINTS: Tuple[Dict[str, Any], ...] = (
     _build_search_endpoint(),
@@ -2650,6 +2901,7 @@ DOC_ENDPOINTS: Tuple[Dict[str, Any], ...] = (
     _build_archive_document_endpoint(),
     _build_restore_document_endpoint(),
     *(_builder() for _builder in _EXTENDED_ENDPOINT_BUILDERS),
+    _build_issue_intent_endpoint(),
 )
 
 # ---------------------------------------------------------------------------

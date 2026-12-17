@@ -256,14 +256,14 @@ PERMISSIONS: tuple[PermissionDefinition, ...] = (
     PermissionDefinition(
         "data_source.read", "data_access",
         "openApi.permission.data_access.read", 1,
-        resource_scopes=("space", "data_source"),
+        resource_scopes=("space", "knowledge_base", "data_source"),
         risk_level="normal",
         implemented=True,
     ),
     PermissionDefinition(
         "data_source.manage", "data_access",
         "openApi.permission.data_access.manage", 2,
-        resource_scopes=("space", "data_source"),
+        resource_scopes=("space", "knowledge_base", "data_source"),
         risk_level="high",
         confirmation_flags=("high_risk", "write"),
         implemented=True,
@@ -308,7 +308,7 @@ PERMISSIONS: tuple[PermissionDefinition, ...] = (
     PermissionDefinition(
         "knowledge.ask_data", "knowledge_service",
         "openApi.permission.knowledge_service.ask_data", 5,
-        resource_scopes=("space", "data_source", "service_kb"),
+        resource_scopes=("space", "knowledge_base", "service_kb", "data_source"),
         risk_level="normal",
         implemented=True,
     ),
@@ -532,7 +532,9 @@ def has_permission_on_anchor(
 
 #: 运行时动作（``open_api_contract.RUNTIME_ACTION_SPECS``）→ 所需权限码。
 #: 每个动作有且仅有一个目标权限码；映射从动作契约派生，目标必须在本目录内。
-RUNTIME_ACTION_PERMISSIONS: Mapping[str, str] = MappingProxyType({
+#: ``open_api_issue_intent`` 为 ``None``：其权限按请求里的目标动作动态校验，
+#: 自身不新增权限项。
+RUNTIME_ACTION_PERMISSIONS: Mapping[str, Optional[str]] = MappingProxyType({
     action: spec.permission_code
     for action, spec in RUNTIME_ACTION_SPECS.items()
 })
@@ -638,8 +640,12 @@ def order_permission_codes(codes: Iterable[str]) -> list[str]:
     return known + unknown
 
 
-def permission_for_runtime_action(action: str) -> str:
-    """返回运行时动作所需的权限码；未知动作 fail-closed 抛 ``KeyError``。"""
+def permission_for_runtime_action(action: str) -> Optional[str]:
+    """返回运行时动作所需的权限码；未知动作 fail-closed 抛 ``KeyError``。
+
+    动态权限动作（如 ``open_api_issue_intent``）返回 ``None``，调用方必须
+    显式解析目标动作后再校验，不能把它当作「无需权限」。
+    """
     return runtime_action_spec(action).permission_code
 
 

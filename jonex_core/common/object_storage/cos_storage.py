@@ -14,6 +14,8 @@ from collections import OrderedDict
 from functools import lru_cache
 
 from jonex_core.common import get_logger
+
+from .base import ObjectMeta, PutIfAbsentResult
 from jonex_core.common.object_storage.sts_client import StsCredentials
 from jonex_core.common.object_storage.sts_credentials_cache import StsCredentialsCache
 
@@ -281,6 +283,47 @@ class CosObjectStorage:
             Bucket=self._bucket, Key=key,
         )
         return True
+
+    async def head(self, key: str) -> ObjectMeta | None:
+        """读取对象元数据（Content-Length / ETag）；不存在或失败返回 None。"""
+        try:
+            resp = await asyncio.to_thread(
+                _client().head_object,
+                Bucket=self._bucket, Key=key,
+            )
+        except Exception:
+            return None
+        size = resp.get("Content-Length")
+        if size is None:
+            return None
+        return ObjectMeta(backend="cos", key=key, size=int(size), version=resp.get("ETag"))
+
+    async def put_if_absent(
+        self, key: str, data: bytes, *, content_type: str | None = None
+    ) -> PutIfAbsentResult:
+        """条件创建：键已存在则不写入，原样返回现有元数据。
+
+        ⚠️ **非原子**。COS 服务端支持 `x-cos-forbid-overwrite` 做条件 PUT，但
+        `qcloud_cos` SDK 的 `put_object` 只映射固定参数名，传入该头会直接抛
+        `CosClientError: No Parameter Named Headers`（已实测）。因此这里只能
+        「先 head 再 put」：两个 worker 同时判定键不存在时会互相覆盖，后写者覆盖前者。
+
+        调用方必须回读内容做 SHA-256 校验，不能把 `created=True` 当成「内容确定是
+        我写的」。需要真正原子的条件创建时，改用 S3 兼容端点 + 支持 `If-None-Match`
+        的客户端，或给 input key 带上唯一 id（同一键永不重复写）。
+        """
+        existing = await self.head(key)
+        if existing is not None:
+            logger.debug("cos_storage: put_if_absent 跳过已存在对象 %s", key)
+            return PutIfAbsentResult(created=False, meta=existing)
+        kw = {"Bucket": self._bucket, "Key": key, "Body": data}
+        if content_type:
+            kw["ContentType"] = content_type
+        await asyncio.to_thread(_client().put_object, **kw)
+        meta = await self.head(key)
+        if meta is None:
+            raise RuntimeError(f"条件写成功但读不到对象: {key}")
+        return PutIfAbsentResult(created=True, meta=meta)
 
 
 __all__ = ["CosObjectStorage"]

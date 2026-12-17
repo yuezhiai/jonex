@@ -592,8 +592,12 @@ def _type_alias_map(schema: Optional[dict]) -> Dict[str, str]:
         name = str(et.get("name") or "").strip()
         if not name:
             continue
-        for a in et.get("aliases") or []:
-            key = str(a).strip()
+        alias_candidates = [
+            *(et.get("aliases") or []),
+            et.get("display_name"),
+        ]
+        for a in alias_candidates:
+            key = str(a or "").strip()
             if not key or key == name:
                 continue
             owners.setdefault(key, set()).add(name)
@@ -607,6 +611,42 @@ def _type_alias_map(schema: Optional[dict]) -> Dict[str, str]:
             )
             continue
         if alias in m:  # canonical 已占位，别名不覆盖
+            continue
+        m[alias] = next(iter(alias_owners))
+    return m
+
+
+def _relation_alias_map(schema: Optional[dict]) -> Dict[str, str]:
+    """relation_types 的 aliases/display_name → canonical relation name 归一映射。
+
+    与 `_type_alias_map` 同口径：canonical 先占位；同一别名命中多个关系则不映射；
+    仅用于 `_post_validate` 把 LLM 输出的显示名/别名回收成 relation_type 编码。
+    """
+    m: Dict[str, str] = {}
+    if not schema:
+        return m
+    relation_types = schema.get("relation_types") or []
+    for rt in relation_types:
+        if not isinstance(rt, dict):
+            continue
+        name = str(rt.get("name") or "").strip()
+        if name:
+            m[name] = name
+    owners: Dict[str, set] = {}
+    for rt in relation_types:
+        if not isinstance(rt, dict):
+            continue
+        name = str(rt.get("name") or "").strip()
+        if not name:
+            continue
+        candidates = [*(rt.get("aliases") or []), rt.get("display_name")]
+        for raw in candidates:
+            key = str(raw or "").strip()
+            if not key or key == name:
+                continue
+            owners.setdefault(key, set()).add(name)
+    for alias, alias_owners in owners.items():
+        if len(alias_owners) > 1 or alias in m:
             continue
         m[alias] = next(iter(alias_owners))
     return m
@@ -658,6 +698,7 @@ def _post_validate(
     # _post_validate 是公开校验入口，直接以别名类型构造的实体也应被接纳并改写成
     # canonical；用 replace 而非原地赋值，保持本函数的纯函数契约。
     _type_alias = _type_alias_map(schema)
+    _rel_alias = _relation_alias_map(schema)
 
     kept_e = []
     dropped_e_by_type: Dict[str, int] = {}
@@ -672,6 +713,9 @@ def _post_validate(
     kept_r = []
     dropped_r_by_reason: Dict[str, int] = {}
     for r in relations:
+        canonical_relation = _rel_alias.get(r.relation_type, r.relation_type)
+        if canonical_relation != r.relation_type:
+            r = replace(r, relation_type=canonical_relation)
         constraint = rel_constraint.get(r.relation_type)
         if constraint is None:
             # [jonex] P2：丢弃前先查 inverse 映射（逆名是虚拟名，物理只落 canonical）

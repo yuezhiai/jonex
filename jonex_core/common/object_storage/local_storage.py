@@ -14,6 +14,8 @@ from pathlib import Path
 
 from jonex_core.common import get_logger
 
+from .base import ObjectMeta, PutIfAbsentResult
+
 logger = get_logger("object_storage.local")
 
 
@@ -104,6 +106,49 @@ class LocalObjectStorage:
             path.unlink()
             return True
         return False
+
+    async def head(self, key: str) -> ObjectMeta | None:
+        """读取本地文件元数据；不存在返回 None。"""
+        path = self._resolve(key)
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            return None
+        return ObjectMeta(backend="local", key=key, size=stat.st_size, version=None)
+
+    async def put_if_absent(
+        self, key: str, data: bytes, *, content_type: str | None = None
+    ) -> PutIfAbsentResult:
+        """以 O_CREAT|O_EXCL 原子创建；已存在则原样复用，不覆盖。
+
+        local 后端没有对象版本号，`version` 恒为 None —— 调用方必须回读内容做
+SHA-256 校验，不能把「键存在」当成「内容相同」。
+        """
+        dst = self._resolve(key)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(str(dst), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            meta = await self.head(key)
+            if meta is None:
+                # 竞态：判定存在后立刻被删除；按未创建处理，交由调用方重试。
+                raise FileNotFoundError(f"条件写竞态，对象已被删除: {key}")
+            logger.debug("local_storage: put_if_absent 跳过已存在对象 %s", key)
+            return PutIfAbsentResult(created=False, meta=meta)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except BaseException:
+            # 写失败不要留下半截对象：键已存在会让下一次 put_if_absent 误判。
+            dst.unlink(missing_ok=True)
+            raise
+        logger.debug("local_storage: put_if_absent 创建 %s (%d bytes)", key, len(data))
+        return PutIfAbsentResult(
+            created=True,
+            meta=ObjectMeta(backend="local", key=key, size=len(data), version=None),
+        )
 
 
 __all__ = ["LocalObjectStorage"]
