@@ -1,0 +1,51 @@
+openllet-runner — AGPL-3.0 NOTICE
+=================================
+
+This directory (`reasoner/runners/openllet-runner/`) plus the
+`reasoner/openllet_service/` Python service constitute an independent,
+separately deployed program that uses Openllet. The combined work is
+distributed under the GNU Affero General Public License, version 3
+(AGPL-3.0).
+
+Full license text:
+    https://www.gnu.org/licenses/agpl-3.0.txt
+
+Openllet
+--------
+Name:        Openllet
+Version:     2.6.5
+License:     AGPL-3.0
+Upstream:    https://github.com/galigator/openllet
+Maven:       com.github.galigator.openllet:openllet-owlapi:2.6.5
+Modifications by the Jonex platform: NONE. Openllet classes are consumed
+unmodified as a Maven dependency.
+
+OWL API
+-------
+Name:        OWL API
+Version:     5.1.20
+License:     LGPL-3.0 / Apache-2.0 (see upstream)
+Upstream:    https://github.com/owlcs/owlapi
+Maven:       net.sourceforge.owlapi:owlapi-distribution:5.1.20
+
+Corresponding source and exact build steps for the delivered jar
+---------------------------------------------------------------
+Repository:  tyyzbase/aicode/Jonex-platform (cnb.cool)
+Path:        reasoner/runners/openllet-runner/
+Upstream jar source: Openllet 2.6.5 release tag in the upstream repository
+                     above, unmodified.
+
+Build (JDK 17+, Maven 3.9+, network access to Maven Central):
+
+    git clone https://cnb.cool/tyyzbase/aicode/Jonex-platform.git
+    cd Jonex-platform/reasoner/runners/openllet-runner
+    mvn -q -DskipTests package
+    # delivered artifact: target/openllet-runner.jar
+
+The container image is built from the same sources by
+`deploy/docker/reasoner-openllet.Dockerfile` (Maven build stage). Private
+distribution or appliance delivery of the image MUST include this
+directory (source + build script) and the upstream Openllet sources for
+the pinned version, per AGPL-3.0. Users interacting with the service over
+a network may obtain the corresponding source at the repository path
+above (AGPL-3.0 section 13).
