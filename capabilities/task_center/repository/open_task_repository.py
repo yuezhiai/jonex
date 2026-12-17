@@ -21,7 +21,9 @@ from sqlalchemy import (
     TIMESTAMP,
     Table,
     Text,
+    delete,
     insert,
+    or_,
     select,
     update,
 )
@@ -83,6 +85,7 @@ open_api_keys = Table(
     Column("id", String(64), primary_key=True),
     Column("tenant_id", String(64), nullable=False),
     Column("space_id", String(64), nullable=False),
+    Column("expires_at", TIMESTAMP(timezone=True), nullable=True),
     Column("disabled_at", TIMESTAMP(timezone=True), nullable=True),
     Column("revoked_at", TIMESTAMP(timezone=True), nullable=True),
     Column("is_deleted", Integer, nullable=False, server_default="0"),
@@ -329,19 +332,45 @@ class OpenTaskKeyRepository:
         self, tenant_id: str, key_id: str
     ) -> Optional[dict[str, Any]]:
         tenant_id = require_tenant(tenant_id)
+        now = datetime.now(timezone.utc)
         result = await self.session.execute(
             select(open_api_keys).where(
                 open_api_keys.c.id == key_id,
                 open_api_keys.c.tenant_id == tenant_id,
                 open_api_keys.c.is_deleted == 0,
+                or_(
+                    open_api_keys.c.expires_at.is_(None),
+                    open_api_keys.c.expires_at > now,
+                ),
             )
         )
         row = result.mappings().first()
         if row is None:
             return None
         data = dict(row)
+        if data.get("is_deleted"):
+            return None
         if data.get("revoked_at") or data.get("disabled_at"):
             return None
+        expires_at = data.get("expires_at")
+        if expires_at is not None:
+            if isinstance(expires_at, datetime):
+                # 库中可能存 naive 时间（无时区），统一按 UTC 解释；到期即不可用。
+                if expires_at.tzinfo is None:
+                    expires_at = expires_at.replace(tzinfo=timezone.utc)
+                if expires_at <= now:
+                    return None
+            elif isinstance(expires_at, str):
+                try:
+                    parsed = datetime.fromisoformat(
+                        expires_at.replace("Z", "+00:00")
+                    )
+                except ValueError:
+                    return None
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                if parsed <= now:
+                    return None
         return data
 
 
@@ -356,11 +385,14 @@ class OpenTaskOperationRepository:
         *,
         tenant_id: str,
         key_id: str,
-        task_id: str,
+        task_id: Optional[str],
         action: str,
         space_id: str,
         status: str = OP_PENDING,
         result_json: Optional[dict[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
+        request_hash: Optional[str] = None,
+        required_permission: str = "task.execute",
     ) -> str:
         tenant_id = require_tenant(tenant_id)
         operation_id = str(uuid4())
@@ -371,8 +403,8 @@ class OpenTaskOperationRepository:
                 tenant_id=tenant_id,
                 service_id=None,
                 key_id=key_id,
-                idempotency_key=None,
-                request_hash=None,
+                idempotency_key=idempotency_key,
+                request_hash=request_hash,
                 status=status,
                 progress=0,
                 result_json=result_json,
@@ -385,7 +417,7 @@ class OpenTaskOperationRepository:
                 finished_at=None,
                 expires_at=now + timedelta(days=30),
                 action=action,
-                required_permission="task.read",
+                required_permission=required_permission,
                 target_type="task",
                 target_id=task_id,
                 space_id=space_id,
@@ -394,3 +426,73 @@ class OpenTaskOperationRepository:
         )
         await self.session.flush()
         return operation_id
+
+    async def get_by_idempotency_key(
+        self, tenant_id: str, idempotency_key: str
+    ) -> Optional[dict[str, Any]]:
+        """按 ``(tenant_id, idempotency_key)`` 查询已有 operation 行。"""
+        tenant_id = require_tenant(tenant_id)
+        result = await self.session.execute(
+            select(open_api_operations).where(
+                open_api_operations.c.tenant_id == tenant_id,
+                open_api_operations.c.idempotency_key == idempotency_key,
+            )
+        )
+        row = result.mappings().first()
+        return dict(row) if row is not None else None
+
+    async def clear_idempotency_key(
+        self, operation_id: str, tenant_id: str
+    ) -> None:
+        """释放超过 24h 重放窗口的幂等键（operation 行与结果保留）。"""
+        tenant_id = require_tenant(tenant_id)
+        await self.session.execute(
+            update(open_api_operations)
+            .where(
+                open_api_operations.c.operation_id == operation_id,
+                open_api_operations.c.tenant_id == tenant_id,
+            )
+            .values(
+                idempotency_key=None,
+                updated_at=datetime.now(timezone.utc),
+            )
+        )
+        await self.session.flush()
+
+    async def delete_pending(self, operation_id: str, tenant_id: str) -> None:
+        """同步任务动作失败时清理尚未完成的 pending operation，避免占用幂等键。"""
+        tenant_id = require_tenant(tenant_id)
+        await self.session.execute(
+            delete(open_api_operations).where(
+                open_api_operations.c.operation_id == operation_id,
+                open_api_operations.c.tenant_id == tenant_id,
+            )
+        )
+        await self.session.flush()
+
+    async def finalize(
+        self,
+        operation_id: str,
+        tenant_id: str,
+        *,
+        task_id: str,
+        status: str,
+        result_json: Optional[dict[str, Any]],
+    ) -> None:
+        """任务动作完成后回填 operation 的任务 id、状态与结果。"""
+        tenant_id = require_tenant(tenant_id)
+        await self.session.execute(
+            update(open_api_operations)
+            .where(
+                open_api_operations.c.operation_id == operation_id,
+                open_api_operations.c.tenant_id == tenant_id,
+            )
+            .values(
+                internal_task_id=task_id,
+                target_id=task_id,
+                status=status,
+                result_json=result_json,
+                updated_at=datetime.now(timezone.utc),
+            )
+        )
+        await self.session.flush()

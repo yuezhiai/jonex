@@ -22,7 +22,7 @@ from typing import Any, Optional
 from uuid import uuid4
 
 from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from jonex_core.capability.models import CapabilityRequest
 from jonex_core.common.config import get_config
@@ -42,7 +42,10 @@ from jonex_core.common.open_api_operation import (
     STATUS_SUCCEEDED as OP_SUCCEEDED,
 )
 from jonex_core.common.open_api_intent import require_intent_token
-from jonex_core.common.open_api_permissions import PERMISSIONS_BY_CODE
+from jonex_core.common.open_api_permissions import (
+    PERMISSIONS_BY_CODE,
+    has_permission_on_anchor,
+)
 from jonex_core.common.open_api_runtime import (
     effective_permissions,
     require_action_permission,
@@ -72,6 +75,21 @@ MANIFEST_RESOURCE_TYPES = frozenset(
     {"service", "knowledge_base", "document", "data_source", "ontology"}
 )
 BINDING_ACTIONS = frozenset({"read", "execute", "stop", "retry"})
+#: 任务输入里可能出现的具体资源字段 → manifest 资源类型。
+RESOURCE_INPUT_FIELD_TYPES = {
+    "service_id": "service",
+    "knowledge_base_id": "knowledge_base",
+    "knowledge_id": "knowledge_base",
+    "kb_id": "knowledge_base",
+    "document_id": "document",
+    "data_source_id": "data_source",
+    "ontology_id": "ontology",
+}
+#: 开放任务 operation 的权限码（execute / stop / retry 走同一运行时动作）。
+TASK_OPERATION_PERMISSION = "task.execute"
+TASK_EXECUTE_RUNTIME_ACTION = "open_api_task_execute"
+#: ``Idempotency-Key`` 重放窗口：24 小时内同键同载荷回原结果。
+IDEMPOTENCY_TTL = timedelta(hours=24)
 STEP_ACTION_HINTS = {
     "parse": "knowledge.parse",
     "compile": "knowledge.compile",
@@ -138,6 +156,67 @@ def _iso(value: Any) -> Optional[str]:
 
 def _canonical_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _validate_idempotency_key(value: Any) -> Optional[str]:
+    """校验并归一化 ``Idempotency-Key``；空/空白返回 ``None``，超长报 400。"""
+    idempotency_key = str(value or "").strip() or None
+    if idempotency_key and len(idempotency_key) > 128:
+        raise InvalidParameterError(
+            message=_err(
+                "err.open_api.idempotency_key_too_long",
+                "Idempotency-Key 超过 128 字符",
+            )
+        )
+    return idempotency_key
+
+
+def _task_operation_request_hash(
+    *,
+    action: str,
+    space_id: str,
+    target: dict[str, Any],
+    inputs: Any,
+    name: Any,
+) -> str:
+    """任务动作幂等请求指纹：纳入运行时动作、body 动作、目标、空间、输入与名称。
+
+    ``idempotency_key`` 与 ``intent_token`` 自身不参与指纹计算。
+    """
+    payload = {
+        "runtime_action": TASK_EXECUTE_RUNTIME_ACTION,
+        "action": action,
+        "space_id": space_id,
+        "target": target,
+        "inputs": inputs,
+        "name": name,
+    }
+    return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
+
+
+def _iter_resource_input_ids(inputs: Any) -> list[tuple[str, str, str]]:
+    """递归遍历嵌套 dict / list，产出 ``(字段名, 资源类型, 资源 id)``。"""
+    found: list[tuple[str, str, str]] = []
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                rtype = RESOURCE_INPUT_FIELD_TYPES.get(key) if isinstance(key, str) else None
+                if rtype is not None:
+                    if isinstance(value, str):
+                        if value.strip():
+                            found.append((key, rtype, value))
+                    elif isinstance(value, list):
+                        for item in value:
+                            if isinstance(item, str) and item.strip():
+                                found.append((key, rtype, item))
+                _walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(inputs)
+    return found
 
 
 def manifest_permissions(manifest: dict[str, Any]) -> list[str]:
@@ -274,7 +353,8 @@ def _type_matches(value: Any, expected: str) -> bool:
         return isinstance(value, bool)
     if expected == "null":
         return value is None
-    return True
+    # 未知 expected type fail-closed：拒绝而不是当作任何类型都匹配。
+    return False
 
 
 def validate_against_schema(value: Any, schema: Optional[dict[str, Any]], *, path: str = "$") -> None:
@@ -832,6 +912,12 @@ class OpenTaskService:
     async def read_tasks(
         self, request: CapabilityRequest, data: dict[str, Any]
     ) -> dict[str, Any]:
+        """读取本 Key 发起的开放任务；读取要求绑定 ``allowed_actions`` 显式包含 ``read``。
+
+        只绑 ``execute``（或 ``stop`` / ``retry``）的绑定**不隐含读取权限**：
+        没有 ``read`` 就既看不到模板也读不到自己发起过的任务（用户已选定该语义）。
+        指定 ``task_id`` 时任务不可见统一返回 404，不泄露任务是否存在。
+        """
         tenant_id = require_tenant(request.tenant_id)
         context = require_open_api_context(request)
         grants = context.get("open_api_grants") or {}
@@ -871,9 +957,16 @@ class OpenTaskService:
         items: list[dict[str, Any]] = []
         for row in rows:
             template = await self._template_for_task(tenant_id, key_id, _RowTask(row))
-            if template is None or template.template_id not in by_template:
-                continue
-            if template_filter and template.template_id != template_filter:
+            visible = (
+                template is not None
+                and template.template_id in by_template
+                and (not template_filter or template.template_id == template_filter)
+            )
+            if not visible:
+                if task_id is not None:
+                    # 单任务查询：任务行存在但模板/绑定被禁用、绑定无 read、或被
+                    # 模板过滤排除时统一 404，不把「看不见」降级成 200 空列表。
+                    raise ResourceNotFoundError(message="任务不存在")
                 continue
             subtasks = None
             if task_id is not None:
@@ -921,9 +1014,12 @@ class OpenTaskService:
         try:
             result = await self.session.execute(text(sql), params)
             rows = [dict(row) for row in result.mappings().all()]
-        except SQLAlchemyError:
-            logger.warning("读取开放任务失败", exc_info=True)
-            return []
+        except SQLAlchemyError as exc:
+            # 只记录异常类型，不打印 SQL 参数/语句；对外 5xx，绝不伪装成 200 空列表。
+            logger.warning("读取开放任务失败: %s", type(exc).__name__)
+            raise ServiceUnavailableError(
+                message=_err("err.open_api.upstream_unavailable", "服务暂时不可用")
+            ) from exc
         if task_id is not None and not rows:
             raise ResourceNotFoundError(message="任务不存在")
         return rows
@@ -944,9 +1040,11 @@ class OpenTaskService:
                 text(sql), {"tenant_id": tenant_id, "task_id": task_id}
             )
             rows = [dict(row) for row in result.mappings().all()]
-        except SQLAlchemyError:
-            logger.warning("读取开放任务子任务失败", exc_info=True)
-            return []
+        except SQLAlchemyError as exc:
+            logger.warning("读取开放任务子任务失败: %s", type(exc).__name__)
+            raise ServiceUnavailableError(
+                message=_err("err.open_api.upstream_unavailable", "服务暂时不可用")
+            ) from exc
         projected: list[dict[str, Any]] = []
         for row in rows:
             projected.append(
@@ -1032,6 +1130,7 @@ class OpenTaskService:
         if action not in {"execute", "stop", "retry"}:
             raise InvalidParameterError(message="action 必须是 execute / stop / retry")
         await require_intent_token(request, data, action="open_api_task_execute")
+        idempotency_key = _validate_idempotency_key(data.get("idempotency_key"))
 
         if action == "execute":
             return await self._execute_template_action(
@@ -1041,14 +1140,17 @@ class OpenTaskService:
                 grants,
                 data,
                 task_service=task_service,
+                idempotency_key=idempotency_key,
             )
         return await self._control_owned_task(
             tenant_id,
             key_id,
             key_space_id,
+            grants,
             action,
             data,
             task_service=task_service,
+            idempotency_key=idempotency_key,
         )
 
     async def _execute_template_action(
@@ -1060,6 +1162,7 @@ class OpenTaskService:
         data: dict[str, Any],
         *,
         task_service: Any,
+        idempotency_key: Optional[str] = None,
     ) -> dict[str, Any]:
         template_id = str(data.get("template_id") or "").strip()
         if not template_id:
@@ -1071,13 +1174,19 @@ class OpenTaskService:
         if key is None or key.get("space_id") != key_space_id:
             raise PermissionDeniedError(message="开放 API Key 不可用")
         for code in manifest_permissions(template.resource_manifest or {}):
-            require_permission_code(grants, code, action="open_api_task_execute")
+            require_permission_code(grants, code, action=TASK_EXECUTE_RUNTIME_ACTION)
         await self._validate_manifest_resources(
             tenant_id, key_space_id, normalize_manifest(template.resource_manifest)
         )
-        inputs = data.get("inputs") or {}
-        if not isinstance(inputs, dict):
-            raise InvalidParameterError(message="inputs 必须是对象")
+        raw_inputs = data.get("inputs")
+        if raw_inputs is None:
+            inputs: dict[str, Any] = {}
+        elif isinstance(raw_inputs, dict):
+            inputs = raw_inputs
+        else:
+            raise InvalidParameterError(
+                message=_err("err.open_api.task_input_invalid", "inputs 必须是对象")
+            )
         validate_against_schema(inputs, template.input_schema)
         constraints = binding.input_constraints
         if isinstance(constraints, dict):
@@ -1085,31 +1194,62 @@ class OpenTaskService:
             if isinstance(schema, dict):
                 validate_against_schema(inputs, schema)
         self._validate_input_resources_against_manifest(inputs, template.resource_manifest)
-        task = await task_service.fire(
+        await self._authorize_task_resource_anchors(
             tenant_id,
-            template.definition_id,
             key_space_id,
-            inputs=inputs,
-            version_no=template.definition_version_no,
-            name=data.get("name"),
-            origin="open_api",
-            operator_id=None,
-            task_source=TASK_SOURCE_OPEN_API_EXECUTE,
-            open_api_key_id=key_id,
+            grants,
+            template.resource_manifest or {},
+            inputs,
         )
-        operation_id = await self.operations.create(
+        request_hash = _task_operation_request_hash(
+            action="execute",
+            space_id=key_space_id,
+            target={"template_id": template.template_id},
+            inputs=inputs,
+            name=data.get("name"),
+        )
+        replay, operation_id = await self._reserve_operation(
             tenant_id=tenant_id,
             key_id=key_id,
-            task_id=task.id,
-            action="open_api_task_execute",
+            action=TASK_EXECUTE_RUNTIME_ACTION,
             space_id=key_space_id,
-            status=map_task_status_to_operation(task.status),
-            result_json={
-                "task_id": task.id,
-                "template_id": template.template_id,
-                "status": task.status,
-            },
+            idempotency_key=idempotency_key,
+            request_hash=request_hash,
+            template_id=template.template_id,
+            task_source_default=TASK_SOURCE_OPEN_API_EXECUTE,
         )
+        if replay is not None:
+            return replay
+        # operation 记录与任务创建同事务：fire 失败会整体回滚，并显式清理 pending 行。
+        try:
+            task = await task_service.fire(
+                tenant_id,
+                template.definition_id,
+                key_space_id,
+                inputs=inputs,
+                version_no=template.definition_version_no,
+                name=data.get("name"),
+                origin="open_api",
+                operator_id=None,
+                task_source=TASK_SOURCE_OPEN_API_EXECUTE,
+                open_api_key_id=key_id,
+            )
+            status = map_task_status_to_operation(task.status)
+            await self.operations.finalize(
+                operation_id,
+                tenant_id,
+                task_id=task.id,
+                status=status,
+                result_json={
+                    "task_id": task.id,
+                    "template_id": template.template_id,
+                    "status": task.status,
+                    "task_source": TASK_SOURCE_OPEN_API_EXECUTE,
+                },
+            )
+        except Exception:
+            await self._discard_pending_operation(operation_id, tenant_id)
+            raise
         return {
             "operation_id": operation_id,
             "task_id": task.id,
@@ -1123,10 +1263,12 @@ class OpenTaskService:
         tenant_id: str,
         key_id: str,
         key_space_id: str,
+        grants: dict[str, Any],
         action: str,
         data: dict[str, Any],
         *,
         task_service: Any,
+        idempotency_key: Optional[str] = None,
     ) -> dict[str, Any]:
         task_id = str(data.get("task_id") or "").strip()
         if not task_id:
@@ -1143,41 +1285,228 @@ class OpenTaskService:
             or action not in (binding.allowed_actions or [])
         ):
             raise ResourceNotFoundError(message="任务不存在")
-        if action == "stop":
-            result = await task_service.stop_task(
-                task_id,
-                tenant_id,
-                operator_id=None,
-                open_api_key_id=key_id,
-            )
-            op_action = "open_api_task_stop"
-        else:
-            result = await task_service.retry_task(
-                task_id,
-                tenant_id,
-                open_api_key_id=key_id,
-            )
-            op_action = "open_api_task_retry"
-        operation_id = await self.operations.create(
+        await self._authorize_task_resource_anchors(
+            tenant_id,
+            key_space_id,
+            grants,
+            template.resource_manifest or {},
+            task.get("inputs") or {},
+        )
+        op_action = "open_api_task_stop" if action == "stop" else "open_api_task_retry"
+        request_hash = _task_operation_request_hash(
+            action=action,
+            space_id=key_space_id,
+            target={"task_id": task_id},
+            inputs=data.get("inputs"),
+            name=data.get("name"),
+        )
+        replay, operation_id = await self._reserve_operation(
             tenant_id=tenant_id,
             key_id=key_id,
-            task_id=task_id,
             action=op_action,
             space_id=key_space_id,
-            status=map_task_status_to_operation(result.status),
-            result_json={
-                "task_id": task_id,
-                "template_id": template.template_id,
-                "status": result.status,
-            },
+            idempotency_key=idempotency_key,
+            request_hash=request_hash,
+            template_id=template.template_id,
+            task_source_default=None,
         )
+        if replay is not None:
+            return replay
+        try:
+            if action == "stop":
+                result = await task_service.stop_task(
+                    task_id,
+                    tenant_id,
+                    operator_id=None,
+                    open_api_key_id=key_id,
+                )
+            else:
+                result = await task_service.retry_task(
+                    task_id,
+                    tenant_id,
+                    open_api_key_id=key_id,
+                )
+            task_source = getattr(result, "task_source", None)
+            status = map_task_status_to_operation(result.status)
+            await self.operations.finalize(
+                operation_id,
+                tenant_id,
+                task_id=task_id,
+                status=status,
+                result_json={
+                    "task_id": task_id,
+                    "template_id": template.template_id,
+                    "status": result.status,
+                    "task_source": task_source,
+                },
+            )
+        except Exception:
+            await self._discard_pending_operation(operation_id, tenant_id)
+            raise
         return {
             "operation_id": operation_id,
             "task_id": task_id,
             "template_id": template.template_id,
             "status": result.status,
-            "task_source": getattr(result, "task_source", None),
+            "task_source": task_source,
         }
+
+    async def _resolve_idempotent_operation(
+        self,
+        tenant_id: str,
+        key_id: str,
+        idempotency_key: str,
+        request_hash: str,
+        *,
+        action: str,
+        template_id: str,
+        task_source_default: Optional[str],
+    ) -> Optional[dict[str, Any]]:
+        """幂等键解析：可重放 → 返回原响应；跨 Key/动作/载荷冲突 → 409；超 24h 释放。"""
+        if not idempotency_key:
+            return None
+        existing = await self.operations.get_by_idempotency_key(
+            tenant_id, idempotency_key
+        )
+        if existing is None:
+            return None
+        conflict = ResourceConflictError(
+            message=_err(
+                "err.open_api.idempotency_conflict",
+                "同一 Idempotency-Key 已用于不同的请求载荷",
+            )
+        )
+        if existing.get("key_id") != key_id:
+            # 幂等唯一键按租户维度，绝不能把别的 Key 的 operation 明细回出去。
+            raise conflict
+        created = _normalize_iso(existing.get("created_at"))
+        if created is not None and created < datetime.now(timezone.utc) - IDEMPOTENCY_TTL:
+            await self.operations.clear_idempotency_key(
+                existing["operation_id"], tenant_id
+            )
+            return None
+        existing_action = existing.get("action")
+        if existing_action and existing_action != action:
+            raise conflict
+        if existing.get("request_hash") == request_hash:
+            return self._replay_operation_response(
+                existing,
+                template_id=template_id,
+                task_source_default=task_source_default,
+            )
+        raise conflict
+
+    def _replay_operation_response(
+        self,
+        existing: dict[str, Any],
+        *,
+        template_id: str,
+        task_source_default: Optional[str],
+    ) -> dict[str, Any]:
+        result = existing.get("result_json")
+        result = result if isinstance(result, dict) else {}
+        task_id = (
+            result.get("task_id")
+            or existing.get("internal_task_id")
+            or existing.get("target_id")
+        )
+        resolved_template = result.get("template_id") or template_id
+        status = result.get("status") or existing.get("status")
+        if "task_source" in result:
+            task_source = result.get("task_source")
+        else:
+            task_source = task_source_default
+        return {
+            "operation_id": existing.get("operation_id"),
+            "task_id": task_id,
+            "template_id": resolved_template,
+            "status": status,
+            "task_source": task_source,
+        }
+
+    async def _insert_pending_operation(self, **values: Any) -> str:
+        nested_factory = getattr(self.session, "begin_nested", None)
+        if values.get("idempotency_key") and callable(nested_factory):
+            # 用 savepoint 隔离唯一键冲突，冲突后外层事务仍可继续查询既有行。
+            async with nested_factory():
+                return await self.operations.create(**values)
+        return await self.operations.create(**values)
+
+    async def _discard_pending_operation(self, operation_id: str, tenant_id: str) -> None:
+        delete_pending = getattr(self.operations, "delete_pending", None)
+        try:
+            if callable(delete_pending):
+                await delete_pending(operation_id, tenant_id)
+            else:
+                clear_key = getattr(self.operations, "clear_idempotency_key", None)
+                if callable(clear_key):
+                    await clear_key(operation_id, tenant_id)
+        except Exception:  # noqa: BLE001 - 清理失败不掩盖原始业务/数据库异常
+            logger.warning("清理开放任务 pending operation 失败: %s", operation_id)
+
+    async def _reserve_operation(
+        self,
+        *,
+        tenant_id: str,
+        key_id: str,
+        action: str,
+        space_id: str,
+        idempotency_key: Optional[str],
+        request_hash: str,
+        template_id: str,
+        task_source_default: Optional[str],
+    ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+        """返回 ``(replay_response, operation_id)``；命中幂等重放时不写新行。"""
+        if idempotency_key:
+            replay = await self._resolve_idempotent_operation(
+                tenant_id,
+                key_id,
+                idempotency_key,
+                request_hash,
+                action=action,
+                template_id=template_id,
+                task_source_default=task_source_default,
+            )
+            if replay is not None:
+                return replay, None
+        pending_values = dict(
+            tenant_id=tenant_id,
+            key_id=key_id,
+            task_id=None,
+            action=action,
+            space_id=space_id,
+            status=OP_PENDING,
+            result_json=None,
+            idempotency_key=idempotency_key,
+            request_hash=request_hash if idempotency_key else None,
+            required_permission=TASK_OPERATION_PERMISSION,
+        )
+        try:
+            operation_id = await self._insert_pending_operation(**pending_values)
+        except IntegrityError:
+            if not idempotency_key:
+                raise
+            replay = await self._resolve_idempotent_operation(
+                tenant_id,
+                key_id,
+                idempotency_key,
+                request_hash,
+                action=action,
+                template_id=template_id,
+                task_source_default=task_source_default,
+            )
+            if replay is not None:
+                return replay, None
+            try:
+                operation_id = await self._insert_pending_operation(**pending_values)
+            except IntegrityError as exc:
+                raise ResourceConflictError(
+                    message=_err(
+                        "err.open_api.idempotency_conflict",
+                        "同一 Idempotency-Key 已用于不同的请求载荷",
+                    )
+                ) from exc
+        return None, operation_id
 
     async def _load_owned_task(
         self, tenant_id: str, key_id: str, space_id: str, task_id: str
@@ -1185,7 +1514,7 @@ class OpenTaskService:
         result = await self.session.execute(
             text(
                 "SELECT id, tenant_id, definition_id, definition_version_no, space_id, "
-                "open_api_key_id, status, task_source FROM task_center.tasks "
+                "open_api_key_id, status, task_source, inputs FROM task_center.tasks "
                 "WHERE id = :task_id AND tenant_id = :tenant_id "
                 "AND open_api_key_id = :key_id AND space_id = :space_id "
                 "AND is_deleted = 0 LIMIT 1"
@@ -1208,19 +1537,7 @@ class OpenTaskService:
         allowed_by_type: dict[str, set[str]] = {}
         for resource in manifest.get("resources") or []:
             allowed_by_type.setdefault(resource["type"], set()).add(resource["id"])
-        field_types = {
-            "service_id": "service",
-            "knowledge_base_id": "knowledge_base",
-            "knowledge_id": "knowledge_base",
-            "kb_id": "knowledge_base",
-            "document_id": "document",
-            "data_source_id": "data_source",
-            "ontology_id": "ontology",
-        }
-        for field, rtype in field_types.items():
-            value = inputs.get(field)
-            if value is None or not isinstance(value, str) or not value.strip():
-                continue
+        for field, rtype, value in _iter_resource_input_ids(inputs):
             allowed = allowed_by_type.get(rtype, set())
             if value not in allowed and "*" not in allowed:
                 raise PermissionDeniedError(
@@ -1233,6 +1550,154 @@ class OpenTaskService:
                         "field": field,
                         "resource_id": value,
                     },
+                )
+
+    # ------------------------------------------------------------------
+    # 任务运行时资源锚点授权（resource 模型）
+    # ------------------------------------------------------------------
+    async def _resolve_resource_kb_id(
+        self,
+        tenant_id: str,
+        space_id: str,
+        rtype: str,
+        rid: str,
+    ) -> Optional[str]:
+        """把 document / data_source 解析到所属知识库 id；参数全部绑定。"""
+        if rtype in ("knowledge_base", "ontology"):
+            return rid
+        queries = {
+            "document": (
+                "SELECT d.knowledge_base_id FROM knowledge_base.knowledge_documents d "
+                "JOIN knowledge_base.knowledge_info k ON d.knowledge_base_id = k.id "
+                "WHERE d.id = :rid AND d.tenant_id = :tenant_id "
+                "AND d.is_deleted = 0 AND k.tenant_id = :tenant_id "
+                "AND k.space_id = :space_id AND k.is_deleted = 0 LIMIT 1"
+            ),
+            "data_source": (
+                "SELECT ds.knowledge_base_id FROM knowledge_base.knowledge_data_sources ds "
+                "JOIN knowledge_base.knowledge_info k ON ds.knowledge_base_id = k.id "
+                "WHERE ds.id = :rid AND ds.tenant_id = :tenant_id "
+                "AND ds.is_deleted = 0 AND k.tenant_id = :tenant_id "
+                "AND k.space_id = :space_id AND k.is_deleted = 0 LIMIT 1"
+            ),
+        }
+        sql = queries.get(rtype)
+        if sql is None:
+            return None
+        try:
+            result = await self.session.execute(
+                text(sql),
+                {"rid": rid, "tenant_id": tenant_id, "space_id": space_id},
+            )
+            row = result.mappings().first()
+        except SQLAlchemyError as exc:
+            logger.warning(
+                "解析开放任务资源归属失败 type=%s id=%s: %s",
+                rtype,
+                rid,
+                type(exc).__name__,
+            )
+            raise ServiceUnavailableError(
+                message=_err("err.open_api.upstream_unavailable", "服务暂时不可用")
+            ) from exc
+        if row is None:
+            return None
+        kb_id = row.get("knowledge_base_id")
+        return kb_id if isinstance(kb_id, str) and kb_id.strip() else None
+
+    def _raise_resource_anchor_denied(self, resource_key: str) -> None:
+        raise PermissionDeniedError(
+            message=_err("err.open_api.scope_denied", "该开放 API Key 无权执行此操作"),
+            details={
+                "reason": "resource_permission_denied",
+                "action": TASK_EXECUTE_RUNTIME_ACTION,
+                "resource": resource_key,
+                "required_permission": TASK_OPERATION_PERMISSION,
+            },
+        )
+
+    async def _require_resource_anchor(
+        self,
+        tenant_id: str,
+        space_id: str,
+        grants: dict[str, Any],
+        rtype: str,
+        rid: str,
+        checked: set[str],
+    ) -> None:
+        if rtype == "service":
+            anchor = "service"
+            resource_key = f"service:{rid}"
+        elif rtype in ("knowledge_base", "document", "data_source", "ontology"):
+            anchor = "knowledge_base"
+            if rtype in ("document", "data_source"):
+                kb_id = await self._resolve_resource_kb_id(
+                    tenant_id, space_id, rtype, rid
+                )
+                if not kb_id:
+                    # 无法解析所属知识库时 fail-closed，不臆造放行。
+                    self._raise_resource_anchor_denied(
+                        f"knowledge_base:{rid}"
+                    )
+                resource_key = f"knowledge_base:{kb_id}"
+            else:
+                resource_key = f"knowledge_base:{rid}"
+        else:
+            return
+        if resource_key in checked:
+            return
+        checked.add(resource_key)
+        if not has_permission_on_anchor(
+            grants,
+            anchor,
+            TASK_OPERATION_PERMISSION,
+            resource_key=resource_key,
+        ):
+            self._raise_resource_anchor_denied(resource_key)
+
+    async def _authorize_task_resource_anchors(
+        self,
+        tenant_id: str,
+        space_id: str,
+        grants: dict[str, Any],
+        manifest: dict[str, Any],
+        inputs: Any,
+    ) -> None:
+        """resource 模型下按 manifest 涉及资源校验 ``task.execute`` 锚点权限。
+
+        legacy 模型没有资源快照，维持现有全局权限码 + manifest 权限码校验。
+        manifest 中的 ``"*"`` 通配资源按 inputs 中出现的对应资源 id 校验；
+        无法对应到具体资源 id 时不额外臆造放行已明确的资源。
+        """
+        if not isinstance(grants, dict) or grants.get("permission_model") != "resource":
+            return
+        resources = manifest.get("resources") if isinstance(manifest, dict) else None
+        if not isinstance(resources, list):
+            return
+        checked: set[str] = set()
+        wildcard_types: set[str] = set()
+        for resource in resources:
+            if not isinstance(resource, dict):
+                continue
+            rtype = resource.get("type")
+            rid = resource.get("id")
+            if not isinstance(rtype, str) or not isinstance(rid, str):
+                continue
+            rid = rid.strip()
+            if not rid:
+                continue
+            if rid == "*":
+                wildcard_types.add(rtype)
+                continue
+            await self._require_resource_anchor(
+                tenant_id, space_id, grants, rtype, rid, checked
+            )
+        if wildcard_types:
+            for _field, rtype, value in _iter_resource_input_ids(inputs):
+                if rtype not in wildcard_types:
+                    continue
+                await self._require_resource_anchor(
+                    tenant_id, space_id, grants, rtype, value, checked
                 )
 
     # ------------------------------------------------------------------
