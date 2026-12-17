@@ -4,6 +4,27 @@ All notable changes to Jonex Platform will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project intends to follow [Semantic Versioning](https://semver.org/). Release sections are dated by public release; version tags have not yet been adopted.
 
+## [2026-12-17]
+
+### Added
+
+- Logic engine: rule review workflow, regulation extraction and releases, fact catalog and derivation, review queue/ledger/snapshot, domain packages and access control.
+- Code runner: sandboxed code execution capability.
+- Reasoner service: ontology reasoning API, worker, guards, engine adapters (ELK, Hermit, Konclude, Openllet), Java runners and Openllet service.
+- Unified tool registry and skill registration updates across business domain and platform.
+- Console: logic review and ecosystem management UI updates, platform administration updates.
+- Deployment: `logic_engine` and `reasoner` schemas, Dockerfiles, Compose services and environment templates.
+
+### Changed
+
+- Knowledge-base document, ontology definition and service updates.
+- PostgreSQL baseline migrations and seed data refreshed for the new schemas.
+- Gateway routing, client IP handling and core storage/object storage updates.
+
+### Fixed
+
+- Core configuration, task runtime and shared frontend i18n handling.
+
 ## [2026-12-16]
 
 ### Added
