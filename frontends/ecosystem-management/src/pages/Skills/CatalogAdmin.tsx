@@ -23,13 +23,15 @@ import { formatDateTime } from '@jonex/shared-lib';
 import {
   createCatalogTool,
   fetchCatalog,
+  testCatalogTool,
   updateCatalogTool,
   type CatalogItem,
   type CatalogStatus,
   type SaveCatalogPayload,
 } from '../../api/skills';
-import { CATEGORY_LABEL_KEYS } from './shared';
+import { CATEGORY_LABEL_KEYS, kindOptionsWithAll } from './shared';
 import CatalogFormModal from './CatalogFormModal';
+import CatalogTestModal from './CatalogTestModal';
 
 const { Text } = Typography;
 const PAGE_SIZE = 20;
@@ -48,11 +50,14 @@ export default function CatalogAdmin({ onChanged }: CatalogAdminProps) {
   const [keyword, setKeyword] = useState('');
   const [debouncedKeyword, setDebouncedKeyword] = useState('');
   const [status, setStatus] = useState<CatalogStatus | undefined>();
+  // 默认只看 skill（设计 §8）；切「全部」看其它 kind
+  const [kind, setKind] = useState<string>('skill');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<CatalogItem | null>(null);
+  const [testingItem, setTestingItem] = useState<CatalogItem | null>(null);
   /** 请求序号：快速切换筛选时丢弃过期响应 */
   const requestSeq = useRef(0);
 
@@ -67,6 +72,7 @@ export default function CatalogAdmin({ onChanged }: CatalogAdminProps) {
           limit: PAGE_SIZE,
           status,
           keyword: debouncedKeyword || undefined,
+          kind: kind === 'all' ? undefined : kind,
         });
         if (seq !== requestSeq.current) return;
         setItems(result.items);
@@ -79,7 +85,7 @@ export default function CatalogAdmin({ onChanged }: CatalogAdminProps) {
         if (seq === requestSeq.current) setLoading(false);
       }
     },
-    [status, debouncedKeyword, t],
+    [status, kind, debouncedKeyword, t],
   );
 
   // 状态 / 关键词变化都回到第一页重新取数
@@ -129,6 +135,17 @@ export default function CatalogAdmin({ onChanged }: CatalogAdminProps) {
       await createCatalogTool(data);
     }
     message.success(t('common.saveSuccess'));
+    // 当前 kind 过滤会把这个新工具藏起来（默认只显示 skill）：自动切到它的类型，
+    // 否则用户「保存后刷新看不到」。
+    const savedKind = data.kind;
+    if (savedKind && kind !== 'all' && kind !== savedKind) {
+      setKind(savedKind);
+      message.info(t('skills.catalog.kindFilterSwitched', {
+        kind: t('skills.kindOptions.' + savedKind),
+      }));
+      onChanged?.();
+      return;
+    }
     await load(editing ? page : 1);
     onChanged?.();
   }
@@ -171,17 +188,43 @@ export default function CatalogAdmin({ onChanged }: CatalogAdminProps) {
           <Text type="secondary" ellipsis={{ tooltip: item.description }} style={{ fontSize: 12, maxWidth: 260 }}>
             {item.description || t('common.noDescription')}
           </Text>
+          <Text code copyable={{ text: item.id }} style={{ fontSize: 11 }} type="secondary">
+            ID: {item.id}
+          </Text>
         </Space>
       ),
     },
     {
       title: t('skills.toolName'),
       dataIndex: 'tool_name',
-      width: 250,
-      render: (v: string) => (
-        <Text code copyable={{ text: v }} style={{ whiteSpace: 'nowrap' }}>
-          {v}
-        </Text>
+      width: 300,
+      render: (v: string, item: CatalogItem) => (
+        <Space size={4}>
+          <Text code copyable={{ text: v }} style={{ whiteSpace: 'nowrap' }}>
+            {v}
+          </Text>
+          <Tag>{item.kind || 'skill'}</Tag>
+          {item.run_state ? (
+            !item.run_state.runner_available ? (
+              <Tag>{t('skills.catalog.runState.registerOnly')}</Tag>
+            ) : item.run_state.reachable ? (
+              <Tag color="green">{t('skills.catalog.runState.reachable')}</Tag>
+            ) : item.test_state === 'stale' ? (
+              <Tag color="orange">{t('skills.catalog.runState.stale')}</Tag>
+            ) : item.test_state === 'failed' ? (
+              <Tag color="red">{t('skills.catalog.runState.failed')}</Tag>
+            ) : (
+              <Tag>{t('skills.catalog.runState.untested')}</Tag>
+            )
+          ) : item.last_test_status ? (
+            <Tag color={item.last_test_status === 'executed' ? 'green' : 'red'}>
+              {item.last_test_status}
+            </Tag>
+          ) : null}
+          {item.run_state && !item.run_state.configured && item.run_state.runner_available ? (
+            <Tag color="orange">{t('skills.catalog.runState.notConfigured')}</Tag>
+          ) : null}
+        </Space>
       ),
     },
     {
@@ -239,20 +282,29 @@ export default function CatalogAdmin({ onChanged }: CatalogAdminProps) {
     {
       title: t('common.actions'),
       key: 'actions',
-      width: 110,
+      width: 190,
       fixed: 'right',
       render: (_v, item) => (
-        <Button
-          type="link"
-          size="small"
-          icon={<EditOutlined />}
-          onClick={() => {
-            setEditing(item);
-            setModalOpen(true);
-          }}
-        >
-          {t('common.edit')}
-        </Button>
+        <Space size={0}>
+          <Button
+            type="link"
+            size="small"
+            icon={<EditOutlined />}
+            onClick={() => {
+              setEditing(item);
+              setModalOpen(true);
+            }}
+          >
+            {t('common.edit')}
+          </Button>
+          <Button
+            type="link"
+            size="small"
+            onClick={() => setTestingItem(item)}
+          >
+            测试
+          </Button>
+        </Space>
       ),
     },
   ];
@@ -269,6 +321,13 @@ export default function CatalogAdmin({ onChanged }: CatalogAdminProps) {
           onChange={(e) => setKeyword(e.target.value)}
           allowClear
           style={{ width: 280 }}
+        />
+        <Select
+          value={kind}
+          onChange={(v) => setKind(v)}
+          style={{ width: 130 }}
+          aria-label={t('skills.kindLabel')}
+          options={kindOptionsWithAll(t)}
         />
         <Select
           placeholder={t('skills.catalog.allStatuses')}
@@ -339,6 +398,12 @@ export default function CatalogAdmin({ onChanged }: CatalogAdminProps) {
           setEditing(null);
         }}
         onSubmit={handleSubmit}
+      />
+      <CatalogTestModal
+        open={!!testingItem}
+        item={testingItem}
+        onClose={() => setTestingItem(null)}
+        onDone={() => void load(page)}
       />
     </>
   );

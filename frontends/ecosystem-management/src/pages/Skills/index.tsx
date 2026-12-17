@@ -1,11 +1,11 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { Button, Card, Empty, Input, Pagination, Result, Segmented, Skeleton, Tabs, Tooltip, message } from 'antd';
+import { Button, Card, Empty, Input, Pagination, Result, Segmented, Select, Skeleton, Tabs, Tooltip, message } from 'antd';
 import { InfoCircleOutlined, SearchOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { colors } from '@jonex/platform-theme/tokens';
 import { PageContent, PageHeader, usePermission } from '@jonex/shared-lib';
 import { fetchSkills, enableSkill, disableSkill, type SkillItem, type FetchSkillsParams } from '../../api/skills';
-import { CATEGORY_LABEL_KEYS } from './shared';
+import { CATEGORY_LABEL_KEYS, kindOptionsWithAll } from './shared';
 import SkillCard from './SkillCard';
 import SkillDetailModal from './SkillDetailModal';
 import CatalogAdmin from './CatalogAdmin';
@@ -24,6 +24,8 @@ export default function Skills() {
   const [keyword, setKeyword] = useState('');
   const [debouncedKeyword, setDebouncedKeyword] = useState('');
   const [category, setCategory] = useState<string | undefined>();
+  // 默认只看 skill（设计 §8）；'all' = 不过滤
+  const [kind, setKind] = useState<string>('skill');
   const [page, setPage] = useState(1);
   const [submittingId, setSubmittingId] = useState<string | null>(null);
   const [detailSkill, setDetailSkill] = useState<SkillItem | null>(null);
@@ -63,8 +65,9 @@ export default function Skills() {
       limit: PAGE_SIZE,
       keyword: debouncedKeyword || undefined,
       category,
+      kind: kind === 'all' ? undefined : kind,
     });
-  }, [page, debouncedKeyword, category, loadSkills]);
+  }, [page, debouncedKeyword, category, kind, loadSkills]);
 
   // 输入防抖：停止输入 300ms 后才重置到第一页并重新请求
   useEffect(() => {
@@ -83,8 +86,9 @@ export default function Skills() {
       limit: PAGE_SIZE,
       keyword: debouncedKeyword || undefined,
       category,
+      kind: kind === 'all' ? undefined : kind,
     }),
-    [page, debouncedKeyword, category],
+    [page, debouncedKeyword, category, kind],
   );
 
   async function handleToggle(skill: SkillItem) {
@@ -111,11 +115,12 @@ export default function Skills() {
   // 目录管理页签改动后静默刷新租户视图：不走 loading 态，避免整页切到骨架把管理页签卸载
   const refreshSilently = () => loadSkills(currentParams(), true);
 
-  const hasFilters = !!debouncedKeyword || !!category;
+  const hasFilters = !!debouncedKeyword || !!category || kind !== 'skill';
   const clearFilters = () => {
     setKeyword('');
     setDebouncedKeyword('');
     setCategory(undefined);
+    setKind('skill');
     setPage(1);
   };
 
@@ -134,6 +139,15 @@ export default function Skills() {
           onChange={(e) => setKeyword(e.target.value)}
           allowClear
           style={{ width: 280 }}
+        />
+        <Select
+          value={kind}
+          onChange={(value) => {
+            setKind(value);
+            setPage(1);
+          }}
+          style={{ width: 120 }}
+          options={kindOptionsWithAll(t)}
         />
         <div className="skills-category-scroll">
           <Segmented

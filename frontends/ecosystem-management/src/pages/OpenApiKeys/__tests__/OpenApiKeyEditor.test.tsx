@@ -12,6 +12,7 @@ import {
   createOpenApiKey,
   getOpenApiKey,
   getOpenApiKeyQuota,
+  listOpenApiKeys,
   updateOpenApiKey,
   type OpenApiKeyItem,
 } from '@/api/openApiKeys';
@@ -32,6 +33,7 @@ vi.mock('@/api/openApiKeys', async () => {
     createOpenApiKey: vi.fn(),
     getOpenApiKey: vi.fn(),
     getOpenApiKeyQuota: vi.fn(),
+    listOpenApiKeys: vi.fn(),
     updateOpenApiKey: vi.fn(),
   };
 });
@@ -57,6 +59,7 @@ const mockedPermissionCatalog = vi.mocked(getOpenApiPermissionCatalog);
 const mockedCreate = vi.mocked(createOpenApiKey);
 const mockedGetKey = vi.mocked(getOpenApiKey);
 const mockedUpdate = vi.mocked(updateOpenApiKey);
+const mockedList = vi.mocked(listOpenApiKeys);
 const mockedQuota = vi.mocked(getOpenApiKeyQuota);
 
 const i18n = createI18nInstance({
@@ -168,6 +171,7 @@ beforeEach(() => {
     tenant: { limit: 0, used: 0, remaining: -1 },
     space: null,
   });
+  mockedList.mockResolvedValue({ items: [], total: 0 });
   mockedCreate.mockResolvedValue({
     id: 'key_new',
     name: '测试 Key',
@@ -515,7 +519,7 @@ describe('OpenApiKeyEditor resource model', () => {
 
     const { container } = render(
       <I18nextProvider i18n={i18n}>
-        <MemoryRouter initialEntries={['/open-api-keys/key_1/edit']}>
+        <MemoryRouter initialEntries={['/open-api-keys/0123456789abcdef0123456789abcdef/edit']}>
           <Routes>
             <Route path="/open-api-keys/:keyId/edit" element={<OpenApiKeyEditor />} />
             <Route path="/open-api-keys" element={<div>列表页</div>} />
@@ -585,7 +589,7 @@ describe('OpenApiKeyEditor resource model', () => {
 
     render(
       <I18nextProvider i18n={i18n}>
-        <MemoryRouter initialEntries={['/open-api-keys/key_1/edit']}>
+        <MemoryRouter initialEntries={['/open-api-keys/0123456789abcdef0123456789abcdef/edit']}>
           <Routes>
             <Route path="/open-api-keys/:keyId/edit" element={<OpenApiKeyEditor />} />
           </Routes>
@@ -610,7 +614,7 @@ describe('OpenApiKeyEditor resource model', () => {
 
     const { container } = render(
       <I18nextProvider i18n={i18n}>
-        <MemoryRouter initialEntries={['/open-api-keys/key_1/edit']}>
+        <MemoryRouter initialEntries={['/open-api-keys/0123456789abcdef0123456789abcdef/edit']}>
           <Routes>
             <Route path="/open-api-keys/:keyId/edit" element={<OpenApiKeyEditor />} />
             <Route path="/open-api-keys" element={<div>列表页</div>} />
@@ -665,7 +669,7 @@ describe('OpenApiKeyEditor resource model', () => {
     expect(payload.confirm_write).toBeUndefined();
   });
 
-  it('全量授权同时全选接口权限与全部资源，并按写入确认提交全量载荷', async () => {
+  it('新建页隐藏全量授权按钮，且空权限时不展示服务与组合权限的灰色提示', async () => {
     const { container } = render(
       <I18nextProvider i18n={i18n}>
         <MemoryRouter initialEntries={['/open-api-keys/new']}>
@@ -678,71 +682,54 @@ describe('OpenApiKeyEditor resource model', () => {
 
     expect(await screen.findByText('检索服务')).toBeTruthy();
     expect(screen.queryByText('全选资源')).toBeNull();
+    expect(screen.queryByRole('button', { name: /全量授权/ })).toBeNull();
+    const panels = container.querySelector('.open-api-key-editor-panels');
+    const permissionPanel = panels?.children[0] as HTMLElement;
+    const resourcePanel = panels?.children[1] as HTMLElement;
+    await waitFor(() =>
+      expect(permissionPanel.querySelectorAll('.open-api-key-editor-row input[type="checkbox"]').length).toBe(2),
+    );
+    expect(screen.getByText('已选 0 / 3')).toBeTruthy();
+
+    // 不勾选任何接口权限，仅勾选资源授权
+    const serviceRow = resourcePanel.querySelector('.open-api-key-editor-row') as HTMLElement;
+    const serviceCheckbox = serviceRow.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    await waitFor(() => expect(serviceCheckbox.disabled).toBe(false));
+    fireEvent.click(serviceCheckbox);
+    expect(serviceRow.textContent).not.toContain('无适用权限');
+
+    const chevron = serviceRow.querySelector('.open-api-key-editor-chevron') as HTMLButtonElement;
+    fireEvent.click(chevron);
+    await waitFor(() =>
+      expect(resourcePanel.querySelector('.open-api-key-editor-kb-row')).toBeTruthy(),
+    );
+    const kbRow = resourcePanel.querySelector('.open-api-key-editor-kb-row') as HTMLElement;
+    expect(kbRow.textContent).not.toContain('组合权限');
+    expect(kbRow.textContent).toContain('知识库权限');
+    expect(kbRow.textContent).toContain('无适用权限');
+  });
+
+  it('编辑页同样隐藏全量授权按钮', async () => {
+    mockedGetKey.mockResolvedValue(fullResourceRecord());
+
+    const { container } = render(
+      <I18nextProvider i18n={i18n}>
+        <MemoryRouter initialEntries={['/open-api-keys/0123456789abcdef0123456789abcdef/edit']}>
+          <Routes>
+            <Route path="/open-api-keys/:keyId/edit" element={<OpenApiKeyEditor />} />
+          </Routes>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    expect(await screen.findByText('检索服务')).toBeTruthy();
     const panels = container.querySelector('.open-api-key-editor-panels');
     const permissionPanel = panels?.children[0] as HTMLElement;
     await waitFor(() =>
       expect(permissionPanel.querySelectorAll('.open-api-key-editor-row input[type="checkbox"]').length).toBe(2),
     );
-    // 不预先勾选任何接口权限：全量授权应自行全选左侧可授予权限
-    expect(screen.getByText('已选 0 / 3')).toBeTruthy();
-
-    const nameInput = screen.getByPlaceholderText('请输入 Key 名称');
-    fireEvent.change(nameInput, { target: { value: '全量 Key' } });
-
-    const fullGrantButton = screen.getByRole('button', { name: /全量授权/ }) as HTMLButtonElement;
-    await waitFor(() => expect(fullGrantButton.disabled).toBe(false));
-    fireEvent.click(fullGrantButton);
-    const fullConfirm = await screen.findByRole('button', { name: /确认全量授权/ });
-    expect((fullConfirm as HTMLButtonElement).disabled).toBe(true);
-    expect(
-      await screen.findByText(
-        '将全选左侧全部 3 项可授予接口权限，并为当前空间全部 1 个可用领域服务及其关联的 1 个知识库授予继承默认权限。',
-      ),
-    ).toBeTruthy();
-    fireEvent.click(await screen.findByText('我已知晓全量授权的影响，确认继续'));
-    await waitFor(() => expect((fullConfirm as HTMLButtonElement).disabled).toBe(false));
-    fireEvent.click(fullConfirm);
-
-    expect(await screen.findByText('已选 3 / 3')).toBeTruthy();
-    expect(screen.getByText('3 项接口权限 / 1 个领域服务 / 1 个知识库')).toBeTruthy();
-
-    fireEvent.click(screen.getByRole('button', { name: /创\s*建/ }));
-    expect(await screen.findByText('确认保存授权？')).toBeTruthy();
-    expect(screen.getByText('本次授权将新增高风险或写入权限')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: /确认保存/ }));
-    await waitFor(() => expect(mockedCreate).toHaveBeenCalledTimes(1));
-    const payload = mockedCreate.mock.calls[0][0];
-    expect(payload.grant_source).toBe('full_with_write_confirm');
-    expect(payload.permissions).toEqual([
-      'knowledge.resource_read',
-      'document.write',
-      'knowledge.search_qa',
-    ]);
-    expect(payload.resource_permissions).toEqual([
-      {
-        resource_type: 'service',
-        service_id: 'svc_1',
-        knowledge_base_id: null,
-        permissions: ['knowledge.resource_read'],
-        custom: false,
-      },
-      {
-        resource_type: 'knowledge_base',
-        service_id: null,
-        knowledge_base_id: 'kb_1',
-        permissions: ['knowledge.resource_read', 'document.write'],
-        custom: false,
-      },
-      {
-        resource_type: 'service_kb',
-        service_id: 'svc_1',
-        knowledge_base_id: 'kb_1',
-        permissions: ['knowledge.search_qa'],
-        custom: false,
-      },
-    ]);
-    expect(payload.confirm_high_risk).toBe(true);
-    expect(payload.confirm_write).toBe(true);
+    expect(screen.queryByRole('button', { name: /全量授权/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /API 接入文档/ })).toBeNull();
   });
 
   it('全局权限收缩导致资源节点为空时保留后端错误提示，不提示已保存', async () => {
@@ -809,7 +796,7 @@ describe('OpenApiKeyEditor resource model', () => {
 
     const { container } = render(
       <I18nextProvider i18n={i18n}>
-        <MemoryRouter initialEntries={['/open-api-keys/key_1/edit']}>
+        <MemoryRouter initialEntries={['/open-api-keys/0123456789abcdef0123456789abcdef/edit']}>
           <Routes>
             <Route path="/open-api-keys/:keyId/edit" element={<OpenApiKeyEditor />} />
           </Routes>
@@ -909,7 +896,7 @@ describe('OpenApiKeyEditor resource model', () => {
 
     render(
       <I18nextProvider i18n={i18n}>
-        <MemoryRouter initialEntries={['/open-api-keys/key_1/edit']}>
+        <MemoryRouter initialEntries={['/open-api-keys/0123456789abcdef0123456789abcdef/edit']}>
           <Routes>
             <Route path="/open-api-keys/:keyId/edit" element={<OpenApiKeyEditor />} />
             <Route path="/open-api-keys" element={<div>列表页</div>} />

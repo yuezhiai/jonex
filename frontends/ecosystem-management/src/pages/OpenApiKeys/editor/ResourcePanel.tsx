@@ -47,6 +47,8 @@ interface ResourcePanelProps {
   permissionMeta?: PermissionMetaMap;
   /** 复核收窄：只减不增；隐藏全量授权入口，权限弹窗只允许取消 */
   narrowMode?: boolean;
+  /** 是否展示「全量授权」入口（默认展示；编辑页暂不展示） */
+  showFullGrant?: boolean;
   /** 复核收窄的原始授权快照：取消后重新勾选时按原快照恢复 */
   baselineDraft?: OpenApiResourceDraft;
   /** 全量授权确认后的统一编排回调（由编辑器同步全选接口权限与资源授权） */
@@ -82,6 +84,7 @@ export default function ResourcePanel({
   permissionNames,
   permissionMeta = EMPTY_META,
   narrowMode,
+  showFullGrant = true,
   baselineDraft,
   onFullGrant,
 }: ResourcePanelProps) {
@@ -428,6 +431,7 @@ export default function ResourcePanel({
     key: string,
     resourceType: OpenApiResourceType,
     label?: string,
+    options?: { hideWhenEmpty?: boolean },
   ) => {
     const node: ResourcePermissionNode | undefined = nodes[key];
     if (!node) return null;
@@ -437,10 +441,13 @@ export default function ResourcePanel({
       permissionMeta,
     );
     const effective = node.permissions;
+    if (options?.hideWhenEmpty && effective.length === 0) return null;
     const showManage = narrowMode
       ? effective.length > 0 || defaultCodes.length > 0
       : defaultCodes.length > 0;
     if (readOnly) {
+      // 详情页左侧已勾选适用于该资源的接口权限时，继承态的权限文本与左侧重复，不再展示
+      if (!node.custom && defaultCodes.length > 0) return null;
       const customTag = node.custom ? (
         <Tag color="blue" className="open-api-key-editor-tag">
           {t('openApiKeys.permissions.customTag')}
@@ -505,9 +512,25 @@ export default function ResourcePanel({
     const kbNode = nodes[kbKey];
     if (!serviceKbNode && !kbNode) return null;
     const kbName = kbLabel(service, kbId);
+    // 详情页左侧已勾选适用于该资源的接口权限时，继承态的权限文本与左侧重复，整组隐藏
+    const hideInheritedPair =
+      readOnly &&
+      !!serviceKbNode &&
+      !serviceKbNode.custom &&
+      defaultPermissionsForType('service_kb', defaultPermissions, permissionMeta).length > 0;
+    const hideInheritedKb =
+      readOnly &&
+      !!kbNode &&
+      !kbNode.custom &&
+      defaultPermissionsForType('knowledge_base', defaultPermissions, permissionMeta).length > 0;
+    // 组合权限暂无适用权限时隐藏整组，避免出现「组合权限 无适用权限」
+    const showPairGroup =
+      !!serviceKbNode && serviceKbNode.permissions.length > 0 && !hideInheritedPair;
+    const showKbGroup = !!kbNode && !hideInheritedKb;
+    if (!showPairGroup && !showKbGroup) return null;
     return (
       <span className="open-api-key-editor-kb-permissions">
-        {serviceKbNode && (
+        {showPairGroup && (
           <span className="open-api-key-editor-permission-group">
             <span className="open-api-key-editor-permission-label">
               {t('openApiKeys.resource.pairPermissionLabel')}
@@ -519,7 +542,7 @@ export default function ResourcePanel({
             )}
           </span>
         )}
-        {kbNode && (
+        {showKbGroup && (
           <span className="open-api-key-editor-permission-group">
             <span className="open-api-key-editor-permission-label">
               {t('openApiKeys.resource.kbPermissionLabel')}
@@ -586,7 +609,7 @@ export default function ResourcePanel({
             onChange={(event) => setSearch(event.target.value)}
             disabled={disabled}
           />
-          {!readOnly && !narrowMode && (
+          {showFullGrant && !readOnly && !narrowMode && (
             <Tooltip title={t('openApiKeys.resource.fullGrantHint')}>
               <Button
                 size="small"
@@ -680,6 +703,7 @@ export default function ResourcePanel({
                       serviceKey,
                       'service',
                       service.name,
+                      { hideWhenEmpty: true },
                     )}
                     <span className="open-api-key-editor-count">
                       {t('openApiKeys.resource.kbCount', {

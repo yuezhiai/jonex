@@ -124,7 +124,7 @@ export interface ListMcpServicesParams {
 
 /** 获取 MCP 服务详情（含 API / MCP 接入信息 access）；space_id 与列表同口径必填 */
 export async function getMcpServiceDetail(serviceId: string, spaceId: string): Promise<McpServiceDetail> {
-  return apiClient.get<McpServiceDetail>(`/platform/mcp-services/${serviceId}`, {
+  return apiClient.get<McpServiceDetail>(`/platform/mcp-services/${encodeURIComponent(serviceId)}`, {
     params: { space_id: spaceId },
   });
 }
@@ -142,12 +142,12 @@ export async function listMcpServices(params: ListMcpServicesParams): Promise<Mc
 
 /** 发布领域服务（标记为 MCP 可见） */
 export async function publishService(serviceId: string): Promise<McpServiceItem> {
-  return apiClient.post<McpServiceItem>(`/platform/mcp-services/${serviceId}/publish`);
+  return apiClient.post<McpServiceItem>(`/platform/mcp-services/${encodeURIComponent(serviceId)}/publish`);
 }
 
 /** 取消发布领域服务 */
 export async function unpublishService(serviceId: string): Promise<McpServiceItem> {
-  return apiClient.post<McpServiceItem>(`/platform/mcp-services/${serviceId}/unpublish`);
+  return apiClient.post<McpServiceItem>(`/platform/mcp-services/${encodeURIComponent(serviceId)}/unpublish`);
 }
 
 /** 服务状态变更响应（publish / unpublish / stop / start 共用的最小返回结构） */
@@ -163,17 +163,17 @@ export interface ServiceStatusMutationResponse {
 
 /** 停用已发布服务（仅 published 态可用；未发布/已停用后端返回 409） */
 export async function stopService(serviceId: string): Promise<ServiceStatusMutationResponse> {
-  return apiClient.post<ServiceStatusMutationResponse>(`/platform/mcp-services/${serviceId}/stop`);
+  return apiClient.post<ServiceStatusMutationResponse>(`/platform/mcp-services/${encodeURIComponent(serviceId)}/stop`);
 }
 
 /** 启用已停用服务（仅 stopped 态可用；未停用/未发布后端返回 409） */
 export async function startService(serviceId: string): Promise<ServiceStatusMutationResponse> {
-  return apiClient.post<ServiceStatusMutationResponse>(`/platform/mcp-services/${serviceId}/start`);
+  return apiClient.post<ServiceStatusMutationResponse>(`/platform/mcp-services/${encodeURIComponent(serviceId)}/start`);
 }
 
 /** 查看已授权 MCP Key 列表 */
 export async function getAuthorizedKeys(serviceId: string): Promise<AuthorizedKeyListResponse> {
-  return apiClient.get<AuthorizedKeyListResponse>(`/platform/mcp-services/${serviceId}/authorized-keys`);
+  return apiClient.get<AuthorizedKeyListResponse>(`/platform/mcp-services/${encodeURIComponent(serviceId)}/authorized-keys`);
 }
 
 // ══ Tool 配置（DS-03：PUT /mcp-services/{service_id}/tool）══
@@ -196,7 +196,7 @@ export async function saveToolConfig(
   serviceId: string,
   params: SaveToolConfigParams,
 ): Promise<SaveToolConfigResponse> {
-  return apiClient.put<SaveToolConfigResponse>(`/platform/mcp-services/${serviceId}/tool`, {
+  return apiClient.put<SaveToolConfigResponse>(`/platform/mcp-services/${encodeURIComponent(serviceId)}/tool`, {
     tool: params.tool,
     tool_description: params.tool_description || undefined,
   });

@@ -5,19 +5,13 @@ import type { FormInstance } from 'antd';
 import dayjs, { type Dayjs } from 'dayjs';
 import { SectionCard } from '@jonex/shared-lib';
 import { EXPIRY_OPTIONS, calcExpiry } from '@/components/KeyEditorDrawer/expiry';
-
-/** 与后端 ``MAX_KEY_NAME_LENGTH`` 对齐；同租户同空间重名由后端返回告警。 */
-const MAX_KEY_NAME_LENGTH = 64;
-
-/** 与后端一致：禁止控制字符（换行、制表、NUL 等）。 */
-function hasControlChars(value?: string): boolean {
-  if (!value) return false;
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) return true;
-  }
-  return false;
-}
+import {
+  MAX_KEY_NAME_LENGTH,
+  MAX_KEY_NOTE_LENGTH,
+  hasControlChars,
+  isDuplicateKeyName,
+  type ExistingKeyRef,
+} from './keyNameValidation';
 
 export interface EditorBasicValues {
   name?: string;
@@ -29,10 +23,19 @@ export interface EditorBasicValues {
 interface BasicInfoCardProps {
   form: FormInstance<EditorBasicValues>;
   disabled?: boolean;
+  /** 当前空间已有 Key，用于前端预校验重名 */
+  existingKeys?: ExistingKeyRef[];
+  /** 编辑场景排除自身，避免原名称被判重名 */
+  excludeKeyId?: string;
 }
 
 /** 基础信息：名称与有效期并排，描述独占一行 */
-export default function BasicInfoCard({ form, disabled }: BasicInfoCardProps) {
+export default function BasicInfoCard({
+  form,
+  disabled,
+  existingKeys = [],
+  excludeKeyId,
+}: BasicInfoCardProps) {
   const { t } = useTranslation();
   const expiryType = Form.useWatch('expiry_type', form) || '12m';
   const customDate = Form.useWatch('expiry_custom', form);
@@ -47,16 +50,25 @@ export default function BasicInfoCard({ form, disabled }: BasicInfoCardProps) {
           label={t('openApiKeys.nameLabel')}
           required
           rules={[
-            { required: true, message: t('openApiKeys.nameRequired') },
+            {
+              required: true,
+              whitespace: true,
+              message: t('openApiKeys.nameRequired'),
+            },
             {
               max: MAX_KEY_NAME_LENGTH,
               message: t('openApiKeys.nameMaxLength', { max: MAX_KEY_NAME_LENGTH }),
             },
             {
-              validator: (_, value?: string) =>
-                hasControlChars(value)
-                  ? Promise.reject(new Error(t('openApiKeys.nameInvalid')))
-                  : Promise.resolve(),
+              validator: (_, value?: string) => {
+                if (hasControlChars(value)) {
+                  return Promise.reject(new Error(t('openApiKeys.nameInvalid')));
+                }
+                if (isDuplicateKeyName(value, existingKeys, excludeKeyId)) {
+                  return Promise.reject(new Error(t('openApiKeys.nameDuplicate')));
+                }
+                return Promise.resolve();
+              },
             },
           ]}
         >
@@ -101,11 +113,20 @@ export default function BasicInfoCard({ form, disabled }: BasicInfoCardProps) {
         </Form.Item>
       </div>
 
-      <Form.Item name="note" label={t('openApiKeys.noteLabel')}>
+      <Form.Item
+        name="note"
+        label={t('openApiKeys.noteLabel')}
+        rules={[
+          {
+            max: MAX_KEY_NOTE_LENGTH,
+            message: t('openApiKeys.noteMaxLength', { max: MAX_KEY_NOTE_LENGTH }),
+          },
+        ]}
+      >
         <Input.TextArea
           placeholder={t('openApiKeys.notePlaceholder')}
           rows={2}
-          maxLength={512}
+          maxLength={MAX_KEY_NOTE_LENGTH}
           disabled={disabled}
         />
       </Form.Item>

@@ -186,7 +186,7 @@ afterEach(() => {
 function renderPage() {
   return render(
     <I18nextProvider i18n={i18n}>
-      <MemoryRouter initialEntries={['/open-api-keys/key_1']}>
+      <MemoryRouter initialEntries={['/open-api-keys/0123456789abcdef0123456789abcdef']}>
         <Routes>
           <Route path="/open-api-keys/:keyId" element={<OpenApiKeyDetail />} />
         </Routes>
@@ -247,14 +247,11 @@ describe('OpenApiKeyDetail', () => {
     expect(screen.getAllByText('服务不存在或无权访问').length).toBeGreaterThan(0);
     // 目录中缺失的服务保留占位；2 条知识库授权记录去重后计 1 个知识库
     expect(screen.getByText('2 个领域服务 / 1 个知识库')).toBeTruthy();
-    // base_url=null 时详情页展示相对路径
-    expect(screen.getByText('/open/v1/services/svc_1/search')).toBeTruthy();
-    expect(screen.getByText('/open/v1/services/svc_1/documents')).toBeTruthy();
+    // 详情页不再展示「服务接口地址」卡片
+    expect(screen.queryByText('服务接口地址')).toBeNull();
     const backButton = screen.getByRole('button', { name: '返回' });
     expect((backButton as HTMLButtonElement).disabled).toBe(false);
-    expect(
-      (screen.getByText('API 接入文档').closest('button') as HTMLButtonElement).disabled,
-    ).toBe(true);
+    expect(screen.queryByText('API 接入文档')).toBeNull();
 
     const panels = container.querySelector('.open-api-key-editor-panels') as HTMLElement;
     const panelCards = panels.querySelectorAll('.open-api-key-editor-panel');
@@ -336,7 +333,7 @@ describe('OpenApiKeyDetail', () => {
     ).toBeTruthy();
   });
 
-  it('详情页按服务展示带对外基址的接口地址与调用信息', async () => {
+  it('详情页展示最近使用信息，不再渲染接口地址列表', async () => {
     mockedGet.mockResolvedValue({
       space_id: 'space_1',
       base_url: null,
@@ -376,8 +373,122 @@ describe('OpenApiKeyDetail', () => {
     });
 
     renderPage();
-    expect(await screen.findByText('https://api.example.com/open/v1/services/svc_1/search')).toBeTruthy();
-    expect(screen.getByText('2026-12-10 08:30:00')).toBeTruthy();
+    expect(await screen.findByText('2026-12-10 08:30:00')).toBeTruthy();
     expect(screen.getByText('10.0.0.8')).toBeTruthy();
+    expect(screen.queryByText('https://api.example.com/open/v1/services/svc_1/search')).toBeNull();
+    expect(screen.queryByText('服务接口地址')).toBeNull();
+  });
+
+  it('详情页隐藏右侧继承态资源权限文本，保留自定义权限展示', async () => {
+    mockedGet.mockResolvedValue({
+      space_id: 'space_1',
+      base_url: null,
+      spaces: [{ id: 'space_1', name: '研发空间' }],
+      total: 1,
+      items: [
+        {
+          id: 'svc_1',
+          name: '检索服务',
+          space_id: 'space_1',
+          space_name: '研发空间',
+          enabled: 1,
+          service_status: 'active',
+          selectable: true,
+          kbs: [{ id: 'kb_1', name: '制度库' }],
+          access: null,
+        },
+      ],
+    });
+    mockedGetKey.mockResolvedValue({
+      ...record,
+      permissions: ['knowledge.resource_read'],
+      resource_permissions: [
+        {
+          resource_type: 'service',
+          service_id: 'svc_1',
+          knowledge_base_id: null,
+          permissions: ['knowledge.resource_read'],
+          custom: false,
+        },
+        {
+          resource_type: 'knowledge_base',
+          knowledge_base_id: 'kb_1',
+          service_id: null,
+          permissions: ['document.write'],
+          custom: true,
+        },
+        {
+          resource_type: 'service_kb',
+          service_id: 'svc_1',
+          knowledge_base_id: 'kb_1',
+          permissions: ['knowledge.resource_read'],
+          custom: false,
+        },
+      ],
+      service_permissions: [{ service_id: 'svc_1', permission_level: 'call' }],
+      kb_grants: [{ service_id: 'svc_1', knowledge_base_id: 'kb_1', can_write: 0 }],
+    });
+
+    mockedPermissionCatalog.mockResolvedValue({
+      total: 2,
+      locale: 'zh-CN',
+      categories: [
+        {
+          code: 'knowledge_resource',
+          name: '知识资源',
+          names: {},
+          order: 1,
+          count: 2,
+          items: [
+            {
+              code: 'knowledge.resource_read',
+              name: '知识资源读取',
+              names: {},
+              name_key: '',
+              category_code: 'knowledge_resource',
+              order: 1,
+              actions: [],
+              selectable: true,
+              resource_scopes: ['space', 'service', 'knowledge_base', 'service_kb'],
+              risk_level: 'normal',
+              implemented: true,
+              grantable: true,
+              runtime_actions: [],
+            },
+            {
+              code: 'document.write',
+              name: '文档写入',
+              names: {},
+              name_key: '',
+              category_code: 'knowledge_resource',
+              order: 2,
+              actions: [],
+              selectable: true,
+              resource_scopes: ['knowledge_base'],
+              risk_level: 'high',
+              implemented: true,
+              grantable: true,
+              runtime_actions: [],
+            },
+          ],
+        },
+      ],
+    });
+    const { container } = renderPage();
+    const panels = (await waitFor(() => {
+      const el = container.querySelector('.open-api-key-editor-panels') as HTMLElement;
+      expect(el).toBeTruthy();
+      return el;
+    })) as HTMLElement;
+    const resourcePanel = panels.querySelectorAll('.open-api-key-editor-panel')[1] as HTMLElement;
+    const serviceChevron = resourcePanel.querySelector(
+      '.open-api-key-editor-chevron',
+    ) as HTMLButtonElement;
+    fireEvent.click(serviceChevron);
+    expect(await screen.findByText('制度库')).toBeTruthy();
+    // 领域服务、组合权限、知识库权限的继承态文本均隐藏
+    expect(screen.queryByText('继承')).toBeNull();
+    // 自定义知识库权限仍展示
+    expect(screen.getByText('自定义')).toBeTruthy();
   });
 });

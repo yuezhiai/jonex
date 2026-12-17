@@ -156,11 +156,6 @@ export async function updateMcpKey(keyId: string, data: McpKeyUpdatePayload): Pr
   return apiClient.put<McpKeyItem>(`/platform/mcp-keys/${keyId}`, data);
 }
 
-/** 删除 MCP Key（软删除——标记 Key 为已删除状态，不物理删除记录） */
-export async function deleteMcpKey(keyId: string): Promise<void> {
-  await apiClient.delete<null>(`/platform/mcp-keys/${keyId}`);
-}
-
 /** 撤销 MCP Key（幂等操作，对已撤销的 key 再次调用不报错） */
 export async function revokeMcpKey(keyId: string): Promise<void> {
   await apiClient.post<null>(`/platform/mcp-keys/${keyId}/revoke`);

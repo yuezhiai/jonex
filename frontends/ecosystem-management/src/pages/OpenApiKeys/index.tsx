@@ -14,7 +14,12 @@ import {
   message,
 } from 'antd';
 import type { MenuProps, TableProps } from 'antd';
-import { EllipsisOutlined, PlusOutlined, SafetyOutlined } from '@ant-design/icons';
+import {
+  EllipsisOutlined,
+  FileTextOutlined,
+  PlusOutlined,
+  SafetyOutlined,
+} from '@ant-design/icons';
 import {
   CommonTable,
   PageContent,
@@ -497,6 +502,12 @@ export default function OpenApiKeys() {
             }
             toolbar={
               <Space size={12}>
+                <Button
+                  icon={<FileTextOutlined />}
+                  onClick={() => navigate('/open-api-keys/api-docs')}
+                >
+                  {t('openApiKeys.apiDocLink')}
+                </Button>
                 <Tooltip title={quotaReached ? t('openApiKeys.quotaReached') : undefined}>
                   <PermButton
                     type="primary"

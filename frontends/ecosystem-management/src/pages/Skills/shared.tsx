@@ -117,3 +117,18 @@ export function formatJsonSchema(schema: Record<string, unknown>): string {
     return '{}';
   }
 }
+
+/** 统一工具注册表 kind 的选项顺序（与后端 KINDS 一致）。 */
+export const KIND_VALUES = ['skill', 'http', 'echo', 'model', 'vision', 'ocr', 'code'] as const;
+
+/** 工具类型选项（双语：中文语义 + 原始 kind 值）。t 传 i18n 的 t。 */
+export function kindOptionsWithAll(t: (k: string) => string): { value: string; label: string }[] {
+  return [
+    { value: 'all', label: t('skills.kindAll') },
+    ...KIND_VALUES.map((k) => ({ value: k, label: t('skills.kindOptions.' + k) })),
+  ];
+}
+
+export function kindOptions(t: (k: string) => string): { value: string; label: string }[] {
+  return KIND_VALUES.map((k) => ({ value: k, label: t('skills.kindOptions.' + k) }));
+}

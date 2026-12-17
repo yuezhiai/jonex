@@ -9,6 +9,7 @@ import { readPersistedSpaceId } from '@jonex/shell-sdk';
 import {
   createOpenApiKey,
   getOpenApiKey,
+  isValidOpenApiKeyId,
   updateOpenApiKey,
   type OpenApiKeyCreateInput,
   type OpenApiKeyItem,
@@ -22,6 +23,7 @@ import OpenApiKeySuccessModal from '../OpenApiKeySuccessModal';
 import { genClientRequestId } from '../clientRequestId';
 import { findQuotaBlock } from '../quotaGuard';
 import useOpenApiCatalog from '../useOpenApiCatalog';
+import useExistingOpenApiKeys from '../useExistingOpenApiKeys';
 import useOpenApiPermissionCatalog from '../useOpenApiPermissionCatalog';
 import {
   buildPermissionNameMap,
@@ -74,6 +76,8 @@ const EMPTY_GRANT: OpenApiGrantValue = {
 const EMPTY_RESOURCE_DRAFT: OpenApiResourceDraft = { nodes: {} };
 
 const LIST_PATH = '/open-api-keys';
+/** 产品决策：编辑页暂不展示文档入口，统一收口到列表页工具栏 */
+const SHOW_EDITOR_DOC_LINK = false;
 
 interface PendingSubmit {
   values: EditorBasicValues;
@@ -141,6 +145,7 @@ export default function OpenApiKeyEditor() {
   const spaceId = isEdit ? (record?.space_id ?? null) : createSpaceId;
   const catalog = useOpenApiCatalog(spaceId, locale);
   const permissionCatalog = useOpenApiPermissionCatalog(true, locale);
+  const existingKeys = useExistingOpenApiKeys(spaceId);
   const permissionNameMap = useMemo(
     () => buildPermissionNameMap(permissionCatalog.categories),
     [permissionCatalog.categories],
@@ -180,6 +185,11 @@ export default function OpenApiKeyEditor() {
       setGrant(EMPTY_GRANT);
       setResourceGrant(EMPTY_RESOURCE_DRAFT);
       setResourceBaseline(null);
+      return;
+    }
+    if (!isValidOpenApiKeyId(keyId)) {
+      setLoading(false);
+      setLoadError(t('openApiKeys.invalidKeyId'));
       return;
     }
     let cancelled = false;
@@ -669,7 +679,7 @@ export default function OpenApiKeyEditor() {
         title={isEdit ? t('openApiKeys.editorTitleEdit') : t('openApiKeys.editorTitleCreate')}
         backTo={LIST_PATH}
         extra={
-          isEdit ? (
+          isEdit && SHOW_EDITOR_DOC_LINK ? (
             <Button
               type="link"
               icon={<FileTextOutlined />}
@@ -683,7 +693,12 @@ export default function OpenApiKeyEditor() {
       />
       <PageContent showCard={false} height="content" className="open-api-key-editor">
         <Form form={form} layout="vertical" disabled={saving}>
-          <BasicInfoCard form={form} disabled={saving} />
+          <BasicInfoCard
+            form={form}
+            disabled={saving}
+            existingKeys={existingKeys}
+            excludeKeyId={isEdit ? record?.id : undefined}
+          />
         </Form>
 
         {catalog.incomplete && (
@@ -766,6 +781,7 @@ export default function OpenApiKeyEditor() {
               defaultPermissions={permissionCodes}
               permissionNames={permissionNameMap}
               permissionMeta={permissionMetaMap}
+              showFullGrant={false}
               onFullGrant={handleFullGrant}
             />
           ) : (

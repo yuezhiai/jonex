@@ -16,6 +16,7 @@ import { genClientRequestId } from './clientRequestId';
 import { findQuotaBlock } from './quotaGuard';
 import { translateOpenApiError } from './openApiError';
 import useOpenApiCatalog from './useOpenApiCatalog';
+import useExistingOpenApiKeys from './useExistingOpenApiKeys';
 import useOpenApiPermissionCatalog from './useOpenApiPermissionCatalog';
 import type { OpenApiKeyBasicDraft } from './types';
 import './editor/editor.css';
@@ -60,6 +61,7 @@ export default function QuickCreateModal({
 
   const catalog = useOpenApiCatalog(open ? spaceId : null, locale);
   const permissionCatalog = useOpenApiPermissionCatalog(open, locale);
+  const existingKeys = useExistingOpenApiKeys(open ? spaceId : null, open);
 
   useEffect(() => {
     if (!open) return;
@@ -240,7 +242,11 @@ export default function QuickCreateModal({
       </Typography.Text>
 
       <Form form={form} layout="vertical" disabled={submitting}>
-        <BasicInfoCard form={form} disabled={submitting} />
+        <BasicInfoCard
+          form={form}
+          disabled={submitting}
+          existingKeys={existingKeys}
+        />
       </Form>
 
       {submitError && (

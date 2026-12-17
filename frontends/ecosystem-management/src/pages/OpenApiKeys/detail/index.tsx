@@ -2,11 +2,12 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { Alert, Button, Descriptions, Result, Space, Spin, Tag } from 'antd';
-import { FileTextOutlined, KeyOutlined } from '@ant-design/icons';
+import { KeyOutlined } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import { PageContent, PageHeader, SectionCard, usePermission } from '@jonex/shared-lib';
 import {
   getOpenApiKey,
+  isValidOpenApiKeyId,
   type OpenApiKeyItem,
   type OpenApiKeyStatus,
   type OpenApiReviewStatus,
@@ -23,7 +24,6 @@ import {
   type OpenApiResourceDraft,
 } from '../resourcePermissions';
 import { buildPermissionNameMap } from '../permissionUtils';
-import { joinEndpoint } from '../endpointUtils';
 import '../index.css';
 import '../editor/editor.css';
 
@@ -60,6 +60,12 @@ export default function OpenApiKeyDetail() {
   useEffect(() => {
     if (!canView || !keyId) {
       setLoading(false);
+      return undefined;
+    }
+    if (!isValidOpenApiKeyId(keyId)) {
+      setLoading(false);
+      setRecord(null);
+      setError(t('openApiKeys.invalidKeyId'));
       return undefined;
     }
     let cancelled = false;
@@ -241,26 +247,10 @@ export default function OpenApiKeyDetail() {
   const statusMeta = STATUS_META[record.status] ?? STATUS_META.active;
   const reviewMeta = REVIEW_META[record.review_status] ?? REVIEW_META.normal;
   const spaceName = catalog.spaceName || record.space_id || '-';
-  const endpointServices = displayServices.filter((service) => grantedServiceIds.has(service.id));
-  const missingServiceSet = new Set(missingServiceIds);
 
   return (
     <>
-      <PageHeader
-        title={t('openApiKeys.detailTitle')}
-        backTo={LIST_PATH}
-        extra={
-          <Button
-            type="link"
-            icon={<FileTextOutlined />}
-            style={{ marginLeft: 'auto' }}
-            disabled
-            onClick={() => navigate(`${LIST_PATH}/api-docs`)}
-          >
-            {t('openApiKeys.apiDocLink')}
-          </Button>
-        }
-      />
+      <PageHeader title={t('openApiKeys.detailTitle')} backTo={LIST_PATH} />
       <PageContent showCard={false} height="content" className="open-api-key-detail-page">
         <SectionCard title={t('openApiKeys.basicSection')}>
           <div className="open-api-key-detail-head">
@@ -366,65 +356,6 @@ export default function OpenApiKeyDetail() {
           )}
         </div>
 
-        {!catalog.loading && !catalog.error && (
-          <SectionCard title={t('openApiKeys.detailEndpointsTitle')}>
-            {endpointServices.length === 0 ? (
-              <div className="open-api-key-detail-empty">
-                {t('openApiKeys.detailEndpointsEmpty')}
-              </div>
-            ) : (
-              <div className="open-api-key-detail-endpoint-services">
-                {endpointServices.map((service) => (
-                  <div className="open-api-key-detail-endpoint-service" key={service.id}>
-                    <div className="open-api-key-detail-section-head">
-                      <span className="open-api-key-detail-service-name">
-                        {service.name}
-                        {missingServiceSet.has(service.id) && (
-                          <Tag color="warning" className="open-api-key-editor-tag">
-                            {t('openApiKeys.serviceNotFound')}
-                          </Tag>
-                        )}
-                      </span>
-                      {service.access?.auth_header && (
-                        <code className="open-api-key-detail-mono">
-                          {service.access.auth_header}
-                        </code>
-                      )}
-                    </div>
-                    {(service.access?.endpoints ?? []).length === 0 ? (
-                      <div className="open-api-key-detail-service-empty">
-                        {t('openApiKeys.detailServiceNoEndpoints')}
-                      </div>
-                    ) : (
-                      <div className="open-api-key-detail-endpoint-list">
-                        {(service.access?.endpoints ?? []).map((endpoint) => (
-                          <div
-                            className="open-api-key-detail-endpoint-row"
-                            key={`${endpoint.method}-${endpoint.path}-${endpoint.key}`}
-                          >
-                            <div className="open-api-key-detail-service-meta">
-                              <span className="open-api-key-detail-service-meta-label">
-                                {endpoint.title || endpoint.key}
-                              </span>
-                              <div className="open-api-key-detail-service-meta-value">
-                                <span className="open-api-key-detail-method">
-                                  {endpoint.method}
-                                </span>
-                                <span className="open-api-key-detail-mono">
-                                  {joinEndpoint(service.base_url, endpoint.path)}
-                                </span>
-                              </div>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-          </SectionCard>
-        )}
       </PageContent>
     </>
   );

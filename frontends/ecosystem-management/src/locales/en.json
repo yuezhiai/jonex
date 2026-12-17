@@ -767,7 +767,33 @@
       "runtimeNone": "None",
       "runtimeNoneHint": "No callable entry: ontology action execution returns no_runtime",
       "authReady": "Credential set",
-      "authMissing": "Credential missing"
+      "authMissing": "Credential missing",
+      "runState": {
+        "registerOnly": "Metadata only",
+        "notConfigured": "Incomplete config",
+        "reachable": "Reachable",
+        "stale": "Config changed — retest required",
+        "failed": "Test failed",
+        "untested": "Untested",
+        "disabled": "Disabled"
+      },
+      "externalEndpointNotice": "This tool targets an external/self-hosted endpoint: inputs are sent there when used (use means you consent to egress).",
+      "tabBasic": "Basics",
+      "tabConfig": "Execution",
+      "tabSchema": "Schemas",
+      "kindFilterSwitched": "Saved. The list is filtered by kind, so the filter was switched to \"{{kind}}\" to show it; switch back or pick \"All kinds\" anytime."
+    },
+    "kindLabel": "All kinds",
+    "kindTitle": "Kind",
+    "kindHint": "http/echo use request runtime; model connects to your own endpoint; vision/ocr use built-in profiles; skill is metadata only",
+    "kindOptions": {
+      "skill": "Skill (skill)",
+      "http": "HTTP API (http)",
+      "echo": "Echo (echo)",
+      "model": "Model endpoint (model)",
+      "vision": "Vision (vision)",
+      "ocr": "OCR (ocr)",
+      "code": "Code (code)"
     }
   },
   "ecosystem": {
@@ -971,10 +997,6 @@
     "revokeTitle": "Revoke Key",
     "revokeConfirm": "Revoke key \"{{name}}\"? This cannot be undone.",
     "revokeSuccess": "Revoked",
-    "deleteBtn": "Delete",
-    "deleteTitle": "Delete Key",
-    "deleteConfirm": "Delete key \"{{name}}\"? The key will become invalid immediately and cannot be recovered.",
-    "deleteSuccess": "Deleted",
     "toggleSuccess": "Operation succeeded",
     "detailTitle": "Key Details",
     "detailSectionBasic": "Basic Information",
@@ -1224,6 +1246,7 @@
     "quotaReached": "Key quota reached. Revoke unused keys first.",
     "createBtn": "Create API Key",
     "loadFailed": "Failed to load",
+    "invalidKeyId": "Invalid API Key ID format",
     "emptyText": "No API keys",
     "emptyFilteredText": "No matching API keys",
     "forbidden": "Your account lacks permission to view open API keys",
@@ -1274,7 +1297,9 @@
     "namePlaceholder": "Enter a key name",
     "nameMaxLength": "Key name must be at most {{max}} characters",
     "nameInvalid": "Key name contains invalid characters",
+    "nameDuplicate": "A key with this name already exists in this space",
     "noteLabel": "Notes",
+    "noteMaxLength": "Notes must be at most {{max}} characters",
     "notePlaceholder": "Enter notes (optional)",
     "spaceLabel": "Domain Space",
     "spacePlaceholder": "Select a domain space",
@@ -1493,7 +1518,26 @@
       "legacy_grants_not_allowed_for_resource_model": "Resource model keys only accept a resource permission snapshot",
       "grant_field_null_not_allowed": "Authorization fields cannot be null",
       "invalid_resource_type": "Invalid resource type",
-      "resource_permissions_null_not_allowed": "resource_permissions cannot be null; omit it to keep the current value"
+      "resource_permissions_null_not_allowed": "resource_permissions cannot be null; omit it to keep the current value",
+      "duplicate_name": "A key with this name already exists in this space"
     }
+  },
+  "kbTool": {
+    "model": {
+      "protocol": "Protocol",
+      "baseUrl": "Base URL",
+      "baseUrlHint": "Must be https when credentials are used (no exception)",
+      "model": "Model",
+      "authType": "Auth type",
+      "secret": "Secret",
+      "secretHint": "Write-only; kept according to auth type",
+      "supportsVision": "Vision capability",
+      "supportsVisionCheckbox": "This model can read images (supports_vision)"
+    },
+    "visionProfile": "Vision profile",
+    "visionProfileHint": "Built-in profile (via llm-gateway, metered)",
+    "codeLanguage": "Script language",
+    "codeSource": "Script",
+    "codeHint": "Define run(args): args is the validated call arguments; return a JSON-serializable value. Pure data transformation only (no network, no files, no credentials). e.g. def run(args): return {\"total\": args[\"a\"] + args[\"b\"]}"
   }
 }

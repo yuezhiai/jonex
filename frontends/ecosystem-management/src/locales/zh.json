@@ -656,7 +656,7 @@
     "enabledSkill": "工具已启用",
     "disabledSkill": "工具已停用",
     "loadFailed": "工具列表加载失败",
-    "categoryLabel": "分类",
+    "categoryLabel": "业务分类",
     "toolName": "工具名",
     "instruction": "工具说明",
     "inputSchema": "输入参数 Schema",
@@ -767,7 +767,33 @@
       "runtimeNone": "无",
       "runtimeNoneHint": "没有可调入口：本体动作执行时返回 no_runtime",
       "authReady": "凭据已设置",
-      "authMissing": "缺凭据"
+      "authMissing": "缺凭据",
+      "runState": {
+        "registerOnly": "仅登记",
+        "notConfigured": "配置待完善",
+        "reachable": "可达",
+        "stale": "配置已变更，需重新测试",
+        "failed": "测试失败",
+        "untested": "未测试",
+        "disabled": "已停用"
+      },
+      "externalEndpointNotice": "该工具指向外部/自建端点：使用时输入会发送到该端点（使用即视为同意外发）。",
+      "tabBasic": "基本信息",
+      "tabConfig": "执行配置",
+      "tabSchema": "入参 / 出参",
+      "kindFilterSwitched": "已保存。当前列表按工具类型过滤，已切换到「{{kind}}」显示它；可随时切回或选「全部类型」。"
+    },
+    "kindLabel": "全部类型",
+    "kindTitle": "工具类型",
+    "kindHint": "http/echo 走请求运行时；model 直连自建模型端点；vision/ocr 用内置档位读图；skill 仅登记",
+    "kindOptions": {
+      "skill": "技能（skill）",
+      "http": "HTTP 接口（http）",
+      "echo": "回声测试（echo）",
+      "model": "模型端点（model）",
+      "vision": "视觉识别（vision）",
+      "ocr": "OCR 识别（ocr）",
+      "code": "代码（code）"
     }
   },
   "ecosystem": {
@@ -971,10 +997,6 @@
     "revokeTitle": "撤销 Key",
     "revokeConfirm": "确定撤销 Key「{{name}}」？撤销后不可恢复。",
     "revokeSuccess": "已撤销",
-    "deleteBtn": "删除",
-    "deleteTitle": "删除 Key",
-    "deleteConfirm": "确定删除 Key「{{name}}」？删除后该 Key 将立即失效且不可恢复。",
-    "deleteSuccess": "已删除",
     "toggleSuccess": "操作成功",
     "detailTitle": "Key 详情",
     "detailSectionBasic": "基础信息",
@@ -1224,6 +1246,7 @@
     "quotaReached": "已达 Key 数量上限，请先撤销不再使用的 Key",
     "createBtn": "创建 API Key",
     "loadFailed": "加载失败",
+    "invalidKeyId": "无效的 API Key ID 格式",
     "emptyText": "暂无 API Key",
     "emptyFilteredText": "未找到匹配的 API Key",
     "forbidden": "当前账号缺少查看开放 API Key 的权限",
@@ -1274,7 +1297,9 @@
     "namePlaceholder": "请输入 Key 名称",
     "nameMaxLength": "Key 名称不能超过 {{max}} 个字符",
     "nameInvalid": "Key 名称包含非法字符",
+    "nameDuplicate": "当前空间已存在同名 Key",
     "noteLabel": "备注",
+    "noteMaxLength": "备注不能超过 {{max}} 个字符",
     "notePlaceholder": "请输入备注（选填）",
     "spaceLabel": "领域空间",
     "spacePlaceholder": "请选择领域空间",
@@ -1493,7 +1518,26 @@
       "legacy_grants_not_allowed_for_resource_model": "资源权限模型只接受资源权限快照，不接受旧版授权字段",
       "grant_field_null_not_allowed": "授权字段不能显式传空",
       "invalid_resource_type": "资源类型无效",
-      "resource_permissions_null_not_allowed": "资源权限快照不能显式传空，不修改请省略该字段"
+      "resource_permissions_null_not_allowed": "资源权限快照不能显式传空，不修改请省略该字段",
+      "duplicate_name": "当前空间已存在同名 Key"
     }
+  },
+  "kbTool": {
+    "model": {
+      "protocol": "协议",
+      "baseUrl": "接口地址",
+      "baseUrlHint": "带凭据时必须是 https（无例外）",
+      "model": "模型",
+      "authType": "鉴权方式",
+      "secret": "密钥",
+      "secretHint": "只写不读；按鉴权方式决定是否保留",
+      "supportsVision": "视觉能力",
+      "supportsVisionCheckbox": "该模型可以读图（supports_vision）"
+    },
+    "visionProfile": "视觉档位",
+    "visionProfileHint": "内置档位（走 llm-gateway，平台计量）",
+    "codeLanguage": "脚本语言",
+    "codeSource": "脚本代码",
+    "codeHint": "写一个 run(args) 函数：args 是调用入参（已按 input_schema 校验），返回 JSON 可序列化的值。只能做纯数据变换（无网络、无文件、无凭据）。例：def run(args): return {\"total\": args[\"a\"] + args[\"b\"]}"
   }
 }

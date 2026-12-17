@@ -452,9 +452,29 @@ export default function OpenApiApiDocs() {
   const responseFormat = docs?.response_format;
   const errorExample = responseFormat?.error_envelope?.example;
 
+  const showDocsMeta = !loading && !error && !!docs;
+
   return (
     <>
-      <PageHeader title={t('openApiKeys.apiDocs.title')} backTo={LIST_PATH} />
+      <div className="open-api-docs-sticky">
+        <PageHeader
+          title={t('openApiKeys.apiDocs.title')}
+          backTo={LIST_PATH}
+          style={{ marginBottom: 0 }}
+        />
+        {showDocsMeta && (
+          <Alert
+            type="info"
+            showIcon
+            title={t('openApiKeys.apiDocs.notice')}
+            description={t('openApiKeys.apiDocs.meta', {
+              version: docs.version,
+              updated_at: docs.updated_at,
+              base_url: docs.base_url || t('openApiKeys.apiDocs.noBaseUrl'),
+            })}
+          />
+        )}
+      </div>
       <PageContent height="content">
         <div className="open-api-docs">
           {loading ? (
@@ -487,17 +507,6 @@ export default function OpenApiApiDocs() {
             )
           ) : (
             <>
-              <Alert
-                type="info"
-                showIcon
-                title={t('openApiKeys.apiDocs.notice')}
-                description={t('openApiKeys.apiDocs.meta', {
-                  version: docs.version,
-                  updated_at: docs.updated_at,
-                  base_url: docs.base_url || t('openApiKeys.apiDocs.noBaseUrl'),
-                })}
-              />
-
               <section className="open-api-docs-section">
                 <Typography.Title level={5} className="open-api-docs-section-title">
                   {t('openApiKeys.apiDocs.authTitle')}
@@ -679,11 +688,7 @@ export default function OpenApiApiDocs() {
                     <Typography.Title level={5} className="open-api-docs-section-title">
                       {group.name}
                     </Typography.Title>
-                    <Collapse
-                      size="small"
-                      defaultActiveKey={[group.endpoints[0].action]}
-                      items={collapseItems(group)}
-                    />
+                    <Collapse size="small" items={collapseItems(group)} />
                   </section>
                 ))
               )}

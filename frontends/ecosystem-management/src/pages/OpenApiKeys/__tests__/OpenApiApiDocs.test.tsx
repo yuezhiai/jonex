@@ -1,5 +1,5 @@
 import React from 'react';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { I18nextProvider } from 'react-i18next';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -163,12 +163,20 @@ function renderPage() {
 }
 
 describe('OpenApiApiDocs', () => {
-  it('展示请求体双模式与不同响应状态码样式', async () => {
+  it('页头与提示条固定在吸顶容器内，接口分组默认折叠，展开后展示请求体双模式与响应状态码样式', async () => {
     renderPage();
     expect(await screen.findByText('提交文档')).toBeTruthy();
+    const sticky = document.querySelector('.open-api-docs-sticky') as HTMLElement;
+    expect(sticky).toBeTruthy();
+    expect(sticky.querySelector('h1')?.textContent).toBe('API 接入文档');
+    expect(sticky.querySelector('.ant-alert')).toBeTruthy();
+    // 所有接口分组默认折叠
+    expect(document.querySelector('.ant-collapse-item-active')).toBeNull();
+    expect(screen.queryByText('file')).toBeNull();
+    fireEvent.click(screen.getByText('提交文档'));
+    await waitFor(() => expect(screen.getByText('file')).toBeTruthy());
     expect(screen.getAllByText('multipart/form-data').length).toBeGreaterThan(0);
     expect(screen.getAllByText('application/json').length).toBeGreaterThan(0);
-    expect(screen.getByText('file')).toBeTruthy();
     expect(screen.getByText('file_name')).toBeTruthy();
     await waitFor(() => expect(screen.getByText('状态码：202')).toBeTruthy());
     const errorTag = screen.getByText('状态码：400').closest('.ant-tag');

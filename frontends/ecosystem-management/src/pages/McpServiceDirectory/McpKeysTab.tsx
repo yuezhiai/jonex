@@ -4,7 +4,7 @@ import { Typography, Empty, Button, Result, Modal, Tooltip, Dropdown, message } 
 import type { MenuProps } from 'antd';
 import { EllipsisOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
-import { listMcpKeys, revokeMcpKey, toggleMcpKey, deleteMcpKey, type McpKeyItem } from '@/api/mcpKeys';
+import { listMcpKeys, revokeMcpKey, toggleMcpKey, type McpKeyItem } from '@/api/mcpKeys';
 import type { WriteGrant } from '@/api/mcpKeys';
 import { listKnowledgeBases, type KnowledgeBaseBrief } from '@/api/spaces';
 import { PermButton, usePermission, CommonTable } from '@jonex/shared-lib';
@@ -248,26 +248,6 @@ export default function McpKeysTab() {
     });
   };
 
-  /** 删除（软删除，不可逆；删除后 Key 立即失效且列表不再展示） */
-  const confirmDelete = (record: McpKeyItem) => {
-    Modal.confirm({
-      title: t('mcpKeyManagement.deleteTitle'),
-      content: t('mcpKeyManagement.deleteConfirm', { name: record.name || record.key_prefix }),
-      okText: t('mcpKeyManagement.deleteBtn'),
-      cancelText: t('common.cancel'),
-      okButtonProps: { danger: true },
-      onOk: async () => {
-        try {
-          await deleteMcpKey(record.id);
-          message.success(t('mcpKeyManagement.deleteSuccess'));
-          tableRef.current?.refresh();
-        } catch (err: unknown) {
-          message.error(err instanceof Error ? err.message : t('mcpKeyManagement.operationFailed'));
-        }
-      },
-    });
-  };
-
   /** 不可用服务原因去重映射（disabled/stopped/unpublished → 文案，多个用「、」连接） */
   const renderUnavailableReason = (record: McpKeyItem): string => {
     const reasonLabels: Record<string, string> = {
@@ -395,14 +375,6 @@ export default function McpKeysTab() {
         onClick: () => confirmRevoke(record),
       });
     }
-    moreItems.push({ type: 'divider' }, {
-      key: 'delete',
-      label: t('mcpKeyManagement.deleteBtn'),
-      danger: true,
-      disabled: !canManage,
-      onClick: () => confirmDelete(record),
-    });
-
     return (
       <div className="mcp-row-acts">
         <PermButton
@@ -414,11 +386,13 @@ export default function McpKeysTab() {
         >
           {t('mcpKeyManagement.viewBtn')}
         </PermButton>
-        <Dropdown menu={{ items: moreItems }} trigger={['click']} placement="bottomRight">
-          <Tooltip title={t('mcpKeyManagement.moreActions')}>
-            <Button type="text" className="mcp-more-btn" icon={<EllipsisOutlined />} />
-          </Tooltip>
-        </Dropdown>
+        {moreItems.length > 0 && (
+          <Dropdown menu={{ items: moreItems }} trigger={['click']} placement="bottomRight">
+            <Tooltip title={t('mcpKeyManagement.moreActions')}>
+              <Button type="text" className="mcp-more-btn" icon={<EllipsisOutlined />} />
+            </Tooltip>
+          </Dropdown>
+        )}
       </div>
     );
   };

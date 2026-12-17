@@ -10,6 +10,7 @@ import { getOpenApiPermissionCatalog } from '@/api/openApiPermissions';
 import {
   createOpenApiKey,
   getOpenApiKeyQuota,
+  listOpenApiKeys,
   type OpenApiKeyCreateResult,
 } from '@/api/openApiKeys';
 import QuickCreateModal from '../QuickCreateModal';
@@ -28,12 +29,14 @@ vi.mock('@/api/openApiKeys', async () => {
     ...actual,
     createOpenApiKey: vi.fn(),
     getOpenApiKeyQuota: vi.fn(),
+    listOpenApiKeys: vi.fn(),
   };
 });
 
 const mockedCatalog = vi.mocked(getOpenApiCatalog);
 const mockedPermissionCatalog = vi.mocked(getOpenApiPermissionCatalog);
 const mockedCreate = vi.mocked(createOpenApiKey);
+const mockedList = vi.mocked(listOpenApiKeys);
 const mockedQuota = vi.mocked(getOpenApiKeyQuota);
 
 const i18n = createI18nInstance({
@@ -202,6 +205,7 @@ beforeEach(() => {
     tenant: { limit: 0, used: 0, remaining: -1 },
     space: null,
   });
+  mockedList.mockResolvedValue({ items: [], total: 0 });
   mockedCreate.mockResolvedValue(createdResult);
 });
 
@@ -326,5 +330,37 @@ describe('QuickCreateModal', () => {
     expect(await screen.findByText('授权目录加载失败，请重试')).toBeTruthy();
     const submitBtn = screen.getByRole('button', { name: /快速创建/ }) as HTMLButtonElement;
     expect(submitBtn.disabled).toBe(true);
+  });
+
+  it('纯空白名称与同空间重名名称在提交前被拦截', async () => {
+    mockedList.mockResolvedValue({
+      items: [
+        {
+          ...createdResult,
+          id: 'key_existing',
+          name: '已存在的 Key',
+          status: 'active',
+        },
+      ],
+      total: 1,
+    });
+    renderModal();
+    await screen.findByText('默认授权范围');
+    await waitFor(() => expect(mockedList).toHaveBeenCalledWith({ space_id: 'space_1' }));
+
+    const submitBtn = screen.getByRole('button', { name: /快速创建/ }) as HTMLButtonElement;
+    fireEvent.click(screen.getByText('我已知晓上述授权范围与风险，确认继续'));
+    await waitFor(() => expect(submitBtn.disabled).toBe(false));
+
+    const nameInput = screen.getByPlaceholderText('请输入 Key 名称');
+    fireEvent.change(nameInput, { target: { value: '   ' } });
+    fireEvent.click(submitBtn);
+    expect(await screen.findByText('请输入 Key 名称')).toBeTruthy();
+    expect(mockedCreate).not.toHaveBeenCalled();
+
+    fireEvent.change(nameInput, { target: { value: '已存在的 Key' } });
+    fireEvent.click(submitBtn);
+    expect(await screen.findByText('当前空间已存在同名 Key')).toBeTruthy();
+    expect(mockedCreate).not.toHaveBeenCalled();
   });
 });

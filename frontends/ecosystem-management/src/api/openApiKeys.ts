@@ -1,5 +1,12 @@
 import apiClient from './request';
 
+/** 开放 API Key ID 白名单：32 位小写 hex，与后端 fullmatch 校验同口径 */
+export const OPEN_API_KEY_ID_PATTERN = /^[0-9a-f]{32}$/;
+
+export function isValidOpenApiKeyId(keyId: string): boolean {
+  return OPEN_API_KEY_ID_PATTERN.test(keyId);
+}
+
 // ══ 开放 API Key 管理面（来源 /api/v1/platform/open-api-keys）══
 
 export type OpenApiKeyStatus = 'active' | 'disabled' | 'expired' | 'revoked';
@@ -176,41 +183,41 @@ export async function getOpenApiKeyQuota(
 }
 
 export async function getOpenApiKey(keyId: string): Promise<OpenApiKeyItem> {
-  return apiClient.get<OpenApiKeyItem>(`/platform/open-api-keys/${keyId}`);
+  return apiClient.get<OpenApiKeyItem>(`/platform/open-api-keys/${encodeURIComponent(keyId)}`);
 }
 
 export async function updateOpenApiKey(
   keyId: string,
   input: OpenApiKeyUpdateInput,
 ): Promise<OpenApiKeyItem> {
-  return apiClient.put<OpenApiKeyItem>(`/platform/open-api-keys/${keyId}`, input);
+  return apiClient.put<OpenApiKeyItem>(`/platform/open-api-keys/${encodeURIComponent(keyId)}`, input);
 }
 
 export async function toggleOpenApiKey(keyId: string): Promise<OpenApiKeyItem> {
-  return apiClient.post<OpenApiKeyItem>(`/platform/open-api-keys/${keyId}/toggle`);
+  return apiClient.post<OpenApiKeyItem>(`/platform/open-api-keys/${encodeURIComponent(keyId)}/toggle`);
 }
 
 export async function revokeOpenApiKey(keyId: string): Promise<{ status: string }> {
-  return apiClient.post<{ status: string }>(`/platform/open-api-keys/${keyId}/revoke`);
+  return apiClient.post<{ status: string }>(`/platform/open-api-keys/${encodeURIComponent(keyId)}/revoke`);
 }
 
 export async function recreateOpenApiKey(
   keyId: string,
   body: OpenApiKeyRecreateInput = {},
 ): Promise<OpenApiKeyCreateResult> {
-  return apiClient.post<OpenApiKeyCreateResult>(`/platform/open-api-keys/${keyId}/recreate`, body);
+  return apiClient.post<OpenApiKeyCreateResult>(`/platform/open-api-keys/${encodeURIComponent(keyId)}/recreate`, body);
 }
 
 export async function reviewOpenApiKey(
   keyId: string,
   input: OpenApiKeyReviewInput,
 ): Promise<OpenApiKeyItem> {
-  return apiClient.post<OpenApiKeyItem>(`/platform/open-api-keys/${keyId}/review`, input);
+  return apiClient.post<OpenApiKeyItem>(`/platform/open-api-keys/${encodeURIComponent(keyId)}/review`, input);
 }
 
 /** 领域服务已授权 Key 数量（MCP + 开放 API），两个权限码都要求 */
 export async function getAuthorizedKeySummary(serviceId: string): Promise<AuthorizedKeySummary> {
   return apiClient.get<AuthorizedKeySummary>(
-    `/platform/mcp-services/${serviceId}/authorized-key-summary`,
+    `/platform/mcp-services/${encodeURIComponent(serviceId)}/authorized-key-summary`,
   );
 }

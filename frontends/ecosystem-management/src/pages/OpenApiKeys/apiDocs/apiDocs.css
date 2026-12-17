@@ -1,3 +1,16 @@
+/* 页头与文档元信息提示条吸顶固定，不随文档内容滚动 */
+.open-api-docs-sticky {
+  position: sticky;
+  top: calc(-1 * var(--yx-content-padding-y));
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: calc(-1 * var(--yx-content-padding-y)) calc(-1 * var(--yx-content-padding-x)) 0;
+  padding: var(--yx-content-padding-y) var(--yx-content-padding-x) 12px;
+  background: var(--yx-bg-page);
+}
+
 /* ── API 接入文档 ── */
 .open-api-docs {
   display: flex;
