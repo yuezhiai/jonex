@@ -129,7 +129,8 @@
     "compileVector": "Vector Search",
     "compileCompile": "Compilation Management",
     "dataOperations": "Data Operations",
-    "dataGovernance": "Asset Catalog"
+    "dataGovernance": "Asset Catalog",
+    "logicDomainPackages": "Review Profiles"
   },
   "site": {
     "title": ""
@@ -336,7 +337,6 @@
     "title": "Task Center",
     "definition": {
       "subtitle": "Task definitions. Click a task name to view its executions",
-      "spaceRequired": "Select a space before viewing task definitions",
       "searchPlaceholder": "Search task name",
       "statusPlaceholder": "All statuses",
       "status": {
@@ -435,8 +435,8 @@
       "kbLoadFailed": "Failed to load knowledge bases"
     },
     "filter": {
-      "keyword": "Name / ID",
-      "keywordPlaceholder": "Enter a task name or ID",
+      "keyword": "Task name",
+      "keywordPlaceholder": "Search task name or ID",
       "range": "Time range",
       "source": "Task source",
       "sourcePlaceholder": "All sources"
@@ -466,20 +466,14 @@
     },
     "column": {
       "name": "Task name",
-      "taskId": "Task ID",
-      "version": "Version",
-      "createdAt": "Created at",
       "source": "Task source",
       "startedAt": "Started at",
       "finishedAt": "Finished at",
       "duration": "Duration",
-      "latestDuration": "Latest duration",
-      "tokens": "Tokens",
-      "latestTokens": "Latest token usage"
+      "tokens": "Tokens"
     },
     "action": {
-      "detail": "Details",
-      "history": "History",
+      "detail": "View details",
       "stop": "Stop",
       "stopConfirm": "Stop this task?",
       "stopped": "Task stopped",
@@ -495,21 +489,9 @@
       "subtaskRetried": "Subtask restarted",
       "subtaskRetryFailed": "Failed to retry the subtask"
     },
-    "history": {
-      "attempt": "Run",
-      "attemptNo": "Run {{n}}",
-      "reasonValue": {
-        "initial": "Initial run",
-        "task_retry": "Task retry",
-        "subtask_retry": "Subtask retry",
-        "auto_retry": "Auto retry"
-      },
-      "empty": "No runs yet"
-    },
     "detail": {
       "title": "Task details",
       "taskId": "Task ID",
-      "createdAt": "Created at",
       "basic": "Basic info",
       "source": "Task source",
       "subtasks": "Subtasks",
@@ -519,16 +501,15 @@
       "failureReason": "Failure reason",
       "tokenUsage": "Token usage",
       "documentName": "Source document",
-      "tokens": "Token consumption",
+      "tokens": "Tokens",
+      "tokenNotApplicable": "This task is not a knowledge-base document task",
       "tokenBreakdown": "Breakdown",
       "stageParse": "Parsing",
       "stageOntology": "Ontology",
       "stageWiki": "Wiki compile",
       "stageKbCompile": "KB compile",
       "kbCompileShared": "shared by {{count}} docs in this batch",
-      "stageBreakdownHint": "Ontology extraction and Wiki compile finish after the task closes; a KB compile serves the whole library and is split across this batch. Listed separately so they are not dropped from the total",
-      "runRecords": "Run records",
-      "tokenPerRunHint": "Tokens are aggregated per task/document, not per run. The total is shown only after the task completes or is stopped; running and failed tasks show no value"
+      "stageBreakdownHint": "Ontology extraction and Wiki compile finish after the task closes; a KB compile serves the whole library and is split across this batch. Listed separately so they are not dropped from the total"
     },
     "result": {
       "pending": "{{name}} waiting to run",
@@ -578,13 +559,6 @@
       "notFound": "Task not found",
       "systemReadOnly": "System tasks are read-only",
       "draftHint": "This task has no draft yet. Saving creates a new draft version; the published version is untouched until you publish again.",
-      "version": {
-        "label": "Version",
-        "switchDirtyTitle": "Unsaved changes",
-        "switchDirtyContent": "Switching versions discards your unsaved changes. Switch anyway?",
-        "switchConfirm": "Switch",
-        "loadFailed": "Failed to load the version"
-      },
       "node": {
         "start": "Start",
         "parse": "Document parsing",
@@ -623,7 +597,8 @@
         "retry1": "1 time",
         "retry2": "2 times",
         "retry3": "3 times",
-        "stopFlow": "Stop workflow"
+        "stopFlow": "Stop workflow",
+        "continueFlow": "Continue"
       },
       "action": {
         "publish": "Publish",
@@ -3560,5 +3535,95 @@
         "loadFailed": "Failed to load source anchors"
       }
     }
+  },
+  "reviewProfile": {
+    "title": "Review Profiles",
+    "subtitle": "Decision constants for a review domain (referenced by ref in rules); the ontology baseline comes from Ontology Templates — they can be linked, but neither contains the other",
+    "importYaml": "Import profile YAML",
+    "create": "New Review Profile",
+    "refresh": "Refresh",
+    "infoAlert": "A profile defines only decision constants and the review domain; facts come from the bound knowledge base's ontology — maintain the ontology baseline in Ontology Templates.",
+    "tenantBlocked": "Review profiles are tenant-scoped: switch to a business tenant (top right \"Switch tenant\") before viewing this page",
+    "empty": "No review profiles yet — upload a YAML containing only scope and constants first",
+    "colScope": "Review domain",
+    "colVersion": "Profile version",
+    "colHash": "Constants fingerprint",
+    "colEnabled": "Enabled",
+    "colCreatedAt": "Created at",
+    "colActions": "Actions",
+    "edit": "Edit",
+    "copyAsCustom": "Copy as custom",
+    "compare": "Compare",
+    "delete": "Delete",
+    "confirmDelete": "Delete this version?",
+    "cancel": "Cancel",
+    "createBtn": "Create",
+    "scopeName": "Domain name",
+    "scopePlaceholder": "e.g. food_label",
+    "constantsLabel": "constants (thresholds & values)",
+    "editTitle": "Edit profile {{scope}} v{{version}}",
+    "saveNewVersion": "Save as new version",
+    "editInfo": "Saving only creates a new constants version. The fact catalog comes from the bound knowledge base's ontology, and the extraction level is decided on the execution side; a profile may link one ontology template as the domain baseline.",
+    "templateLabel": "Linked ontology template (optional)",
+    "templatePlaceholder": "Not linked: the ontology baseline is decided by the bound knowledge base's own ontology",
+    "baselineDivider": "Baseline rule package (copied as draft regulations in the bound KB)",
+    "ungrouped": "Ungrouped",
+    "confirmRemoveBaseline": "Remove from baseline?",
+    "remove": "Remove",
+    "noBaseline": "No baseline rules yet: binding a new KB will not preload any regulation.",
+    "baselineNamePlaceholder": "Baseline regulation name, e.g. GB7718-2025 Labeling Standard",
+    "baselineFolderPlaceholder": "Folder (optional)",
+    "baselineYamlPlaceholder": "rules.yaml body",
+    "addToBaseline": "Add to baseline",
+    "addBaseline": "Add baseline regulation",
+    "toolsDivider": "Profile tools (supplement missing facts with tools)",
+    "prefixes": "Prefixes: {{values}}",
+    "confirmRemoveTool": "Remove this profile tool?",
+    "noTools": "No profile tools yet: gaps fall back to model extraction only.",
+    "providerBusinessDomain": "Platform tools",
+    "providerKnowledgeBase": "KB tools",
+    "refIdPlaceholder": "KB reference ID (kb_tool_refs.id)",
+    "prefixesPlaceholder": "Fact path prefixes, comma-separated, e.g. entity.Product",
+    "addTool": "Add profile tool",
+    "loadFailed": "Failed to load",
+    "jsonParseFailed": "Invalid JSON: ",
+    "msgCreated": "Created {{scope}} v{{version}}",
+    "createFailed": "Create failed",
+    "detailLoadFailed": "Failed to load profile details",
+    "msgTemplateLinked": "Ontology template linked",
+    "msgTemplateUnlinked": "Link removed",
+    "linkFailed": "Link failed",
+    "toolIdRequired": "tool_id is required",
+    "refIdRequired": "business_domain requires reference_id (the kb_tool_refs id)",
+    "msgToolAdded": "Profile tool added",
+    "addFailed": "Add failed",
+    "msgToolRemoved": "Profile tool removed",
+    "deleteFailed": "Delete failed",
+    "baselineRequired": "A baseline regulation needs a name and a YAML body",
+    "msgBaselineAdded": "Added to baseline rules",
+    "msgBaselineRemoved": "Removed from baseline",
+    "msgSaved": "Saved as {{scope}} v{{version}}",
+    "saveFailed": "Save failed",
+    "statusFailed": "Failed to update status",
+    "msgDeleted": "Deleted {{scope}} v{{version}}",
+    "deleteBlocked": "Delete failed: an enabled or still referenced version cannot be deleted",
+    "msgImported": "Imported {{scope}} v{{version}}",
+    "msgImportedBumped": "Imported {{scope}} v{{version}} (content changed, version auto-bumped)",
+    "importFailed": "Import failed",
+    "compareTitle": "Profile version compare",
+    "compareInfo": "The fact vocabulary comes from the bound knowledge base's ontology; this compares the profile's constants and baseline rule package (matched by name; a changed rules_hash means changed content).",
+    "oldVersion": "Old version",
+    "newVersion": "New version",
+    "diffCount": "{{count}} config differences",
+    "identical": "Identical",
+    "compareFailed": "Compare failed",
+    "compareColSection": "Section",
+    "compareColKey": "Key",
+    "compareColOld": "Old value",
+    "compareColNew": "New value",
+    "compareSectionBaseline": "Baseline rules",
+    "compareEmpty": "Select two versions to see differences",
+    "toolsHelp": "During review a deterministic reader reads the document first; missing facts ('gaps') are then supplemented by the tools listed here — the tool is called with the gap paths, and its text output is extracted into facts. With no tool, or no matching prefix, extraction falls back to the model. Tool IDs and reference IDs can be copied directly from the lists in Knowledge Base → Tools → KB tools / Platform tools, or Ecosystem → Skills → Catalog.",
+    "toolIdPlaceholder": "Tool ID (kb_tools.id or skill_catalog.id)"
   }
 }

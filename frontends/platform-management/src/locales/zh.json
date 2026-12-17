@@ -129,7 +129,8 @@
     "compileVector": "向量检索",
     "compileCompile": "编译管理",
     "dataOperations": "数据运营",
-    "dataGovernance": "资产目录"
+    "dataGovernance": "资产目录",
+    "logicDomainPackages": "审查方案"
   },
   "site": {
     "title": ""
@@ -336,7 +337,6 @@
     "title": "任务中心",
     "definition": {
       "subtitle": "任务定义列表。点任务名查看它的执行记录",
-      "spaceRequired": "请在空间切换器中选择空间，再查看任务定义",
       "searchPlaceholder": "搜索任务名称",
       "statusPlaceholder": "全部状态",
       "status": {
@@ -435,8 +435,8 @@
       "kbLoadFailed": "知识库列表加载失败"
     },
     "filter": {
-      "keyword": "名称/ID",
-      "keywordPlaceholder": "输入任务名称或任务 ID",
+      "keyword": "任务名称",
+      "keywordPlaceholder": "搜索任务名称或编号",
       "range": "时间范围",
       "source": "任务来源",
       "sourcePlaceholder": "全部来源"
@@ -466,20 +466,14 @@
     },
     "column": {
       "name": "任务名称",
-      "taskId": "任务 ID",
-      "version": "版本",
-      "createdAt": "创建时间",
       "source": "任务来源",
       "startedAt": "开始时间",
       "finishedAt": "结束时间",
       "duration": "耗时",
-      "latestDuration": "最近耗时",
-      "tokens": "Token 消耗",
-      "latestTokens": "最近 Token 消耗"
+      "tokens": "Token 消耗"
     },
     "action": {
-      "detail": "详情",
-      "history": "查看历史",
+      "detail": "查看详情",
       "stop": "停止",
       "stopConfirm": "确认停止该任务？",
       "stopped": "任务已停止",
@@ -495,21 +489,9 @@
       "subtaskRetried": "子任务已重新开始",
       "subtaskRetryFailed": "重试子任务失败"
     },
-    "history": {
-      "attempt": "运行次数",
-      "attemptNo": "第 {{n}} 次",
-      "reasonValue": {
-        "initial": "首次运行",
-        "task_retry": "任务重试",
-        "subtask_retry": "子任务重试",
-        "auto_retry": "自动重试"
-      },
-      "empty": "还没有运行记录"
-    },
     "detail": {
       "title": "任务详情",
       "taskId": "任务 ID",
-      "createdAt": "创建时间",
       "basic": "基本信息",
       "source": "任务来源",
       "subtasks": "子任务",
@@ -519,16 +501,15 @@
       "failureReason": "失败原因",
       "tokenUsage": "Token 消耗",
       "documentName": "来源文档",
-      "tokens": "Token 消耗",
+      "tokens": "Token",
+      "tokenNotApplicable": "该任务不是知识库文档任务",
       "tokenBreakdown": "阶段拆分",
       "stageParse": "解析",
       "stageOntology": "本体",
       "stageWiki": "Wiki 编译",
       "stageKbCompile": "整库编译",
       "kbCompileShared": "本批 {{count}} 份共享",
-      "stageBreakdownHint": "本体抽取与 Wiki 编译在任务收口后才跑完；整库编译一次服务整个库，按本批文档数平摊。单独列出以免被合计漏掉",
-      "runRecords": "运行记录",
-      "tokenPerRunHint": "Token 按任务/文档归集，不区分运行。任务完成或停止后才展示合计；运行中与失败的任务不展示"
+      "stageBreakdownHint": "本体抽取与 Wiki 编译在任务收口后才跑完；整库编译一次服务整个库，按本批文档数平摊。单独列出以免被合计漏掉"
     },
     "result": {
       "pending": "{{name}}等待执行",
@@ -578,13 +559,6 @@
       "notFound": "任务不存在",
       "systemReadOnly": "系统级任务为只读",
       "draftHint": "该任务还没有草稿版本。保存会新建一个草稿版本，发布前线上版本不受影响。",
-      "version": {
-        "label": "版本",
-        "switchDirtyTitle": "有未保存的修改",
-        "switchDirtyContent": "切换版本会丢弃当前未保存的修改。确定切换吗？",
-        "switchConfirm": "切换",
-        "loadFailed": "版本加载失败"
-      },
       "node": {
         "start": "开始",
         "parse": "文档解析",
@@ -623,7 +597,8 @@
         "retry1": "1 次",
         "retry2": "2 次",
         "retry3": "3 次",
-        "stopFlow": "终止流程"
+        "stopFlow": "终止流程",
+        "continueFlow": "继续执行"
       },
       "action": {
         "publish": "发布",
@@ -1939,7 +1914,7 @@
       "statusCode": "响应状态码",
       "path": "请求路径",
       "stage": "执行阶段",
-      "retryCount": "重试次数",
+      "retryCount": "额外重试次数",
       "errorMessage": "错误信息",
       "tokens": "Token 消耗",
       "promptTokens": "Input Token",
@@ -1956,7 +1931,7 @@
         "title": "当前为降级口径",
         "description": "该记录按物理调用（含重试）逐条定位，不是一次逻辑调用。"
       },
-      "attempts": "重试明细",
+      "attempts": "尝试明细",
       "attempt": {
         "no": "序号",
         "startedAt": "开始时间",
@@ -3560,5 +3535,95 @@
         "loadFailed": "原文锚点加载失败"
       }
     }
+  },
+  "reviewProfile": {
+    "title": "审查方案",
+    "subtitle": "一个审查领域的判定常量（规则里用 ref 引用）；本体基线由「本体模板」提供，两者可关联但不互相包含",
+    "importYaml": "导入方案 YAML",
+    "create": "新建审查方案",
+    "refresh": "刷新",
+    "infoAlert": "方案只定义判定常量与审查领域；事实来自绑定知识库的 ontology，本体基线请到「本体模板」维护。",
+    "tenantBlocked": "审查方案是租户级数据：请在右上角「切换租户」选择一个业务租户后再访问本页",
+    "empty": "还没有审查方案，先上传一份只含 scope 与 constants 的 YAML",
+    "colScope": "审查领域",
+    "colVersion": "方案版本",
+    "colHash": "常量指纹",
+    "colEnabled": "启用",
+    "colCreatedAt": "创建时间",
+    "colActions": "操作",
+    "edit": "编辑",
+    "copyAsCustom": "复制为自定义",
+    "compare": "对照",
+    "delete": "删除",
+    "confirmDelete": "删除该版本？",
+    "cancel": "取消",
+    "createBtn": "创建",
+    "scopeName": "领域名",
+    "scopePlaceholder": "如 food_label",
+    "constantsLabel": "constants（阈值与常量）",
+    "editTitle": "编辑领域包 {{scope}} v{{version}}",
+    "saveNewVersion": "保存为新版本",
+    "editInfo": "保存只创建新的常量版本。事实目录来自绑定知识库的 ontology，抽取档位由执行侧决定；本方案可关联一个本体模板作为该领域的基线。",
+    "templateLabel": "关联本体模板（可选）",
+    "templatePlaceholder": "不关联：本体基线由绑定知识库自己的 ontology 决定",
+    "baselineDivider": "基线规则包（绑定时拷成该库草稿规制）",
+    "ungrouped": "未分组",
+    "confirmRemoveBaseline": "从基线移除？",
+    "remove": "移除",
+    "noBaseline": "还没有基线规则：新库绑定时不会预置任何规制。",
+    "baselineNamePlaceholder": "基线规制名称，如 GB7718-2025 标签通则",
+    "baselineFolderPlaceholder": "分组（可选）",
+    "baselineYamlPlaceholder": "rules.yaml 正文",
+    "addToBaseline": "加入基线",
+    "addBaseline": "添加基线规制",
+    "toolsDivider": "审查方案工具（事实缺失时用工具补抽）",
+    "prefixes": "前缀: {{values}}",
+    "confirmRemoveTool": "移除该方案工具？",
+    "noTools": "还没有方案工具：缺口只会走模型补抽。",
+    "providerBusinessDomain": "平台工具",
+    "providerKnowledgeBase": "本库工具",
+    "refIdPlaceholder": "该库引用 ID（kb_tool_refs.id）",
+    "prefixesPlaceholder": "适用的事实路径前缀，逗号分隔，如 entity.Product",
+    "addTool": "添加方案工具",
+    "loadFailed": "加载失败",
+    "jsonParseFailed": "JSON 解析失败：",
+    "msgCreated": "已创建 {{scope}} v{{version}}",
+    "createFailed": "创建失败",
+    "detailLoadFailed": "领域包详情加载失败",
+    "msgTemplateLinked": "已关联本体模板",
+    "msgTemplateUnlinked": "已取消关联",
+    "linkFailed": "关联失败",
+    "toolIdRequired": "需要 tool_id",
+    "refIdRequired": "business_domain 需要 reference_id（该库 kb_tool_refs 的 id）",
+    "msgToolAdded": "已添加方案工具",
+    "addFailed": "添加失败",
+    "msgToolRemoved": "已移除方案工具",
+    "deleteFailed": "删除失败",
+    "baselineRequired": "基线规制要有名称和 YAML 正文",
+    "msgBaselineAdded": "已加入基线规则包",
+    "msgBaselineRemoved": "已从基线移除",
+    "msgSaved": "已保存为 {{scope}} v{{version}}",
+    "saveFailed": "保存失败",
+    "statusFailed": "更新状态失败",
+    "msgDeleted": "已删除 {{scope}} v{{version}}",
+    "deleteBlocked": "删除失败：启用中或仍被引用的版本不能删除",
+    "msgImported": "已导入 {{scope}} v{{version}}",
+    "msgImportedBumped": "已导入 {{scope}} v{{version}}（内容有变，自动升版）",
+    "importFailed": "导入失败",
+    "compareTitle": "领域包版本对照",
+    "compareInfo": "事实词表由绑定知识库的 ontology 决定；这里比较方案自带的 constants 与基线规则包（按名称对齐，rules_hash 变化即内容变更）。",
+    "oldVersion": "旧版本",
+    "newVersion": "新版本",
+    "diffCount": "{{count}} 处配置差异",
+    "identical": "配置一致",
+    "compareFailed": "对照失败",
+    "compareColSection": "配置段",
+    "compareColKey": "键",
+    "compareColOld": "旧值",
+    "compareColNew": "新值",
+    "compareSectionBaseline": "基线规则",
+    "compareEmpty": "选择两版后查看差异",
+    "toolsHelp": "审查时先由确定性 reader 读文档；读不出的「缺口事实」会先用这里的工具补：系统把缺口路径（fact_paths）传给工具，工具输出文本再抽取成事实。没配工具或前缀不匹配时，回落到模型补抽。工具 ID / 引用 ID 可在「知识库→工具→本库工具 / 平台工具」或「生态管理→技能→目录管理」的列表里直接复制。",
+    "toolIdPlaceholder": "工具 ID（kb_tools.id 或 skill_catalog.id）"
   }
 }

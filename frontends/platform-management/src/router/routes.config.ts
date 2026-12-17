@@ -30,6 +30,8 @@ const DataOperations = loadableComponent(() => import('@/pages/DataOperations'))
 const EvolutionConsole = loadableComponent(() => import('@/pages/EvolutionConsole'));
 const RunDetail = loadableComponent(() => import('@/pages/EvolutionConsole/RunDetail'));
 const DataGovernance = loadableComponent(() => import('@/pages/DataGovernance'));
+// 审查方案（Review Profile）：判定常量 + 基线规则包，租户级、不属于某个知识库
+const LogicDomainPackages = loadableComponent(() => import('@/pages/LogicDomainPackages'));
 
 export function getRoutes(mode: 'standalone' | 'hosted' = 'standalone', t?: (key: string) => string) {
   const inIframe = typeof window !== 'undefined' && window.parent !== window;
@@ -233,6 +235,13 @@ export function getRoutes(mode: 'standalone' | 'hosted' = 'standalone', t?: (key
           element: DataGovernance,
           title: T('navigation.dataGovernance'),
           menu: { icon: 'DatabaseOutlined', order: 5, permissionCode: 'knowledge:read' },
+        },
+        {
+          // 领域包维护独立成页：它决定规则能抽哪些事实，不属于任何单个知识库。
+          path: 'logic-domain-packages',
+          element: LogicDomainPackages,
+          title: T('navigation.logicDomainPackages'),
+          menu: { icon: 'ApartmentOutlined', order: 15, permissionCode: 'knowledge:read' },
         },
       ],
     },
