@@ -99,6 +99,7 @@ class AgentArticleCompiler:
                 pass
         slots = asyncio.Semaphore(max(1, getattr(self.settings, "agent_compile_batch_concurrency", 4)))
         max_output = getattr(self.settings, "agent_compile_turn_max_output_tokens", 16_384)
+        batch_timeout = float(getattr(self.settings, "agent_compile_batch_timeout_seconds", 900.0))
 
         async def write(packet):
             paths = [topic["path"] for topic in packet.topics]
@@ -128,18 +129,26 @@ class AgentArticleCompiler:
                 if cancel:
                     cancel.raise_if_cancelled()
                 try:
-                    response = await self.gateway.complete(
-                        packet.messages, scene="jonex_wiki_source_understanding", tenant_id=tenant_id,
-                        kb_id=context_id, trace_id=f"compile:{run_id}", model=model, schema=_SCHEMA,
-                        max_tokens=max_output, **reasoning,
-                        # 单次调用 60s 超时；失败按 `LLM_MAX_ATTEMPTS`（默认 2）退避重试，
-                        # 覆盖 408/409/425/429/5xx/连接失败。整批仍受
-                        # `agent_compile_batch_timeout_seconds`（默认 900s）封顶。
-                        request_timeout=60,
-                        max_attempts=getattr(self.settings, "llm_max_attempts", 2),
-                        compile_phase="writing",
+                    # 超时只包真正的写作调用：排队等 `slots` / `model_slots` 不算时间。
+                    # 单次调用 60s 超时；失败按 `LLM_MAX_ATTEMPTS`（默认 2）退避重试，
+                    # 覆盖 408/409/425/429/5xx/连接失败；实际调用总时长受
+                    # `agent_compile_batch_timeout_seconds`（默认 900s）封顶。
+                    response = await asyncio.wait_for(
+                        self.gateway.complete(
+                            packet.messages, scene="jonex_wiki_source_understanding", tenant_id=tenant_id,
+                            kb_id=context_id, trace_id=f"compile:{run_id}", model=model, schema=_SCHEMA,
+                            max_tokens=max_output, **reasoning,
+                            request_timeout=60,
+                            max_attempts=getattr(self.settings, "llm_max_attempts", 2),
+                            compile_phase="writing",
+                        ),
+                        timeout=batch_timeout,
                     )
                     text, usage = response.get("content") or "", response.get("usage") or {}
+                except asyncio.TimeoutError as exc:
+                    raise RuntimeError(
+                        f"AGENT_COMPILE_BATCH_TIMEOUT: article writing exceeded {batch_timeout:g}s"
+                    ) from exc
                 except GwOutputTooLong as error:
                     overflow = True
                     text, usage = "", error.usage or {}
@@ -179,21 +188,8 @@ class AgentArticleCompiler:
                 }).encode())
             return files, missing, usage, calls, cards
 
-        batch_timeout = float(getattr(self.settings, "agent_compile_batch_timeout_seconds", 900.0))
-
-        async def write_packet(packet):
-            # 超时按**单个 packet** 计：大知识库 packet 数多时，整批串行/并发总耗时
-            # 很容易超过 900s，包一层的全局 wait_for 会把已完成包也一起取消。
-            # 单包超时后其余包仍继续写入，已完成 checkpoint 保留供下轮复用。
-            try:
-                return await asyncio.wait_for(write(packet), timeout=batch_timeout)
-            except asyncio.TimeoutError as exc:
-                raise RuntimeError(
-                    f"AGENT_COMPILE_BATCH_TIMEOUT: article writing exceeded {batch_timeout:g}s"
-                ) from exc
-
         results = await asyncio.gather(
-            *(write_packet(packet) for packet in packets), return_exceptions=True,
+            *(write(packet) for packet in packets), return_exceptions=True,
         )
         if cancel:
             cancel.raise_if_cancelled()
