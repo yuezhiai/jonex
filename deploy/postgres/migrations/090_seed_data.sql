@@ -254,7 +254,11 @@ INSERT INTO platform.permissions (code, name, resource, action, description, sco
     -- grant 从 manage 中拆出，用于「变更服务与知识库授权」这一更高风险的写操作。
     ('openapi:key:view', '查看开放 API Key', 'open_api_key', 'view', '本租户开放 API Key 脱敏信息与授权查看', 'tenant'),
     ('openapi:key:manage', '管理开放 API Key', 'open_api_key', 'manage', '本租户开放 API Key 创建/编辑/停用/启用/撤销/重新创建', 'tenant'),
-    ('openapi:key:grant', '分配开放 API Key 授权', 'open_api_key', 'grant', '变更开放 API Key 的服务与知识库授权', 'tenant')
+    ('openapi:key:grant', '分配开放 API Key 授权', 'open_api_key', 'grant', '变更开放 API Key 的服务与知识库授权', 'tenant'),
+    -- 规则审查（jonex_logic）：其余 logic 动作复用知识库空间权限，只有"确认文档分类"
+    -- 是治理判定，需要能区别于普通空间写单独授予，因此只给这一个码。
+    ('logic:classification:confirm', '确认规则文档分类', 'logic_classification', 'confirm',
+     '确认或覆盖规则审查中文档的分类建议（治理判定，与普通空间写权限分开授予）', 'tenant')
 ON CONFLICT (code) DO NOTHING;
 
 
@@ -437,6 +441,8 @@ INSERT INTO platform.menus (id, parent_id, name, path, icon, app_id, sort_order,
     -- [jonex] 模型适配：此前只在 platform-management 子应用侧边栏（standalone 模式）可达，
     -- 未进菜单树 → 经 shell 的 hosted 模式无入口（HostedLayout 不渲染子应用侧边栏）。
     (27, 21, 'navigation.modelAdapter', '/apps/platform-management/model-adapter', 'ApiOutlined', NULL, 3, 'model:read'),
+    -- 规则领域（领域包）：逻辑审查的事实目录维护，平台级配置，与解析器管理同级
+    (32, 21, 'navigation.logicDomainPackages', '/apps/platform-management/logic-domain-packages', 'ApartmentOutlined', NULL, 4, 'knowledge:read'),
     -- 集成扩展分组 → Mcp生态（直接项；适配器目录已注释隐藏）
     (22, 0, 'navigation.integrationExtension', NULL, 'GlobalOutlined', NULL, 3, NULL),
     -- (18, 22, 'navigation.adapterList', '/apps/ecosystem-management/adapter-management', 'BlockOutlined', NULL, 1, 'adapter:read'), -- 适配器目录：已注释隐藏，恢复时放开本行
@@ -3212,17 +3218,6 @@ COMMIT;
 -- >>> 并入 update/084_ontology_skill_action_tools.sql
 
 BEGIN;
-
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_constraint WHERE conname = 'ck_ontology_tool_bindings_tool_source'
-    ) THEN
-        ALTER TABLE knowledge_base.ontology_tool_bindings
-            ADD CONSTRAINT ck_ontology_tool_bindings_tool_source CHECK (tool_source IN ('platform', 'kb'));
-    END IF;
-END $$;
-
 
 -- ------------------------------------------------------------
 -- 3. 导航「工具目录」入口（/apps/ecosystem-management/skills）

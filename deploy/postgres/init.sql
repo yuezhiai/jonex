@@ -9,7 +9,7 @@
 --   本文件仅用于手动 psql 场景
 --
 -- 2026-11-12 起 migrations/ 按「一个库一个文件」组织：
---   001–010 库/子系统（DDL），090 种子数据（含种子后的数据修正），091 注释。
+--   001–012 库/子系统（DDL），090 种子数据（含种子后的数据修正），091 注释。
 --   011–089 留给以后的库；顺序即语义，种子必须晚于全部 DDL。
 -- ============================================================
 
@@ -23,5 +23,7 @@
 \ir migrations/008_data_governance.sql
 \ir migrations/009_jonex_anything_db.sql
 \ir migrations/010_ontology_compile.sql
+\ir migrations/011_logic_engine.sql
+\ir migrations/012_reasoner.sql
 \ir migrations/090_seed_data.sql
 \ir migrations/091_comments.sql

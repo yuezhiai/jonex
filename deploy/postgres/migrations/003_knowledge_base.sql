@@ -2,6 +2,26 @@
 -- 知识库库：知识库、文档状态机、结构化/本体、检索事件
 -- ============================================================================
 
+CREATE TABLE IF NOT EXISTS knowledge_base.abstract_landing_runs (
+    id character varying(64) NOT NULL,
+    tenant_id character varying(64) NOT NULL,
+    knowledge_base_id character varying(128) NOT NULL,
+    run_mode character varying(16) DEFAULT 'landings'::character varying NOT NULL,
+    force boolean DEFAULT false NOT NULL,
+    alias_hints text DEFAULT ''::text NOT NULL,
+    status character varying(32) DEFAULT 'queued'::character varying NOT NULL,
+    phase character varying(64) DEFAULT ''::character varying NOT NULL,
+    progress jsonb DEFAULT '{}'::jsonb NOT NULL,
+    summary jsonb DEFAULT '{}'::jsonb NOT NULL,
+    error text,
+    created_by character varying(128),
+    started_at timestamp with time zone,
+    finished_at timestamp with time zone,
+    is_deleted smallint DEFAULT 0 NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS knowledge_base.abstract_schema_save_history (
     id character varying(64) NOT NULL,
     tenant_id character varying(64) NOT NULL,
@@ -63,8 +83,8 @@ CREATE TABLE IF NOT EXISTS knowledge_base.evolution_candidates (
     gate_reasons jsonb,
     status character varying(16) DEFAULT 'draft'::character varying NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT ck_evo_candidate_layer CHECK (((layer)::text = ANY ((ARRAY['content'::character varying, 'tool'::character varying, 'schema'::character varying])::text[]))),
-    CONSTRAINT ck_evo_candidate_status CHECK (((status)::text = ANY ((ARRAY['draft'::character varying, 'evaluated'::character varying, 'adopted'::character varying, 'rejected'::character varying, 'superseded'::character varying])::text[])))
+    CONSTRAINT ck_evo_candidate_layer CHECK (((layer)::text = ANY (ARRAY[('content'::character varying)::text, ('tool'::character varying)::text, ('schema'::character varying)::text]))),
+    CONSTRAINT ck_evo_candidate_status CHECK (((status)::text = ANY (ARRAY[('draft'::character varying)::text, ('evaluated'::character varying)::text, ('adopted'::character varying)::text, ('rejected'::character varying)::text, ('superseded'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_base.evolution_corpus_cases (
@@ -80,7 +100,7 @@ CREATE TABLE IF NOT EXISTS knowledge_base.evolution_corpus_cases (
     enabled smallint DEFAULT 1 NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT ck_evo_case_expect CHECK (((expect)::text = ANY ((ARRAY['answer'::character varying, 'refuse'::character varying])::text[])))
+    CONSTRAINT ck_evo_case_expect CHECK (((expect)::text = ANY (ARRAY[('answer'::character varying)::text, ('refuse'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_base.evolution_corpus_versions (
@@ -114,7 +134,7 @@ CREATE TABLE IF NOT EXISTS knowledge_base.evolution_ledgers (
     entry jsonb DEFAULT '{}'::jsonb NOT NULL,
     run_id character varying(64),
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT ck_evo_ledger_type CHECK (((ledger_type)::text = ANY ((ARRAY['alias'::character varying, 'query_rule'::character varying, 'reject'::character varying])::text[])))
+    CONSTRAINT ck_evo_ledger_type CHECK (((ledger_type)::text = ANY (ARRAY[('alias'::character varying)::text, ('query_rule'::character varying)::text, ('reject'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_base.evolution_run_logs (
@@ -171,10 +191,10 @@ CREATE TABLE IF NOT EXISTS knowledge_base.evolution_runs (
     bench_ended_at timestamp with time zone,
     corpus_version_id character varying(64),
     corpus_hash character(64),
-    CONSTRAINT ck_evo_bench_status CHECK (((bench_status IS NULL) OR ((bench_status)::text = ANY ((ARRAY['pending'::character varying, 'parent_ran'::character varying, 'passed'::character varying, 'failed'::character varying, 'warn'::character varying, 'skipped'::character varying])::text[])))),
-    CONSTRAINT ck_evo_run_kind CHECK (((kind)::text = ANY ((ARRAY['alias'::character varying, 'query_rule'::character varying, 'relation'::character varying, 'constraint'::character varying, 'mapping'::character varying, 'tool_schema'::character varying, 'synonym'::character varying, 'metric'::character varying])::text[]))),
-    CONSTRAINT ck_evo_run_stage CHECK (((stage)::text = ANY ((ARRAY['created'::character varying, 'drafted'::character varying, 'probed'::character varying, 'parent-ran'::character varying, 'applied'::character varying, 'candidate-ran'::character varying, 'rolled-back'::character varying, 'gated'::character varying])::text[]))),
-    CONSTRAINT ck_evo_run_status CHECK (((status)::text = ANY ((ARRAY['queued'::character varying, 'running'::character varying, 'evaluated'::character varying, 'adopting'::character varying, 'adopted'::character varying, 'rejected'::character varying, 'rolled-back'::character varying, 'smoke-failed'::character varying, 'failed'::character varying, 'dry-run'::character varying, 'empty-draft'::character varying])::text[])))
+    CONSTRAINT ck_evo_bench_status CHECK (((bench_status IS NULL) OR ((bench_status)::text = ANY (ARRAY[('pending'::character varying)::text, ('parent_ran'::character varying)::text, ('passed'::character varying)::text, ('failed'::character varying)::text, ('warn'::character varying)::text, ('skipped'::character varying)::text])))),
+    CONSTRAINT ck_evo_run_kind CHECK (((kind)::text = ANY (ARRAY[('alias'::character varying)::text, ('query_rule'::character varying)::text, ('relation'::character varying)::text, ('constraint'::character varying)::text, ('mapping'::character varying)::text, ('tool_schema'::character varying)::text, ('synonym'::character varying)::text, ('metric'::character varying)::text]))),
+    CONSTRAINT ck_evo_run_stage CHECK (((stage)::text = ANY (ARRAY[('created'::character varying)::text, ('drafted'::character varying)::text, ('probed'::character varying)::text, ('parent-ran'::character varying)::text, ('applied'::character varying)::text, ('candidate-ran'::character varying)::text, ('rolled-back'::character varying)::text, ('gated'::character varying)::text]))),
+    CONSTRAINT ck_evo_run_status CHECK (((status)::text = ANY (ARRAY[('queued'::character varying)::text, ('running'::character varying)::text, ('evaluated'::character varying)::text, ('adopting'::character varying)::text, ('adopted'::character varying)::text, ('rejected'::character varying)::text, ('rolled-back'::character varying)::text, ('smoke-failed'::character varying)::text, ('failed'::character varying)::text, ('dry-run'::character varying)::text, ('empty-draft'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_base.folders (
@@ -206,8 +226,8 @@ CREATE TABLE IF NOT EXISTS knowledge_base.governance_decision_audit (
     reason character varying(500),
     sql_hash character varying(64),
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT ck_gov_audit_action CHECK (((action)::text = ANY ((ARRAY['select'::character varying, 'predicate'::character varying, 'aggregate'::character varying])::text[]))),
-    CONSTRAINT ck_gov_audit_decision CHECK (((decision)::text = ANY ((ARRAY['allow'::character varying, 'deny'::character varying, 'mask'::character varying, 'row_filter'::character varying])::text[])))
+    CONSTRAINT ck_gov_audit_action CHECK (((action)::text = ANY (ARRAY[('select'::character varying)::text, ('predicate'::character varying)::text, ('aggregate'::character varying)::text]))),
+    CONSTRAINT ck_gov_audit_decision CHECK (((decision)::text = ANY (ARRAY[('allow'::character varying)::text, ('deny'::character varying)::text, ('mask'::character varying)::text, ('row_filter'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_base.governance_labels (
@@ -225,9 +245,9 @@ CREATE TABLE IF NOT EXISTS knowledge_base.governance_labels (
     is_deleted smallint DEFAULT 0 NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT ck_gov_label_level CHECK (((level)::text = ANY ((ARRAY['public'::character varying, 'internal'::character varying, 'confidential'::character varying, 'secret'::character varying])::text[]))),
+    CONSTRAINT ck_gov_label_level CHECK (((level)::text = ANY (ARRAY[('public'::character varying)::text, ('internal'::character varying)::text, ('confidential'::character varying)::text, ('secret'::character varying)::text]))),
     CONSTRAINT ck_gov_label_nonblank CHECK (((btrim((data_source_id)::text) <> ''::text) AND (btrim((table_name)::text) <> ''::text))),
-    CONSTRAINT ck_gov_label_origin CHECK (((origin)::text = ANY ((ARRAY['manual'::character varying, 'imported'::character varying, 'derived'::character varying])::text[])))
+    CONSTRAINT ck_gov_label_origin CHECK (((origin)::text = ANY (ARRAY[('manual'::character varying)::text, ('imported'::character varying)::text, ('derived'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_base.governance_policies (
@@ -253,10 +273,10 @@ CREATE TABLE IF NOT EXISTS knowledge_base.governance_policies (
     is_deleted smallint DEFAULT 0 NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT ck_gov_policy_clearance CHECK (((min_clearance)::text = ANY ((ARRAY['public'::character varying, 'internal'::character varying, 'confidential'::character varying, 'secret'::character varying])::text[]))),
-    CONSTRAINT ck_gov_policy_effect CHECK (((effect)::text = ANY ((ARRAY['allow'::character varying, 'deny'::character varying, 'mask'::character varying, 'row_filter'::character varying])::text[]))),
-    CONSTRAINT ck_gov_policy_mask CHECK (((mask_type IS NULL) OR ((mask_type)::text = ANY ((ARRAY['null'::character varying, 'redact'::character varying])::text[])))),
-    CONSTRAINT ck_gov_policy_resource CHECK (((resource_type)::text = ANY ((ARRAY['table'::character varying, 'column'::character varying, 'tag'::character varying])::text[])))
+    CONSTRAINT ck_gov_policy_clearance CHECK (((min_clearance)::text = ANY (ARRAY[('public'::character varying)::text, ('internal'::character varying)::text, ('confidential'::character varying)::text, ('secret'::character varying)::text]))),
+    CONSTRAINT ck_gov_policy_effect CHECK (((effect)::text = ANY (ARRAY[('allow'::character varying)::text, ('deny'::character varying)::text, ('mask'::character varying)::text, ('row_filter'::character varying)::text]))),
+    CONSTRAINT ck_gov_policy_mask CHECK (((mask_type IS NULL) OR ((mask_type)::text = ANY (ARRAY[('null'::character varying)::text, ('redact'::character varying)::text])))),
+    CONSTRAINT ck_gov_policy_resource CHECK (((resource_type)::text = ANY (ARRAY[('table'::character varying)::text, ('column'::character varying)::text, ('tag'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_base.governance_tag_defs (
@@ -282,7 +302,104 @@ CREATE TABLE IF NOT EXISTS knowledge_base.governance_user_clearance (
     note character varying(500),
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT ck_gov_clearance_level CHECK (((level)::text = ANY ((ARRAY['public'::character varying, 'internal'::character varying, 'confidential'::character varying, 'secret'::character varying])::text[])))
+    CONSTRAINT ck_gov_clearance_level CHECK (((level)::text = ANY (ARRAY[('public'::character varying)::text, ('internal'::character varying)::text, ('confidential'::character varying)::text, ('secret'::character varying)::text])))
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_base.join_proposals (
+    id character varying(64) NOT NULL,
+    tenant_id character varying(64) NOT NULL,
+    knowledge_base_id character varying(128) NOT NULL,
+    data_source_id character varying(128) DEFAULT ''::character varying NOT NULL,
+    source_entity character varying(256) NOT NULL,
+    source_column character varying(256) NOT NULL,
+    target_entity character varying(256) NOT NULL,
+    target_column character varying(256) NOT NULL,
+    status character varying(32) DEFAULT 'pending'::character varying NOT NULL,
+    payload jsonb DEFAULT '{}'::jsonb NOT NULL,
+    created_by character varying(128) DEFAULT ''::character varying NOT NULL,
+    decided_by character varying(128),
+    decided_at timestamp with time zone,
+    decision_note text DEFAULT ''::text NOT NULL,
+    is_deleted smallint DEFAULT 0 NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_base.kb_data_ingestion_runs (
+    id character varying(64) NOT NULL,
+    tenant_id character varying(64) NOT NULL,
+    space_id character varying(64),
+    knowledge_base_id character varying(128) NOT NULL,
+    document_id character varying(64) NOT NULL,
+    asset_type character varying(32) DEFAULT 'file_table'::character varying NOT NULL,
+    asset_id character varying(256) NOT NULL,
+    source_hash character varying(64) NOT NULL,
+    table_sig character varying(64) DEFAULT ''::character varying NOT NULL,
+    table_index integer DEFAULT 0 NOT NULL,
+    status character varying(32) DEFAULT 'draft'::character varying NOT NULL,
+    stage character varying(32),
+    error_message text,
+    profile_json jsonb DEFAULT '{}'::jsonb NOT NULL,
+    manifest_json jsonb DEFAULT '{}'::jsonb NOT NULL,
+    build_spec_hash character varying(64),
+    created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    is_deleted smallint DEFAULT 0 NOT NULL,
+    task_center_task_id character varying(64),
+    execution_id character varying(64),
+    lease_owner character varying(128),
+    lease_expires_at timestamp without time zone,
+    fencing_token bigint DEFAULT 0 NOT NULL,
+    cancel_requested boolean DEFAULT false NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_base.kb_data_transformation_versions (
+    id character varying(64) NOT NULL,
+    tenant_id character varying(64) NOT NULL,
+    knowledge_base_id character varying(128) NOT NULL,
+    asset_id character varying(256) NOT NULL,
+    version integer NOT NULL,
+    spec_json jsonb NOT NULL,
+    build_spec_hash character varying(64) NOT NULL,
+    status character varying(32) DEFAULT 'draft'::character varying NOT NULL,
+    created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    is_deleted smallint DEFAULT 0 NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_base.kb_managed_ingestion_batches (
+    id character varying(64) NOT NULL,
+    tenant_id character varying(64) NOT NULL,
+    space_id character varying(64),
+    knowledge_base_id character varying(128) NOT NULL,
+    data_source_id character varying(64) NOT NULL,
+    asset_id character varying(256) NOT NULL,
+    source_schema character varying(128) NOT NULL,
+    source_table character varying(128) NOT NULL,
+    status character varying(32) DEFAULT 'pending_dispatch'::character varying NOT NULL,
+    stage character varying(32),
+    mode character varying(16) DEFAULT 'full'::character varying NOT NULL,
+    source_catalog_hash character varying(64),
+    extract_sql_hash character varying(64),
+    source_snapshot_hash character varying(64),
+    build_spec_hash character varying(64),
+    row_count bigint DEFAULT 0 NOT NULL,
+    column_count integer DEFAULT 0 NOT NULL,
+    source_observed_at timestamp with time zone,
+    task_center_task_id character varying(64),
+    execution_id character varying(64),
+    lease_owner character varying(128),
+    lease_expires_at timestamp without time zone,
+    fencing_token bigint DEFAULT 0 NOT NULL,
+    cancel_requested boolean DEFAULT false NOT NULL,
+    spec_json jsonb DEFAULT '{}'::jsonb NOT NULL,
+    raw_manifest_json jsonb DEFAULT '{}'::jsonb NOT NULL,
+    error_message text,
+    started_at timestamp without time zone,
+    finished_at timestamp without time zone,
+    created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    is_deleted smallint DEFAULT 0 NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_base.kb_permissions (
@@ -294,7 +411,51 @@ CREATE TABLE IF NOT EXISTS knowledge_base.kb_permissions (
     created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
     updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
     is_deleted smallint DEFAULT 0,
-    CONSTRAINT ck_kb_kbp_role CHECK (((role)::text = ANY ((ARRAY['kb_manager'::character varying, 'member'::character varying])::text[])))
+    CONSTRAINT ck_kb_kbp_role CHECK (((role)::text = ANY (ARRAY[('kb_manager'::character varying)::text, ('member'::character varying)::text])))
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_base.kb_semantic_publications (
+    id character varying(64) NOT NULL,
+    tenant_id character varying(64) NOT NULL,
+    space_id character varying(64),
+    knowledge_base_id character varying(128) NOT NULL,
+    asset_type character varying(32) DEFAULT 'file_table'::character varying NOT NULL,
+    asset_id character varying(256) NOT NULL,
+    ingestion_run_id character varying(64),
+    transformation_version_id character varying(64),
+    semantic_schema character varying(128) NOT NULL,
+    table_name character varying(128) NOT NULL,
+    active_version integer DEFAULT 1 NOT NULL,
+    source_hash character varying(64) NOT NULL,
+    build_spec_hash character varying(64) NOT NULL,
+    row_count bigint DEFAULT 0 NOT NULL,
+    column_count integer DEFAULT 0 NOT NULL,
+    status character varying(32) DEFAULT 'active'::character varying NOT NULL,
+    published_at timestamp without time zone,
+    created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    is_deleted smallint DEFAULT 0 NOT NULL,
+    data_source_id character varying(64),
+    source_kind character varying(32) DEFAULT 'file_table'::character varying NOT NULL,
+    source_batch_id character varying(64),
+    source_schema character varying(128),
+    source_table character varying(128),
+    source_observed_at timestamp with time zone
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_base.kb_tool_refs (
+    id text NOT NULL,
+    tenant_id text NOT NULL,
+    knowledge_base_id text NOT NULL,
+    tool_provider text DEFAULT 'business_domain'::text NOT NULL,
+    tool_id text NOT NULL,
+    params_override jsonb DEFAULT '{}'::jsonb NOT NULL,
+    enabled boolean DEFAULT true NOT NULL,
+    created_by text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    is_deleted smallint DEFAULT 0 NOT NULL,
+    CONSTRAINT kb_tool_refs_provider_ck CHECK ((tool_provider = 'business_domain'::text))
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_base.kb_tools (
@@ -314,7 +475,43 @@ CREATE TABLE IF NOT EXISTS knowledge_base.kb_tools (
     created_at timestamp without time zone DEFAULT now() NOT NULL,
     updated_at timestamp without time zone DEFAULT now() NOT NULL,
     is_deleted smallint DEFAULT 0 NOT NULL,
-    read_only boolean DEFAULT false NOT NULL
+    read_only boolean DEFAULT false NOT NULL,
+    kind text DEFAULT 'http'::text NOT NULL,
+    capability_json jsonb DEFAULT '{}'::jsonb NOT NULL,
+    config_shape_hash text DEFAULT ''::text NOT NULL,
+    last_test_at timestamp with time zone,
+    last_test_status text DEFAULT ''::text NOT NULL,
+    last_test_error_code text DEFAULT ''::text NOT NULL,
+    last_test_duration_ms integer,
+    last_test_config_shape_hash text DEFAULT ''::text NOT NULL,
+    CONSTRAINT kb_tools_kind_ck CHECK ((kind = ANY (ARRAY['http'::text, 'echo'::text, 'model'::text, 'vision'::text, 'ocr'::text, 'code'::text])))
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_base.kb_virtual_semantic_publications (
+    id character varying(64) NOT NULL,
+    tenant_id character varying(64) NOT NULL,
+    space_id character varying(64),
+    knowledge_base_id character varying(128) NOT NULL,
+    data_source_id character varying(64) NOT NULL,
+    engine character varying(32) DEFAULT 'postgres'::character varying NOT NULL,
+    schema_name character varying(128) NOT NULL,
+    table_allowlist jsonb DEFAULT '[]'::jsonb NOT NULL,
+    column_contract jsonb DEFAULT '{}'::jsonb NOT NULL,
+    join_allowlist jsonb DEFAULT '[]'::jsonb NOT NULL,
+    reader_role character varying(128) NOT NULL,
+    limits jsonb DEFAULT '{}'::jsonb NOT NULL,
+    status character varying(32) DEFAULT 'active'::character varying NOT NULL,
+    version integer DEFAULT 1 NOT NULL,
+    source_catalog_hash character varying(64),
+    published_by character varying(128),
+    published_at timestamp with time zone,
+    last_tested_at timestamp with time zone,
+    reason_code character varying(64),
+    reason text,
+    created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    is_deleted smallint DEFAULT 0 NOT NULL,
+    contract_meta jsonb DEFAULT '{}'::jsonb NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_base.knowledge_answer_feedback (
@@ -409,8 +606,6 @@ CREATE TABLE IF NOT EXISTS knowledge_base.knowledge_document_similarity_suggesti
     CONSTRAINT ck_kb_doc_sim_similarity CHECK (((similarity >= (0)::numeric) AND (similarity <= (1)::numeric)))
 );
 
-CREATE SEQUENCE IF NOT EXISTS knowledge_base.wiki_upload_seq AS bigint START WITH 4000000000000000;
-
 CREATE TABLE IF NOT EXISTS knowledge_base.knowledge_document_versions (
     id character varying(64) NOT NULL,
     tenant_id character varying(64) NOT NULL,
@@ -486,18 +681,18 @@ CREATE TABLE IF NOT EXISTS knowledge_base.knowledge_info (
     is_deleted smallint DEFAULT 0,
     ingest_backend character varying(32),
     ontology_compile_backend character varying(32),
-    wiki_generation_requested boolean DEFAULT true NOT NULL,
     similarity_check_enabled boolean DEFAULT false NOT NULL,
     similarity_check_threshold numeric(4,3),
     procedural_extract boolean,
     structured_enabled boolean DEFAULT false NOT NULL,
-    auto_publish_verified_tables boolean DEFAULT true NOT NULL,
     ontology_enabled boolean DEFAULT true NOT NULL,
     reasoning_enabled boolean DEFAULT false NOT NULL,
-    abstract_auto_incremental boolean DEFAULT true NOT NULL,
     extract_tool_calls boolean,
+    auto_publish_verified_tables boolean DEFAULT true NOT NULL,
+    abstract_auto_incremental boolean DEFAULT true NOT NULL,
+    wiki_generation_requested boolean DEFAULT true NOT NULL,
     CONSTRAINT ck_kb_similarity_threshold CHECK (((similarity_check_threshold IS NULL) OR ((similarity_check_threshold >= 0.500) AND (similarity_check_threshold <= 0.999)))),
-    CONSTRAINT ck_knowledge_info_kb_type CHECK (((kb_type)::text = ANY ((ARRAY['lightrag'::character varying, 'openkb'::character varying, 'jonex_wiki'::character varying])::text[])))
+    CONSTRAINT ck_knowledge_info_kb_type CHECK (((kb_type)::text = ANY ((ARRAY['lightrag'::character varying, 'openkb'::character varying, 'jonex_wiki'::character varying, 'jonex_logic'::character varying])::text[])))
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_base.knowledge_model_settings (
@@ -626,7 +821,7 @@ CREATE TABLE IF NOT EXISTS knowledge_base.lineage_edges (
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     last_seen_at timestamp with time zone,
     CONSTRAINT ck_lg_edge_columns_nonempty CHECK ((((from_column)::text <> ''::text) AND ((to_column)::text <> ''::text) AND ((data_source_id)::text <> ''::text))),
-    CONSTRAINT ck_lg_edge_origin CHECK (((origin)::text = ANY ((ARRAY['declared'::character varying, 'manual'::character varying, 'comment'::character varying, 'platform'::character varying, 'value'::character varying, 'derived'::character varying])::text[])))
+    CONSTRAINT ck_lg_edge_origin CHECK (((origin)::text = ANY (ARRAY[('declared'::character varying)::text, ('manual'::character varying)::text, ('comment'::character varying)::text, ('platform'::character varying)::text, ('value'::character varying)::text, ('derived'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_base.lineage_forbidden_pairs (
@@ -646,8 +841,8 @@ CREATE TABLE IF NOT EXISTS knowledge_base.lineage_forbidden_pairs (
     CONSTRAINT ck_lfp_distinct CHECK ((lower(btrim((table_a)::text)) <> lower(btrim((table_b)::text)))),
     CONSTRAINT ck_lfp_nonblank CHECK (((btrim((data_source_id)::text) <> ''::text) AND (btrim((table_a)::text) <> ''::text) AND (btrim((table_b)::text) <> ''::text))),
     CONSTRAINT ck_lfp_order CHECK ((lower(btrim((table_a)::text)) <= lower(btrim((table_b)::text)))),
-    CONSTRAINT ck_lfp_origin CHECK (((origin)::text = ANY ((ARRAY['manual'::character varying, 'derived'::character varying])::text[]))),
-    CONSTRAINT ck_lfp_status CHECK (((status)::text = ANY ((ARRAY['proposed'::character varying, 'active'::character varying, 'disabled'::character varying])::text[])))
+    CONSTRAINT ck_lfp_origin CHECK (((origin)::text = ANY (ARRAY[('manual'::character varying)::text, ('derived'::character varying)::text]))),
+    CONSTRAINT ck_lfp_status CHECK (((status)::text = ANY (ARRAY[('proposed'::character varying)::text, ('active'::character varying)::text, ('disabled'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_base.llm_wiki_schemas (
@@ -694,7 +889,24 @@ CREATE TABLE IF NOT EXISTS knowledge_base.metric_call_approvals (
     updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     is_deleted smallint DEFAULT 0 NOT NULL,
     expires_at timestamp with time zone,
-    CONSTRAINT ck_kb_metric_approval_status CHECK (((status)::text = ANY ((ARRAY['pending'::character varying, 'approved'::character varying, 'suspended'::character varying])::text[])))
+    CONSTRAINT ck_kb_metric_approval_status CHECK (((status)::text = ANY (ARRAY[('pending'::character varying)::text, ('approved'::character varying)::text, ('suspended'::character varying)::text])))
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_base.metric_proposals (
+    id character varying(64) NOT NULL,
+    tenant_id character varying(64) NOT NULL,
+    knowledge_base_id character varying(128) NOT NULL,
+    data_source_id character varying(128) DEFAULT ''::character varying NOT NULL,
+    name character varying(256) NOT NULL,
+    status character varying(32) DEFAULT 'pending'::character varying NOT NULL,
+    payload jsonb DEFAULT '{}'::jsonb NOT NULL,
+    created_by character varying(128) DEFAULT ''::character varying NOT NULL,
+    decided_by character varying(128),
+    decided_at timestamp with time zone,
+    decision_note text DEFAULT ''::text NOT NULL,
+    is_deleted smallint DEFAULT 0 NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_base.nl2sql_metric_shadow (
@@ -719,9 +931,9 @@ CREATE TABLE IF NOT EXISTS knowledge_base.nl2sql_metric_shadow (
     agreement character varying(32) NOT NULL,
     scene jsonb DEFAULT '{}'::jsonb NOT NULL,
     created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
-    CONSTRAINT ck_kb_n2s_shadow_agree CHECK (((agreement)::text = ANY ((ARRAY['main_failed_shadow_ok'::character varying, 'both_failed'::character varying, 'both_empty'::character varying, 'row_count_mismatch'::character varying, 'equal_scalar'::character varying, 'value_mismatch'::character varying, 'unknown'::character varying, 'not_comparable'::character varying])::text[]))),
-    CONSTRAINT ck_kb_n2s_shadow_main CHECK (((main_outcome)::text = ANY ((ARRAY['success'::character varying, 'failed'::character varying])::text[]))),
-    CONSTRAINT ck_kb_n2s_shadow_status CHECK (((status)::text = ANY ((ARRAY['no_metric'::character varying, 'not_executable'::character varying, 'compile_error'::character varying, 'exec_failed'::character varying, 'exec_ok'::character varying])::text[])))
+    CONSTRAINT ck_kb_n2s_shadow_agree CHECK (((agreement)::text = ANY (ARRAY[('main_failed_shadow_ok'::character varying)::text, ('both_failed'::character varying)::text, ('both_empty'::character varying)::text, ('row_count_mismatch'::character varying)::text, ('equal_scalar'::character varying)::text, ('value_mismatch'::character varying)::text, ('unknown'::character varying)::text, ('not_comparable'::character varying)::text]))),
+    CONSTRAINT ck_kb_n2s_shadow_main CHECK (((main_outcome)::text = ANY (ARRAY[('success'::character varying)::text, ('failed'::character varying)::text]))),
+    CONSTRAINT ck_kb_n2s_shadow_status CHECK (((status)::text = ANY (ARRAY[('no_metric'::character varying)::text, ('not_executable'::character varying)::text, ('compile_error'::character varying)::text, ('exec_failed'::character varying)::text, ('exec_ok'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_base.nl2sql_observations (
@@ -743,7 +955,7 @@ CREATE TABLE IF NOT EXISTS knowledge_base.nl2sql_observations (
     total_ms integer,
     precompile_violation character varying(32),
     precompile_retried boolean DEFAULT false NOT NULL,
-    CONSTRAINT ck_kb_n2s_obs_outcome CHECK (((outcome)::text = ANY ((ARRAY['success'::character varying, 'failed'::character varying])::text[])))
+    CONSTRAINT ck_kb_n2s_obs_outcome CHECK (((outcome)::text = ANY (ARRAY[('success'::character varying)::text, ('failed'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_base.nl2sql_verified_queries (
@@ -756,7 +968,6 @@ CREATE TABLE IF NOT EXISTS knowledge_base.nl2sql_verified_queries (
     questions jsonb DEFAULT '[]'::jsonb NOT NULL,
     sql_template text DEFAULT ''::text NOT NULL,
     params jsonb DEFAULT '[]'::jsonb NOT NULL,
-    expected_summary jsonb DEFAULT '{}'::jsonb NOT NULL,
     status character varying(16) DEFAULT 'draft'::character varying NOT NULL,
     version integer DEFAULT 1 NOT NULL,
     created_by character varying(64),
@@ -766,9 +977,10 @@ CREATE TABLE IF NOT EXISTS knowledge_base.nl2sql_verified_queries (
     is_deleted smallint DEFAULT 0 NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    expected_summary jsonb DEFAULT '{}'::jsonb NOT NULL,
     CONSTRAINT ck_n2s_vq_params CHECK ((jsonb_typeof(params) = 'array'::text)),
     CONSTRAINT ck_n2s_vq_questions CHECK (((jsonb_typeof(questions) = 'array'::text) AND (jsonb_array_length(questions) >= 1))),
-    CONSTRAINT ck_n2s_vq_status CHECK (((status)::text = ANY ((ARRAY['draft'::character varying, 'active'::character varying, 'retired'::character varying])::text[])))
+    CONSTRAINT ck_n2s_vq_status CHECK (((status)::text = ANY (ARRAY[('draft'::character varying)::text, ('active'::character varying)::text, ('retired'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_base.ontology_abstract_schemas (
@@ -784,6 +996,33 @@ CREATE TABLE IF NOT EXISTS knowledge_base.ontology_abstract_schemas (
     is_deleted smallint DEFAULT 0 NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_base.ontology_axioms (
+    id character varying(64) NOT NULL,
+    tenant_id character varying(64) NOT NULL,
+    knowledge_base_id character varying(128) NOT NULL,
+    axiom_key character varying(64) NOT NULL,
+    kind character varying(32) NOT NULL,
+    subject jsonb DEFAULT '{}'::jsonb NOT NULL,
+    object jsonb,
+    chain jsonb DEFAULT '[]'::jsonb NOT NULL,
+    facets jsonb DEFAULT '[]'::jsonb NOT NULL,
+    status character varying(16) DEFAULT 'active'::character varying NOT NULL,
+    source character varying(16) DEFAULT 'imported'::character varying NOT NULL,
+    origin character varying(16) DEFAULT 'imported'::character varying NOT NULL,
+    module character varying(64),
+    content_revision integer DEFAULT 1 NOT NULL,
+    content_hash character varying(64),
+    description text,
+    created_by character varying(64),
+    updated_by character varying(64),
+    is_deleted smallint DEFAULT 0 NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_ontology_axioms_origin CHECK (((origin)::text = ANY ((ARRAY['studio'::character varying, 'platform'::character varying, 'imported'::character varying])::text[]))),
+    CONSTRAINT ck_ontology_axioms_source CHECK (((source)::text = ANY ((ARRAY['manual'::character varying, 'imported'::character varying, 'extracted'::character varying])::text[]))),
+    CONSTRAINT ck_ontology_axioms_status CHECK (((status)::text = ANY ((ARRAY['active'::character varying, 'inactive'::character varying])::text[])))
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_base.ontology_compiled_schemas (
@@ -838,7 +1077,126 @@ CREATE TABLE IF NOT EXISTS knowledge_base.ontology_data_alignment (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT ck_oda_nonblank CHECK (((btrim((doc_type)::text) <> ''::text) AND (btrim((data_source_id)::text) <> ''::text) AND (btrim((entity_name)::text) <> ''::text))),
-    CONSTRAINT ck_oda_status CHECK (((status)::text = ANY ((ARRAY['proposed'::character varying, 'active'::character varying, 'rejected'::character varying])::text[])))
+    CONSTRAINT ck_oda_status CHECK (((status)::text = ANY (ARRAY[('proposed'::character varying)::text, ('active'::character varying)::text, ('rejected'::character varying)::text])))
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_base.ontology_reasoning_rules (
+    id character varying(64) NOT NULL,
+    tenant_id character varying(64) NOT NULL,
+    knowledge_base_id character varying(128) NOT NULL,
+    rule_key character varying(64) NOT NULL,
+    name character varying(128) NOT NULL,
+    text text NOT NULL,
+    premises jsonb DEFAULT '[]'::jsonb NOT NULL,
+    conclusion jsonb DEFAULT '{}'::jsonb NOT NULL,
+    status character varying(16) DEFAULT 'active'::character varying NOT NULL,
+    rule_mode character varying(16) DEFAULT 'dsl'::character varying NOT NULL,
+    structured_rule jsonb,
+    origin character varying(16) DEFAULT 'imported'::character varying NOT NULL,
+    module character varying(64),
+    content_revision integer DEFAULT 1 NOT NULL,
+    content_hash character varying(64),
+    description text,
+    created_by character varying(64),
+    updated_by character varying(64),
+    is_deleted smallint DEFAULT 0 NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_ontology_reasoning_rules_origin CHECK (((origin)::text = ANY ((ARRAY['studio'::character varying, 'platform'::character varying, 'imported'::character varying])::text[]))),
+    CONSTRAINT ck_ontology_reasoning_rules_status CHECK (((status)::text = ANY ((ARRAY['active'::character varying, 'inactive'::character varying])::text[]))),
+    CONSTRAINT ck_ontology_reasoning_rules_mode CHECK (((rule_mode)::text = ANY ((ARRAY['structured'::character varying, 'dsl'::character varying])::text[])))
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_base.ontology_object_defs (
+    id character varying(64) NOT NULL,
+    tenant_id character varying(64) NOT NULL,
+    knowledge_base_id character varying(128) NOT NULL,
+    code character varying(128) NOT NULL,
+    name character varying(128) NOT NULL,
+    description text,
+    category character varying(16) DEFAULT 'entity'::character varying NOT NULL,
+    requirement text,
+    parent_codes jsonb DEFAULT '[]'::jsonb NOT NULL,
+    is_builtin boolean DEFAULT false NOT NULL,
+    sort_order integer DEFAULT 0 NOT NULL,
+    extras jsonb DEFAULT '{}'::jsonb NOT NULL,
+    created_by character varying(64),
+    updated_by character varying(64),
+    is_deleted smallint DEFAULT 0 NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ontology_object_defs_pkey PRIMARY KEY (id),
+    CONSTRAINT ck_ontology_object_defs_category CHECK (((category)::text = ANY ((ARRAY['entity'::character varying, 'skill'::character varying, 'action'::character varying])::text[])))
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_base.ontology_attribute_defs (
+    id character varying(64) NOT NULL,
+    tenant_id character varying(64) NOT NULL,
+    knowledge_base_id character varying(128) NOT NULL,
+    object_id character varying(64) NOT NULL,
+    code character varying(128) NOT NULL,
+    name character varying(128) NOT NULL,
+    description text,
+    data_type character varying(16) DEFAULT 'string'::character varying NOT NULL,
+    required boolean DEFAULT false NOT NULL,
+    is_builtin boolean DEFAULT false NOT NULL,
+    parent_attributes jsonb DEFAULT '[]'::jsonb NOT NULL,
+    enum_values jsonb DEFAULT '[]'::jsonb NOT NULL,
+    sort_order integer DEFAULT 0 NOT NULL,
+    extras jsonb DEFAULT '{}'::jsonb NOT NULL,
+    created_by character varying(64),
+    updated_by character varying(64),
+    is_deleted smallint DEFAULT 0 NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ontology_attribute_defs_pkey PRIMARY KEY (id),
+    CONSTRAINT ck_ontology_attribute_defs_data_type CHECK (((data_type)::text = ANY ((ARRAY['string'::character varying, 'text'::character varying, 'number'::character varying, 'date'::character varying, 'enum'::character varying, 'boolean'::character varying])::text[])))
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_base.ontology_relation_defs (
+    id character varying(64) NOT NULL,
+    tenant_id character varying(64) NOT NULL,
+    knowledge_base_id character varying(128) NOT NULL,
+    code character varying(128) NOT NULL,
+    name character varying(128) NOT NULL,
+    description text,
+    source_codes jsonb DEFAULT '[]'::jsonb NOT NULL,
+    target_codes jsonb DEFAULT '[]'::jsonb NOT NULL,
+    cardinality character varying(16) DEFAULT 'custom'::character varying NOT NULL,
+    inverse_code character varying(128),
+    enabled boolean DEFAULT true NOT NULL,
+    sort_order integer DEFAULT 0 NOT NULL,
+    extras jsonb DEFAULT '{}'::jsonb NOT NULL,
+    created_by character varying(64),
+    updated_by character varying(64),
+    is_deleted smallint DEFAULT 0 NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ontology_relation_defs_pkey PRIMARY KEY (id),
+    CONSTRAINT ck_ontology_relation_defs_cardinality CHECK (((cardinality)::text = ANY ((ARRAY['one_to_one'::character varying, 'one_to_many'::character varying, 'many_to_one'::character varying, 'many_to_many'::character varying, 'custom'::character varying])::text[])))
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_base.ontology_constraint_defs (
+    id character varying(64) NOT NULL,
+    tenant_id character varying(64) NOT NULL,
+    knowledge_base_id character varying(128) NOT NULL,
+    name character varying(128) NOT NULL,
+    target_type character varying(16) NOT NULL,
+    targets jsonb DEFAULT '[]'::jsonb NOT NULL,
+    constraint_type character varying(32) NOT NULL,
+    status character varying(16) DEFAULT 'active'::character varying NOT NULL,
+    expression text,
+    suggestion text,
+    extras jsonb DEFAULT '{}'::jsonb NOT NULL,
+    created_by character varying(64),
+    updated_by character varying(64),
+    is_deleted smallint DEFAULT 0 NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ontology_constraint_defs_pkey PRIMARY KEY (id),
+    CONSTRAINT ck_ontology_constraint_defs_target_type CHECK (((target_type)::text = ANY ((ARRAY['object'::character varying, 'attribute'::character varying, 'relation'::character varying])::text[]))),
+    CONSTRAINT ck_ontology_constraint_defs_type CHECK (((constraint_type)::text = ANY ((ARRAY['mutually_exclusive'::character varying, 'value_range'::character varying, 'unique'::character varying, 'required'::character varying, 'custom'::character varying, 'cardinality'::character varying, 'relation_validity'::character varying, 'enum'::character varying])::text[]))),
+    CONSTRAINT ck_ontology_constraint_defs_status CHECK (((status)::text = ANY ((ARRAY['active'::character varying, 'inactive'::character varying])::text[])))
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_base.ontology_synonyms (
@@ -879,8 +1237,6 @@ CREATE TABLE IF NOT EXISTS knowledge_base.ontology_tool_bindings (
     knowledge_base_id character varying(128) NOT NULL,
     entity_type character varying(32) NOT NULL,
     canonical_name character varying(512) NOT NULL,
-    tool_source character varying(16) DEFAULT 'platform'::character varying NOT NULL,
-    tool_name character varying(128) NOT NULL,
     param_mapping jsonb DEFAULT '{}'::jsonb NOT NULL,
     enabled boolean DEFAULT true NOT NULL,
     created_by character varying(64),
@@ -889,8 +1245,11 @@ CREATE TABLE IF NOT EXISTS knowledge_base.ontology_tool_bindings (
     updated_at timestamp without time zone DEFAULT now() NOT NULL,
     is_deleted smallint DEFAULT 0 NOT NULL,
     qa_callable boolean DEFAULT false NOT NULL,
-    CONSTRAINT ck_ontology_tool_bindings_entity_type CHECK (((entity_type)::text = ANY ((ARRAY['Skill'::character varying, 'Action'::character varying])::text[]))),
-    CONSTRAINT ck_ontology_tool_bindings_tool_source CHECK (((tool_source)::text = ANY ((ARRAY['platform'::character varying, 'kb'::character varying])::text[])))
+    tool_provider text,
+    tool_id text,
+    reference_id text,
+    CONSTRAINT ck_ontology_tool_bindings_entity_type CHECK (((entity_type)::text = ANY (ARRAY[('Skill'::character varying)::text, ('Action'::character varying)::text]))),
+    CONSTRAINT ontology_tool_bindings_target_ck CHECK (((((tool_provider = 'knowledge_base'::text) AND (tool_id IS NOT NULL) AND (reference_id IS NULL)) OR ((tool_provider = 'business_domain'::text) AND (tool_id IS NOT NULL) AND (reference_id IS NOT NULL))) IS TRUE))
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_base.processing_task_event (
@@ -992,9 +1351,9 @@ CREATE TABLE IF NOT EXISTS knowledge_base.semantic_versions (
     note text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     activated_at timestamp with time zone,
-    CONSTRAINT ck_evo_version_scope CHECK (((scope)::text = ANY ((ARRAY['abstract'::character varying, 'synonym'::character varying, 'compiled'::character varying])::text[]))),
-    CONSTRAINT ck_evo_version_shape CHECK (((((scope)::text = ANY ((ARRAY['abstract'::character varying, 'synonym'::character varying])::text[])) AND (data_source_id IS NULL)) OR (((scope)::text = 'compiled'::text) AND (data_source_id IS NOT NULL)))),
-    CONSTRAINT ck_evo_version_status CHECK (((status)::text = ANY ((ARRAY['candidate'::character varying, 'active'::character varying, 'superseded'::character varying, 'rejected'::character varying])::text[])))
+    CONSTRAINT ck_evo_version_scope CHECK (((scope)::text = ANY (ARRAY[('abstract'::character varying)::text, ('synonym'::character varying)::text, ('compiled'::character varying)::text]))),
+    CONSTRAINT ck_evo_version_shape CHECK (((((scope)::text = ANY (ARRAY[('abstract'::character varying)::text, ('synonym'::character varying)::text])) AND (data_source_id IS NULL)) OR (((scope)::text = 'compiled'::text) AND (data_source_id IS NOT NULL)))),
+    CONSTRAINT ck_evo_version_status CHECK (((status)::text = ANY (ARRAY[('candidate'::character varying)::text, ('active'::character varying)::text, ('superseded'::character varying)::text, ('rejected'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_base.semantic_versions_archive (
@@ -1015,9 +1374,9 @@ CREATE TABLE IF NOT EXISTS knowledge_base.semantic_versions_archive (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     activated_at timestamp with time zone,
     archived_at timestamp with time zone NOT NULL,
-    CONSTRAINT ck_evo_version_archive_scope CHECK (((scope)::text = ANY ((ARRAY['abstract'::character varying, 'synonym'::character varying, 'compiled'::character varying])::text[]))),
-    CONSTRAINT ck_evo_version_archive_shape CHECK (((((scope)::text = ANY ((ARRAY['abstract'::character varying, 'synonym'::character varying])::text[])) AND (data_source_id IS NULL)) OR (((scope)::text = 'compiled'::text) AND (data_source_id IS NOT NULL)))),
-    CONSTRAINT ck_evo_version_archive_status CHECK (((status)::text = ANY ((ARRAY['candidate'::character varying, 'active'::character varying, 'superseded'::character varying, 'rejected'::character varying])::text[])))
+    CONSTRAINT ck_evo_version_archive_scope CHECK (((scope)::text = ANY (ARRAY[('abstract'::character varying)::text, ('synonym'::character varying)::text, ('compiled'::character varying)::text]))),
+    CONSTRAINT ck_evo_version_archive_shape CHECK (((((scope)::text = ANY (ARRAY[('abstract'::character varying)::text, ('synonym'::character varying)::text])) AND (data_source_id IS NULL)) OR (((scope)::text = 'compiled'::text) AND (data_source_id IS NOT NULL)))),
+    CONSTRAINT ck_evo_version_archive_status CHECK (((status)::text = ANY (ARRAY[('candidate'::character varying)::text, ('active'::character varying)::text, ('superseded'::character varying)::text, ('rejected'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_base.service_api_keys (
@@ -1080,7 +1439,7 @@ CREATE TABLE IF NOT EXISTS knowledge_base.space_permissions (
     created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
     updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
     is_deleted smallint DEFAULT 0,
-    CONSTRAINT ck_kb_spp_role CHECK (((role)::text = ANY ((ARRAY['space_manager'::character varying, 'member'::character varying])::text[])))
+    CONSTRAINT ck_kb_spp_role CHECK (((role)::text = ANY (ARRAY[('space_manager'::character varying)::text, ('member'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_base.spaces (
@@ -1107,6 +1466,17 @@ CREATE TABLE IF NOT EXISTS knowledge_base.tags (
     created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     is_deleted smallint DEFAULT 0 NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_base.task_center_cleanup_outbox (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    tenant_id character varying(64) NOT NULL,
+    task_id character varying(64) NOT NULL,
+    attempts integer DEFAULT 0 NOT NULL,
+    next_attempt_at timestamp with time zone DEFAULT now() NOT NULL,
+    last_error text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS knowledge_base.task_center_documents (
@@ -1150,11 +1520,73 @@ CREATE TABLE IF NOT EXISTS knowledge_base.task_execution_registry (
     updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS knowledge_base.wiki_authored_assets (
+    tenant_id character varying(128) NOT NULL,
+    knowledge_base_id character varying(128) NOT NULL,
+    asset_id character varying(64) NOT NULL,
+    filename character varying(255) NOT NULL,
+    media_type character varying(32) NOT NULL,
+    content bytea NOT NULL,
+    actor_id character varying(128) NOT NULL,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_base.wiki_authored_drafts (
+    tenant_id character varying(128) NOT NULL,
+    knowledge_base_id character varying(128) NOT NULL,
+    path character varying(512) NOT NULL,
+    revision integer NOT NULL,
+    base_revision character varying(64) NOT NULL,
+    actor_id character varying(128) NOT NULL,
+    recent_revisions jsonb,
+    change jsonb,
+    updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_base.wiki_authored_publications (
+    tenant_id character varying(128) NOT NULL,
+    knowledge_base_id character varying(128) NOT NULL,
+    request_id character varying(64) NOT NULL,
+    actor_id character varying(128) NOT NULL,
+    confirmation jsonb NOT NULL,
+    payload jsonb NOT NULL,
+    result jsonb,
+    error text,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_base.wiki_source_changes (
+    tenant_id character varying(128) NOT NULL,
+    knowledge_base_id character varying(128) NOT NULL,
+    change_id character varying(64) NOT NULL,
+    parent_bundle character varying(64) NOT NULL,
+    status character varying(16) NOT NULL,
+    added_sources jsonb NOT NULL,
+    removed_sources jsonb NOT NULL,
+    delivery jsonb,
+    actor_id character varying(128) NOT NULL,
+    compile_task_id character varying(128),
+    published_bundle character varying(64),
+    error text,
+    created_at timestamp with time zone NOT NULL,
+    expires_at timestamp with time zone NOT NULL
+);
+
+CREATE SEQUENCE IF NOT EXISTS knowledge_base.wiki_upload_seq
+    START WITH 4000000000000000
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
 ALTER TABLE ONLY knowledge_base.llm_wiki_schemas ALTER COLUMN id SET DEFAULT nextval('knowledge_base.llm_wiki_schemas_id_seq'::regclass);
 
 ALTER TABLE ONLY knowledge_base.ontology_compiled_schemas ALTER COLUMN id SET DEFAULT nextval('knowledge_base.ontology_compiled_schemas_id_seq'::regclass);
 
 ALTER TABLE ONLY knowledge_base.ontology_template_bindings ALTER COLUMN id SET DEFAULT nextval('knowledge_base.ontology_template_bindings_id_seq'::regclass);
+
+ALTER TABLE ONLY knowledge_base.abstract_landing_runs
+    ADD CONSTRAINT abstract_landing_runs_pkey PRIMARY KEY (id);
 
 ALTER TABLE ONLY knowledge_base.abstract_schema_save_history
     ADD CONSTRAINT abstract_schema_save_history_pkey PRIMARY KEY (id);
@@ -1207,11 +1639,38 @@ ALTER TABLE ONLY knowledge_base.governance_tag_defs
 ALTER TABLE ONLY knowledge_base.governance_user_clearance
     ADD CONSTRAINT governance_user_clearance_pkey PRIMARY KEY (id);
 
+ALTER TABLE ONLY knowledge_base.join_proposals
+    ADD CONSTRAINT join_proposals_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY knowledge_base.kb_data_ingestion_runs
+    ADD CONSTRAINT kb_data_ingestion_runs_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY knowledge_base.kb_data_ingestion_runs
+    ADD CONSTRAINT kb_data_ingestion_runs_tenant_id_knowledge_base_id_asset_id_key UNIQUE (tenant_id, knowledge_base_id, asset_id, source_hash, table_sig, table_index);
+
+ALTER TABLE ONLY knowledge_base.kb_data_transformation_versions
+    ADD CONSTRAINT kb_data_transformation_versio_tenant_id_knowledge_base_id_a_key UNIQUE (tenant_id, knowledge_base_id, asset_id, version);
+
+ALTER TABLE ONLY knowledge_base.kb_data_transformation_versions
+    ADD CONSTRAINT kb_data_transformation_versions_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY knowledge_base.kb_managed_ingestion_batches
+    ADD CONSTRAINT kb_managed_ingestion_batches_pkey PRIMARY KEY (id);
+
 ALTER TABLE ONLY knowledge_base.kb_permissions
     ADD CONSTRAINT kb_permissions_pkey PRIMARY KEY (id);
 
+ALTER TABLE ONLY knowledge_base.kb_semantic_publications
+    ADD CONSTRAINT kb_semantic_publications_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY knowledge_base.kb_tool_refs
+    ADD CONSTRAINT kb_tool_refs_pkey PRIMARY KEY (id);
+
 ALTER TABLE ONLY knowledge_base.kb_tools
     ADD CONSTRAINT kb_tools_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY knowledge_base.kb_virtual_semantic_publications
+    ADD CONSTRAINT kb_virtual_semantic_publications_pkey PRIMARY KEY (id);
 
 ALTER TABLE ONLY knowledge_base.knowledge_answer_feedback_event
     ADD CONSTRAINT knowledge_answer_feedback_event_pkey PRIMARY KEY (id);
@@ -1267,6 +1726,9 @@ ALTER TABLE ONLY knowledge_base.llm_wiki_schemas
 ALTER TABLE ONLY knowledge_base.metric_call_approvals
     ADD CONSTRAINT metric_call_approvals_pkey PRIMARY KEY (id);
 
+ALTER TABLE ONLY knowledge_base.metric_proposals
+    ADD CONSTRAINT metric_proposals_pkey PRIMARY KEY (id);
+
 ALTER TABLE ONLY knowledge_base.nl2sql_metric_shadow
     ADD CONSTRAINT nl2sql_metric_shadow_pkey PRIMARY KEY (id);
 
@@ -1279,11 +1741,17 @@ ALTER TABLE ONLY knowledge_base.nl2sql_verified_queries
 ALTER TABLE ONLY knowledge_base.ontology_abstract_schemas
     ADD CONSTRAINT ontology_abstract_schemas_pkey PRIMARY KEY (id);
 
+ALTER TABLE ONLY knowledge_base.ontology_axioms
+    ADD CONSTRAINT ontology_axioms_pkey PRIMARY KEY (id);
+
 ALTER TABLE ONLY knowledge_base.ontology_compiled_schemas
     ADD CONSTRAINT ontology_compiled_schemas_pkey PRIMARY KEY (id);
 
 ALTER TABLE ONLY knowledge_base.ontology_data_alignment
     ADD CONSTRAINT ontology_data_alignment_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY knowledge_base.ontology_reasoning_rules
+    ADD CONSTRAINT ontology_reasoning_rules_pkey PRIMARY KEY (id);
 
 ALTER TABLE ONLY knowledge_base.ontology_synonyms
     ADD CONSTRAINT ontology_synonyms_pkey PRIMARY KEY (id);
@@ -1299,6 +1767,9 @@ ALTER TABLE ONLY knowledge_base.ontology_tool_bindings
 
 ALTER TABLE ONLY knowledge_base.task_center_documents
     ADD CONSTRAINT pk_kb_tc_documents PRIMARY KEY (document_id);
+
+ALTER TABLE ONLY knowledge_base.task_center_documents
+    ADD CONSTRAINT ck_tcd_step_timeout_positive CHECK ((step_timeout_seconds > 0));
 
 ALTER TABLE ONLY knowledge_base.task_execution_registry
     ADD CONSTRAINT pk_kb_tc_execution_registry PRIMARY KEY (execution_id);
@@ -1345,6 +1816,9 @@ ALTER TABLE ONLY knowledge_base.spaces
 ALTER TABLE ONLY knowledge_base.tags
     ADD CONSTRAINT tags_pkey PRIMARY KEY (id);
 
+ALTER TABLE ONLY knowledge_base.task_center_cleanup_outbox
+    ADD CONSTRAINT task_center_cleanup_outbox_pkey PRIMARY KEY (id);
+
 ALTER TABLE ONLY knowledge_base.evolution_candidates
     ADD CONSTRAINT uq_evo_candidate_no UNIQUE (run_id, candidate_no);
 
@@ -1356,6 +1830,20 @@ ALTER TABLE ONLY knowledge_base.knowledge_document_versions
 
 ALTER TABLE ONLY knowledge_base.processing_task_event
     ADD CONSTRAINT uq_pte_task UNIQUE (tenant_id, processing_task_id);
+
+ALTER TABLE ONLY knowledge_base.wiki_authored_assets
+    ADD CONSTRAINT wiki_authored_assets_pkey PRIMARY KEY (tenant_id, knowledge_base_id, asset_id);
+
+ALTER TABLE ONLY knowledge_base.wiki_authored_drafts
+    ADD CONSTRAINT wiki_authored_drafts_pkey PRIMARY KEY (tenant_id, knowledge_base_id, path);
+
+ALTER TABLE ONLY knowledge_base.wiki_authored_publications
+    ADD CONSTRAINT wiki_authored_publications_pkey PRIMARY KEY (tenant_id, knowledge_base_id, request_id);
+
+ALTER TABLE ONLY knowledge_base.wiki_source_changes
+    ADD CONSTRAINT wiki_source_changes_pkey PRIMARY KEY (tenant_id, knowledge_base_id, change_id);
+
+CREATE INDEX IF NOT EXISTS idx_alr_kb ON knowledge_base.abstract_landing_runs USING btree (tenant_id, knowledge_base_id, created_at DESC);
 
 CREATE INDEX IF NOT EXISTS idx_ase_asset ON knowledge_base.asset_status_event USING btree (asset_id);
 
@@ -1383,6 +1871,10 @@ CREATE INDEX IF NOT EXISTS idx_gov_label_scope ON knowledge_base.governance_labe
 
 CREATE INDEX IF NOT EXISTS idx_gov_policy_scope ON knowledge_base.governance_policies USING btree (tenant_id, knowledge_base_id, enabled) WHERE (is_deleted = 0);
 
+CREATE INDEX IF NOT EXISTS idx_join_proposals_kb ON knowledge_base.join_proposals USING btree (tenant_id, knowledge_base_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_join_proposals_status ON knowledge_base.join_proposals USING btree (tenant_id, knowledge_base_id, status);
+
 CREATE INDEX IF NOT EXISTS idx_kb_answer_feedback_event_history ON knowledge_base.knowledge_answer_feedback_event USING btree (history_id, version DESC);
 
 CREATE INDEX IF NOT EXISTS idx_kb_answer_feedback_event_request ON knowledge_base.knowledge_answer_feedback_event USING btree (request_id);
@@ -1395,7 +1887,17 @@ CREATE INDEX IF NOT EXISTS idx_kb_answer_feedback_tenant_time ON knowledge_base.
 
 CREATE INDEX IF NOT EXISTS idx_kb_answer_feedback_tenant_user ON knowledge_base.knowledge_answer_feedback USING btree (tenant_id, user_id);
 
+CREATE INDEX IF NOT EXISTS idx_kb_data_runs_asset ON knowledge_base.kb_data_ingestion_runs USING btree (tenant_id, knowledge_base_id, asset_id);
+
+CREATE INDEX IF NOT EXISTS idx_kb_data_runs_doc ON knowledge_base.kb_data_ingestion_runs USING btree (tenant_id, knowledge_base_id, document_id);
+
+CREATE INDEX IF NOT EXISTS idx_kb_data_runs_kb ON knowledge_base.kb_data_ingestion_runs USING btree (tenant_id, knowledge_base_id);
+
+CREATE INDEX IF NOT EXISTS idx_kb_data_runs_task ON knowledge_base.kb_data_ingestion_runs USING btree (task_center_task_id) WHERE (task_center_task_id IS NOT NULL);
+
 CREATE INDEX IF NOT EXISTS idx_kb_data_sources_kb ON knowledge_base.knowledge_data_sources USING btree (tenant_id, knowledge_base_id, is_deleted);
+
+CREATE INDEX IF NOT EXISTS idx_kb_data_versions_asset ON knowledge_base.kb_data_transformation_versions USING btree (tenant_id, knowledge_base_id, asset_id, version DESC);
 
 CREATE INDEX IF NOT EXISTS idx_kb_doc_archive_scan ON knowledge_base.knowledge_documents USING btree (tenant_id, status, archived_at) WHERE ((is_deleted = 0) AND (archived_at IS NOT NULL));
 
@@ -1453,6 +1955,14 @@ CREATE INDEX IF NOT EXISTS idx_kb_hist_tenant_user_time ON knowledge_base.knowle
 
 CREATE INDEX IF NOT EXISTS idx_kb_is_deleted ON knowledge_base.knowledge_info USING btree (is_deleted);
 
+CREATE INDEX IF NOT EXISTS idx_kb_managed_batch_asset ON knowledge_base.kb_managed_ingestion_batches USING btree (tenant_id, knowledge_base_id, asset_id);
+
+CREATE INDEX IF NOT EXISTS idx_kb_managed_batch_ds ON knowledge_base.kb_managed_ingestion_batches USING btree (tenant_id, knowledge_base_id, data_source_id);
+
+CREATE INDEX IF NOT EXISTS idx_kb_managed_batch_kb ON knowledge_base.kb_managed_ingestion_batches USING btree (tenant_id, knowledge_base_id);
+
+CREATE INDEX IF NOT EXISTS idx_kb_managed_batch_snapshot ON knowledge_base.kb_managed_ingestion_batches USING btree (tenant_id, knowledge_base_id, data_source_id, asset_id, source_snapshot_hash) WHERE (source_snapshot_hash IS NOT NULL);
+
 CREATE INDEX IF NOT EXISTS idx_kb_metric_approval_status ON knowledge_base.metric_call_approvals USING btree (tenant_id, knowledge_base_id, status);
 
 CREATE INDEX IF NOT EXISTS idx_kb_n2s_obs_ds ON knowledge_base.nl2sql_observations USING btree (data_source_id, created_at);
@@ -1488,6 +1998,10 @@ CREATE INDEX IF NOT EXISTS idx_kb_sc_is_deleted ON knowledge_base.service_config
 CREATE INDEX IF NOT EXISTS idx_kb_sc_service ON knowledge_base.service_configs USING btree (service_id);
 
 CREATE INDEX IF NOT EXISTS idx_kb_sc_tenant ON knowledge_base.service_configs USING btree (tenant_id);
+
+CREATE INDEX IF NOT EXISTS idx_kb_semantic_pub_ds ON knowledge_base.kb_semantic_publications USING btree (tenant_id, knowledge_base_id, data_source_id) WHERE (data_source_id IS NOT NULL);
+
+CREATE INDEX IF NOT EXISTS idx_kb_semantic_pub_kb ON knowledge_base.kb_semantic_publications USING btree (tenant_id, knowledge_base_id);
 
 CREATE INDEX IF NOT EXISTS idx_kb_skb_is_deleted ON knowledge_base.service_knowledge_bases USING btree (is_deleted);
 
@@ -1529,6 +2043,10 @@ CREATE INDEX IF NOT EXISTS idx_kb_tenant ON knowledge_base.knowledge_info USING 
 
 CREATE INDEX IF NOT EXISTS idx_kb_tools_tenant_kb ON knowledge_base.kb_tools USING btree (tenant_id, knowledge_base_id, is_deleted);
 
+CREATE INDEX IF NOT EXISTS idx_kb_virtual_pub_ds ON knowledge_base.kb_virtual_semantic_publications USING btree (tenant_id, knowledge_base_id, data_source_id);
+
+CREATE INDEX IF NOT EXISTS idx_kb_virtual_pub_kb ON knowledge_base.kb_virtual_semantic_publications USING btree (tenant_id, knowledge_base_id);
+
 CREATE INDEX IF NOT EXISTS idx_kds_connection ON knowledge_base.knowledge_data_sources USING btree (tenant_id, connection_id) WHERE (connection_id IS NOT NULL);
 
 CREATE INDEX IF NOT EXISTS idx_kps_kb ON knowledge_base.knowledge_parser_settings USING btree (tenant_id, knowledge_base_id, is_deleted);
@@ -1540,6 +2058,10 @@ CREATE INDEX IF NOT EXISTS idx_lfp_scope ON knowledge_base.lineage_forbidden_pai
 CREATE INDEX IF NOT EXISTS idx_lg_edge_scope ON knowledge_base.lineage_edges USING btree (tenant_id, knowledge_base_id, data_source_id) WHERE (is_deleted = 0);
 
 CREATE INDEX IF NOT EXISTS idx_llm_wiki_schema_kb ON knowledge_base.llm_wiki_schemas USING btree (tenant_id, knowledge_base_id, schema_version);
+
+CREATE INDEX IF NOT EXISTS idx_metric_proposals_kb ON knowledge_base.metric_proposals USING btree (tenant_id, knowledge_base_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_metric_proposals_status ON knowledge_base.metric_proposals USING btree (tenant_id, knowledge_base_id, status);
 
 CREATE INDEX IF NOT EXISTS idx_n2s_obs_tenant_kb_time ON knowledge_base.nl2sql_observations USING btree (tenant_id, knowledge_base_id, created_at DESC);
 
@@ -1558,6 +2080,10 @@ CREATE INDEX IF NOT EXISTS idx_ocs_tenant_kb ON knowledge_base.ontology_compiled
 CREATE INDEX IF NOT EXISTS idx_oda_scope ON knowledge_base.ontology_data_alignment USING btree (tenant_id, knowledge_base_id, status);
 
 CREATE INDEX IF NOT EXISTS idx_ont_tool_bindings_tenant_kb ON knowledge_base.ontology_tool_bindings USING btree (tenant_id, knowledge_base_id, is_deleted);
+
+CREATE INDEX IF NOT EXISTS idx_ontology_axioms_kb ON knowledge_base.ontology_axioms USING btree (tenant_id, knowledge_base_id, status);
+
+CREATE INDEX IF NOT EXISTS idx_ontology_reasoning_rules_kb ON knowledge_base.ontology_reasoning_rules USING btree (tenant_id, knowledge_base_id, status);
 
 CREATE INDEX IF NOT EXISTS idx_otb_tenant_template ON knowledge_base.ontology_template_bindings USING btree (tenant_id, template_domain_id, template_scenario_id);
 
@@ -1621,13 +2147,23 @@ CREATE INDEX IF NOT EXISTS ix_kb_tc_doc_kb ON knowledge_base.task_center_documen
 
 CREATE INDEX IF NOT EXISTS ix_kb_tc_doc_state ON knowledge_base.task_center_documents USING btree (state);
 
+CREATE INDEX IF NOT EXISTS ix_ontology_compiled_schemas_data_source_id ON knowledge_base.ontology_compiled_schemas USING btree (data_source_id);
+
+CREATE INDEX IF NOT EXISTS ix_tc_cleanup_outbox_due ON knowledge_base.task_center_cleanup_outbox USING btree (next_attempt_at);
+
+CREATE INDEX IF NOT EXISTS kb_tool_refs_by_kb ON knowledge_base.kb_tool_refs USING btree (tenant_id, knowledge_base_id) WHERE (is_deleted = 0);
+
+CREATE UNIQUE INDEX IF NOT EXISTS kb_tool_refs_uq ON knowledge_base.kb_tool_refs USING btree (tenant_id, knowledge_base_id, tool_provider, tool_id) WHERE (is_deleted = 0);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_abstract_landing_runs_active ON knowledge_base.abstract_landing_runs USING btree (tenant_id, knowledge_base_id) WHERE (((status)::text = ANY ((ARRAY['queued'::character varying, 'running'::character varying])::text[])) AND (is_deleted = 0));
+
 CREATE UNIQUE INDEX IF NOT EXISTS uq_evo_adopt_request ON knowledge_base.evolution_runs USING btree (tenant_id, adopt_request_id) WHERE (adopt_request_id IS NOT NULL);
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_evo_case_name ON knowledge_base.evolution_corpus_cases USING btree (tenant_id, name);
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_evo_corpus_version_active ON knowledge_base.evolution_corpus_versions USING btree (tenant_id, knowledge_base_id, data_source_id) WHERE ((status)::text = 'active'::text);
 
-CREATE UNIQUE INDEX IF NOT EXISTS uq_evo_run_active ON knowledge_base.evolution_runs USING btree (tenant_id) WHERE ((status)::text = ANY ((ARRAY['queued'::character varying, 'running'::character varying])::text[]));
+CREATE UNIQUE INDEX IF NOT EXISTS uq_evo_run_active ON knowledge_base.evolution_runs USING btree (tenant_id) WHERE ((status)::text = ANY (ARRAY[('queued'::character varying)::text, ('running'::character varying)::text]));
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_evo_run_request ON knowledge_base.evolution_runs USING btree (tenant_id, request_id) WHERE (request_id IS NOT NULL);
 
@@ -1657,11 +2193,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_kb_model_settings_scope ON knowledge_base.k
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_kb_qimg_tenant_user_sha ON knowledge_base.knowledge_query_images USING btree (tenant_id, user_id, sha256) WHERE (is_deleted = 0);
 
+CREATE UNIQUE INDEX IF NOT EXISTS uq_kb_semantic_pub_active ON knowledge_base.kb_semantic_publications USING btree (tenant_id, knowledge_base_id, asset_id) WHERE (is_deleted = 0);
+
 CREATE UNIQUE INDEX IF NOT EXISTS uq_kb_tags_name_per_kb ON knowledge_base.tags USING btree (tenant_id, knowledge_base_id, name) WHERE (is_deleted = 0);
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_kb_tc_doc_task ON knowledge_base.task_center_documents USING btree (task_id);
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_kb_tools_name_active ON knowledge_base.kb_tools USING btree (tenant_id, knowledge_base_id, tool_name) WHERE (is_deleted = 0);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_kb_virtual_pub_active ON knowledge_base.kb_virtual_semantic_publications USING btree (tenant_id, knowledge_base_id, data_source_id) WHERE (((status)::text = ('active'::character varying)::text) AND (is_deleted = 0));
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_kps_parser_type_per_kb ON knowledge_base.knowledge_parser_settings USING btree (tenant_id, knowledge_base_id, parser_type) WHERE (is_deleted = 0);
 
@@ -1683,6 +2223,32 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_oda_triple ON knowledge_base.ontology_data_
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_ont_tool_bindings_entity_active ON knowledge_base.ontology_tool_bindings USING btree (tenant_id, knowledge_base_id, entity_type, canonical_name) WHERE (is_deleted = 0);
 
+CREATE UNIQUE INDEX IF NOT EXISTS uq_ontology_object_defs_code ON knowledge_base.ontology_object_defs USING btree (tenant_id, knowledge_base_id, lower((code)::text)) WHERE (is_deleted = 0);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_ontology_object_defs_name ON knowledge_base.ontology_object_defs USING btree (tenant_id, knowledge_base_id, name) WHERE (is_deleted = 0);
+
+CREATE INDEX IF NOT EXISTS idx_ontology_object_defs_kb ON knowledge_base.ontology_object_defs USING btree (tenant_id, knowledge_base_id, is_builtin, sort_order);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_ontology_attribute_defs_code ON knowledge_base.ontology_attribute_defs USING btree (tenant_id, knowledge_base_id, object_id, lower((code)::text)) WHERE (is_deleted = 0);
+
+CREATE INDEX IF NOT EXISTS idx_ontology_attribute_defs_object ON knowledge_base.ontology_attribute_defs USING btree (object_id);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_ontology_relation_defs_code ON knowledge_base.ontology_relation_defs USING btree (tenant_id, knowledge_base_id, lower((code)::text)) WHERE (is_deleted = 0);
+
+CREATE INDEX IF NOT EXISTS idx_ontology_relation_defs_kb ON knowledge_base.ontology_relation_defs USING btree (tenant_id, knowledge_base_id, enabled);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_ontology_constraint_defs_name ON knowledge_base.ontology_constraint_defs USING btree (tenant_id, knowledge_base_id, name) WHERE (is_deleted = 0);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_ontology_axioms_key ON knowledge_base.ontology_axioms USING btree (tenant_id, knowledge_base_id, axiom_key) WHERE (is_deleted = 0);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_ontology_reasoning_rules_key ON knowledge_base.ontology_reasoning_rules USING btree (tenant_id, knowledge_base_id, rule_key) WHERE (is_deleted = 0);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_ontology_reasoning_rules_name ON knowledge_base.ontology_reasoning_rules USING btree (tenant_id, knowledge_base_id, name) WHERE (is_deleted = 0);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_tc_cleanup_outbox_tenant_task ON knowledge_base.task_center_cleanup_outbox USING btree (tenant_id, task_id);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_wiki_source_changes_open ON knowledge_base.wiki_source_changes USING btree (tenant_id, knowledge_base_id) WHERE ((status)::text = ANY ((ARRAY['preparing'::character varying, 'submitting'::character varying, 'compiling'::character varying])::text[]));
+
 -- 外键约束（dump 把外键统一放在末尾，这里保持同样的做法，避免建表顺序问题）
 
 ALTER TABLE ONLY knowledge_base.document_tags
@@ -1696,484 +2262,6 @@ ALTER TABLE ONLY knowledge_base.evolution_candidates
 
 ALTER TABLE ONLY knowledge_base.evolution_run_logs
     ADD CONSTRAINT evolution_run_logs_run_id_fkey FOREIGN KEY (run_id) REFERENCES knowledge_base.evolution_runs(id) ON DELETE CASCADE;
-
--- ============================================================
--- 落点 agent 运行记录（2026-11-14）
--- 存量库升级见 update/20261114190000_landing_agent_runs.sql（建表 + 列）
--- 与 update/20261114190100_landing_agent_run_params.sql（仅存量库补列，本文件
--- 的建表已含这两列，故那条 ALTER 在全新库上是 no-op）。
--- ============================================================
-
-CREATE TABLE IF NOT EXISTS knowledge_base.abstract_landing_runs (
-    id varchar(64) PRIMARY KEY,
-    tenant_id varchar(64) NOT NULL,
-    knowledge_base_id varchar(128) NOT NULL,
-    run_mode varchar(16) NOT NULL DEFAULT 'landings',
-    force boolean NOT NULL DEFAULT false,
-    alias_hints text NOT NULL DEFAULT '',
-    status varchar(32) NOT NULL DEFAULT 'queued',
-    phase varchar(64) NOT NULL DEFAULT '',
-    progress jsonb NOT NULL DEFAULT '{}'::jsonb,
-    summary jsonb NOT NULL DEFAULT '{}'::jsonb,
-    error text,
-    created_by varchar(128),
-    started_at timestamptz,
-    finished_at timestamptz,
-    is_deleted smallint NOT NULL DEFAULT 0,
-    created_at timestamptz NOT NULL DEFAULT now(),
-    updated_at timestamptz NOT NULL DEFAULT now()
-);
-
-CREATE INDEX IF NOT EXISTS idx_alr_kb
-    ON knowledge_base.abstract_landing_runs (tenant_id, knowledge_base_id, created_at DESC);
-
-CREATE UNIQUE INDEX IF NOT EXISTS uq_abstract_landing_runs_active
-    ON knowledge_base.abstract_landing_runs (tenant_id, knowledge_base_id)
-    WHERE status IN ('queued', 'running') AND is_deleted = 0;
-
--- ============================================================
--- 指标提案（metric agent 线的产出口，2026-11-14）
---   · 一条记录 = 一份「等人确认」的指标提案（公式/粒度/过滤/依据）。
---   · 状态机 pending → confirmed | rejected，一次性；改主意请重新生成。
---   · 提案不直接改抽象 schema，也不影响任何检索/问数。
---   · is_deleted 是 smallint（SoftDeleteMixin 口径），**不是 boolean**。
--- ============================================================
-
-CREATE TABLE IF NOT EXISTS knowledge_base.metric_proposals (
-    id varchar(64) PRIMARY KEY,
-    tenant_id varchar(64) NOT NULL,
-    knowledge_base_id varchar(128) NOT NULL,
-    data_source_id varchar(128) NOT NULL DEFAULT '',
-    name varchar(256) NOT NULL,
-    status varchar(32) NOT NULL DEFAULT 'pending',
-    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
-    created_by varchar(128) NOT NULL DEFAULT '',
-    decided_by varchar(128),
-    decided_at timestamptz,
-    decision_note text NOT NULL DEFAULT '',
-    is_deleted smallint NOT NULL DEFAULT 0,
-    created_at timestamptz NOT NULL DEFAULT now(),
-    updated_at timestamptz NOT NULL DEFAULT now()
-);
-
-CREATE INDEX IF NOT EXISTS idx_metric_proposals_kb
-    ON knowledge_base.metric_proposals (tenant_id, knowledge_base_id, created_at DESC);
-
-CREATE INDEX IF NOT EXISTS idx_metric_proposals_status
-    ON knowledge_base.metric_proposals (tenant_id, knowledge_base_id, status);
-
--- ============================================================
--- join 边提案（join-agent 线的产出口，2026-11-15）
---   · 一条记录 = 一条「等人确认」的 join 边（源列 → 目标列）。
---   · 状态机 pending → confirmed | rejected，一次性。
---   · 提案不写关系边；确认后由人工/后续流程落血缘。
---   · is_deleted 是 smallint（SoftDeleteMixin 口径），不是 boolean。
--- ============================================================
-
-CREATE TABLE IF NOT EXISTS knowledge_base.join_proposals (
-    id varchar(64) PRIMARY KEY,
-    tenant_id varchar(64) NOT NULL,
-    knowledge_base_id varchar(128) NOT NULL,
-    data_source_id varchar(128) NOT NULL DEFAULT '',
-    source_entity varchar(256) NOT NULL,
-    source_column varchar(256) NOT NULL,
-    target_entity varchar(256) NOT NULL,
-    target_column varchar(256) NOT NULL,
-    status varchar(32) NOT NULL DEFAULT 'pending',
-    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
-    created_by varchar(128) NOT NULL DEFAULT '',
-    decided_by varchar(128),
-    decided_at timestamptz,
-    decision_note text NOT NULL DEFAULT '',
-    is_deleted smallint NOT NULL DEFAULT 0,
-    created_at timestamptz NOT NULL DEFAULT now(),
-    updated_at timestamptz NOT NULL DEFAULT now()
-);
-
-CREATE INDEX IF NOT EXISTS idx_join_proposals_kb
-    ON knowledge_base.join_proposals (tenant_id, knowledge_base_id, created_at DESC);
-
-CREATE INDEX IF NOT EXISTS idx_join_proposals_status
-    ON knowledge_base.join_proposals (tenant_id, knowledge_base_id, status);
-
--- ============================================================
--- 任务中心清理补偿 outbox（2026-11-17）
--- 与 update/20261117160000_kb_schema_and_task_cleanup.sql 同源：
--- **新表必须同时进 migrations/**，否则只用 initdb 建出的新库缺表，
--- 删文档/删库时 enqueue 会整笔回滚（接口 500）。
--- ============================================================
-CREATE TABLE IF NOT EXISTS knowledge_base.task_center_cleanup_outbox (
-    id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    tenant_id       varchar(64)  NOT NULL,
-    task_id         varchar(64)  NOT NULL,
-    attempts        integer      NOT NULL DEFAULT 0,
-    next_attempt_at timestamptz  NOT NULL DEFAULT now(),
-    last_error      text,
-    created_at      timestamptz  NOT NULL DEFAULT now(),
-    updated_at      timestamptz  NOT NULL DEFAULT now()
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS uq_tc_cleanup_outbox_tenant_task
-    ON knowledge_base.task_center_cleanup_outbox (tenant_id, task_id);
-
-CREATE INDEX IF NOT EXISTS ix_tc_cleanup_outbox_due
-    ON knowledge_base.task_center_cleanup_outbox (next_attempt_at);
-
--- compiled schema 的数据源维度索引（与 update/ 同源）。
-CREATE INDEX IF NOT EXISTS ix_ontology_compiled_schemas_data_source_id
-    ON knowledge_base.ontology_compiled_schemas (data_source_id);
-
--- ============================================================
--- 本体公理（T2，2026-11-17）
---   · KB 级唯一权威（D8）；抽象 schema 的 axioms 只作 Studio 往返镜像。
---   · 表只存声明，不存闭包/继承等派生内容。
---   · axiom_key 是业务键；唯一性按 (tenant, kb, key) + is_deleted = 0。
--- ============================================================
-
-CREATE TABLE IF NOT EXISTS knowledge_base.ontology_axioms (
-    id varchar(64) PRIMARY KEY,
-    tenant_id varchar(64) NOT NULL,
-    knowledge_base_id varchar(128) NOT NULL,
-    axiom_key varchar(64) NOT NULL,
-    kind varchar(32) NOT NULL,
-    subject jsonb NOT NULL DEFAULT '{}'::jsonb,
-    object jsonb,
-    chain jsonb NOT NULL DEFAULT '[]'::jsonb,
-    facets jsonb NOT NULL DEFAULT '[]'::jsonb,
-    status varchar(16) NOT NULL DEFAULT 'active',
-    source varchar(16) NOT NULL DEFAULT 'imported',
-    origin varchar(16) NOT NULL DEFAULT 'imported',
-    module varchar(64),
-    content_revision integer NOT NULL DEFAULT 1,
-    content_hash varchar(64),
-    description text,
-    created_by varchar(64),
-    updated_by varchar(64),
-    is_deleted smallint NOT NULL DEFAULT 0,
-    created_at timestamptz NOT NULL DEFAULT now(),
-    updated_at timestamptz NOT NULL DEFAULT now(),
-    CONSTRAINT ck_ontology_axioms_status
-        CHECK (status IN ('proposed', 'active', 'rejected')),
-    CONSTRAINT ck_ontology_axioms_source
-        CHECK (source IN ('manual', 'imported', 'extracted')),
-    CONSTRAINT ck_ontology_axioms_origin
-        CHECK (origin IN ('studio', 'platform', 'imported'))
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS uq_ontology_axioms_key
-    ON knowledge_base.ontology_axioms (tenant_id, knowledge_base_id, axiom_key)
-    WHERE is_deleted = 0;
-
-CREATE INDEX IF NOT EXISTS idx_ontology_axioms_kb
-    ON knowledge_base.ontology_axioms (tenant_id, knowledge_base_id, status);
-
--- ============================================================
--- 推理规则（T2，2026-11-17）
---   · AST 为权威；text 只作展示。
---   · content_revision 只随内容变化；启停单独留痕。
---   · rule_key / name 各自在 KB 内唯一（is_deleted = 0）。
--- ============================================================
-
-CREATE TABLE IF NOT EXISTS knowledge_base.ontology_reasoning_rules (
-    id varchar(64) PRIMARY KEY,
-    tenant_id varchar(64) NOT NULL,
-    knowledge_base_id varchar(128) NOT NULL,
-    rule_key varchar(64) NOT NULL,
-    name varchar(128) NOT NULL,
-    text text NOT NULL,
-    premises jsonb NOT NULL DEFAULT '[]'::jsonb,
-    conclusion jsonb NOT NULL DEFAULT '{}'::jsonb,
-    status varchar(16) NOT NULL DEFAULT 'active',
-    enabled boolean NOT NULL DEFAULT true,
-    enabled_changed_at timestamptz,
-    enabled_changed_by varchar(128),
-    origin varchar(16) NOT NULL DEFAULT 'imported',
-    module varchar(64),
-    content_revision integer NOT NULL DEFAULT 1,
-    content_hash varchar(64),
-    description text,
-    created_by varchar(64),
-    updated_by varchar(64),
-    is_deleted smallint NOT NULL DEFAULT 0,
-    created_at timestamptz NOT NULL DEFAULT now(),
-    updated_at timestamptz NOT NULL DEFAULT now(),
-    CONSTRAINT ck_ontology_reasoning_rules_status
-        CHECK (status IN ('proposed', 'active', 'rejected')),
-    CONSTRAINT ck_ontology_reasoning_rules_origin
-        CHECK (origin IN ('studio', 'platform', 'imported'))
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS uq_ontology_reasoning_rules_key
-    ON knowledge_base.ontology_reasoning_rules (tenant_id, knowledge_base_id, rule_key)
-    WHERE is_deleted = 0;
-
-CREATE UNIQUE INDEX IF NOT EXISTS uq_ontology_reasoning_rules_name
-    ON knowledge_base.ontology_reasoning_rules (tenant_id, knowledge_base_id, name)
-    WHERE is_deleted = 0;
-
-CREATE INDEX IF NOT EXISTS idx_ontology_reasoning_rules_kb
-    ON knowledge_base.ontology_reasoning_rules
-       (tenant_id, knowledge_base_id, enabled, status);
-
--- ============================================================================
--- 阶段一：结构化数据资产运行 / 转换 / 发布扩展
--- ============================================================================
-
-CREATE TABLE IF NOT EXISTS knowledge_base.kb_data_ingestion_runs (
-    id character varying(64) NOT NULL,
-    tenant_id character varying(64) NOT NULL,
-    space_id character varying(64),
-    knowledge_base_id character varying(128) NOT NULL,
-    document_id character varying(64) NOT NULL,
-    asset_type character varying(32) DEFAULT 'file_table'::character varying NOT NULL,
-    asset_id character varying(256) NOT NULL,
-    source_hash character varying(64) NOT NULL,
-    table_sig character varying(64) DEFAULT ''::character varying NOT NULL,
-    table_index integer DEFAULT 0 NOT NULL,
-    status character varying(32) DEFAULT 'draft'::character varying NOT NULL,
-    stage character varying(32),
-    error_message text,
-    profile_json jsonb DEFAULT '{}'::jsonb NOT NULL,
-    manifest_json jsonb DEFAULT '{}'::jsonb NOT NULL,
-    build_spec_hash character varying(64),
-    task_center_task_id character varying(64),
-    execution_id character varying(64),
-    lease_owner character varying(128),
-    lease_expires_at timestamp without time zone,
-    fencing_token bigint DEFAULT 0 NOT NULL,
-    cancel_requested boolean DEFAULT false NOT NULL,
-    created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
-    updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
-    is_deleted smallint DEFAULT 0 NOT NULL,
-    PRIMARY KEY (id),
-    UNIQUE (tenant_id, knowledge_base_id, asset_id, source_hash, table_sig, table_index)
-);
-
-CREATE INDEX IF NOT EXISTS idx_kb_data_runs_kb
-    ON knowledge_base.kb_data_ingestion_runs USING btree (tenant_id, knowledge_base_id);
-CREATE INDEX IF NOT EXISTS idx_kb_data_runs_doc
-    ON knowledge_base.kb_data_ingestion_runs USING btree (tenant_id, knowledge_base_id, document_id);
-CREATE INDEX IF NOT EXISTS idx_kb_data_runs_asset
-    ON knowledge_base.kb_data_ingestion_runs USING btree (tenant_id, knowledge_base_id, asset_id);
-CREATE INDEX IF NOT EXISTS idx_kb_data_runs_task
-    ON knowledge_base.kb_data_ingestion_runs USING btree (task_center_task_id)
-    WHERE task_center_task_id IS NOT NULL;
-
-CREATE TABLE IF NOT EXISTS knowledge_base.kb_data_transformation_versions (
-    id character varying(64) NOT NULL,
-    tenant_id character varying(64) NOT NULL,
-    knowledge_base_id character varying(128) NOT NULL,
-    asset_id character varying(256) NOT NULL,
-    version integer NOT NULL,
-    spec_json jsonb NOT NULL,
-    build_spec_hash character varying(64) NOT NULL,
-    status character varying(32) DEFAULT 'draft'::character varying NOT NULL,
-    created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
-    updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
-    is_deleted smallint DEFAULT 0 NOT NULL,
-    PRIMARY KEY (id),
-    UNIQUE (tenant_id, knowledge_base_id, asset_id, version)
-);
-
-CREATE INDEX IF NOT EXISTS idx_kb_data_versions_asset
-    ON knowledge_base.kb_data_transformation_versions USING btree
-    (tenant_id, knowledge_base_id, asset_id, version DESC);
-
-CREATE TABLE IF NOT EXISTS knowledge_base.kb_semantic_publications (
-    id character varying(64) NOT NULL,
-    tenant_id character varying(64) NOT NULL,
-    space_id character varying(64),
-    knowledge_base_id character varying(128) NOT NULL,
-    asset_type character varying(32) DEFAULT 'file_table'::character varying NOT NULL,
-    asset_id character varying(256) NOT NULL,
-    ingestion_run_id character varying(64),
-    transformation_version_id character varying(64),
-    semantic_schema character varying(128) NOT NULL,
-    table_name character varying(128) NOT NULL,
-    active_version integer DEFAULT 1 NOT NULL,
-    source_hash character varying(64) NOT NULL,
-    build_spec_hash character varying(64) NOT NULL,
-    row_count bigint DEFAULT 0 NOT NULL,
-    column_count integer DEFAULT 0 NOT NULL,
-    status character varying(32) DEFAULT 'active'::character varying NOT NULL,
-    published_at timestamp without time zone,
-    created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
-    updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
-    is_deleted smallint DEFAULT 0 NOT NULL,
-    PRIMARY KEY (id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_kb_semantic_pub_kb
-    ON knowledge_base.kb_semantic_publications USING btree (tenant_id, knowledge_base_id);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_kb_semantic_pub_active
-    ON knowledge_base.kb_semantic_publications USING btree
-    (tenant_id, knowledge_base_id, asset_id)
-    WHERE (is_deleted = 0);
-
--- 阶段二 B：受管入湖来源字段（文件发布保持默认 file_table）。
-ALTER TABLE knowledge_base.kb_semantic_publications
-    ADD COLUMN IF NOT EXISTS data_source_id character varying(64),
-    ADD COLUMN IF NOT EXISTS source_kind character varying(32)
-        DEFAULT 'file_table'::character varying NOT NULL,
-    ADD COLUMN IF NOT EXISTS source_batch_id character varying(64),
-    ADD COLUMN IF NOT EXISTS source_schema character varying(128),
-    ADD COLUMN IF NOT EXISTS source_table character varying(128),
-    ADD COLUMN IF NOT EXISTS source_observed_at timestamp with time zone;
-
-CREATE INDEX IF NOT EXISTS idx_kb_semantic_pub_ds
-    ON knowledge_base.kb_semantic_publications USING btree
-    (tenant_id, knowledge_base_id, data_source_id)
-    WHERE data_source_id IS NOT NULL;
-
-CREATE TABLE IF NOT EXISTS knowledge_base.kb_managed_ingestion_batches (
-    id character varying(64) NOT NULL,
-    tenant_id character varying(64) NOT NULL,
-    space_id character varying(64),
-    knowledge_base_id character varying(128) NOT NULL,
-    data_source_id character varying(64) NOT NULL,
-    asset_id character varying(256) NOT NULL,
-    source_schema character varying(128) NOT NULL,
-    source_table character varying(128) NOT NULL,
-    status character varying(32) DEFAULT 'pending_dispatch'::character varying NOT NULL,
-    stage character varying(32),
-    mode character varying(16) DEFAULT 'full'::character varying NOT NULL,
-    source_catalog_hash character varying(64),
-    extract_sql_hash character varying(64),
-    source_snapshot_hash character varying(64),
-    build_spec_hash character varying(64),
-    row_count bigint DEFAULT 0 NOT NULL,
-    column_count integer DEFAULT 0 NOT NULL,
-    source_observed_at timestamp with time zone,
-    task_center_task_id character varying(64),
-    execution_id character varying(64),
-    lease_owner character varying(128),
-    lease_expires_at timestamp without time zone,
-    fencing_token bigint DEFAULT 0 NOT NULL,
-    cancel_requested boolean DEFAULT false NOT NULL,
-    spec_json jsonb DEFAULT '{}'::jsonb NOT NULL,
-    raw_manifest_json jsonb DEFAULT '{}'::jsonb NOT NULL,
-    error_message text,
-    started_at timestamp without time zone,
-    finished_at timestamp without time zone,
-    created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
-    updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
-    is_deleted smallint DEFAULT 0 NOT NULL,
-    PRIMARY KEY (id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_kb_managed_batch_kb
-    ON knowledge_base.kb_managed_ingestion_batches USING btree
-    (tenant_id, knowledge_base_id);
-CREATE INDEX IF NOT EXISTS idx_kb_managed_batch_ds
-    ON knowledge_base.kb_managed_ingestion_batches USING btree
-    (tenant_id, knowledge_base_id, data_source_id);
-CREATE INDEX IF NOT EXISTS idx_kb_managed_batch_asset
-    ON knowledge_base.kb_managed_ingestion_batches USING btree
-    (tenant_id, knowledge_base_id, asset_id);
-CREATE INDEX IF NOT EXISTS idx_kb_managed_batch_snapshot
-    ON knowledge_base.kb_managed_ingestion_batches USING btree
-    (tenant_id, knowledge_base_id, data_source_id, asset_id, source_snapshot_hash)
-    WHERE source_snapshot_hash IS NOT NULL;
-
--- 阶段二 A：外部 PostgreSQL 虚拟语义发布（不复制数据，只登记只读契约）。
-CREATE TABLE IF NOT EXISTS knowledge_base.kb_virtual_semantic_publications (
-    id character varying(64) NOT NULL,
-    tenant_id character varying(64) NOT NULL,
-    space_id character varying(64),
-    knowledge_base_id character varying(128) NOT NULL,
-    data_source_id character varying(64) NOT NULL,
-    engine character varying(32) DEFAULT 'postgres'::character varying NOT NULL,
-    schema_name character varying(128) NOT NULL,
-    table_allowlist jsonb DEFAULT '[]'::jsonb NOT NULL,
-    column_contract jsonb DEFAULT '{}'::jsonb NOT NULL,
-    join_allowlist jsonb DEFAULT '[]'::jsonb NOT NULL,
-    reader_role character varying(128) NOT NULL,
-    limits jsonb DEFAULT '{}'::jsonb NOT NULL,
-    contract_meta jsonb DEFAULT '{}'::jsonb NOT NULL,
-    status character varying(32) DEFAULT 'active'::character varying NOT NULL,
-    version integer DEFAULT 1 NOT NULL,
-    source_catalog_hash character varying(64),
-    published_by character varying(128),
-    published_at timestamp with time zone,
-    last_tested_at timestamp with time zone,
-    reason_code character varying(64),
-    reason text,
-    created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
-    updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
-    is_deleted smallint DEFAULT 0 NOT NULL,
-    PRIMARY KEY (id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_kb_virtual_pub_kb
-    ON knowledge_base.kb_virtual_semantic_publications USING btree
-    (tenant_id, knowledge_base_id);
-CREATE INDEX IF NOT EXISTS idx_kb_virtual_pub_ds
-    ON knowledge_base.kb_virtual_semantic_publications USING btree
-    (tenant_id, knowledge_base_id, data_source_id);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_kb_virtual_pub_active
-    ON knowledge_base.kb_virtual_semantic_publications USING btree
-    (tenant_id, knowledge_base_id, data_source_id)
-    WHERE (status = 'active'::character varying AND is_deleted = 0);
-
-CREATE TABLE IF NOT EXISTS knowledge_base.wiki_source_changes (
-    tenant_id varchar(128) NOT NULL,
-    knowledge_base_id varchar(128) NOT NULL,
-    change_id varchar(64) NOT NULL,
-    parent_bundle varchar(64) NOT NULL,
-    status varchar(16) NOT NULL,
-    added_sources jsonb NOT NULL,
-    removed_sources jsonb NOT NULL,
-    delivery jsonb,
-    actor_id varchar(128) NOT NULL,
-    compile_task_id varchar(128),
-    published_bundle varchar(64),
-    error text,
-    created_at timestamptz NOT NULL,
-    expires_at timestamptz NOT NULL,
-    PRIMARY KEY (tenant_id, knowledge_base_id, change_id)
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS uq_wiki_source_changes_open
-    ON knowledge_base.wiki_source_changes (tenant_id, knowledge_base_id)
-    WHERE status IN ('preparing', 'submitting', 'compiling');
-CREATE TABLE IF NOT EXISTS knowledge_base.wiki_authored_drafts (
-    tenant_id varchar(128) NOT NULL,
-    knowledge_base_id varchar(128) NOT NULL,
-    path varchar(512) NOT NULL,
-    revision integer NOT NULL,
-    base_revision varchar(64) NOT NULL,
-    actor_id varchar(128) NOT NULL,
-    recent_revisions jsonb,
-    change jsonb,
-    updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (tenant_id, knowledge_base_id, path)
-);
-
-CREATE TABLE IF NOT EXISTS knowledge_base.wiki_authored_assets (
-    tenant_id varchar(128) NOT NULL,
-    knowledge_base_id varchar(128) NOT NULL,
-    asset_id varchar(64) NOT NULL,
-    filename varchar(255) NOT NULL,
-    media_type varchar(32) NOT NULL,
-    content bytea NOT NULL,
-    actor_id varchar(128) NOT NULL,
-    created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (tenant_id, knowledge_base_id, asset_id)
-);
-
-CREATE TABLE IF NOT EXISTS knowledge_base.wiki_authored_publications (
-    tenant_id varchar(128) NOT NULL,
-    knowledge_base_id varchar(128) NOT NULL,
-    request_id varchar(64) NOT NULL,
-    actor_id varchar(128) NOT NULL,
-    confirmation jsonb NOT NULL,
-    payload jsonb NOT NULL,
-    result jsonb,
-    error text,
-    created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (tenant_id, knowledge_base_id, request_id)
-);
-
 
 CREATE TABLE IF NOT EXISTS knowledge_base.open_api_compile_jobs (
     job_id character varying(64) NOT NULL,

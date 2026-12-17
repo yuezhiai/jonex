@@ -94,7 +94,19 @@ CREATE TABLE IF NOT EXISTS business_domain.skill_catalog (
     capability_json jsonb DEFAULT '{}'::jsonb NOT NULL,
     created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
     updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
-    is_deleted smallint DEFAULT 0
+    is_deleted smallint DEFAULT 0,
+    scope text DEFAULT 'platform'::text NOT NULL,
+    owner_id text DEFAULT ''::text NOT NULL,
+    kind text DEFAULT 'skill'::text NOT NULL,
+    builtin boolean DEFAULT false NOT NULL,
+    config_shape_hash text DEFAULT ''::text NOT NULL,
+    last_test_at timestamp with time zone,
+    last_test_status text DEFAULT ''::text NOT NULL,
+    last_test_error_code text DEFAULT ''::text NOT NULL,
+    last_test_duration_ms integer,
+    last_test_config_shape_hash text DEFAULT ''::text NOT NULL,
+    CONSTRAINT skill_catalog_kind_ck CHECK ((kind = ANY (ARRAY['skill'::text, 'http'::text, 'echo'::text, 'vision'::text, 'ocr'::text, 'model'::text, 'code'::text]))),
+    CONSTRAINT skill_catalog_owner_ck CHECK ((((scope = 'platform'::text) AND (owner_id = ''::text)) OR ((scope = 'tenant'::text) AND (owner_id <> ''::text))))
 );
 
 CREATE TABLE IF NOT EXISTS business_domain.template_attributes (
@@ -176,7 +188,7 @@ CREATE TABLE IF NOT EXISTS business_domain.template_publish_requests (
     comment text,
     published_version integer,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT ck_tpr_status CHECK (((status)::text = ANY ((ARRAY['pending'::character varying, 'approved'::character varying, 'rejected'::character varying, 'cancelled'::character varying])::text[])))
+    CONSTRAINT ck_tpr_status CHECK (((status)::text = ANY (ARRAY[('pending'::character varying)::text, ('approved'::character varying)::text, ('rejected'::character varying)::text, ('cancelled'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS business_domain.template_relations (
@@ -252,9 +264,6 @@ ALTER TABLE ONLY business_domain.prompt_templates
 
 ALTER TABLE ONLY business_domain.skill_catalog
     ADD CONSTRAINT skill_catalog_pkey PRIMARY KEY (id);
-
-ALTER TABLE ONLY business_domain.skill_catalog
-    ADD CONSTRAINT skill_catalog_tool_name_key UNIQUE (tool_name);
 
 ALTER TABLE ONLY business_domain.template_attributes
     ADD CONSTRAINT template_attributes_pkey PRIMARY KEY (id);
@@ -368,6 +377,8 @@ CREATE INDEX IF NOT EXISTS ix_tpr_tenant_scenario ON business_domain.template_pu
 CREATE INDEX IF NOT EXISTS ix_tsv_tenant_domain ON business_domain.template_scenario_versions USING btree (tenant_id, domain_id);
 
 CREATE INDEX IF NOT EXISTS ix_tsv_tenant_scenario ON business_domain.template_scenario_versions USING btree (tenant_id, scenario_id, version DESC);
+
+CREATE UNIQUE INDEX IF NOT EXISTS skill_catalog_scope_owner_tool_uq ON business_domain.skill_catalog USING btree (scope, owner_id, tool_name) WHERE (is_deleted = 0);
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_tpr_pending_scenario ON business_domain.template_publish_requests USING btree (tenant_id, scenario_id) WHERE ((status)::text = 'pending'::text);
 

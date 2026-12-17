@@ -402,10 +402,6 @@ COMMENT ON COLUMN knowledge_base.ontology_tool_bindings.entity_type IS '绑定�
 
 COMMENT ON COLUMN knowledge_base.ontology_tool_bindings.canonical_name IS '绑定的本体实例名（canonical_name）；重抽改名后绑定悬空，不自动迁移';
 
-COMMENT ON COLUMN knowledge_base.ontology_tool_bindings.tool_source IS '工具来源：platform = 平台工具目录（business_domain.skill_catalog）/ kb = 本库工具（knowledge_base.kb_tools）';
-
-COMMENT ON COLUMN knowledge_base.ontology_tool_bindings.tool_name IS '按 tool_source 指向 skill_catalog.tool_name 或同库 kb_tools.tool_name；可用性在读取时实时校验';
-
 COMMENT ON COLUMN knowledge_base.ontology_tool_bindings.param_mapping IS '工具入参 → 取值来源：$input.<key> / $attr.<属性> / $entity.name / 字面量';
 
 COMMENT ON COLUMN knowledge_base.ontology_tool_bindings.enabled IS '绑定启停；停用后执行器按「无绑定」处理';
@@ -482,6 +478,8 @@ COMMENT ON COLUMN metering.llm_usage_log.latency_ms IS '上游响应延迟（毫
 
 COMMENT ON COLUMN metering.llm_usage_log.is_estimated IS 'usage 是否为估算（true=上游未返回 usage，走兜底估算）';
 
+COMMENT ON COLUMN metering.llm_usage_log.attribution_conflict IS '归因冲突标记：调用方声明 payload 锚点与请求级租户不一致/混合/非法；为 true 时该行仍按请求级租户记账，仅作审计信号';
+
 COMMENT ON VIEW metering.v_llm_usage_by_doc IS 'LLM 计量按文档汇总（call_count/tokens/avg_latency）';
 
 COMMENT ON VIEW metering.v_llm_usage_by_trace IS 'LLM 计量按链路 trace 汇总';
@@ -518,17 +516,7 @@ COMMENT ON TABLE platform.login_tickets IS '一次性登录票据表（跨域 ti
 
 COMMENT ON TABLE platform.menus IS '菜单表';
 
-COMMENT ON TABLE platform.open_api_key_resource_permissions IS '开放 API Key 每资源权限表：每资源一行，permissions 为权限码字符串数组';
-
-COMMENT ON COLUMN platform.open_api_key_resource_permissions.api_key_id IS '关联的开放 API Key ID';
-
-COMMENT ON COLUMN platform.open_api_key_resource_permissions.resource_key IS '资源键：service:<service_id> / knowledge_base:<knowledge_base_id> / service_kb:<service_id>::<knowledge_base_id>';
-
-COMMENT ON COLUMN platform.open_api_key_resource_permissions.permissions IS '该资源生效的权限码字符串数组（JSONB array）；沿用默认模式存空数组';
-
-COMMENT ON COLUMN platform.open_api_key_resource_permissions.is_custom IS '资源授权模式：true=自定义完整快照，false=沿用全局默认权限实时推导';
-
-COMMENT ON COLUMN platform.open_api_keys.permission_model IS '资源授权模型：legacy=旧三字段语义，resource=每资源权限快照';
+COMMENT ON COLUMN platform.open_api_keys.space_id IS '所属领域空间（创建必填、不可改）；读取侧按此列做空间可见性收敛';
 
 COMMENT ON TABLE platform.permissions IS 'RBAC 权限表';
 
@@ -697,3 +685,15 @@ COMMENT ON INDEX platform.idx_identity_integration_config_auto_sync IS '自动�
 COMMENT ON INDEX platform.roles_tenant_id_name_key IS '活跃角色 (tenant_id, name) 唯一（partial，WHERE is_deleted = 0）。支撑 RoleRepository.get_by_name 的 scalar_one_or_none 与 SSO 首登/身份同步的按名绑角色；软删行不参与唯一性。';
 
 COMMENT ON INDEX platform.users_tenant_id_upstream_subject_key IS '活跃且已回填 (tenant_id, upstream_subject) 唯一（partial，WHERE is_deleted = 0 AND upstream_subject IS NOT NULL）。支撑 UserRepository.get_by_upstream_subject 与「同一上游主体不会建重复号」的保证；未回填（NULL）与软删行不参与唯一性。';
+
+COMMENT ON TABLE platform.open_api_key_resource_permissions IS '开放 API Key 每资源权限表：每资源一行，permissions 为权限码字符串数组';
+
+COMMENT ON COLUMN platform.open_api_key_resource_permissions.api_key_id IS '关联的开放 API Key ID';
+
+COMMENT ON COLUMN platform.open_api_key_resource_permissions.resource_key IS '资源键：service:<service_id> / knowledge_base:<knowledge_base_id> / service_kb:<service_id>::<knowledge_base_id>';
+
+COMMENT ON COLUMN platform.open_api_key_resource_permissions.permissions IS '该资源生效的权限码字符串数组（JSONB array）；沿用默认模式存空数组';
+
+COMMENT ON COLUMN platform.open_api_key_resource_permissions.is_custom IS '资源授权模式：true=自定义完整快照，false=沿用全局默认权限实时推导';
+
+COMMENT ON COLUMN platform.open_api_keys.permission_model IS '资源授权模型：legacy=旧三字段语义，resource=每资源权限快照';

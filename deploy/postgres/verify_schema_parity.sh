@@ -47,7 +47,7 @@ psql_admin() { docker exec -i "$CONTAINER" psql -U "$PG_USER" -d postgres -tA "$
 
 # 只比「我们要建」的 schema；排除升级过程留下的备份表、外部引擎自建的对象，
 # 以及「环境独有、脚本链里从来没有」的运维产物（见 migrations/README.md 漂移章节）。
-SCHEMAS="('platform','knowledge_base','business_domain','task_center','metering','monitor','data_governance','ontology_compile')"
+SCHEMAS="('platform','knowledge_base','business_domain','task_center','metering','monitor','data_governance','ontology_compile','logic_engine')"
 EXCLUDE_TABLE_REGEX="(_bak_[0-9]+$|mcp_keys_pre_|mcp_write_keys_archive|_pre_[a-z_]+$|attribution_backfill_audit$)"
 
 cat > /tmp/_parity_queries.sql <<SQL

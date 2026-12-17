@@ -47,3 +47,12 @@ business:
   business.knowledge_base.v1:
     mode: remote
     # endpoint 留空走 SIDECAR_URL 默认值
+  # 规则审查（logic_engine 容器）：Gateway/Sidecar 经 /invoke 派活。
+  # 不声明会被 get_locator() 兜底成 LOCAL，调用方报「不在本进程的能力注册中心里」。
+  business.logic_engine.v1:
+    mode: remote
+    # endpoint 留空走 SIDECAR_URL 默认值
+  # 代码工具沙箱（code_runner 容器）：只被业务服务经 Sidecar 调用，不暴露网关。
+  business.code_runner.v1:
+    mode: remote
+    # endpoint 留空走 SIDECAR_URL 默认值

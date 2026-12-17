@@ -43,6 +43,11 @@ SERVICE_ENDPOINT = os.getenv("SERVICE_ENDPOINT", f"http://{CAPABILITY_KIND}-{CAP
 # 能力 ID 格式: {kind}.{name}.v1
 # 示例: business.knowledge_base.v1 / atomic.rag.lightrag.v1 / domain.rag.text.v1
 CAPABILITY_ID = f"{CAPABILITY_KIND}.{CAPABILITY_NAME}.v1"
+SERVICE_DISCOVERY_ENABLED = os.getenv("SERVICE_DISCOVERY_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+class _SkipDiscovery(Exception):
+    """内部信号：显式禁用服务发现"""
 
 logger.info(f"启动能力服务: {CAPABILITY_NAME}")
 logger.info(f"服务端点: {SERVICE_ENDPOINT}")
@@ -134,8 +139,11 @@ async def lifespan(app: FastAPI):
                 logger.exception("MonitorCollector 停止失败（能力初始化失败路径）")
         raise
 
-    # 注册到服务发现中心并启动心跳
+    # 注册到服务发现中心并启动心跳（SERVICE_DISCOVERY_ENABLED=0 时跳过：
+    # 无 redis 访问的隔离容器，例如 code_runner 沙箱，路由靠 Sidecar 静态端点）
     try:
+        if not SERVICE_DISCOVERY_ENABLED:
+            raise _SkipDiscovery()
         service_registry = get_service_registry()
         instance = ServiceInstance(
             service_name=CAPABILITY_NAME,
@@ -155,6 +163,8 @@ async def lifespan(app: FastAPI):
         )
         await heartbeat_manager.start()
         logger.info(f"能力服务 {CAPABILITY_NAME} 已注册到服务发现中心")
+    except _SkipDiscovery:
+        logger.info("服务发现已禁用（SERVICE_DISCOVERY_ENABLED=0），跳过注册与心跳")
     except Exception as e:
         logger.exception(f"服务注册失败: {e}")
         # 服务发现失败不影响启动，继续运行

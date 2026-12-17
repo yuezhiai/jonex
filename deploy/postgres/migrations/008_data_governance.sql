@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS data_governance.asset_metadata (
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     classification_categories jsonb,
     CONSTRAINT ck_asset_metadata_classification_categories CHECK (((classification_categories IS NULL) OR (jsonb_typeof(classification_categories) = 'array'::text))),
-    CONSTRAINT ck_asset_metadata_type CHECK (((asset_type)::text = ANY ((ARRAY['document'::character varying, 'data_source'::character varying, 'table'::character varying, 'column'::character varying, 'metric'::character varying])::text[])))
+    CONSTRAINT ck_asset_metadata_type CHECK (((asset_type)::text = ANY (ARRAY[('document'::character varying)::text, ('data_source'::character varying)::text, ('table'::character varying)::text, ('column'::character varying)::text, ('metric'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS data_governance.classification_category (
@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS data_governance.classification_default (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT ck_classification_default_categories CHECK (((categories IS NULL) OR (jsonb_typeof(categories) = 'array'::text))),
-    CONSTRAINT ck_classification_default_scope_type CHECK (((scope_type)::text = ANY ((ARRAY['tenant'::character varying, 'kb'::character varying])::text[]))),
+    CONSTRAINT ck_classification_default_scope_type CHECK (((scope_type)::text = ANY (ARRAY[('tenant'::character varying)::text, ('kb'::character varying)::text]))),
     CONSTRAINT ck_classification_default_tenant_scope CHECK ((((scope_type)::text <> 'tenant'::text) OR ((scope_id)::text = ''::text)))
 );
 
@@ -74,7 +74,7 @@ CREATE TABLE IF NOT EXISTS data_governance.data_contracts (
     is_deleted smallint DEFAULT 0 NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT ck_data_contract_status CHECK (((status)::text = ANY ((ARRAY['draft'::character varying, 'published'::character varying, 'retired'::character varying])::text[])))
+    CONSTRAINT ck_data_contract_status CHECK (((status)::text = ANY (ARRAY[('draft'::character varying)::text, ('published'::character varying)::text, ('retired'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS data_governance.quality_issue_events (
@@ -87,7 +87,7 @@ CREATE TABLE IF NOT EXISTS data_governance.quality_issue_events (
     actor_id character varying(64),
     note text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT ck_qie_type CHECK (((event_type)::text = ANY ((ARRAY['created'::character varying, 'assigned'::character varying, 'status_change'::character varying, 'comment'::character varying, 'verified'::character varying, 'reopened'::character varying])::text[])))
+    CONSTRAINT ck_qie_type CHECK (((event_type)::text = ANY (ARRAY[('created'::character varying)::text, ('assigned'::character varying)::text, ('status_change'::character varying)::text, ('comment'::character varying)::text, ('verified'::character varying)::text, ('reopened'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS data_governance.quality_issues (
@@ -111,7 +111,7 @@ CREATE TABLE IF NOT EXISTS data_governance.quality_issues (
     is_deleted smallint DEFAULT 0 NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT ck_qi_status CHECK (((status)::text = ANY ((ARRAY['open'::character varying, 'assigned'::character varying, 'fixing'::character varying, 'pending_verify'::character varying, 'closed'::character varying])::text[])))
+    CONSTRAINT ck_qi_status CHECK (((status)::text = ANY (ARRAY[('open'::character varying)::text, ('assigned'::character varying)::text, ('fixing'::character varying)::text, ('pending_verify'::character varying)::text, ('closed'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS data_governance.quality_results (
@@ -126,7 +126,7 @@ CREATE TABLE IF NOT EXISTS data_governance.quality_results (
     message text,
     sample jsonb,
     checked_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT ck_qres_status CHECK (((status)::text = ANY ((ARRAY['passed'::character varying, 'failed'::character varying, 'error'::character varying])::text[])))
+    CONSTRAINT ck_qres_status CHECK (((status)::text = ANY (ARRAY[('passed'::character varying)::text, ('failed'::character varying)::text, ('error'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS data_governance.quality_rules (
@@ -150,10 +150,10 @@ CREATE TABLE IF NOT EXISTS data_governance.quality_rules (
     is_deleted smallint DEFAULT 0 NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT ck_qr_asset_type CHECK (((asset_type)::text = ANY ((ARRAY['table'::character varying, 'column'::character varying])::text[]))),
-    CONSTRAINT ck_qr_check_type CHECK (((check_type)::text = ANY ((ARRAY['library'::character varying, 'sql'::character varying, 'custom'::character varying])::text[]))),
-    CONSTRAINT ck_qr_dimension CHECK (((dimension)::text = ANY ((ARRAY['completeness'::character varying, 'uniqueness'::character varying, 'validity'::character varying, 'consistency'::character varying, 'timeliness'::character varying])::text[]))),
-    CONSTRAINT ck_qr_severity CHECK (((severity)::text = ANY ((ARRAY['info'::character varying, 'warning'::character varying, 'error'::character varying, 'critical'::character varying])::text[])))
+    CONSTRAINT ck_qr_asset_type CHECK (((asset_type)::text = ANY (ARRAY[('table'::character varying)::text, ('column'::character varying)::text]))),
+    CONSTRAINT ck_qr_check_type CHECK (((check_type)::text = ANY (ARRAY[('library'::character varying)::text, ('sql'::character varying)::text, ('custom'::character varying)::text]))),
+    CONSTRAINT ck_qr_dimension CHECK (((dimension)::text = ANY (ARRAY[('completeness'::character varying)::text, ('uniqueness'::character varying)::text, ('validity'::character varying)::text, ('consistency'::character varying)::text, ('timeliness'::character varying)::text]))),
+    CONSTRAINT ck_qr_severity CHECK (((severity)::text = ANY (ARRAY[('info'::character varying)::text, ('warning'::character varying)::text, ('error'::character varying)::text, ('critical'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS data_governance.quality_runs (
@@ -176,7 +176,7 @@ CREATE TABLE IF NOT EXISTS data_governance.quality_runs (
     created_by character varying(64),
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT ck_qrun_status CHECK (((status)::text = ANY ((ARRAY['running'::character varying, 'completed'::character varying, 'failed'::character varying])::text[])))
+    CONSTRAINT ck_qrun_status CHECK (((status)::text = ANY (ARRAY[('running'::character varying)::text, ('completed'::character varying)::text, ('failed'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS data_governance.retention_policy (
@@ -192,7 +192,7 @@ CREATE TABLE IF NOT EXISTS data_governance.retention_policy (
     CONSTRAINT ck_retention_days CHECK (((retention_days IS NULL) OR (retention_days >= 0))),
     CONSTRAINT ck_retention_grace CHECK (((grace_days IS NULL) OR (grace_days >= 0))),
     CONSTRAINT ck_retention_scope_pair CHECK ((((scope_type)::text = 'tenant'::text) = ((scope_id)::text = ''::text))),
-    CONSTRAINT ck_retention_scope_type CHECK (((scope_type)::text = ANY ((ARRAY['tenant'::character varying, 'kb'::character varying, 'document'::character varying])::text[])))
+    CONSTRAINT ck_retention_scope_type CHECK (((scope_type)::text = ANY (ARRAY[('tenant'::character varying)::text, ('kb'::character varying)::text, ('document'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS data_governance.standard_asset_bindings (
@@ -213,10 +213,10 @@ CREATE TABLE IF NOT EXISTS data_governance.standard_asset_bindings (
     is_deleted smallint DEFAULT 0 NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT ck_sab_asset_type CHECK (((asset_type)::text = ANY ((ARRAY['table'::character varying, 'column'::character varying, 'metric'::character varying])::text[]))),
-    CONSTRAINT ck_sab_kind CHECK (((standard_kind)::text = ANY ((ARRAY['term'::character varying, 'data_element'::character varying, 'metric_card'::character varying])::text[]))),
-    CONSTRAINT ck_sab_source CHECK (((source)::text = ANY ((ARRAY['manual'::character varying, 'suggested'::character varying])::text[]))),
-    CONSTRAINT ck_sab_status CHECK (((status)::text = ANY ((ARRAY['active'::character varying, 'disabled'::character varying])::text[])))
+    CONSTRAINT ck_sab_asset_type CHECK (((asset_type)::text = ANY (ARRAY[('table'::character varying)::text, ('column'::character varying)::text, ('metric'::character varying)::text]))),
+    CONSTRAINT ck_sab_kind CHECK (((standard_kind)::text = ANY (ARRAY[('term'::character varying)::text, ('data_element'::character varying)::text, ('metric_card'::character varying)::text]))),
+    CONSTRAINT ck_sab_source CHECK (((source)::text = ANY (ARRAY[('manual'::character varying)::text, ('suggested'::character varying)::text]))),
+    CONSTRAINT ck_sab_status CHECK (((status)::text = ANY (ARRAY[('active'::character varying)::text, ('disabled'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS data_governance.standard_assets (
@@ -236,8 +236,8 @@ CREATE TABLE IF NOT EXISTS data_governance.standard_assets (
     is_deleted smallint DEFAULT 0 NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT ck_std_asset_kind CHECK (((kind)::text = ANY ((ARRAY['term'::character varying, 'data_element'::character varying, 'metric_card'::character varying])::text[]))),
-    CONSTRAINT ck_std_asset_status CHECK (((status)::text = ANY ((ARRAY['draft'::character varying, 'published'::character varying, 'retired'::character varying])::text[])))
+    CONSTRAINT ck_std_asset_kind CHECK (((kind)::text = ANY (ARRAY[('term'::character varying)::text, ('data_element'::character varying)::text, ('metric_card'::character varying)::text]))),
+    CONSTRAINT ck_std_asset_status CHECK (((status)::text = ANY (ARRAY[('draft'::character varying)::text, ('published'::character varying)::text, ('retired'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS data_governance.user_clearance (

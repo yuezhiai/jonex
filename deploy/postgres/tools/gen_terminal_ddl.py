@@ -21,7 +21,7 @@
 分文件规则（沿用已批准的布局）：
   001 schemas ｜ 002 platform ｜ 003 knowledge_base ｜ 004 business_domain ｜ 005 task_center
   006 metering（含视图）｜ 007 monitor ｜ 008 data_governance ｜ 009 jonex_anything（保留手写）
-  010 ontology_compile ｜ 090 seed（保留，不动）｜ 091 comments（由 dump 重新生成）
+  010 ontology_compile ｜ 011 logic_engine ｜ 012 reasoner ｜ 090 seed（保留，不动）｜ 091 comments（由 dump 重新生成）
 
 排除：`jonex_wiki` / `mes_demo` / `test_mcp01` / `test_mcp02` / `monitor123`（外部引擎或测试
 手工建的 schema）、`public`（lightrag 运行时表 + apply.sh 的 schema_migrations）、
@@ -43,6 +43,8 @@ LIB = {
     "monitor": ("007_monitor.sql", "监控库：调用链与尝试记录"),
     "data_governance": ("008_data_governance.sql", "数据治理库：资产、标准、质量、保留策略"),
     "ontology_compile": ("010_ontology_compile.sql", "本体编译库：编译任务与知识库级编译快照"),
+    "logic_engine": ("011_logic_engine.sql", "规则引擎库：审查方案/规制/规则/审查执行/快照/账本 + 审查方案工具"),
+    "reasoner": ("012_reasoner.sql", "推理任务库：异步作业与产物索引"),
 }
 SCHEMAS_FILE = ("001_schemas.sql", "建库：全部 schema")
 COMMENTS_FILE = ("091_comments.sql", "全部 COMMENT ON（表/列注释）")
@@ -168,6 +170,7 @@ def main(write: bool):
     schemas: list[str] = []
     comments: list[str] = []
     fks: list[tuple[str, str]] = []
+    deferred_triggers: dict[str, list[str]] = {}
     skipped = {"schema": 0, "table": 0, "other": 0}
 
     for header, body in chunks:
@@ -207,6 +210,14 @@ def main(write: bool):
             skipped["other"] += 1
             print("  ? 未归类的 schema:", schema, body.splitlines()[0][:80])
             continue
+        # 跨 schema 触发器：被调用的函数在另一个库文件里（如 003 里的 trigger 调
+        # logic_engine.mirror_logic_knowledge_info）→ 归到函数所在文件末尾，保证函数先建
+        m_trg = re.search(r"CREATE TRIGGER[\s\S]*?EXECUTE (?:FUNCTION|PROCEDURE)\s+([a-z_0-9]+)\.", body)
+        if m_trg:
+            fn_target = LIB.get(m_trg.group(1))
+            if fn_target and fn_target[0] != target[0]:
+                deferred_triggers.setdefault(fn_target[0], []).append(body)
+                continue
         if re.search(r"\bADD CONSTRAINT\b.*\bFOREIGN KEY\b", body, re.S):
             fks.append((target[0], body))
             continue
@@ -251,6 +262,12 @@ def main(write: bool):
                         + "\n\n-- 外键约束（dump 把外键统一放在末尾，这里保持同样的做法，避免建表顺序问题）\n\n"
                         + "\n\n".join(bodies) + "\n")
         print(f"  追加外键到 {filename}: {len(bodies)} 条")
+    for filename, bodies in deferred_triggers.items():
+        path = OUT / filename
+        path.write_text(path.read_text().rstrip("\n")
+                        + "\n\n-- 跨 schema 触发器（函数在本文档；被触发的表在别的库文件里）\n\n"
+                        + "\n\n".join(bodies) + "\n")
+        print(f"  追加跨 schema 触发器到 {filename}: {len(bodies)} 条")
     write_file(*COMMENTS_FILE, comments)
     print(f"跳过：schema {skipped['schema']}、备份表 {skipped['table']}、其它 {skipped['other']}")
 

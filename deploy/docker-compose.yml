@@ -32,6 +32,11 @@
 # ============================================================
 
 networks:
+  # 代码工具沙箱专用网络：internal 无外网；只有 sidecar 与 code-runner 在这个网络里，
+  # 沙箱里的用户脚本到不了 postgres/redis 等其它服务。
+  code-runner-net:
+    driver: bridge
+    internal: true
   jonex-network:
     driver: bridge
     ipam:
@@ -357,6 +362,7 @@ services:
     # 「网关侧要用的」必须在 gateway 段显式列出来 —— 见下面 gateway 服务里的那段。
     env_file:
       - .env
+      - .env.reasoner
     extra_hosts:
       # Linux 上 host.docker.internal 需要显式映射到宿主网关；演化台试跑
       # （EVOLUTION_ROUTER_BASE）与 remote 模式的 schema 生成器（ONTO_INTEL_BASE）
@@ -499,6 +505,72 @@ services:
     restart: unless-stopped
 
   # ============================================================
+  # 规则审查能力服务（规制审查：事实提取 / 规则判定 / 审查报告）
+  # ------------------------------------------------------------
+  # 不开并行 REST 层：对外只有 Gateway → Sidecar /invoke 一条链路。
+  # 本体语义解析走 knowledge-base 内部 action，本镜像不 COPY knowledge_base。
+  # 部署顺序：先跑 migrations 建 logic_engine schema，再起本服务。
+  # ============================================================
+  logic-engine-service:
+    build:
+      context: ..
+      dockerfile: deploy/docker/logic-engine.Dockerfile
+      args:
+        CAPABILITY_NAME: logic_engine
+        PYTHON_BASE: python-base
+      additional_contexts:
+        python-base: "docker-image://jonex/python-base:local"
+    image: jonex-logic-engine
+    container_name: jonex-logic-engine
+    hostname: logic-engine-service
+    networks:
+      - jonex-network
+    environment:
+      TZ: Asia/Shanghai
+      CAPABILITY_NAME: logic_engine
+      CAPABILITY_KIND: business
+      SERVICE_PORT: 8000
+      SERVICE_ENDPOINT: http://logic-engine-service:8000
+      LOG_LEVEL: INFO
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USERNAME: ${DB_USERNAME:-jonex}
+      DB_PASSWORD: ${DB_PASSWORD:-change-me}
+      DB_NAME: ${DB_NAME:-jonex}
+      REDIS_URL: redis://redis:6379/0
+      SIDECAR_URL: http://sidecar:8000
+      GATEWAY_API_KEY: ${GATEWAY_API_KEY:-jonex_test_gateway}
+      # 审查输入副本落对象存储，后端由部署画像决定
+      OBJECT_STORAGE_BACKEND: ${OBJECT_STORAGE_BACKEND:-local}
+      # 审计日志转发到 platform（非 platform 容器必须设置，否则审计静默丢弃）
+      AUDIT_INGEST_URL: http://platform-service:8000
+      # 本地上传的文件按共享卷绝对路径交给 jonex-anything 解析（必须与其它容器逐值一致）
+      KB_INPUT_DIR: /app/inputs
+      # 解析要走 atomic.jonex_anything.v1（remote / Sidecar 反代）：
+      # 不挂这份清单时 locator 回退默认 local，而 jonex_anything 客户端**明确拒绝 local**
+      # （引擎与适配器同进程），上传会直接 parse_failed。
+      CAPABILITY_RUNTIME_FILE: /app/config/capability_runtime.yaml
+    env_file:
+      - .env
+      - .env.logic
+    volumes:
+      - jonex-logs:/app/logs
+      - jonex-rag-inputs:/app/inputs
+      - ./config/capability_runtime.yaml:/app/config/capability_runtime.yaml:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+
+  # ============================================================
   # 任务中心能力服务（编排定义 / 版本发版 / 触发 / 任务与子任务调度）
   # ------------------------------------------------------------
   # 它自己不开对外网络接口，只做两件事：
@@ -617,6 +689,51 @@ services:
   # ============================================================
   # Sidecar 代理服务（内部能力调用入口）
   # ============================================================
+  # 代码工具沙箱（kind=code）：执行用户写的 Python/JS 数据变换脚本。
+  # 无数据库凭据、非 root、只读根文件系统、独立 internal 网络（出不了外网）。
+  code-runner-service:
+    build:
+      context: ..
+      dockerfile: deploy/docker/capability.Dockerfile
+      args:
+        CAPABILITY_NAME: code_runner
+        PYTHON_BASE: python-base
+      additional_contexts:
+        python-base: "docker-image://jonex/python-base:local"
+    image: jonex-code-runner
+    container_name: jonex-code-runner
+    hostname: code-runner
+    networks:
+      - code-runner-net
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      # 文件日志写这里（根文件系统只读；默认日志配置会建 ./logs）
+      - /app/logs:size=8m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 128
+    environment:
+      TZ: Asia/Shanghai
+      CAPABILITY_NAME: code_runner
+      SERVICE_ENDPOINT: http://code-runner-service:8000
+      LOG_LEVEL: INFO
+      PYTHONDONTWRITEBYTECODE: "1"
+      # 沙箱容器不在 jonex-network 上、无 redis：跳过服务发现心跳（Sidecar 走静态端点）
+      SERVICE_DISCOVERY_ENABLED: "0"
+      # 仅内部服务鉴权需要（sidecar 下发的内部 JWT）；无数据库凭据
+      JWT_SECRET: ${JWT_SECRET}
+      JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+
   sidecar:
     build:
       context: ..
@@ -630,6 +747,7 @@ services:
     hostname: sidecar
     networks:
       - jonex-network
+      - code-runner-net
     expose:
       - "8000"
     environment:
@@ -645,6 +763,8 @@ services:
       BUSINESS_DOMAIN_URL: http://business-domain-service:8000
       DATA_GOVERNANCE_URL: http://data-governance-service:8000
       TASK_CENTER_URL: http://task-center-service:8000
+      LOGIC_ENGINE_URL: http://logic-engine-service:8000
+      CODE_RUNNER_URL: http://code-runner-service:8000
       ATOMIC_RAG_URL: http://atomic-rag:8000
       PLATFORM_URL: http://platform-service:8000
       OPENKB_URL: http://openkb:7566
@@ -758,6 +878,21 @@ services:
       S3_PRESIGN_EXPIRES: ${S3_PRESIGN_EXPIRES:-900}
       # 网关对外公开地址（用于构造文档下载等公开 URL），生产环境需覆盖为实际 IP/域名
       GATEWAY_PUBLIC_BASE_URL: ${GATEWAY_PUBLIC_BASE_URL:-http://localhost:8000}
+      # ── [jonex] 开放 API（/open/v1）────────────────────────────
+      # gateway 没有 env_file（见上），以下 4 个 OPEN_API_* 必须在此显式透传，
+      # 否则 deploy/.env 里的修改不会进入前门容器、始终使用代码默认值。
+      # 默认值与代码读取点一致：
+      # - MAX_UPLOAD_BYTES：api_gateway/routes/open_api.py，默认 50 MiB
+      # - IP_RATE_LIMIT_PER_MINUTE：同上，默认 120（0=显式关闭，负值回落 120）
+      # - SIDECAR_TIMEOUT：代码按动作区分（查询类 60s / 其余 300s），因此默认透传
+      #   空串（未设置时 env_float 视同缺失，保留按动作默认）；显式配置单一值后
+      #   两类动作统一使用该值
+      # - PUBLIC_BASE_URL：开放 API 对外公开基址，默认空串（回落
+      #   GATEWAY_PUBLIC_BASE_URL / 请求推导基址）
+      OPEN_API_MAX_UPLOAD_BYTES: ${OPEN_API_MAX_UPLOAD_BYTES:-52428800}
+      OPEN_API_IP_RATE_LIMIT_PER_MINUTE: ${OPEN_API_IP_RATE_LIMIT_PER_MINUTE:-120}
+      OPEN_API_SIDECAR_TIMEOUT: ${OPEN_API_SIDECAR_TIMEOUT:-}
+      OPEN_API_PUBLIC_BASE_URL: ${OPEN_API_PUBLIC_BASE_URL:-}
       # ── [jonex] 以图问知识（图片转查询）──────────────────────────
       # 网关**只需要**这五个：三个上限用于在网关侧先挡一道（能力侧会按同一份配置再核），
       # 超时是识别 action 的单路由预算，票据 TTL 用于给历史条目补签 view_url。
@@ -1459,6 +1594,10 @@ services:
       #   （两边各算一次 `parsed/{doc_id}/content_list.json`，不同值 = 产物写了没人读，
       #   且**没有任何报错**）。
       KB_INPUT_DIR: /app/inputs
+      # ⚠ 自建 MinerU（127.0.0.1:20490）的入口要 Authorization: Bearer <key>。
+      # 这个 key 只从 .env.jonex_anything 读 —— **不要**在这里写
+      # `JONEX_ANYTHING_MINERU_API_KEY: ${...}`：compose 的 environment 会盖掉 env_file，
+      # 变量没导出时就把引擎里已配好的 key 清成空串（实测会表现为上游 401）。
     volumes:
       - jonex-rag-inputs:/app/inputs
     restart: unless-stopped
@@ -1569,6 +1708,121 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+
+  # ============================================================
+  # External OWL Reasoner (API + compile worker + isolated Openllet service)
+  # The API is private. knowledge-base delivers frozen TBox artifacts through
+  # MinIO manifests and invokes it only when R11 engine=remote is selected.
+  # ============================================================
+  reasoner-api:
+    build:
+      context: ..
+      dockerfile: deploy/docker/reasoner.Dockerfile
+      args:
+        PYTHON_BASE: python-base
+      additional_contexts:
+        python-base: "docker-image://jonex/python-base:local"
+    image: jonex-reasoner
+    container_name: jonex-reasoner-api
+    hostname: reasoner-api
+    networks:
+      - jonex-network
+    env_file:
+      - .env
+      - .env.reasoner
+    environment:
+      TZ: Asia/Shanghai
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USERNAME: ${DB_USERNAME:-jonex}
+      DB_PASSWORD: ${DB_PASSWORD:-change-me}
+      DB_NAME: ${DB_NAME:-jonex}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      reasoner-openllet:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8020/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+
+  reasoner-worker:
+    build:
+      context: ..
+      dockerfile: deploy/docker/reasoner.Dockerfile
+      args:
+        PYTHON_BASE: python-base
+      additional_contexts:
+        python-base: "docker-image://jonex/python-base:local"
+    image: jonex-reasoner
+    container_name: jonex-reasoner-worker
+    hostname: reasoner-worker
+    command: ["python", "-m", "reasoner.worker.main"]
+    networks:
+      - jonex-network
+    env_file:
+      - .env
+      - .env.reasoner
+    environment:
+      TZ: Asia/Shanghai
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USERNAME: ${DB_USERNAME:-jonex}
+      DB_PASSWORD: ${DB_PASSWORD:-change-me}
+      DB_NAME: ${DB_NAME:-jonex}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      reasoner-openllet:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-m", "reasoner.worker.healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+
+  # Openllet is isolated because its AGPL-3.0 JVM dependency is not linked into
+  # the main Reasoner image. It has no host port and is registered only by opt-in.
+  reasoner-openllet:
+    build:
+      context: ..
+      dockerfile: deploy/docker/reasoner-openllet.Dockerfile
+      args:
+        PYTHON_BASE: python-base
+      additional_contexts:
+        python-base: "docker-image://jonex/python-base:local"
+    image: jonex-reasoner-openllet
+    container_name: jonex-reasoner-openllet
+    hostname: reasoner-openllet
+    networks:
+      - jonex-network
+    env_file:
+      - .env
+      - .env.reasoner
+    environment:
+      TZ: Asia/Shanghai
+      OPENLLET_RUNNER_JAR: /app/openllet-runner.jar
+      OPENLLET_JAVA_BIN: java
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8021/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
 
   # ============================================================
   # MCP Server - 知识库 MCP Tool 注册与鉴权

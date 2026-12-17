@@ -23,7 +23,7 @@
 
 | 文件 | 内容 |
 | --- | --- |
-| `001_schemas.sql` | 8 个 schema：platform / knowledge_base / business_domain / task_center / metering / monitor / data_governance / ontology_compile |
+| `001_schemas.sql` | 10 个 schema：platform / knowledge_base / business_domain / task_center / metering / monitor / data_governance / ontology_compile / logic_engine / reasoner |
 | `002_platform.sql` | `platform`：登录 / RBAC / 菜单 / 租户 / 审计 / 应用注册 / 身份同步 |
 | `003_knowledge_base.sql` | `knowledge_base`：KB / 文档 / 检索 / 数据源 / 结构化与本体 / 演化台 |
 | `004_business_domain.sql` | `business_domain`：空间 / 服务 / 引擎 / 适配器 / 技能 / 模板 |
@@ -33,12 +33,14 @@
 | `008_data_governance.sql` | `data_governance`：标准资产 / 合同 / 质量 / 落标绑定 |
 | `009_jonex_anything_db.sql` | 独立数据库 `jonex_anything`（建库，不是建 schema；手写、不参与 dump 生成） |
 | `010_ontology_compile.sql` | 本体编译（compiled schema）子系统，表同属 `ontology_compile` |
+| `011_logic_engine.sql` | `logic_engine`：规则引擎（审查方案/规制/规则/审查执行/快照/账本/审查方案工具） |
+| `012_reasoner.sql` | `reasoner`：外部推理服务的异步作业与产物索引 |
 | `090_seed_data.sql` | 种子数据 + **种子之后的数据修正**（手写，不参与 dump 生成） |
 | `091_comments.sql` | 表 / 列 / schema 注释（由 dump 重新生成） |
 
 规则：
 
-- **011–089 留给以后的库**。新库文件按号段往后排，种子/注释固定停在 090/091。
+- **013–089 留给以后的库**。新库文件按号段往后排，种子/注释固定停在 090/091。（2026-12-15 起 logic_engine/reasoner 也收敛为终态库文件 011/012，不再有 011–038 的增量补丁堆叠）
 - **顺序即语义**：`090_seed_data.sql` 必须晚于全部 DDL。它除了种子 `INSERT`，还收着
   原本排在种子之后执行的数据修正（`structured_enabled` 置真、菜单收尾、任务中心预置层、
   `data_access_methods` 的 `dam_database` 等）—— 提到种子之前会静默失效（2026-11-12
@@ -62,7 +64,7 @@ pg_dump --schema-only --no-owner --no-privileges -h <host> -U jonex -d jonex > /
 python deploy/postgres/tools/gen_terminal_ddl.py --dump /tmp/prod_schema.sql --out /tmp/gen_out --write
 
 # 3) 覆盖（009/090 是手写的，不要覆盖）+ 验证
-cp -f /tmp/gen_out/00*.sql /tmp/gen_out/010*.sql /tmp/gen_out/091*.sql deploy/postgres/migrations/
+cp -f /tmp/gen_out/0*.sql /tmp/gen_out/091*.sql deploy/postgres/migrations/   # 009/090 是手写的，不要覆盖
 bash deploy/postgres/verify_schema_parity.sh
 ```
 
@@ -179,6 +181,11 @@ psql -U jonex -d jonex -f migrations/003_knowledge_base.sql
 | `007_comments.sql` | `091_comments.sql` |
 | `008_task_center.sql` | `005_task_center.sql` |
 | `010_data_governance.sql` / `019_data_governance_assets.sql` | `008_data_governance.sql` |
+| 旧 `011`–`038`（logic 系列：011_logic_engine … 038_logic_review_profiles_tenant） | `011_logic_engine.sql` |
+| `029_reasoner.sql` | `012_reasoner.sql` |
+| `039_unified_tool_registry` / `040_kb_tool_refs` / `041_tool_registry_constraints` / `043_tool_binding_drop_legacy_columns` / `045_code_tool_kind`（knowledge_base 部分） | `003_knowledge_base.sql` |
+| 同上的 business_domain 部分（`039`/`041`/`042_drop_skill_catalog_tool_name_key`/`045`） | `004_business_domain.sql` |
+| `044_logic_profile_tools.sql` | `011_logic_engine.sql` |
 
 旧测试按旧文件名取内容时走 `deploy/postgres/tools/migration_sections.py` 的
 `section("<旧文件名>")`（`pytest.ini` 的 `pythonpath` 已把该目录加入导入路径）：

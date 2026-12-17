@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS task_center.subtask_reports (
     error_code character varying(128),
     error_params jsonb,
     input_refs jsonb,
-    CONSTRAINT ck_tc_report_status CHECK (((status)::text = ANY ((ARRAY['success'::character varying, 'failed'::character varying])::text[])))
+    CONSTRAINT ck_tc_report_status CHECK (((status)::text = ANY (ARRAY[('success'::character varying)::text, ('failed'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS task_center.subtasks (
@@ -109,7 +109,7 @@ CREATE TABLE IF NOT EXISTS task_center.task_attempts (
     created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
     error_code character varying(128),
     error_params jsonb,
-    CONSTRAINT ck_tc_ta_status CHECK (((status)::text = ANY ((ARRAY['pending'::character varying, 'running'::character varying, 'completed'::character varying, 'failed'::character varying, 'stopped'::character varying])::text[])))
+    CONSTRAINT ck_tc_ta_status CHECK (((status)::text = ANY (ARRAY[('pending'::character varying)::text, ('running'::character varying)::text, ('completed'::character varying)::text, ('failed'::character varying)::text, ('stopped'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS task_center.task_catalog_steps (
@@ -139,7 +139,7 @@ CREATE TABLE IF NOT EXISTS task_center.task_definition_versions (
     created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT ck_tc_ver_scope CHECK (((scope)::text = ANY ((ARRAY['system'::character varying, 'space'::character varying])::text[]))),
     CONSTRAINT ck_tc_ver_scope_fields CHECK (((((scope)::text = 'system'::text) AND (tenant_id IS NULL) AND (space_id IS NULL)) OR (((scope)::text = 'space'::text) AND (tenant_id IS NOT NULL) AND (space_id IS NOT NULL)))),
-    CONSTRAINT ck_tc_ver_status CHECK (((status)::text = ANY ((ARRAY['draft'::character varying, 'published'::character varying])::text[])))
+    CONSTRAINT ck_tc_ver_status CHECK (((status)::text = ANY (ARRAY[('draft'::character varying)::text, ('published'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS task_center.task_definitions (
@@ -178,8 +178,8 @@ CREATE TABLE IF NOT EXISTS task_center.task_triggers (
     state_version integer DEFAULT 0 NOT NULL,
     created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
-    CONSTRAINT ck_tc_trig_misfire CHECK (((misfire_policy)::text = ANY ((ARRAY['skip'::character varying, 'catch_up'::character varying])::text[]))),
-    CONSTRAINT ck_tc_trig_status CHECK (((status)::text = ANY ((ARRAY['active'::character varying, 'paused'::character varying, 'deleted'::character varying])::text[])))
+    CONSTRAINT ck_tc_trig_misfire CHECK (((misfire_policy)::text = ANY (ARRAY[('skip'::character varying)::text, ('catch_up'::character varying)::text]))),
+    CONSTRAINT ck_tc_trig_status CHECK (((status)::text = ANY (ARRAY[('active'::character varying)::text, ('paused'::character varying)::text, ('deleted'::character varying)::text])))
 );
 
 CREATE TABLE IF NOT EXISTS task_center.tasks (
@@ -209,8 +209,8 @@ CREATE TABLE IF NOT EXISTS task_center.tasks (
     error_params jsonb,
     task_source character varying(64),
     open_api_key_id character varying(64),
-    CONSTRAINT ck_tc_task_source CHECK (((task_source)::text = ANY ((ARRAY['knowledge_base.file.manual_upload'::character varying, 'knowledge_base.file.api_pull'::character varying, 'knowledge_base.file.api_push'::character varying, 'knowledge_base.file.storage_upload'::character varying, 'knowledge_base.semantic.publish'::character varying, 'knowledge_base.semantic.managed'::character varying, 'task_center.task.manual_run'::character varying, 'open_api.task.execute'::character varying])::text[]))),
-    CONSTRAINT ck_tc_task_status CHECK (((status)::text = ANY ((ARRAY['pending'::character varying, 'running'::character varying, 'completed'::character varying, 'failed'::character varying, 'stopped'::character varying])::text[])))
+    CONSTRAINT ck_tc_task_source CHECK (((task_source)::text = ANY (ARRAY[('knowledge_base.file.manual_upload'::character varying)::text, ('knowledge_base.file.api_pull'::character varying)::text, ('knowledge_base.file.api_push'::character varying)::text, ('knowledge_base.file.storage_upload'::character varying)::text, ('knowledge_base.semantic.publish'::character varying)::text, ('knowledge_base.semantic.managed'::character varying)::text, ('task_center.task.manual_run'::character varying)::text, ('open_api.task.execute'::character varying)::text]))),
+    CONSTRAINT ck_tc_task_status CHECK (((status)::text = ANY (ARRAY[('pending'::character varying)::text, ('running'::character varying)::text, ('completed'::character varying)::text, ('failed'::character varying)::text, ('stopped'::character varying)::text])))
 );
 
 ALTER TABLE ONLY task_center.runner_definitions
@@ -245,8 +245,6 @@ ALTER TABLE ONLY task_center.tasks
 
 CREATE INDEX IF NOT EXISTS idx_tc_def_tenant ON task_center.task_definitions USING btree (tenant_id);
 
-CREATE UNIQUE INDEX IF NOT EXISTS uq_tc_def_space_name ON task_center.task_definitions USING btree (tenant_id, space_id, name) WHERE ((is_deleted = 0) AND ((scope)::text = 'space'::text));
-
 CREATE INDEX IF NOT EXISTS idx_tc_report_exec ON task_center.subtask_reports USING btree (tenant_id, space_id, execution_id, is_deleted);
 
 CREATE INDEX IF NOT EXISTS idx_tc_report_pending ON task_center.subtask_reports USING btree (reported_at) WHERE (is_deleted = 0);
@@ -278,6 +276,8 @@ CREATE INDEX IF NOT EXISTS idx_tc_triggers_due ON task_center.task_triggers USIN
 CREATE INDEX IF NOT EXISTS idx_tc_ver_tenant ON task_center.task_definition_versions USING btree (tenant_id);
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_tc_cs_step_code ON task_center.task_catalog_steps USING btree (step_code);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_tc_def_space_name ON task_center.task_definitions USING btree (tenant_id, space_id, name) WHERE ((is_deleted = 0) AND ((scope)::text = 'space'::text));
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_tc_runner_code ON task_center.runner_definitions USING btree (code);
 
