@@ -1,0 +1,445 @@
+/* 编译配置定义页（对象 / 关系 / 约束） */
+
+.ontology-def-layout {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+}
+
+.ontology-def-layout--single {
+  display: block;
+}
+
+.ontology-def-main {
+  flex: 1;
+  min-width: 0;
+}
+
+/* ── 左侧树 / 左侧导航 ── */
+.ontology-def-tree {
+  width: 256px;
+  flex: 0 0 256px;
+  border: 1px solid var(--yx-border-light, #e5e7eb);
+  border-radius: 8px;
+  background: var(--yx-bg-card, #fff);
+  padding: 12px;
+  box-sizing: border-box;
+}
+
+.ontology-def-side {
+  width: 256px;
+  flex: 0 0 256px;
+  border: 1px solid var(--yx-border-light, #e5e7eb);
+  border-radius: 8px;
+  background: var(--yx-bg-card, #fff);
+  padding: 8px;
+  box-sizing: border-box;
+}
+
+.ontology-def-nav-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ontology-def-nav-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--yx-text-primary, #1e293b);
+  text-align: left;
+  cursor: pointer;
+}
+
+.ontology-def-nav-item:hover {
+  background: var(--yx-bg-subtle, #f8fafc);
+}
+
+.ontology-def-nav-item.is-active {
+  background: var(--yx-sidebar-active, #eff6ff);
+  color: var(--yx-brand-blue, #1d4ed8);
+  font-weight: 600;
+}
+
+.ontology-def-nav-title {
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.ontology-def-nav-code {
+  font-size: 11px;
+  color: var(--yx-text-muted, #8a94a6);
+}
+
+.ontology-def-nav-count {
+  margin-inline-end: 0;
+}
+
+.ontology-def-tree-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.ontology-def-tree-search {
+  margin-bottom: 8px;
+}
+
+.ontology-def-tree-state {
+  display: flex;
+  justify-content: center;
+  padding: 24px 0;
+}
+
+.ontology-def-tree-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ontology-def-tree-name {
+  font-size: 13px;
+}
+
+.ontology-def-tree-code {
+  font-size: 11px;
+  color: var(--yx-text-muted, #8a94a6);
+}
+
+.ontology-def-tree-tag {
+  margin-inline-end: 0;
+  font-size: 10px;
+  line-height: 16px;
+  padding-inline: 5px;
+}
+
+.ontology-def-tree-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.ontology-def-tree-count {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--yx-text-muted, #8a94a6);
+}
+
+/* ── 通用工具条 / 头部 ── */
+.ontology-def-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.ontology-def-toolbar-spacer {
+  flex: 1;
+}
+
+.ontology-def-detail-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 14px 16px;
+  border: 1px solid var(--yx-border-light, #e5e7eb);
+  border-radius: 8px;
+  background: var(--yx-bg-card, #fff);
+  margin-bottom: 12px;
+}
+
+.ontology-def-detail-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 0 0 4px;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.ontology-def-detail-code {
+  font-size: 12px;
+  color: var(--yx-text-muted, #8a94a6);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.ontology-def-detail-desc {
+  font-size: 13px;
+  color: var(--yx-text-secondary, #4b5563);
+  margin: 0;
+}
+
+.ontology-def-detail-empty {
+  padding: 48px 0;
+  border: 1px dashed var(--yx-border-light, #e5e7eb);
+  border-radius: 8px;
+  background: var(--yx-bg-card, #fff);
+}
+
+/* ── 四块 2x2 区域 ── */
+.ontology-def-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 1360px) {
+  .ontology-def-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.ontology-def-panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 230px;
+  border: 1px solid var(--yx-border-light, #e5e7eb);
+  border-radius: 8px;
+  background: var(--yx-bg-card, #fff);
+  overflow: hidden;
+}
+
+.ontology-def-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--yx-border-light, #e5e7eb);
+  background: var(--yx-bg-subtle, #f8fafc);
+}
+
+.ontology-def-panel-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.ontology-def-panel-sub {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--yx-text-muted, #8a94a6);
+  margin-left: 6px;
+}
+
+.ontology-def-panel-body {
+  flex: 1;
+  padding: 10px 14px;
+  overflow: auto;
+  max-height: 360px;
+}
+
+/* ── 属性表格 ── */
+.ontology-def-attr-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ontology-def-attr-code {
+  font-size: 11px;
+  color: var(--yx-text-muted, #8a94a6);
+}
+
+.ontology-def-attr-indent {
+  display: inline-block;
+  color: var(--yx-border-light, #cbd5e1);
+  user-select: none;
+}
+
+/* ── 关联关系图 ── */
+.ontology-def-graph {
+  width: 100%;
+  height: 230px;
+  display: block;
+}
+
+.ontology-def-graph-edge {
+  stroke: #cbd5e1;
+  stroke-width: 1.5;
+}
+
+.ontology-def-graph-edge-label {
+  font-size: 11px;
+  fill: #64748b;
+}
+
+.ontology-def-graph-node-center {
+  fill: var(--yx-accent, #2563eb);
+}
+
+.ontology-def-graph-node-neighbor {
+  fill: #e0f2fe;
+  stroke: #7dd3fc;
+  stroke-width: 1.5;
+  cursor: pointer;
+}
+
+.ontology-def-graph-node-text {
+  font-size: 12px;
+  fill: #1e293b;
+  text-anchor: middle;
+  dominant-baseline: central;
+  pointer-events: none;
+}
+
+.ontology-def-graph-node-text-center {
+  font-size: 12px;
+  fill: #fff;
+  font-weight: 600;
+  text-anchor: middle;
+  dominant-baseline: central;
+  pointer-events: none;
+}
+
+/* ── 公理 / 约束内联列表 ── */
+.ontology-def-axiom-list,
+.ontology-def-constraint-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ontology-def-axiom-item,
+.ontology-def-constraint-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--yx-border-light, #e5e7eb);
+  border-radius: 6px;
+  background: var(--yx-bg-subtle, #f8fafc);
+}
+
+.ontology-def-axiom-list.is-compact .ontology-def-axiom-item,
+.ontology-def-constraint-list.is-compact .ontology-def-constraint-item {
+  padding: 6px 8px;
+}
+
+.ontology-def-axiom-main,
+.ontology-def-constraint-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.ontology-def-axiom-sentence,
+.ontology-def-constraint-name {
+  font-weight: 500;
+}
+
+.ontology-def-constraint-targets {
+  font-size: 12px;
+  color: var(--yx-text-muted, #8a94a6);
+}
+
+.ontology-def-axiom-meta,
+.ontology-def-constraint-meta {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.ontology-def-axiom-meta .ant-tag,
+.ontology-def-constraint-meta .ant-tag {
+  margin-inline-end: 0;
+  font-size: 11px;
+  line-height: 18px;
+}
+
+/* ── 列表底部计数 ── */
+.ontology-def-footer-total {
+  padding: 10px 0 2px;
+  font-size: 12px;
+  color: var(--yx-text-muted, #8a94a6);
+}
+
+/* ── 删除影响面 ── */
+.ontology-def-impact-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 20px 0;
+  color: var(--yx-text-muted, #8a94a6);
+}
+
+.ontology-def-impact-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 16px;
+}
+
+.ontology-def-impact-block-title {
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.ontology-def-impact-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 20px;
+  color: var(--yx-text-secondary, #4b5563);
+  max-height: 130px;
+  overflow: auto;
+}
+
+.ontology-def-impact-empty {
+  font-size: 12px;
+  color: var(--yx-text-muted, #8a94a6);
+}
+
+.ontology-def-impact-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.ontology-def-impact-summary .ant-tag {
+  margin-inline-end: 0;
+}
+
+/* ── 弹窗内区块 ── */
+.ontology-def-modal-section {
+  margin-bottom: 16px;
+}
+
+.ontology-def-modal-section-title {
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+
+.ontology-def-inline-muted {
+  font-size: 12px;
+  color: var(--yx-text-muted, #8a94a6);
+}
+
+/* ── 详情关系卡片里的端点标签 ── */
+.ontology-def-endpoint-tags {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ontology-def-endpoint-tags .ant-tag {
+  margin-inline-end: 0;
+  font-size: 11px;
+}

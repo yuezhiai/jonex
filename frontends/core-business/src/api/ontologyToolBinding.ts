@@ -19,6 +19,9 @@ interface BackendToolBinding {
   canonical_name: string;
   tool_source?: ToolSource;
   tool_name: string;
+  tool_provider?: string | null;
+  tool_id?: string | null;
+  reference_id?: string | null;
   tool_label?: string | null;
   param_mapping?: Record<string, unknown> | null;
   enabled: boolean;
@@ -38,6 +41,8 @@ interface BackendToolBindingList {
   page_size: number;
 }
 interface BackendBindableTool {
+  id?: string;
+  provider?: string;
   source?: ToolSource;
   tool_name: string;
   name: string;
@@ -175,7 +180,10 @@ function mapBinding(b: BackendToolBinding): ToolBinding {
     entityType: b.entity_type,
     canonicalName: b.canonical_name,
     toolSource: b.tool_source || 'platform',
-    toolName: b.tool_name,
+    toolName: b.tool_name || '',
+    toolProvider: b.tool_provider ?? null,
+    toolId: b.tool_id ?? null,
+    referenceId: b.reference_id ?? null,
     toolLabel: b.tool_label ?? null,
     paramMapping: b.param_mapping || {},
     enabled: !!b.enabled,
@@ -210,6 +218,8 @@ export async function listBindableTools(kbId: string): Promise<BindableTool[]> {
     request.get(`${BASE}/tools`, { params: { knowledge_base_id: kbId } }),
   );
   return (res.items || []).map((t) => ({
+    id: t.id,
+    provider: t.provider || (t.source === 'kb' ? 'knowledge_base' : 'business_domain'),
     source: t.source || 'platform',
     toolName: t.tool_name,
     name: t.name,
@@ -223,8 +233,9 @@ export async function listBindableTools(kbId: string): Promise<BindableTool[]> {
 export interface CreateToolBindingInput {
   entityType: ToolBindingEntityType;
   canonicalName: string;
-  toolSource: ToolSource;
-  toolName: string;
+  /** 阶段 D：绑定写入按不可变身份（provider + tool_id），不再传名字 */
+  toolProvider: string;
+  toolId: string;
   paramMapping?: Record<string, unknown>;
   enabled?: boolean;
   /** 允许知识库问答自动调用（默认 false） */
@@ -236,8 +247,8 @@ export async function createToolBinding(kbId: string, input: CreateToolBindingIn
     knowledge_base_id: kbId,
     entity_type: input.entityType,
     canonical_name: input.canonicalName,
-    tool_source: input.toolSource,
-    tool_name: input.toolName,
+    tool_provider: input.toolProvider,
+    tool_id: input.toolId,
     param_mapping: input.paramMapping || {},
     enabled: input.enabled ?? true,
     qa_callable: input.qaCallable ?? false,
@@ -246,9 +257,9 @@ export async function createToolBinding(kbId: string, input: CreateToolBindingIn
 }
 
 export interface UpdateToolBindingInput {
-  /** 只在换工具时给（来源与工具名一起）；不给 = 工具不变，当前工具不可用时也能保存其它修改 */
-  toolSource?: ToolSource;
-  toolName?: string;
+  /** 只在换工具时给（provider 与 tool_id 一起）；不给 = 工具不变，当前工具不可用时也能保存其它修改 */
+  toolProvider?: string;
+  toolId?: string;
   paramMapping?: Record<string, unknown>;
   enabled?: boolean;
   qaCallable?: boolean;
@@ -257,9 +268,9 @@ export interface UpdateToolBindingInput {
 /** 编辑绑定：实例（entity_type + canonical_name）不可改，其余按给了的字段更新。 */
 export async function updateToolBinding(bindingId: string, input: UpdateToolBindingInput): Promise<ToolBinding> {
   const body: Record<string, unknown> = {};
-  if (input.toolName !== undefined) {
-    body.tool_name = input.toolName;
-    body.tool_source = input.toolSource || 'platform';
+  if (input.toolId !== undefined) {
+    body.tool_id = input.toolId;
+    body.tool_provider = input.toolProvider || 'business_domain';
   }
   if (input.paramMapping !== undefined) body.param_mapping = input.paramMapping;
   if (input.enabled !== undefined) body.enabled = input.enabled;

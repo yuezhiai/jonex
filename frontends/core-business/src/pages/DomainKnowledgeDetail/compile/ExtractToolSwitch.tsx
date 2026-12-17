@@ -1,7 +1,8 @@
 // 抽取期调用工具开关：本库文档写入本体图前，是否执行 TBox 里的 catalog: 技能（调用登记的只读工具）。
 // 只挂在本体型（lightrag）库的编译页；Wiki 编译型库不走本体抽取，后端也会拒绝开启。
 import { useEffect, useRef, useState } from 'react';
-import { Alert, Button, Space, Switch, Tag, Typography, message } from 'antd';
+import { Alert, Button, Switch, Tag, Tooltip, message } from 'antd';
+import { InfoCircleOutlined, ToolOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { getDomainKnowledgeDetail, updateKnowledgeInfo } from '@/api/domainKnowledge';
 
@@ -80,25 +81,41 @@ export default function ExtractToolSwitch({ kbId, canWrite, onEnabledChange }: P
 
   if (loadError) {
     return (
-      <Alert
-        type="error"
-        showIcon
-        style={{ marginBottom: 12 }}
-        title={t('compile.extractTool.loadFailed')}
-        action={
-          <Button size="small" onClick={() => setReloadToken((v) => v + 1)}>
-            {t('common.retry')}
-          </Button>
-        }
-      />
+      <div className="compile-setting-item">
+        <span className="compile-setting-icon is-tool is-error"><ToolOutlined /></span>
+        <div className="compile-setting-main">
+          <Alert
+            type="error"
+            showIcon
+            title={t('compile.extractTool.loadFailed')}
+            action={
+              <Button size="small" onClick={() => setReloadToken((v) => v + 1)}>
+                {t('common.retry')}
+              </Button>
+            }
+          />
+        </div>
+      </div>
     );
   }
 
+  const hint = t('compile.extractTool.hint');
+
   return (
-    <div style={{ marginBottom: 12, padding: '12px 16px', background: 'var(--yx-bg-subtle)', borderRadius: 8 }}>
-      <Space orientation="vertical" size={6} style={{ width: '100%' }}>
-        <Space wrap>
-          <Typography.Text strong>{t('compile.extractTool.title')}</Typography.Text>
+    <div className="compile-setting-item">
+      <span className="compile-setting-icon is-tool"><ToolOutlined /></span>
+      <div className="compile-setting-main">
+        <div className="compile-setting-head">
+          <div className="compile-setting-title-wrap">
+            <span className="compile-setting-title">{t('compile.extractTool.title')}</span>
+            <Tooltip
+              title={<div className="compile-setting-tooltip">{hint}</div>}
+              placement="topLeft"
+            >
+              <InfoCircleOutlined className="compile-setting-info" aria-label={hint} />
+            </Tooltip>
+            {enabled && !available && <Tag color="orange">{t('compile.extractTool.notEffective')}</Tag>}
+          </div>
           <Switch
             aria-label={t('compile.extractTool.title')}
             checked={enabled}
@@ -108,16 +125,16 @@ export default function ExtractToolSwitch({ kbId, canWrite, onEnabledChange }: P
               void handleToggle(checked);
             }}
           />
-          {enabled && !available && <Tag color="orange">{t('compile.extractTool.notEffective')}</Tag>}
-        </Space>
-        <Typography.Text type="secondary" style={{ fontSize: 13 }}>
-          {t('compile.extractTool.hint')}
-        </Typography.Text>
-        {!available && (
-          <Alert type="warning" showIcon title={t('compile.extractTool.masterOff')} />
+        </div>
+        {(!available || !canWrite) && (
+          <div className="compile-setting-alerts">
+            {!available && (
+              <Alert type="warning" showIcon title={t('compile.extractTool.masterOff')} />
+            )}
+            {!canWrite && <Alert type="info" showIcon title={t('compile.extractTool.readonly')} />}
+          </div>
         )}
-        {!canWrite && <Alert type="info" showIcon title={t('compile.extractTool.readonly')} />}
-      </Space>
+      </div>
     </div>
   );
 }

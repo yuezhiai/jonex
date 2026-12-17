@@ -120,7 +120,7 @@ export const statusColorMap: Record<DomainKnowledgeStatus, string> = {
 };
 
 /** 知识库类型。lightrag=标准检索型（向量+图谱）；openkb/jonex_wiki=Wiki 编译型（LLM 编译） */
-export type KnowledgeBaseType = 'lightrag' | 'openkb' | 'jonex_wiki';
+export type KnowledgeBaseType = 'lightrag' | 'openkb' | 'jonex_wiki' | 'jonex_logic';
 
 // ─── Detail Page Types ──────────────────────────────────
 
@@ -1147,6 +1147,10 @@ export interface ToolBinding {
   canonicalName: string;
   toolSource: ToolSource;
   toolName: string;
+  /** 不可变身份（阶段 D 起绑定只认这两个字段） */
+  toolProvider?: string | null;
+  toolId?: string | null;
+  referenceId?: string | null;
   /** 工具显示名；工具不可用时为 null */
   toolLabel: string | null;
   paramMapping: Record<string, unknown>;
@@ -1175,6 +1179,10 @@ export interface ToolBindingListResult {
 }
 
 export interface BindableTool {
+  /** 不可变身份（阶段 D 起绑定写作用它） */
+  id?: string;
+  /** business_domain | knowledge_base */
+  provider?: string;
   source: ToolSource;
   toolName: string;
   name: string;
@@ -1284,6 +1292,18 @@ export interface KbTool {
   enabled: boolean;
   /** 只读声明（登记人显式勾选）；只有只读工具才可能被知识库问答自动调用 */
   readOnly: boolean;
+  /** 统一工具注册表：类型（http / echo / model / vision / ocr） */
+  kind?: string;
+  /** 非密钥能力配置（model 配置 / vision_profile / model_ref） */
+  capability?: Record<string, any>;
+  /** 最近一次连通性测试 */
+  lastTestStatus?: string;
+  lastTestErrorCode?: string;
+  lastTestAt?: string | null;
+  /** 统一工具视图（设计 §7.2）：五个独立运行状态 + 测试态（untested/current/stale/failed） */
+  runState?: { runner_available: boolean; configured: boolean; reachable: boolean; enabled: boolean; resolved_for_kb: boolean | null };
+  testState?: string;
+  lastTestConfigShapeHash?: string;
   createdAt?: string | null;
   updatedAt?: string | null;
 }
@@ -1296,6 +1316,9 @@ export interface KbToolRunResult {
   output?: unknown;
   outputTruncated?: boolean;
   error?: string | null;
+  /** 失败细节（如 exec_error 的 message：KeyError: 'a'） */
+  message?: string | null;
+  stdout?: string;
   missingInputs?: string[];
   durationMs?: number;
 }
@@ -1816,4 +1839,17 @@ export interface WikiTableData {
   sheets: { sheet_id: string; name: string; visibility: string;
     tables: WikiTableModel[]; truncated?: boolean }[];
 
+}
+
+
+/** 知识库引用平台/租户工具（kb_tool_refs）：引用后才能绑定/抽取/审查补抽使用。 */
+export interface KbToolRef {
+  id: string;
+  knowledgeBaseId: string;
+  toolProvider: string;
+  toolId: string;
+  paramsOverride: Record<string, unknown>;
+  enabled: boolean;
+  createdAt?: string | null;
+  updatedAt?: string | null;
 }

@@ -12,6 +12,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Button, Checkbox, Descriptions, Modal, Space, Tag, message } from 'antd';
+import { InfoCircleOutlined, WarningOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import {
   getCompiledSchemaStatus,
@@ -227,85 +228,75 @@ export default function SchemaLifecyclePanel({
       : undefined;
 
   return (
-    <div style={{ marginBottom: 16 }}>
-      <Space wrap style={{ marginBottom: 8 }}>
-        <Tag color={freshnessColor ?? 'default'}>
-          {freshnessKey
-            ? t(freshnessKey)
-            : `${t('compile.lifecycle.unknown')}: ${status.freshness}`}
-        </Tag>
-        <span>
-          {t('compile.lifecycle.lastCompiled')}: {status.compiled_at ?? '—'}
-        </span>
-        <span>
-          {t('compile.lifecycle.sourceVersion')}: {status.source_version ?? '—'}
-        </span>
-        <Button
-          size="small"
-          loading={previewing}
-          disabled={!canWrite || running || previewing}
-          title={noPermTitle}
-          onClick={openPreview}
-        >
-          {t('compile.lifecycle.preview')}
-        </Button>
-        <Button
-          size="small"
-          type="primary"
-          loading={actionRunning === 'recompile'}
-          disabled={!canWrite || manual || running || previewing}
-          title={recompileTitle}
-          onClick={() => runRecompile(false)}
-        >
-          {t('compile.lifecycle.recompile')}
-        </Button>
-        <Button
-          size="small"
-          loading={actionRunning === 'reseed'}
-          disabled={!canWrite || !hasTemplate || running || previewing}
-          title={reseedTitle}
-          onClick={confirmReseed}
-        >
-          {t('compile.lifecycle.reseed')}
-        </Button>
-      </Space>
+    <div className="compile-overview-card">
+      <div className="compile-overview-main">
+        <div className="compile-overview-info">
+          <Tag color={freshnessColor ?? 'default'}>
+            {freshnessKey
+              ? t(freshnessKey)
+              : `${t('compile.lifecycle.unknown')}: ${status.freshness}`}
+          </Tag>
+          <span className="compile-overview-meta">
+            {t('compile.lifecycle.lastCompiled')}: <strong>{status.compiled_at ?? '—'}</strong>
+            <span className="compile-overview-meta-sep">·</span>
+            {t('compile.lifecycle.sourceVersion')}: <strong>{status.source_version ?? '—'}</strong>
+          </span>
+        </div>
+        <div className="compile-overview-actions">
+          <Button
+            loading={previewing}
+            disabled={!canWrite || running || previewing}
+            title={noPermTitle}
+            onClick={openPreview}
+          >
+            {t('compile.lifecycle.preview')}
+          </Button>
+          <Button
+            type="primary"
+            loading={actionRunning === 'recompile'}
+            disabled={!canWrite || manual || running || previewing}
+            title={recompileTitle}
+            onClick={() => runRecompile(false)}
+          >
+            {t('compile.lifecycle.recompile')}
+          </Button>
+          <Button
+            loading={actionRunning === 'reseed'}
+            disabled={!canWrite || !hasTemplate || running || previewing}
+            title={reseedTitle}
+            onClick={confirmReseed}
+          >
+            {t('compile.lifecycle.reseed')}
+          </Button>
+        </div>
+      </div>
 
       {outdated || manual ? (
-        <Alert
-          type={manual ? 'info' : 'warning'}
-          showIcon
-          message={t(manual ? 'compile.lifecycle.manualHint' : 'compile.lifecycle.outdatedHint')}
-          description={
-            <div>
-              <Descriptions
-                size="small"
-                column={3}
-                items={[
-                  {
-                    key: 'a',
-                    label: t('compile.lifecycle.activeAlignments'),
-                    children: status.alignment_impact?.active_alignments ?? 0,
-                  },
-                  {
-                    key: 's',
-                    label: t('compile.lifecycle.staleDocTypes'),
-                    children: status.alignment_impact?.stale_doc_types ?? 0,
-                  },
-                  {
-                    key: 'm',
-                    label: t('compile.lifecycle.affectedMapsTo'),
-                    children: status.alignment_impact?.projected_maps_to ?? 0,
-                  },
-                ]}
-              />
-              {staleDocTypes.length > 0 ? (
-                <div style={{ marginTop: 4 }}>
-                  {t('compile.lifecycle.staleDocTypesList')}: {staleDocTypes.join(', ')}
-                </div>
-              ) : null}
+        <div className={`compile-overview-notice${manual ? ' is-manual' : ''}`}>
+          <div className="compile-overview-notice-line">
+            {manual ? <InfoCircleOutlined /> : <WarningOutlined />}
+            <span>{t(manual ? 'compile.lifecycle.manualHint' : 'compile.lifecycle.outdatedHint')}</span>
+          </div>
+          <div className="compile-overview-metrics">
+            <span>
+              {t('compile.lifecycle.activeAlignments')}
+              <strong>{status.alignment_impact?.active_alignments ?? 0}</strong>
+            </span>
+            <span>
+              {t('compile.lifecycle.staleDocTypes')}
+              <strong>{status.alignment_impact?.stale_doc_types ?? 0}</strong>
+            </span>
+            <span>
+              {t('compile.lifecycle.affectedMapsTo')}
+              <strong>{status.alignment_impact?.projected_maps_to ?? 0}</strong>
+            </span>
+          </div>
+          {staleDocTypes.length > 0 ? (
+            <div className="compile-overview-stale">
+              {t('compile.lifecycle.staleDocTypesList')}: {staleDocTypes.join(', ')}
             </div>
-          }
-        />
+          ) : null}
+        </div>
       ) : null}
 
       <Modal

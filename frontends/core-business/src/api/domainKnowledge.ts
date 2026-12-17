@@ -859,7 +859,7 @@ export async function uploadManualDocument(
   // [jonex] R7: 上传接口单独放大 timeout 到 300s，避免大文件触发全局 30s 超时
   const result = await getData<BackendDocItem>(
     request.post(options?.deferProcessing
-      ? '/knowledge-base/documents/upload-only' : '/knowledge-base/documents/upload', formData, {
+      ? '/documents/upload-only' : '/documents/upload', formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
       timeout: 300000,  // 5 min
       onUploadProgress: options?.onUploadProgress,

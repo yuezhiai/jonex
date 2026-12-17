@@ -106,7 +106,14 @@ export default function KbToolTestModal({ open, tool, onClose }: Props) {
               {result.durationMs != null ? `${result.durationMs} ms` : '-'}
             </Descriptions.Item>
           </Descriptions>
-          {result.error && <Alert type="error" showIcon style={{ marginTop: 8 }} message={result.error} />}
+          {result.error && (
+            <Alert
+              type="error"
+              showIcon
+              style={{ marginTop: 8 }}
+              message={result.message ? result.error + '：' + result.message : result.error}
+            />
+          )}
           {!!result.missingInputs?.length && (
             <Alert
               type="warning"

@@ -1,7 +1,12 @@
-import React, { useEffect } from 'react';
-import { Form, Modal, Input, Radio, Tag, Space, Alert, Switch } from 'antd';
+import React, { useEffect, useState } from 'react';
+import { Form, Modal, Input, Radio, Select, Tag, Space, Alert, Switch } from 'antd';
 import { PlusOutlined, EditOutlined, LockOutlined, ExclamationCircleOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
+import {
+  listLogicDomainPackageVersions,
+  listLogicDomainPackages,
+  type LogicDomainPackage,
+} from '@/api/logicEngine';
 import type { DomainKnowledgeItem, KnowledgeBaseType } from '@/types/domainKnowledge';
 
 interface CreateEditModalProps {
@@ -15,6 +20,13 @@ interface CreateEditModalProps {
     kb_type?: KnowledgeBaseType;
     /** 结构化开关：创建默认 false；编辑回填当前值。始终为布尔（后端按布尔落库） */
     structured_enabled: boolean;
+    /**
+     * 审查领域（仅 jonex_logic 创建时）：一个审核库只属于一个领域，创建时选定，
+     * 之后不能改（换领域等于换库）。空 = 平台还没装领域包，创建后再去「规则审查」绑定。
+     */
+    domain_scope?: string;
+    /** 方案版本 id：创建时一并绑定，空 = 绑该领域启用中的最新版本 */
+    domain_package_id?: string;
     /** 解析完成后自动发布 verified 简单单表；默认 true，可关 */
     auto_publish_verified_tables?: boolean;
   }) => void;
@@ -50,12 +62,18 @@ const KB_TYPE_OPTIONS: { value: KnowledgeBaseType; labelKey: string; descKey: st
     labelKey: 'domainKnowledge.kbTypeJonexWiki',
     descKey: 'domainKnowledge.kbTypeJonexWikiDesc',
   },
+  {
+    value: 'jonex_logic',
+    labelKey: 'domainKnowledge.kbTypeJonexLogic',
+    descKey: 'domainKnowledge.kbTypeJonexLogicDesc',
+  },
 ];
 
 const KB_TYPE_TAG_COLOR: Record<KnowledgeBaseType, string> = {
   lightrag: 'blue',
   openkb: 'purple',
   jonex_wiki: 'magenta',
+  jonex_logic: 'cyan',
 };
 
 /**
@@ -76,6 +94,11 @@ export default function CreateEditModal({ open, editingKb, submitting, onOk, onC
   const [form] = Form.useForm();
   const structuredEnabled = Form.useWatch('structured_enabled', form);
   const isEdit = !!editingKb;
+  // 审查领域候选：平台已安装的领域包（同一领域只列一次，取最新启用版本）
+  const [domains, setDomains] = useState<string[]>([]);
+  const [versions, setVersions] = useState<LogicDomainPackage[]>([]);
+  const pickedType = Form.useWatch('kb_type', form) as KnowledgeBaseType | undefined;
+  const pickedScope = Form.useWatch('domain_scope', form) as string | undefined;
 
   // [jonex] KB_ENABLED_TYPES 过滤：**只作用于创建时的单选组**。
   // 编辑态那个只读 Tag 仍从**未过滤**的 KB_TYPE_OPTIONS 查（见下面 editingOption）——
@@ -108,6 +131,46 @@ export default function CreateEditModal({ open, editingKb, submitting, onOk, onC
     }
   }, [open, editingKb, form, defaultType]);
 
+  // 领域候选只在创建审核库时才需要：拉平台已安装的领域包，同一领域只留一条
+  // 方案版本候选：领域选定后拉该领域的全部版本（含已被新版取代的，便于复算口径）
+  useEffect(() => {
+    if (!open || isEdit || !pickedScope) {
+      setVersions([]);
+      return;
+    }
+    let alive = true;
+    void listLogicDomainPackageVersions(pickedScope)
+      .then((list: LogicDomainPackage[]) => {
+        if (!alive) return;
+        setVersions(list);
+        // 默认选启用中的那一版（平台已发布的当前版本）
+        const preferred = list.find((item) => (item as { enabled?: boolean }).enabled !== false) ?? list[0];
+        if (preferred) form.setFieldValue('domain_package_id', preferred.id);
+      })
+      .catch(() => {
+        if (alive) setVersions([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [open, isEdit, pickedScope, form]);
+
+  useEffect(() => {
+    if (!open || isEdit) return;
+    let alive = true;
+    void listLogicDomainPackages()
+      .then((list: LogicDomainPackage[]) => {
+        if (!alive) return;
+        setDomains(Array.from(new Set(list.map((item) => item.scope))).sort());
+      })
+      .catch(() => {
+        if (alive) setDomains([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [open, isEdit]);
+
   const handleOk = async () => {
     try {
       const values = await form.validateFields();
@@ -119,6 +182,12 @@ export default function CreateEditModal({ open, editingKb, submitting, onOk, onC
         auto_publish_verified_tables:
           values.auto_publish_verified_tables !== false,
         ...(isEdit ? {} : { kb_type: values.kb_type as KnowledgeBaseType }),
+        ...(isEdit || values.kb_type !== 'jonex_logic'
+          ? {}
+          : {
+            domain_scope: (values.domain_scope as string) || undefined,
+            domain_package_id: (values.domain_package_id as string) || undefined,
+          }),
       });
     } catch {
       /* 校验失败，由 Form 提示 */
@@ -235,6 +304,53 @@ export default function CreateEditModal({ open, editingKb, submitting, onOk, onC
             showCount
           />
         </Form.Item>
+
+        {/* 审核库：领域在**创建时**选定。一个审核库只属于一个领域，之后不能改
+            （改领域等于换库），所以不放到创建完再去设置页点。 */}
+        {!isEdit && pickedType === 'jonex_logic' ? (
+          <Form.Item
+            name="domain_scope"
+            label={t('domainKnowledge.reviewDomain')}
+            rules={[
+              {
+                required: domains.length > 0,
+                message: t('domainKnowledge.reviewDomainRequired'),
+              },
+            ]}
+            extra={
+              domains.length
+                ? t('domainKnowledge.reviewDomainHint')
+                : t('domainKnowledge.reviewDomainEmpty')
+            }
+          >
+            <Select
+              placeholder={t('domainKnowledge.reviewDomainPlaceholder')}
+              options={domains.map((item) => ({ value: item, label: item }))}
+              showSearch
+              optionFilterProp="label"
+              notFoundContent={t('domainKnowledge.reviewDomainEmpty')}
+            />
+          </Form.Item>
+        ) : null}
+
+        {/* 方案版本：领域选定后必须跟着定版本，否则建库时绑哪个版本全靠猜。
+            默认选启用中的那一版；历史版本也列出来，便于按旧口径复算。 */}
+        {!isEdit && pickedType === 'jonex_logic' && pickedScope ? (
+          <Form.Item
+            name="domain_package_id"
+            label={t('domainKnowledge.reviewProfileVersion')}
+            extra={t('domainKnowledge.reviewProfileVersionHint')}
+          >
+            <Select
+              placeholder={t('domainKnowledge.reviewProfileVersionPlaceholder')}
+              options={versions.map((item) => ({
+                value: item.id,
+                label: `v${item.packageVersion}${(item as { enabled?: boolean }).enabled === false ? '（已停用）' : ''}`,
+              }))}
+              notFoundContent={t('domainKnowledge.reviewDomainEmpty')}
+            />
+          </Form.Item>
+        ) : null}
 
         {/* [jonex] 结构化开关：关闭时详情页隐藏 Schema/血缘/ETL/治理等页签；
             「数据源」页签不受它控制（接数据是基础能力），恒定展示。 */}

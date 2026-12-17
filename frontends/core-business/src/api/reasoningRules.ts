@@ -1,12 +1,16 @@
 /**
- * 推理规则（T6/T8）。
+ * 推理规则与本体公理 API。
  *
- * 后端：`/api/v1/knowledge-base/ontology/reasoning-rules/*`。
- * 规则 AST 为权威；text 仅展示。所有写操作带 `expected_content_revision`（如有）。
+ * - 后端：`/api/v1/knowledge-base/ontology/axioms/*`、`.../reasoning-rules/*`。
+ * - 公理 / 规则启停统一为两态 `active / inactive`；`enabled` 只作为旧入参兼容保留；
+ *   `status` 不参与内容修订，故启停走独立的 status 接口。
+ * - 规则 AST 为权威，`structured_rule` 与 `dsl/text` 由服务端互相转换。
  */
 import { request, getData, postData, putData, deleteData } from './request';
 
-export type RuleStatus = 'proposed' | 'active' | 'rejected';
+export type RuleStatus = 'active' | 'inactive';
+export type RuleMode = 'structured' | 'dsl';
+export type ValidationResult = 'pass' | 'warning' | 'error';
 export type RuleSeverity = 'Violation' | 'Warning' | 'Info';
 
 export interface RuleAtom {
@@ -24,15 +28,38 @@ export interface RuleIssue {
   params?: Record<string, unknown>;
 }
 
+// ── 结构化规则（前端表单与后端 structured_rule 共用）─────────────
+
+export interface StructuredPremise {
+  kind: 'relation' | 'type';
+  subject: string;
+  relation?: string;
+  object?: string;
+  type?: string;
+}
+
+export type StructuredConclusion = StructuredPremise;
+
+export interface StructuredRule {
+  premises: StructuredPremise[];
+  conclusion: StructuredConclusion;
+}
+
+// ── 推理规则 ──────────────────────────────────────────────────
+
 export interface ReasoningRule {
   rule_key: string;
   knowledge_base_id?: string;
   name: string;
+  rule_mode?: RuleMode;
+  structured_rule?: StructuredRule | null;
+  dsl?: string;
   text: string;
   premises: RuleAtom[];
   conclusion: RuleAtom;
   status: RuleStatus;
-  enabled: boolean;
+  /** 由 issues 派生：含 Violation→error，否则含 Warning→warning，否则 pass */
+  validation_result?: ValidationResult;
   origin: 'studio' | 'platform' | 'imported';
   module?: string | null;
   content_revision: number;
@@ -46,86 +73,67 @@ export interface ReasoningRule {
 export interface RuleSavePayload {
   rule_key?: string;
   name: string;
-  text: string;
-  status: RuleStatus;
+  /** 兼容旧调用方；按 rule_mode 决定是否被忽略 */
+  text?: string;
+  dsl?: string;
+  rule_mode?: RuleMode;
+  structured_rule?: StructuredRule | null;
+  status?: RuleStatus;
+  /** 兼容旧入参，已并入 status；新代码应传 status */
   enabled?: boolean;
+  force?: boolean;
   description?: string;
   expected_content_revision?: number;
+}
+
+export interface RuleListParams {
+  keyword?: string;
+  status?: RuleStatus;
+  validation_result?: ValidationResult;
+  rule_mode?: RuleMode;
+  page?: number;
+  page_size?: number;
 }
 
 export interface RuleListResult {
   items: ReasoningRule[];
   total: number;
+  page?: number;
+  page_size?: number;
 }
 
-export interface AxiomRef {
-  kind: 'entity' | 'relation' | 'attribute';
-  ref: string;
-  owner?: string;
-}
-
-export interface OntologyAxiom {
-  axiom_key: string;
-  kind: string;
-  subject: AxiomRef;
-  object?: AxiomRef | null;
-  chain?: { kind: 'relation'; ref: string }[];
-  facets?: { kind: string; value: string | number }[];
-  status: RuleStatus;
-  source?: string;
-  origin?: string;
-  module?: string | null;
-  content_revision?: number;
-  description?: string | null;
-  updated_at?: string | null;
-  issues?: RuleIssue[];
-}
-
-export interface AxiomViewChange {
-  key: string;
-  added: string[];
-  removed: string[];
-}
-
-export interface AxiomRuleImpact {
-  rule_key: string;
-  name?: string;
+export interface ValidatedRuleDraft {
+  rule_key?: string;
+  rule_mode?: RuleMode;
+  structured_rule?: StructuredRule | null;
+  dsl?: string;
+  text?: string;
+  premises?: RuleAtom[];
+  conclusion?: RuleAtom;
   status?: RuleStatus;
-  enabled?: boolean;
-  new_issues: RuleIssue[];
-  resolved_issues: RuleIssue[];
-}
-
-export interface AxiomStatusPreview {
-  axiom_key: string;
-  from_status: RuleStatus;
-  to_status: RuleStatus;
-  unchanged?: boolean;
-  axiom: OntologyAxiom;
-  impact: {
-    entities: AxiomViewChange[];
-    relations: AxiomViewChange[];
-    attributes: AxiomViewChange[];
-    characteristics: AxiomViewChange[];
-    summary: {
-      entities: number;
-      relations: number;
-      attributes: number;
-      characteristics: number;
-    };
-  };
-  affected_rules: AxiomRuleImpact[];
-  new_axiom_issues?: RuleIssue[];
-  has_violation: boolean;
-  notes: string[];
+  issues?: RuleIssue[];
+  [key: string]: unknown;
 }
 
 export interface RuleValidateResult {
   contract_version: number;
-  rules: unknown[];
+  rules: ValidatedRuleDraft[];
   issues: RuleIssue[];
   has_violation: boolean;
   warnings: string[];
+}
+
+export interface RuleConflictItem {
+  rule_key: string;
+  name: string;
+  validation_result: ValidationResult;
+  issues: RuleIssue[];
+}
+
+export interface RuleConflictsResult {
+  contract_version: number;
+  summary: { error: number; warning: number; pass: number; total: number };
+  items: RuleConflictItem[];
 }
 
 export interface PreviewDerived {
@@ -146,13 +154,14 @@ export interface PreviewResult {
   contract_version: number;
   results: {
     rule_key?: string;
+    /** done=已执行；unresolved=未决（超时 / 图不可用 / 异常） */
     status?: string;
     derived?: PreviewDerived[];
     count?: number;
     reason?: string;
     layer?: number;
   }[];
-  skipped?: { rule_key?: string; reason?: string }[];
+  skipped?: { rule_key?: string; reason?: string; issues?: RuleIssue[] }[];
   issues?: RuleIssue[];
 }
 
@@ -166,49 +175,251 @@ export interface RuleImportResult {
   warnings?: string[];
 }
 
-const BASE = '/knowledge-base/ontology/reasoning-rules';
+// ── 本体公理 ──────────────────────────────────────────────────
 
-export async function listReasoningRules(kbId: string): Promise<RuleListResult> {
-  return getData<RuleListResult>(
-    request.get(BASE, { params: { knowledge_base_id: kbId } }),
-  );
+export type AxiomStatus = 'active' | 'inactive';
+
+export type AxiomKind =
+  | 'subClassOf'
+  | 'subPropertyOf'
+  | 'equivalentClass'
+  | 'disjointWith'
+  | 'transitive'
+  | 'symmetric'
+  | 'functional'
+  | 'inverseFunctional'
+  | 'reflexive'
+  | 'irreflexive'
+  | 'asymmetric'
+  | 'propertyChain'
+  | 'datatypeFacet';
+
+export interface AxiomRef {
+  kind: 'entity' | 'relation' | 'attribute';
+  ref: string;
+  owner?: string;
 }
+
+export interface AxiomFacet {
+  kind: string;
+  value: string | number;
+}
+
+export interface OntologyAxiom {
+  axiom_key: string;
+  kind: AxiomKind | string;
+  subject: AxiomRef;
+  object?: AxiomRef | null;
+  chain?: AxiomRef[];
+  facets?: AxiomFacet[];
+  /** OWL Manchester 单行表达式，服务端现算 */
+  expression?: string;
+  description?: string | null;
+  status: AxiomStatus;
+  source?: string;
+  origin?: string;
+  module?: string | null;
+  content_revision?: number;
+  updated_at?: string | null;
+  issues?: RuleIssue[];
+}
+
+export interface AxiomSavePayload {
+  kind: AxiomKind | string;
+  subject: AxiomRef;
+  object?: AxiomRef | null;
+  chain?: AxiomRef[];
+  facets?: AxiomFacet[];
+  description?: string | null;
+  status?: AxiomStatus;
+  force?: boolean;
+  expected_content_revision?: number;
+}
+
+export interface AxiomListParams {
+  kind?: string;
+  status?: AxiomStatus;
+  keyword?: string;
+  page?: number;
+  page_size?: number;
+}
+
+export interface AxiomListResult {
+  items: OntologyAxiom[];
+  total: number;
+  /** 该 KB 全部未删除公理按 kind 计数（不受筛选影响） */
+  kind_counts?: Record<string, number>;
+  page?: number;
+  page_size?: number;
+}
+
+export interface AxiomValidateItem {
+  axiom_key?: string;
+  kind?: AxiomKind | string;
+  subject?: AxiomRef;
+  object?: AxiomRef | null;
+  chain?: AxiomRef[];
+  facets?: AxiomFacet[];
+  expression?: string;
+  description?: string | null;
+  status?: AxiomStatus;
+  issues?: RuleIssue[];
+}
+
+export interface AxiomValidateResult {
+  contract_version: number;
+  axioms: AxiomValidateItem[];
+  issues: RuleIssue[];
+  has_violation: boolean;
+  warnings: string[];
+}
+
+export interface AxiomViewChange {
+  key: string;
+  added: string[];
+  removed: string[];
+}
+
+export interface AxiomRuleImpact {
+  rule_key: string;
+  name?: string;
+  status?: AxiomStatus;
+  new_issues: RuleIssue[];
+  resolved_issues: RuleIssue[];
+}
+
+export interface AxiomImpact {
+  entities: AxiomViewChange[];
+  relations: AxiomViewChange[];
+  attributes: AxiomViewChange[];
+  characteristics: AxiomViewChange[];
+  summary: {
+    entities: number;
+    relations: number;
+    attributes: number;
+    characteristics: number;
+  };
+}
+
+export interface AxiomStatusPreview {
+  axiom_key: string;
+  from_status: AxiomStatus;
+  to_status: AxiomStatus;
+  unchanged?: boolean;
+  axiom: OntologyAxiom;
+  impact: AxiomImpact;
+  affected_rules: AxiomRuleImpact[];
+  new_axiom_issues?: RuleIssue[];
+  has_violation: boolean;
+  notes: string[];
+}
+
+export interface AxiomStatusSetResult {
+  axiom: OntologyAxiom;
+  applied: boolean;
+  status: AxiomStatus;
+  has_violation: boolean;
+  impact?: AxiomImpact;
+  affected_rules?: AxiomRuleImpact[];
+  new_axiom_issues?: RuleIssue[];
+  notes?: string[];
+}
+
+const AXIOM_BASE = '/knowledge-base/ontology/axioms';
+const RULE_BASE = '/knowledge-base/ontology/reasoning-rules';
+
+// ── 公理 API ──────────────────────────────────────────────────
 
 export async function listOntologyAxioms(
   kbId: string,
-): Promise<{ items: OntologyAxiom[]; total: number }> {
-  return getData<{ items: OntologyAxiom[]; total: number }>(
-    request.get('/knowledge-base/ontology/axioms', {
-      params: { knowledge_base_id: kbId },
+  params: AxiomListParams = {},
+): Promise<AxiomListResult> {
+  return getData<AxiomListResult>(
+    request.get(AXIOM_BASE, {
+      params: { knowledge_base_id: kbId, ...params },
     }),
   );
 }
 
-export async function previewAxiomStatus(
+export async function validateOntologyAxioms(
+  kbId: string,
+  axioms: AxiomSavePayload[],
+): Promise<AxiomValidateResult> {
+  return postData<AxiomValidateResult>(AXIOM_BASE + '/validate', {
+    knowledge_base_id: kbId,
+    axioms,
+  });
+}
+
+export async function createOntologyAxiom(
+  kbId: string,
+  payload: AxiomSavePayload,
+): Promise<OntologyAxiom> {
+  return postData<OntologyAxiom>(AXIOM_BASE, {
+    knowledge_base_id: kbId,
+    ...payload,
+  });
+}
+
+export async function updateOntologyAxiom(
   kbId: string,
   axiomKey: string,
-  status: 'active' | 'proposed',
+  payload: AxiomSavePayload,
+): Promise<OntologyAxiom> {
+  return putData<OntologyAxiom>(
+    `${AXIOM_BASE}/${encodeURIComponent(axiomKey)}`,
+    { knowledge_base_id: kbId, ...payload },
+  );
+}
+
+export async function deleteOntologyAxiom(
+  kbId: string,
+  axiomKey: string,
+): Promise<{ deleted: boolean }> {
+  return deleteData<{ deleted: boolean }>(
+    `${AXIOM_BASE}/${encodeURIComponent(axiomKey)}`,
+    undefined,
+    { params: { knowledge_base_id: kbId } },
+  );
+}
+
+export async function previewOntologyAxiomStatus(
+  kbId: string,
+  axiomKey: string,
+  status: AxiomStatus,
 ): Promise<AxiomStatusPreview> {
   return postData<AxiomStatusPreview>(
-    `/knowledge-base/ontology/axioms/${encodeURIComponent(axiomKey)}/status/preview`,
+    `${AXIOM_BASE}/${encodeURIComponent(axiomKey)}/status/preview`,
     { knowledge_base_id: kbId, status },
   );
 }
 
-export async function setAxiomStatus(
+export async function setOntologyAxiomStatus(
   kbId: string,
   axiomKey: string,
-  status: 'active' | 'proposed',
-  options: { force?: boolean; expectedStatus?: string } = {},
-): Promise<AxiomStatusPreview & { applied: boolean }> {
-  return putData<AxiomStatusPreview & { applied: boolean }>(
-    `/knowledge-base/ontology/axioms/${encodeURIComponent(axiomKey)}/status`,
+  status: AxiomStatus,
+  options: { force?: boolean } = {},
+): Promise<AxiomStatusSetResult> {
+  return putData<AxiomStatusSetResult>(
+    `${AXIOM_BASE}/${encodeURIComponent(axiomKey)}/status`,
     {
       knowledge_base_id: kbId,
       status,
       force: options.force ?? false,
-      expected_status: options.expectedStatus,
     },
+  );
+}
+
+// ── 推理规则 API ──────────────────────────────────────────────
+
+export async function listReasoningRules(
+  kbId: string,
+  params: RuleListParams = {},
+): Promise<RuleListResult> {
+  return getData<RuleListResult>(
+    request.get(RULE_BASE, {
+      params: { knowledge_base_id: kbId, ...params },
+    }),
   );
 }
 
@@ -217,7 +428,7 @@ export async function getReasoningRule(
   ruleKey: string,
 ): Promise<ReasoningRule> {
   return getData<ReasoningRule>(
-    request.get(`${BASE}/${encodeURIComponent(ruleKey)}`, {
+    request.get(`${RULE_BASE}/${encodeURIComponent(ruleKey)}`, {
       params: { knowledge_base_id: kbId },
     }),
   );
@@ -229,7 +440,7 @@ export async function validateReasoningRules(
 ): Promise<RuleValidateResult> {
   // postData/putData/deleteData 已由 createRequest 解包，不能再套 getData。
   return postData<RuleValidateResult>(
-    BASE + '/validate', { knowledge_base_id: kbId, rules },
+    RULE_BASE + '/validate', { knowledge_base_id: kbId, rules },
   );
 }
 
@@ -238,7 +449,7 @@ export async function createReasoningRule(
   payload: RuleSavePayload,
 ): Promise<ReasoningRule> {
   return postData<ReasoningRule>(
-    BASE, { knowledge_base_id: kbId, ...payload },
+    RULE_BASE, { knowledge_base_id: kbId, ...payload },
   );
 }
 
@@ -248,7 +459,7 @@ export async function updateReasoningRule(
   payload: RuleSavePayload,
 ): Promise<ReasoningRule> {
   return putData<ReasoningRule>(
-    `${BASE}/${encodeURIComponent(ruleKey)}`, {
+    `${RULE_BASE}/${encodeURIComponent(ruleKey)}`, {
       knowledge_base_id: kbId,
       ...payload,
     },
@@ -260,22 +471,34 @@ export async function deleteReasoningRule(
   ruleKey: string,
 ): Promise<{ deleted: boolean }> {
   return deleteData<{ deleted: boolean }>(
-    `${BASE}/${encodeURIComponent(ruleKey)}`, undefined, {
+    `${RULE_BASE}/${encodeURIComponent(ruleKey)}`, undefined, {
       params: { knowledge_base_id: kbId },
     },
   );
 }
 
-export async function setReasoningRuleEnabled(
+export async function setReasoningRuleStatus(
   kbId: string,
   ruleKey: string,
-  enabled: boolean,
+  status: RuleStatus,
+  options: { force?: boolean } = {},
 ): Promise<ReasoningRule> {
-  return postData<ReasoningRule>(
-    `${BASE}/${encodeURIComponent(ruleKey)}/enabled`, {
+  return putData<ReasoningRule>(
+    `${RULE_BASE}/${encodeURIComponent(ruleKey)}/status`, {
       knowledge_base_id: kbId,
-      enabled,
+      status,
+      force: options.force ?? false,
     },
+  );
+}
+
+export async function getReasoningRuleConflicts(
+  kbId: string,
+): Promise<RuleConflictsResult> {
+  return getData<RuleConflictsResult>(
+    request.get(RULE_BASE + '/conflicts', {
+      params: { knowledge_base_id: kbId },
+    }),
   );
 }
 
@@ -284,26 +507,30 @@ export async function previewReasoning(
   options: {
     ruleKeys?: string[];
     rule?: RuleSavePayload;
+    ruleMode?: RuleMode;
+    structuredRule?: StructuredRule | null;
+    dsl?: string;
     anchorEntity?: string;
     limit?: number;
   } = {},
 ): Promise<PreviewResult> {
-  return postData<PreviewResult>(
-    BASE + '/preview', {
-      knowledge_base_id: kbId,
-      rule_keys: options.ruleKeys,
-      rule: options.rule,
-      anchor_entity: options.anchorEntity,
-      limit: options.limit ?? 50,
-    },
-  );
+  return postData<PreviewResult>(RULE_BASE + '/preview', {
+    knowledge_base_id: kbId,
+    rule_keys: options.ruleKeys,
+    rule: options.rule,
+    rule_mode: options.ruleMode,
+    structured_rule: options.structuredRule,
+    dsl: options.dsl,
+    anchor_entity: options.anchorEntity,
+    limit: options.limit ?? 50,
+  });
 }
 
 export async function exportReasoningRules(
   kbId: string,
 ): Promise<{ filename: string; yaml_text: string; count: number }> {
   return getData<{ filename: string; yaml_text: string; count: number }>(
-    request.get(BASE + '/export', {
+    request.get(RULE_BASE + '/export', {
       params: { knowledge_base_id: kbId },
     }),
   );
@@ -321,7 +548,7 @@ export async function importReasoningRules(
   } = {},
 ): Promise<RuleImportResult> {
   return postData<RuleImportResult>(
-    BASE + '/import', {
+    RULE_BASE + '/import', {
       knowledge_base_id: kbId,
       yaml_text: yamlText,
       dry_run: options.dryRun ?? true,

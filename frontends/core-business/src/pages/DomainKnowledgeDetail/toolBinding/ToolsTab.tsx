@@ -8,11 +8,16 @@ import ToolBindingTab from './ToolBindingTab';
 interface Props {
   kbId: string;
   canWrite?: boolean;
+  /** 规则审查型（jonex_logic）没有本体 Action 绑定：只显示本库工具 + 平台/租户工具引用 */
+  kbType?: string;
 }
 
-export default function ToolsTab({ kbId, canWrite = false }: Props) {
+export default function ToolsTab({ kbId, canWrite = false, kbType }: Props) {
   const { t } = useTranslation();
   const [active, setActive] = useState('tools');
+  if (kbType === 'jonex_logic') {
+    return <KbToolsPanel kbId={kbId} canWrite={canWrite} />;
+  }
   return (
     <Tabs
       activeKey={active}

@@ -74,9 +74,10 @@ import AddDataSourceModal from '@/components/datasource/AddDataSourceModal';
 import AssetStatTag, { buildAssetTags } from '@/components/AssetStatTag';
 import { deleteDataSource } from '@/api/dataSource';
 import { ParserConfigContent } from '@/pages/DomainKnowledgeParser';
-import { resolveActiveTab, visibleTabs } from './tabVisibility';
+import { hideTabsForKbType, resolveActiveTab, visibleTabs } from './tabVisibility';
 import { ModelSettingsContent } from '@/pages/DomainKnowledgeModelSettings';
 import WikiScenarioPanel from './WikiScenarioPanel';
+import LogicReviewCenterTab from './logic/LogicReviewCenterTab';
 
 function getTabs(t: (key: string) => string, kbType?: KnowledgeBaseType) {
   const tabs = [
@@ -148,10 +149,19 @@ function getTabs(t: (key: string) => string, kbType?: KnowledgeBaseType) {
   // [jonex] 同义词只服务本体（lightrag）抽取链路：LLM-Wiki 型（openkb/jonex_wiki）的编译与
   // 检索都不读 ontology_synonyms，tab 留着会让人以为建了就生效 —— 故对该类型隐藏。
   if (kbType === 'jonex_wiki') tabs.splice(4, 0, { key: 'scenarios', label: t('wikiScenarios.title'), icon: ControlOutlined });
-  // 工具绑定的目标是本体实例，同理只对本体型 KB 显示。
-  const ontologyOnly = ['synonym', 'toolBinding', 'reasoningRules'];
-  return isLlmWikiType(kbType) ? tabs.filter((tab) => !ontologyOnly.includes(tab.key)) : tabs;
-
+  // 规则审查（jonex_logic）：批次与报告。只对该库型显示 —— 语义侧仍复用本体的 schema/公理/规则页签。
+  if (kbType === 'jonex_logic') {
+    // 规则审查的入口收成一个父页签：文件 / 文件详情 / 规则 / 审查 / 断言 / 对照 / 规制
+    // 在它内部二级导航。平铺 7 个页签会把页签栏挤溢出（R9 结构选择）。
+    tabs.splice(
+      3,
+      0,
+      { key: 'logicReviewCenter', label: t('domainKnowledge.tab.logicReviewCenter'), icon: SafetyCertificateOutlined },
+    );
+  }
+  // 按库型裁剪：llm-wiki 隐藏本体专属页签；jonex_logic 连治理/预置答案/同义词一起隐藏
+  //（规则审查不参与这些链路，留着会让人以为建了就生效）。规则见 tabVisibility.ts。
+  return hideTabsForKbType(tabs, kbType, isLlmWikiType(kbType));
 }
 
 export const dataSourceIconMap: Record<string, React.ComponentType<any>> = {
@@ -443,6 +453,9 @@ const DomainKnowledgeDetail = function DomainKnowledgeDetail() {
   // ── render tab content ────────────────────────────────
   const renderTabContent = () => {
     switch (activeTab) {
+      case 'logicReviewCenter':
+        return <LogicReviewCenterTab kbId={id!} canWrite={detail?.can_write ?? false} />;
+
       case 'datasource':
         return (
           <DataSourceTab
@@ -523,7 +536,7 @@ const DomainKnowledgeDetail = function DomainKnowledgeDetail() {
       case 'governance':
         return <GovernanceTab kbId={id!} canWrite={detail?.can_write ?? false} />;
       case 'toolBinding':
-        return <ToolsTab kbId={id!} canWrite={detail?.can_write ?? false} />;
+        return <ToolsTab kbId={id!} canWrite={detail?.can_write ?? false} kbType={detail?.kbType} />;
 
       case 'reasoningRules':
         return <ReasoningRulesTab kbId={id!} canWrite={detail?.can_write ?? false} />;

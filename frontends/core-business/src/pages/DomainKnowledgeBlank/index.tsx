@@ -24,12 +24,14 @@ import {
 import { listDataSources } from '@/api/dataSource';
 import { dataSourceInstanceDisplayName } from '@/utils/dataSourceDisplay';
 import { isLlmWikiType } from '@/utils/kbType';
+import { useKbPermission } from '@/hooks/useKbPermission';
 import { useQuota } from '@/hooks/useQuota';
 import AssetStatTag, { buildAssetTags } from '@/components/AssetStatTag';
 import CompileAssetsPanel from '@/pages/DomainKnowledgeCompileResults/CompileAssetsPanel';
 import KnowledgeTracking from '@/pages/KnowledgeTracking';
 import DataAssetsTab from '@/pages/DomainKnowledgeDetail/dataAssets/DataAssetsTab';
 import DocumentLibrary from './DocumentLibrary';
+import LogicMaterialWorkspace from './LogicMaterialWorkspace';
 import './index.scss';
 
 // tab key 同时是 URL 上的 ?tab= 取值；documents 是默认值，不写进地址栏
@@ -55,12 +57,15 @@ export default function DomainKnowledgeBlank() {
   // 编译是异步的，切回来往往就是想看最新结果。不用 destroyInactiveTabPane：
   // 那个是全局开关，会连带销毁文档库 pane 的分页、筛选、上传状态。
   const [assetsMountKey, setAssetsMountKey] = useState(0);
+  // 规则引擎的批次/材料列表：每次切回文档页签也重拉一次（上传往往发生在别的页签）
+  const [documentsMountKey, setDocumentsMountKey] = useState(0);
   // Wiki 主题/概念不在 KB 详情里，得单独取全库 Wiki 内容（document_id 空 = KB 级）。
   // null 表示「还没拿到」而不是「没有」——页头标签据此决定要不要成组出现。
   const [wikiStats, setWikiStats] = useState<WikiStats | null>(null);
 
   // 文档配额（knowledgeBaseDocumentLimit，传 kb_id 取该 KB 真实 used；加载失败展示 '—'）
   // 提升在父级：DocumentLibrary 刷新列表时经 onRefreshQuota 同步刷新，统计栏与上传按钮共用同一份数据
+  const { canWrite } = useKbPermission(id);
   const { getQuota, isReached, error: quotaError, reload: reloadQuota } = useQuota(id);
   const docQuota = getQuota('knowledgeBaseDocumentLimit');
   const docReached = isReached('knowledgeBaseDocumentLimit');
@@ -79,6 +84,7 @@ export default function DomainKnowledgeBlank() {
     (key: string) => {
       if (key === TAB_DATA_ASSETS && !structuredEnabled) return;
       if (key === TAB_ASSETS) setAssetsMountKey((n) => n + 1);
+      if (key === TAB_DOCUMENTS) setDocumentsMountKey((n) => n + 1);
       setSearchParams(
         (prev) => {
           const next = new URLSearchParams(prev);
@@ -172,12 +178,15 @@ export default function DomainKnowledgeBlank() {
 
   // 互斥四桶口径（与统计栏、后端 documents_stats 同源）：处理中+已完成+编译失败+解析失败=总计
   // 失败类指标常驻显示（即使为 0）。
+  // 规则引擎的知识库：文档数来自平台表、材料数来自自家文件表，两套口径摆一起会互相打脸。
+  // 这里只留配额（它是平台级硬限制），其余统计交给材料列表自己的计数。
+  const isLogicKb = detail?.kbType === 'jonex_logic';
   const stats: {
     labelKey: string;
     value: string;
     icon: JSX.Element;
     suffixKey?: string;
-  }[] = [
+  }[] = isLogicKb ? [] : [
     {
       labelKey: 'docPhase.total',
       value: (docStats?.total ?? detail?.documentCount ?? 0).toLocaleString(),
@@ -214,7 +223,9 @@ export default function DomainKnowledgeBlank() {
   // 编译资产三个总数放页头用标签展示：它们属于 KB 身份，与「知识库设置」页的页头标签同构，
   // 切到任一 tab 都看得见，不必再进「编译资产」读统计卡（面板里那几张卡已随之撤掉）。
   // lightrag 三个数直接取 detail——页面本来就要拉它，不额外发请求；口径见 buildAssetTags。
-  const assetTags = detail ? buildAssetTags(t, detail, wikiStats) : [];
+  // 规则库不显示文档/本体实例/关系实例这三个标签：那是 lightrag 库的身份标签，
+  // 审查页的统计在材料工作台自己那排。
+  const assetTags = detail && detail.kbType !== 'jonex_logic' ? buildAssetTags(t, detail, wikiStats) : [];
 
   return (
     <>
@@ -301,23 +312,36 @@ export default function DomainKnowledgeBlank() {
                         </Space>
                       ))}
                     </Space>
-                    <Space align="center" size={6} style={{ color: 'var(--yx-text-secondary)', fontSize: 14 }}>
-                      <CloudServerOutlined style={{ color: '#8b5cf6' }} />
-                      <span>
-                        {t('dataSource.title')}: {dataSources}
-                      </span>
-                    </Space>
+                    {/* 规则库的数据源恒为文件上传、配额由平台管：这行对审查没有意义 */}
+                    {isLogicKb ? null : (
+                      <Space align="center" size={6} style={{ color: 'var(--yx-text-secondary)', fontSize: 14 }}>
+                        <CloudServerOutlined style={{ color: '#8b5cf6' }} />
+                        <span>
+                          {t('dataSource.title')}: {dataSources}
+                        </span>
+                      </Space>
+                    )}
                   </div>
 
                   <div style={{ flex: 1, minHeight: 0 }}>
-                    <DocumentLibrary
-                      kbId={id}
-                      kbType={detail?.kbType}
-                      quotaError={quotaError}
-                      docReached={docReached}
-                      onRefreshQuota={reloadQuota}
-                      onRefreshStats={refreshStats}
-                    />
+                    {/* 规则引擎的知识库按批次审查：文档页换成「批次目录 + 材料列表」，
+                        列表读的是 logic_engine 自己的文件表（不是通用文档库） */}
+                    {detail?.kbType === 'jonex_logic' ? (
+                      <LogicMaterialWorkspace
+                        kbId={id}
+                        canWrite={canWrite}
+                        refreshToken={documentsMountKey}
+                      />
+                    ) : (
+                      <DocumentLibrary
+                        kbId={id}
+                        kbType={detail?.kbType}
+                        quotaError={quotaError}
+                        docReached={docReached}
+                        onRefreshQuota={reloadQuota}
+                        onRefreshStats={refreshStats}
+                      />
+                    )}
                   </div>
                 </div>
               ),

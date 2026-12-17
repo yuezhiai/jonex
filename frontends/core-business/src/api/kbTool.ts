@@ -16,6 +16,17 @@ interface BackendKbTool {
   has_secret?: boolean;
   enabled: boolean;
   read_only?: boolean;
+  kind?: string;
+  capability?: Record<string, any> | null;
+  last_test_status?: string | null;
+  last_test_error_code?: string | null;
+  last_test_at?: string | null;
+  last_test_config_shape_hash?: string | null;
+  run_state?: {
+    runner_available: boolean; configured: boolean; reachable: boolean;
+    enabled: boolean; resolved_for_kb: boolean | null;
+  } | null;
+  test_state?: string | null;
   created_at?: string | null;
   updated_at?: string | null;
 }
@@ -27,6 +38,8 @@ interface BackendRunResult {
   output?: unknown;
   output_truncated?: boolean;
   error?: string | null;
+  message?: string | null;
+  stdout?: string;
   missing_inputs?: string[];
   duration_ms?: number;
 }
@@ -52,6 +65,14 @@ function mapTool(t: BackendKbTool): KbTool {
     hasSecret: !!t.has_secret,
     enabled: !!t.enabled,
     readOnly: t.read_only === true,
+    kind: t.kind || 'http',
+    capability: t.capability || {},
+    lastTestStatus: t.last_test_status || '',
+    lastTestErrorCode: t.last_test_error_code || '',
+    lastTestAt: t.last_test_at ?? null,
+    runState: t.run_state ?? undefined,
+    testState: t.test_state || '',
+    lastTestConfigShapeHash: t.last_test_config_shape_hash || '',
     createdAt: t.created_at ?? null,
     updatedAt: t.updated_at ?? null,
   };
@@ -153,6 +174,9 @@ export interface SaveKbToolPayload {
   enabled?: boolean;
   /** 只读声明（显式勾选，默认 false = 写操作） */
   read_only?: boolean;
+  /** 统一工具注册表：类型与能力配置 */
+  kind?: string;
+  capability?: Record<string, unknown>;
 }
 
 export async function createKbTool(kbId: string, payload: SaveKbToolPayload): Promise<KbTool> {
@@ -178,6 +202,8 @@ export async function testKbTool(toolId: string, args: Record<string, unknown>):
     output: res.output,
     outputTruncated: !!res.output_truncated,
     error: res.error ?? null,
+    message: res.message ?? null,
+    stdout: res.stdout || undefined,
     missingInputs: res.missing_inputs || [],
     durationMs: res.duration_ms,
   };

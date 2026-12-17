@@ -41,8 +41,9 @@ interface Props {
   onUpdate?: (binding: ToolBinding, input: UpdateToolBindingInput) => void;
 }
 
-function toolKey(tool: { source: string; toolName: string }): string {
-  return `${tool.source}:${tool.toolName}`;
+function toolKey(tool: { id?: string; provider?: string; source: string; toolName: string }): string {
+  // 阶段 D：选项值用不可变身份；旧数据/无 id 时回退 source:toolName（仅用于匹配选项）
+  return tool.id ? `${tool.provider || tool.source}:${tool.id}` : `${tool.source}:${tool.toolName}`;
 }
 
 export default function ToolBindingFormModal({
@@ -145,7 +146,10 @@ export default function ToolBindingFormModal({
     doSearch('');
   }, [doSearch, open, isEdit]);
 
-  const currentKey = editing ? toolKey({ source: editing.toolSource, toolName: editing.toolName }) : null;
+  const currentKey = editing
+    ? (editing.toolId ? `${editing.toolProvider || editing.toolSource}:${editing.toolId}`
+                       : toolKey({ source: editing.toolSource, toolName: editing.toolName }))
+    : null;
   // 编辑时当前工具可能已不在可选列表里（停用 / 下架 / 删除）
   const currentToolMissing = !!currentKey && !toolsLoading && !tools.some((x) => toolKey(x) === currentKey);
 
@@ -332,9 +336,9 @@ export default function ToolBindingFormModal({
       const input: UpdateToolBindingInput = {};
       if (values.toolName && values.toolName !== currentKey) {
         const tool = tools.find((x) => toolKey(x) === values.toolName);
-        if (!tool) return;
-        input.toolSource = tool.source;
-        input.toolName = tool.toolName;
+        if (!tool || !tool.id) return;
+        input.toolProvider = tool.provider || (tool.source === 'kb' ? 'knowledge_base' : 'business_domain');
+        input.toolId = tool.id;
       }
       if (!sameMapping(mapping, editing.paramMapping || {})) input.paramMapping = mapping;
       if (values.enabled !== editing.enabled) input.enabled = values.enabled;
@@ -343,12 +347,12 @@ export default function ToolBindingFormModal({
       return;
     }
     const tool = tools.find((x) => toolKey(x) === values.toolName);
-    if (!tool) return;
+    if (!tool || !tool.id) return;
     onSubmit({
       entityType: ENTITY_TYPE,
       canonicalName: values.canonicalName!,
-      toolSource: tool.source,
-      toolName: tool.toolName,
+      toolProvider: tool.provider || (tool.source === 'kb' ? 'knowledge_base' : 'business_domain'),
+      toolId: tool.id,
       paramMapping: mapping,
       enabled: values.enabled,
       qaCallable: !!values.qaCallable,

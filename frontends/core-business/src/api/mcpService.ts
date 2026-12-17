@@ -68,11 +68,11 @@ export async function getMcpServiceDetail(
   spaceId: string,
 ): Promise<McpServiceDetail> {
   return getData<McpServiceDetail>(
-    request.get(`/platform/mcp-services/${serviceId}`, { params: { space_id: spaceId } }),
+    request.get(`/platform/mcp-services/${encodeURIComponent(serviceId)}`, { params: { space_id: spaceId } }),
   );
 }
 
 /** 查询领域服务当前可用的已授权 Key 数量 */
 export async function getAuthorizedKeySummary(serviceId: string): Promise<AuthorizedKeySummary> {
-  return getData<AuthorizedKeySummary>(request.get(`/platform/mcp-services/${serviceId}/authorized-key-summary`));
+  return getData<AuthorizedKeySummary>(request.get(`/platform/mcp-services/${encodeURIComponent(serviceId)}/authorized-key-summary`));
 }

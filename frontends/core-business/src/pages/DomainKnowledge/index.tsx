@@ -28,6 +28,7 @@ import {
   getKbTypeOptions,
 } from '@/api/domainKnowledge';
 import { listAccessMethods } from '@/api/dataSource';
+import { bindLogicDomainPackage } from '@/api/logicEngine';
 import { accessTypeDisplayName } from '@/utils/dataSourceDisplay';
 import CreateEditModal from './CreateEditModal';
 import DeleteConfirmModal from './DeleteConfirmModal';
@@ -62,6 +63,15 @@ function OverflowTooltip({ text }: { text: string }) {
     </Tooltip>
   );
 }
+
+/** 知识库类型 → 展示文案键。**四类都要显式列出**：用三元兜底会把 openkb / jonex_logic
+ *  都显示成「本体知识库」，用户会以为创建时选错了类型。 */
+const KB_TYPE_LABEL_KEYS: Record<string, string> = {
+  lightrag: 'domainKnowledge.kbTypeLightrag',
+  openkb: 'domainKnowledge.kbTypeOpenkb',
+  jonex_wiki: 'domainKnowledge.kbTypeJonexWiki',
+  jonex_logic: 'domainKnowledge.kbTypeJonexLogic',
+};
 
 const DomainKnowledge = function DomainKnowledge() {
   const { global } = useStore();
@@ -200,6 +210,10 @@ const DomainKnowledge = function DomainKnowledge() {
     description?: string;
     kb_type?: KnowledgeBaseType;
     structured_enabled: boolean;
+    /** 审核库创建时选定的审查领域（scope） */
+    domain_scope?: string;
+    /** 创建时一并绑定的方案版本 id */
+    domain_package_id?: string;
     auto_publish_verified_tables?: boolean;
   }) => {
     setCreateSubmitting(true);
@@ -219,10 +233,24 @@ const DomainKnowledge = function DomainKnowledge() {
       } else {
         // [jonex] 兜底顺序：表单值 → 后端给的默认可用类型 → 'lightrag'。
         // 直接写死 'lightrag' 会在它被 KB_ENABLED_TYPES 禁掉时提交一个必被拒的值。
-        await createKnowledgeInfo({
+        const created = await createKnowledgeInfo({
           ...data,
           kb_type: values.kb_type ?? kbTypeConfig?.default ?? 'lightrag',
         });
+        // 审核库的领域在创建时选定：建库成功就立刻绑定（两步，绑定失败不影响库本身，
+        // 但要把话说清楚 —— 库已经建好，可以去「规则审查 → 审查领域」补绑）
+        if (values.domain_scope && created?.id) {
+          try {
+            await bindLogicDomainPackage(created.id, values.domain_scope, values.domain_package_id);
+          } catch (bindErr: any) {
+            message.warning(
+              t('domainKnowledge.reviewDomainBindFailed', {
+                scope: values.domain_scope,
+                reason: bindErr?.message || '',
+              }),
+            );
+          }
+        }
         message.success(t('domainKnowledge.knowledgeBaseCreated'));
       }
       setCreateOpen(false);
@@ -410,11 +438,7 @@ const DomainKnowledge = function DomainKnowledge() {
                       </div>
                       {/* [jonex] 知识库类型胶囊：三种类型行为差别大（引用溯源/编译结果页），需可一眼区分 */}
                       <span className="kb-card-type">
-                        {item.kbType === 'jonex_wiki'
-                          ? t('domainKnowledge.kbTypeJonexWiki')
-                          : item.kbType === 'openkb'
-                            ? t('domainKnowledge.kbTypeOpenkb')
-                            : t('domainKnowledge.kbTypeLightrag')}
+                        {t(KB_TYPE_LABEL_KEYS[item.kbType ?? 'lightrag'] ?? 'domainKnowledge.kbTypeLightrag')}
                       </span>
                     </div>
                     <div className="kb-card-meta">
