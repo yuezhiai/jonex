@@ -950,59 +950,6 @@ class McpKeyService:
             "expires_at": new_expires_at,
         }
 
-    async def delete(
-        self,
-        tenant_id: str,
-        key_id: str,
-        authorization_header: str | None = None,
-    ) -> None:
-        """软删除 MCP Key（设置 is_deleted=1）。
-
-        删除后 Key 不可再用于认证，list/get API 自动不可见（BaseRepository
-        get_by_id / list_by_tenant 均过滤 is_deleted == 0）。
-
-        幂等——对已删除 Key 再次调用不报错。
-        区分"从未存在"（raise ResourceNotFoundError）和"已删除"（静默返回）。
-        """
-        tenant_id = require_tenant(tenant_id)
-
-        key = await self.repo.get_by_id_include_deleted(key_id, tenant_id)
-        if key is None:
-            raise ResourceNotFoundError(
-                message=translate(
-                    "err.mcp_key.not_found",
-                    fallback=f"MCP Key 不存在: {key_id}",
-                ),
-                details={"key_id": key_id},
-            )
-
-        if key.is_deleted == 1:
-            logger.info(f"MCP Key 已处于软删除状态，幂等跳过: id={key_id}")
-            return
-
-        key.is_deleted = 1
-        await self.session.flush()
-
-        logger.info(f"MCP Key 已软删除: id={key_id}")
-
-        # 审计日志（惰性导入避免启动循环依赖；失败不阻塞业务）
-        try:
-            from capabilities.platform.services.audit_log_service import AuditLogService
-
-            created_by = self._extract_username(authorization_header)
-            audit_svc = AuditLogService(self.session)
-            await audit_svc.record(
-                tenant_id=tenant_id,
-                log_type="MCP_KEY",
-                action="mcp_key.delete",
-                resource="mcp_key",
-                resource_id=key_id,
-                username=created_by,
-                sync=True,
-            )
-        except Exception:
-            logger.warning("MCP Key 删除审计日志写入失败（不阻塞业务）")
-
     async def update(
         self,
         tenant_id: str,

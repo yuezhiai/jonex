@@ -61,6 +61,10 @@ from sqlalchemy import func, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from capabilities.platform.repository.base import BaseRepository
+from capabilities.platform.repository.like_escape import (
+    LIKE_ESCAPE_CHAR,
+    contains_pattern,
+)
 from jonex_core.common.monitor_models import (
     CallAttempt,
     CallFinalStatus,
@@ -70,8 +74,8 @@ from jonex_core.common.monitor_models import (
 
 
 def _like(pattern_value: str) -> str:
-    """构造 ``ILIKE`` 模糊匹配串（大小写不敏感，对齐既有仓储 keyword 写法）。"""
-    return f"%{pattern_value}%"
+    """构造 ``ILIKE`` 字面子串匹配串（转义 ``%`` / ``_`` / ``\\``，配合 ESCAPE）。"""
+    return contains_pattern(pattern_value)
 
 
 #: 调用记录页隐藏的协议（2026-11-16 起的展示口径，与聚合族
@@ -470,16 +474,16 @@ class MonitorDetailRepository(BaseRepository[CallLog]):
             pattern_value = _like(keyword)
             clauses.extend(
                 [
-                    CallLog.source.ilike(pattern_value),
-                    CallLog.target.ilike(pattern_value),
+                    CallLog.source.ilike(pattern_value, escape=LIKE_ESCAPE_CHAR),
+                    CallLog.target.ilike(pattern_value, escape=LIKE_ESCAPE_CHAR),
                     # 记录页目标列输出对外对象标识（MCP 为工具名），关键字同口径覆盖。
-                    CallLog.mcp_tool.ilike(pattern_value),
+                    CallLog.mcp_tool.ilike(pattern_value, escape=LIKE_ESCAPE_CHAR),
                 ]
             )
             if include_request_id:
-                clauses.append(CallLog.request_id.ilike(pattern_value))
+                clauses.append(CallLog.request_id.ilike(pattern_value, escape=LIKE_ESCAPE_CHAR))
             if include_attempt_id:
-                clauses.append(CallAttempt.attempt_id.ilike(pattern_value))
+                clauses.append(CallAttempt.attempt_id.ilike(pattern_value, escape=LIKE_ESCAPE_CHAR))
         if target_any:
             values = list(target_any)
             clauses.append(

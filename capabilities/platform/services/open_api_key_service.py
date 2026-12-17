@@ -386,6 +386,9 @@ class OpenApiKeyService:
         service_ids = sorted(dict.fromkeys(sid for sid in service_ids if sid))
         if not service_ids:
             return
+        # ⚠️ f-string 只插入内核静态常量 SERVICE_SEARCHABLE_WHERE（见
+        # jonex_core/common/service_availability.py），禁止在这里拼接任何请求值；
+        # 防漂移测试见 tests/unit/test_dynamic_sql_whitelist_lock.py。
         result = await self.session.execute(
             sa_text(
                 "SELECT id FROM knowledge_base.services "

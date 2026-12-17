@@ -47,6 +47,10 @@ class OpenApiPermissionCatalogService:
 
         actions_by_permission: Dict[str, List[str]] = {}
         for action, permission_code in RUNTIME_ACTION_PERMISSIONS.items():
+            if permission_code is None:
+                # 动态权限动作（如 open_api_issue_intent）按目标动作校验，
+                # 不归属任何权限项，避免 None 混入目录。
+                continue
             actions_by_permission.setdefault(permission_code, []).append(action)
 
         items_by_category: Dict[str, List[OpenApiPermissionCatalogItem]] = {}

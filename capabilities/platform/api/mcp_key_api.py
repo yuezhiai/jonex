@@ -25,12 +25,13 @@ from capabilities.platform.services.mcp_key_service import McpKeyService
 
 router = APIRouter()
 
-KEY_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
+# 用 fullmatch 而非 match：``$`` 允许末尾换行（``"a"*32 + "\n"`` 会误通过）。
+KEY_ID_PATTERN = re.compile(r"[0-9a-f]{32}")
 
 
 def _validate_key_id(key_id: str) -> str:
     """校验 key_id 为 32 字符 hex 字符串（UUID4 hex 格式）。"""
-    if not KEY_ID_PATTERN.match(key_id):
+    if not KEY_ID_PATTERN.fullmatch(key_id):
         raise InvalidParameterError(
             message=translate(
                 "err.invalid_parameter",
@@ -203,23 +204,3 @@ async def recreate_mcp_key(
         data=McpKeyCreateResponse(**result).dict(),
         message="MCP Key 已重新创建",
     )
-
-
-@router.delete("/mcp-keys/{key_id}")
-async def delete_mcp_key(
-    key_id: str = Path(..., description="MCP Key ID (32 字符 hex)"),
-    request: Request = None,
-    db: AsyncSession = Depends(get_db),
-    _admin: dict = Depends(require_permission("mcp:key:manage")),
-):
-    """软删除 MCP Key（设置 is_deleted=1）。
-
-    删除后 Key 不可再用于认证，list/get API 自动不可见。
-    对已删除 Key 再次调用不报错（幂等）。
-    """
-    _validate_key_id(key_id)
-    tenant_id = extract_tenant_id(request)
-    authorization_header = request.headers.get("Authorization")
-    svc = McpKeyService(db)
-    await svc.delete(tenant_id, key_id, authorization_header)
-    return success_response(message="MCP Key 已删除")

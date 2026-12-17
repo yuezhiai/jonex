@@ -212,7 +212,10 @@ async def login_ticket(
     if not authorization.startswith("Bearer "):
         raise InvalidParameterError(message=translate("err.auth.missing_bearer_token", fallback="缺少 Bearer token"))  # 原消息: 缺少 Bearer token
     token = authorization[7:].strip()
-    client_ip = request.client.host if request and request.client else None
+    client_ip = (
+        request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        or (request.client.host if request.client else None)
+    ) if request else None
     user_agent = request.headers.get("User-Agent", "")[:1024] if request else None
     svc = AuthService(db)
     result = await svc.create_login_ticket(req, token, client_ip, user_agent)

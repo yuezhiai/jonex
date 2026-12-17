@@ -1,17 +1,23 @@
 """开放 API Key 自省 —— 外部认证链的唯一事实来源。
 
 Sidecar 收到 ``Authorization: Bearer yxa_...`` 后没有数据库连接，必须由 platform
-以内部调用换取身份。本模块只负责判定链的**前 5 步**，顺序固定、逐步短路：
+以内部调用换取身份。本模块只负责判定链的**前 6 步**，顺序固定、逐步短路：
 
 1. 请求未携带 ``key_hash``                       → ``KEY_MISSING``
 2. 哈希格式非法 / 库中不存在（含软删）            → ``KEY_INVALID``
 3. ``revoked_at`` 非空                           → ``KEY_REVOKED``
 4. ``expires_at`` 已过                           → ``KEY_EXPIRED``
 5. ``disabled_at`` 非空                          → ``KEY_DISABLED``
+6. 所属租户不可用（停用 / 软删 / 不存在）          → ``TENANT_DISABLED``
 判定全部通过时 ``status="active"``。
 
-第 6–10 步（租户 active、服务授权、操作级、资源级、空间一致性）属于开放运行时
-的资源链路，不在本模块 —— 自省只能回答「这个 Key 现在是否可用、它被授了什么」。
+租户可用性唯一口径由 ``jonex_core.common.tenant_status.is_tenant_active`` 提供
+（``platform.tenants.is_deleted = 0 AND status = 1``）。查询失败时异常向上抛出，
+由端点 / 上层 fail-closed，绝不当作可用放行；对外统一映射为 401 由 Sidecar 对
+所有非 active 状态完成。
+
+第 7–10 步（服务授权、操作级、资源级、空间一致性）属于开放运行时资源链路，
+不在本模块 —— 自省只能回答「这个 Key 现在是否可用、它被授了什么」。
 
 约束：
 * **只按 ``key_hash`` 唯一索引单点查询**，不做任何前缀 / 模糊 / 全表匹配；
@@ -45,6 +51,7 @@ from jonex_core.common.open_api_permissions import (
     RUNTIME_COMPAT_PERMISSION_CODES,
     order_permission_codes,
 )
+from jonex_core.common.tenant_status import is_tenant_active
 
 #: 判定结果码（Sidecar 按这些值映射外部错误码，不要改名）
 KEY_MISSING = "KEY_MISSING"
@@ -52,10 +59,12 @@ KEY_INVALID = "KEY_INVALID"
 KEY_REVOKED = "KEY_REVOKED"
 KEY_EXPIRED = "KEY_EXPIRED"
 KEY_DISABLED = "KEY_DISABLED"
+TENANT_DISABLED = "TENANT_DISABLED"
 STATUS_ACTIVE = "active"
 
 #: ``hash_mcp_key()`` 产出的小写十六进制 HMAC-SHA256（64 字符）
-_KEY_HASH_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+#: 用 fullmatch 校验：``$`` 允许末尾换行，归一化后仍可能残留内部换行。
+_KEY_HASH_PATTERN = re.compile(r"[0-9a-f]{64}")
 
 _STATUS_TO_REASON = {
     "revoked": KEY_REVOKED,
@@ -116,15 +125,19 @@ def _build_grants(
 async def introspect_api_key(session: AsyncSession, key_hash: Optional[str]) -> dict:
     """按哈希自省开放 API Key；任意一步不通过即短路返回判定结果。
 
+    判定链前 6 步：MISSING → INVALID → REVOKED → EXPIRED → DISABLED →
+    TENANT_DISABLED（Key 自身状态非 active 时短路，不再查询租户）。
+
     输入为空 / 格式非法属于调用方错误，同样以结构化结果返回而不是抛异常：
-    Sidecar 需要把 5 种原因统一映射成对外错误码，异常会把「已撤销」和
-    「服务内部故障」混成同一条 500。
+    Sidecar 需要把 6 种原因统一映射成对外错误码，异常会把「已撤销」和
+    「服务内部故障」混成同一条 500。租户状态查询失败不在此处 catch，
+    异常向上抛出由上层 fail-closed（Sidecar 对非 2xx / 超时返回 503，绝不放行）。
     """
     if not key_hash or not key_hash.strip():
         return _denied(KEY_MISSING)
 
     normalized = key_hash.strip().lower()
-    if not _KEY_HASH_PATTERN.match(normalized):
+    if not _KEY_HASH_PATTERN.fullmatch(normalized):
         return _denied(KEY_INVALID)
 
     key = await OpenApiKeyRepository(session).get_by_key_hash(normalized)
@@ -134,6 +147,12 @@ async def introspect_api_key(session: AsyncSession, key_hash: Optional[str]) -> 
     status = OpenApiKey._derive_status(key)
     if status != STATUS_ACTIVE:
         return _denied(_STATUS_TO_REASON.get(status, KEY_INVALID))
+
+    # 第 6 步：租户可用性（停用 / 软删 / 不存在一律拒绝）。
+    # fail-closed：不 catch is_tenant_active 抛出的查询异常，让它向上传播由
+    # 端点 / 上层按内部故障处理（Sidecar 非 2xx / 超时返回 503，不放行）。
+    if not await is_tenant_active(key.tenant_id, session=session):
+        return _denied(TENANT_DISABLED)
 
     services = await OpenApiServiceGrantRepository(session).get_grants(key.id)
     kb_grants = await OpenApiKbGrantRepository(session).get_grants(key.id)
@@ -178,5 +197,6 @@ __all__ = [
     "KEY_MISSING",
     "KEY_REVOKED",
     "STATUS_ACTIVE",
+    "TENANT_DISABLED",
     "introspect_api_key",
 ]

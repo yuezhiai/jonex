@@ -17,6 +17,21 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from jonex_core.common.tenant import require_tenant
 
+#: 空间列表 SQL（全部静态字面量，禁止按请求拼接条件片段）。
+#: 普通用户与租户管理员走两条完整常量；可变的 ``space_ids`` 只进绑定参数。
+_LIST_SPACES_SQL = """
+    SELECT id, name FROM knowledge_base.spaces
+    WHERE tenant_id = :tenant_id AND is_deleted = 0 AND status = 'active'
+    ORDER BY created_at ASC NULLS LAST, id ASC
+"""
+
+_LIST_SPACES_FILTERED_SQL = """
+    SELECT id, name FROM knowledge_base.spaces
+    WHERE tenant_id = :tenant_id AND is_deleted = 0 AND status = 'active'
+      AND id = ANY(:space_ids)
+    ORDER BY created_at ASC NULLS LAST, id ASC
+"""
+
 _CATALOG_SERVICE_SQL = """
     SELECT
         s.id,
@@ -80,15 +95,11 @@ class OpenApiCatalogRepository:
             return []
 
         params: dict = {"tenant_id": tenant_id}
-        sql = (
-            "SELECT id, name FROM knowledge_base.spaces "
-            "WHERE tenant_id = :tenant_id AND is_deleted = 0 "
-            "AND status = 'active'"
-        )
         if space_ids is not None:
-            sql += " AND id = ANY(:space_ids)"
+            sql = _LIST_SPACES_FILTERED_SQL
             params["space_ids"] = sorted(space_ids)
-        sql += " ORDER BY created_at ASC NULLS LAST, id ASC"
+        else:
+            sql = _LIST_SPACES_SQL
 
         result = await self.session.execute(sa_text(sql), params)
         return [{"id": row[0], "name": row[1]} for row in result.all()]

@@ -7,6 +7,10 @@ from jonex_core.common.tenant import require_tenant
 
 from capabilities.platform.models.audit_log import AuditLog
 from capabilities.platform.repository.base import BaseRepository
+from capabilities.platform.repository.like_escape import (
+    LIKE_ESCAPE_CHAR,
+    contains_pattern,
+)
 
 #: 单批删除条数。每批一次 commit，避免长事务长时间持锁。
 DELETE_BATCH_SIZE = 1000
@@ -64,10 +68,11 @@ class AuditLogRepository(BaseRepository[AuditLog]):
         if key_prefix:
             conditions.append(AuditLog.key_prefix == key_prefix)
         if keyword:
+            pattern = contains_pattern(keyword)
             conditions.append(
                 or_(
-                    AuditLog.username.ilike(f"%{keyword}%"),
-                    AuditLog.resource_id.ilike(f"%{keyword}%"),
+                    AuditLog.username.ilike(pattern, escape=LIKE_ESCAPE_CHAR),
+                    AuditLog.resource_id.ilike(pattern, escape=LIKE_ESCAPE_CHAR),
                 )
             )
         if start_time:
@@ -122,10 +127,11 @@ class AuditLogRepository(BaseRepository[AuditLog]):
         if key_prefix:
             conditions.append(AuditLog.key_prefix == key_prefix)
         if keyword:
+            pattern = contains_pattern(keyword)
             conditions.append(
                 or_(
-                    AuditLog.username.ilike(f"%{keyword}%"),
-                    AuditLog.resource_id.ilike(f"%{keyword}%"),
+                    AuditLog.username.ilike(pattern, escape=LIKE_ESCAPE_CHAR),
+                    AuditLog.resource_id.ilike(pattern, escape=LIKE_ESCAPE_CHAR),
                 )
             )
         if start_time:

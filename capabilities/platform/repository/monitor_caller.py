@@ -55,6 +55,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from capabilities.platform.models.user import User
 from capabilities.platform.repository.base import BaseRepository
+from capabilities.platform.repository.like_escape import (
+    LIKE_ESCAPE_CHAR,
+    contains_pattern,
+)
 from capabilities.platform.services.monitor_resilience import (
     extract_sqlstate,
     is_data_source_missing,
@@ -380,7 +384,7 @@ class MonitorCallerRepository(BaseRepository[User]):
         """
         if not keyword:
             return []
-        pattern = f"%{keyword}%"
+        pattern = contains_pattern(keyword)
         stmt = (
             select(
                 User.tenant_id,
@@ -389,7 +393,7 @@ class MonitorCallerRepository(BaseRepository[User]):
                 User.external_id,
                 User.upstream_subject,
             )
-            .where(User.is_deleted == 0, User.username.ilike(pattern))
+            .where(User.is_deleted == 0, User.username.ilike(pattern, escape=LIKE_ESCAPE_CHAR))
             .order_by(User.id.asc())
             .limit(user_limit)
         )

@@ -43,6 +43,10 @@ from sqlalchemy import func, select, text as sa_text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from capabilities.platform.repository.base import BaseRepository
+from capabilities.platform.repository.like_escape import (
+    LIKE_ESCAPE_CHAR,
+    contains_pattern,
+)
 from jonex_core.common.exceptions import InvalidParameterError
 from jonex_core.common.monitor_models import LlmUsageLog
 
@@ -333,7 +337,11 @@ class MonitorTokenRepository(BaseRepository[LlmUsageLog]):
 
         conditions = self._time_filter(start, to)
         if keyword:
-            conditions.append(LlmUsageLog.model.ilike(f"%{keyword}%"))
+            conditions.append(
+                LlmUsageLog.model.ilike(
+                    contains_pattern(keyword), escape=LIKE_ESCAPE_CHAR
+                )
+            )
 
         # 排序表达式 = 页查询 SELECT 里同名聚合列的复算（Postgres 允许按聚合表达式排序）。
         # ``model`` / ``last_called_at`` 与 SELECT 里的 label 一一对应，排序口径不会漂。

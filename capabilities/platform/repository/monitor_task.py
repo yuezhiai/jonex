@@ -48,10 +48,20 @@ from sqlalchemy import text as sa_text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from capabilities.platform.repository.base import BaseRepository
+from jonex_core.common.exceptions import InvalidParameterError
 
 #: ``stage_code`` 白名单：子任务 step_code 只认下列值，未知值不返回。
 _STEP_CODES = ("parse", "extract", "compile", "detect", "aggregate")
 _STEP_IN = "(" + ", ".join(f"'{c}'" for c in _STEP_CODES) + ")"
+
+#: T2 分桶白名单 → 完整 SQL 表达式（全部静态字面量）。
+#: ⚠️ 禁止把请求里的 bucket 直接拼进 ``date_trunc(...)``：仓储层校验命中本表
+#: 才会取用，service 层白名单校验只是第一道闸。
+_BUCKET_EXPRESSIONS = {
+    "5m": "date_bin(INTERVAL '5 minutes', t.created_at, TIMESTAMP '1970-01-01')",
+    "hour": "date_trunc('hour', t.created_at)",
+    "day": "date_trunc('day', t.created_at)",
+}
 
 
 class MonitorTaskRepository(BaseRepository):
@@ -141,11 +151,14 @@ class MonitorTaskRepository(BaseRepository):
         网格，起点固定为 1970-01-01，naive 北京墙钟下与墙钟截断等价）。
         """
         type_sql, type_params = self._type_filter(task_type)
+        # 仓储层二次校验：直接调用方绕过 service 时也不能把非法 bucket 拼进 SQL
+        if bucket not in _BUCKET_EXPRESSIONS:
+            raise InvalidParameterError(
+                message="bucket 取值非法，仅支持 5m / hour / day",
+                details={"bucket": bucket, "allowed": sorted(_BUCKET_EXPRESSIONS)},
+            )
         # created_at 是北京 naive ⇒ date_trunc 直接得到北京自然桶，勿加 AT TIME ZONE
-        if bucket == "5m":
-            bucket_expr = "date_bin(INTERVAL '5 minutes', t.created_at, TIMESTAMP '1970-01-01')"
-        else:
-            bucket_expr = f"date_trunc('{bucket}', t.created_at)"
+        bucket_expr = _BUCKET_EXPRESSIONS[bucket]
         sql = sa_text(
             f"""
             SELECT

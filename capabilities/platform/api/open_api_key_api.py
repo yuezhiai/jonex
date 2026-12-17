@@ -31,11 +31,12 @@ from jonex_core.security.permission import require_permission
 
 router = APIRouter()
 
-KEY_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
+# 用 fullmatch 而非 match：``$`` 允许末尾换行（``"a"*32 + "\n"`` 会误通过）。
+KEY_ID_PATTERN = re.compile(r"[0-9a-f]{32}")
 
 
 def _validate_key_id(key_id: str) -> str:
-    if not KEY_ID_PATTERN.match(key_id):
+    if not KEY_ID_PATTERN.fullmatch(key_id):
         raise InvalidParameterError(
             message=translate(
                 "err.invalid_parameter",
@@ -47,6 +48,11 @@ def _validate_key_id(key_id: str) -> str:
 
 
 def _client_ip(request: Request) -> str | None:
+    # Sidecar 透传的 X-Forwarded-For 优先（网关已按受信代理口径解析为真实客户端 IP），
+    # 缺失时回落到直连对端地址。
+    forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    if forwarded:
+        return forwarded
     return request.client.host if request.client else None
 
 

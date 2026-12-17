@@ -9,9 +9,15 @@ except ImportError:
 
 # ============ 用户 ============
 
+# 账号（用户名 / 密码）允许字符集：大小写字母、数字、点、下划线。
+# 与前端用户管理表单的 ACCOUNT_CHARS_PATTERN 保持一致；用 \Z 而非 $，
+# 避免末尾换行符绕过整串匹配。display_name 为展示名，不受此限制（允许中文）。
+_ACCOUNT_CHARS_PATTERN = r"^[A-Za-z0-9._]+\Z"
+
+
 class UserCreateRequest(BaseModel):
-    username: str = Field(..., min_length=1, max_length=128)
-    password: str = Field(..., min_length=8, max_length=128)
+    username: str = Field(..., min_length=1, max_length=128, regex=_ACCOUNT_CHARS_PATTERN)
+    password: str = Field(..., min_length=8, max_length=128, regex=_ACCOUNT_CHARS_PATTERN)
     display_name: Optional[str] = None
     email: Optional[str] = None
     role: str = "user"
@@ -32,7 +38,9 @@ class UserUpdateRequest(BaseModel):
     # [jonex] 跨租户编辑目标租户（路由层解析，service 不落实体）
     target_tenant_id: Optional[str] = None
     # [jonex] 可选改密：为空/NULL 表示不改密码（service 层重哈希写入 password_hash）
-    new_password: Optional[str] = Field(default=None, min_length=8, max_length=128)
+    new_password: Optional[str] = Field(
+        default=None, min_length=8, max_length=128, regex=_ACCOUNT_CHARS_PATTERN
+    )
 
 
 class UserResponse(BaseModel):

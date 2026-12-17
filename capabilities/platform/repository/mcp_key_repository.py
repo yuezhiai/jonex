@@ -69,23 +69,6 @@ class McpKeyRepository(BaseRepository[McpKey]):
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
 
-    async def get_by_id_include_deleted(
-        self, key_id: str, tenant_id: str
-    ) -> Optional[McpKey]:
-        """查询 Key（含已软删除记录），用于 delete 幂等检查。
-
-        不过滤 is_deleted —— 已软删除 Key 仍可查回。
-        用于 delete() 区分"从未存在"和"已删除"两种场景。
-        """
-        tenant_id = require_tenant(tenant_id)
-        result = await self.session.execute(
-            select(McpKey).where(
-                McpKey.id == key_id,
-                McpKey.tenant_id == tenant_id,
-            )
-        )
-        return result.scalar_one_or_none()
-
     async def get_by_client_request_id(
         self, tenant_id: str, client_request_id: str
     ) -> Optional[McpKey]:
