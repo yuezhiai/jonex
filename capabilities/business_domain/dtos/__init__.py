@@ -37,7 +37,55 @@ from .prompt_template import (
     VersionListResponse,
 )
 
+from .open_api_catalog_dto import (
+    OpenApiAccessInfo,
+    OpenApiCatalogItem,
+    OpenApiCatalogKb,
+    OpenApiCatalogResponse,
+    OpenApiCatalogSpace,
+    OpenApiEndpointInfo,
+)
+from .open_api_docs_dto import OpenApiDocsResponse
+from .open_api_key_dto import (
+    OpenApiKeyCreateRequest,
+    OpenApiKeyCreateResponse,
+    OpenApiKeyListResponse,
+    OpenApiKeyQuota,
+    OpenApiKeyRecreateRequest,
+    OpenApiKeyResponse,
+    OpenApiKeyReviewRequest,
+    OpenApiKeyUpdateRequest,
+    ResourcePermissionItem,
+    normalize_key_name,
+)
+from .open_api_permission_catalog_dto import (
+    OpenApiPermissionCatalogCategory,
+    OpenApiPermissionCatalogItem,
+    OpenApiPermissionCatalogResponse,
+)
+
 __all__ = [
+    # 开放 API Key
+    "ResourcePermissionItem",
+    "OpenApiKeyCreateRequest",
+    "OpenApiKeyUpdateRequest",
+    "OpenApiKeyReviewRequest",
+    "OpenApiKeyRecreateRequest",
+    "OpenApiKeyResponse",
+    "OpenApiKeyQuota",
+    "OpenApiKeyCreateResponse",
+    "OpenApiKeyListResponse",
+    "normalize_key_name",
+    "OpenApiCatalogSpace",
+    "OpenApiCatalogKb",
+    "OpenApiEndpointInfo",
+    "OpenApiAccessInfo",
+    "OpenApiCatalogItem",
+    "OpenApiCatalogResponse",
+    "OpenApiPermissionCatalogItem",
+    "OpenApiPermissionCatalogCategory",
+    "OpenApiPermissionCatalogResponse",
+    "OpenApiDocsResponse",
     "CompilePreviewResponse",
     "ImpactedKBResponse",
     "PublishScenarioRequest",

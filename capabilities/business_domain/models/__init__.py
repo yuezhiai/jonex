@@ -31,8 +31,31 @@ from capabilities.business_domain.models.template import (
     TemplatePublishRequest,
 )
 from capabilities.business_domain.models.prompt_template import PromptTemplate
+from capabilities.business_domain.models.open_api_key import (
+    OpenApiKbGrant,
+    OpenApiKey,
+    OpenApiKeyPermission,
+    OpenApiKeyTaskBinding,
+    OpenApiOperation,
+    OpenApiResourcePermission,
+    OpenApiServiceGrant,
+)
+from capabilities.business_domain.models.open_api_tenant_super_key import (
+    OpenApiTenantSuperKey,
+    OpenApiTenantSuperKeySecret,
+)
 
 __all__ = [
+    # 开放 API Key（ecosystem_management schema）
+    "OpenApiKey",
+    "OpenApiServiceGrant",
+    "OpenApiKbGrant",
+    "OpenApiKeyPermission",
+    "OpenApiResourcePermission",
+    "OpenApiOperation",
+    "OpenApiKeyTaskBinding",
+    "OpenApiTenantSuperKey",
+    "OpenApiTenantSuperKeySecret",
     # Enums
     "AdapterStatus", "AdapterType",
     "ModelProviderStatus", "ModelProviderType",

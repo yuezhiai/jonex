@@ -1013,7 +1013,7 @@ class TemplateService:
 
         # ── 解析 YAML ──
         doc, validation = parse_yaml(yaml_text)
-        if doc is None:
+        if doc is None or validation.errors:
             return {
                 "dry_run": dry_run, "mode": mode,
                 "summary": {},

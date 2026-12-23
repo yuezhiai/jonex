@@ -150,3 +150,18 @@ class TemplatePublishRequestRepository(BaseRepository[TemplatePublishRequest]):
             )
         )
         return result.scalars().first()
+
+
+# 开放 API Key 仓储（实现位于独立模块，按域拆分避免本文件无限膨胀）
+from capabilities.business_domain.repository.open_api_key_repository import (  # noqa: E402
+    OpenApiKbGrantRepository,
+    OpenApiKeyPermissionRepository,
+    OpenApiKeyRepository,
+    OpenApiOperationRepository,
+    OpenApiPermissionRepository,
+    OpenApiResourcePermissionRepository,
+    OpenApiServiceGrantRepository,
+)
+from capabilities.business_domain.repository.open_api_catalog_repository import (  # noqa: E402
+    OpenApiCatalogRepository,
+)

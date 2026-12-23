@@ -31,6 +31,12 @@ from capabilities.business_domain.services.template_approval_service import Temp
 from capabilities.business_domain.services.template_rollback_service import TemplateRollbackService
 from capabilities.business_domain.services.ontology_action_executor import OntologyActionExecutor
 from capabilities.business_domain.services.skill_catalog_admin_service import SkillCatalogAdminService
+from capabilities.business_domain.open_api_actions import (
+    KEY_ID_PATTERN,
+    OPEN_API_ACTION_HANDLERS,
+    _validate_key_id,
+    require_open_api_action_permissions,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -254,33 +260,58 @@ class BusinessDomainCapability(BaseCapability):
         # 见 jonex_core/common/security_guards.py 约束 2）。本服务校验用户 JWT，
         # 使用公开默认值即可被伪造管理员 token。
         assert_secure_jwt_secret()
+        # 开放 API operation 过期物理清理调度器：失败只记日志，不能拖垮服务启动。
+        try:
+            from capabilities.business_domain.services.open_api_operation_retention_scheduler import (
+                start_scheduler as start_open_api_operation_retention_scheduler,
+            )
+
+            scheduler = await start_open_api_operation_retention_scheduler()
+            if scheduler is None:
+                logger.info(
+                    "OpenApiOperationRetentionScheduler 已关闭"
+                    "（OPEN_API_OPERATION_RETENTION_INTERVAL_SECONDS<=0）"
+                )
+            else:
+                logger.info("OpenApiOperationRetentionScheduler 已启动")
+        except Exception:
+            logger.exception(
+                "OpenApiOperationRetentionScheduler 启动失败（不影响开放 API Key 管理功能）"
+            )
         await super().initialize()
 
+    async def shutdown(self) -> None:
+        try:
+            from capabilities.business_domain.services.open_api_operation_retention_scheduler import (
+                stop_scheduler as stop_open_api_operation_retention_scheduler,
+            )
+
+            await stop_open_api_operation_retention_scheduler()
+            logger.info("OpenApiOperationRetentionScheduler 已停止")
+        except Exception:
+            logger.exception("OpenApiOperationRetentionScheduler 停止失败")
+        await super().shutdown()
+
     def register_routes(self, app):
-        """**不注册任何并行 REST 层** —— 该层已于 2026-10 物理删除。
+        """仅挂载内部服务端点（自省 / platform 内部联动），**不恢复并行用户 REST 层**。
 
-        历史背景（2026-10 渗透测试 RC-A）：business_domain 除 `/invoke`（生产链路，
-        强制内部服务 JWT）外，还额外挂了一层并行 REST（`/api/v1/templates`、
-        `/api/v1/prompt-templates` 等 53 条）。该层**不在生产链路上** —— Gateway 对
-        business_domain 一律经 Sidecar `/invoke`（`api_gateway/routes/business_domain.py`
-        的 `ecosystem_router`，其本身还带 router 级 `require_auth_header`）；却
-        **无任何鉴权**且按客户端 `X-Tenant-ID` 决定租户，容器端口一旦可达即为
-        未授权目录读取与跨租户写入面（报告 3.3/3.4/3.5）。
+        历史背景（2026-10 渗透测试 RC-A）：business_domain 曾额外挂过一层无鉴权的
+        并行业务 REST（`/api/v1/templates` 等 53 条），已于 2026-10 物理删除。这里
+        只挂 `api/open_api_*` 两条内部路由，**全部要求内部服务 JWT + 服务名白名单**
+        （自省仅 sidecar，内部联动仅 platform），不按 `X-Tenant-ID` 决定租户；
+        不对外提供用户业务 REST。
 
-        处置过程：
-        1. P1 先加 `CONTAINER_REST_ENABLED` 开关（默认 `false`）→ 生产不挂载，
-           攻击面 137 → 0；
-        2. 随后**物理删除**该层实现与开关本身（纯清理，生产行为不变），使「误挂载」
-           这一类风险从根上消失。
-        3. 原 `api/__init__.py` 里 `prompt_templates_router` 的 `prefix="/api/v1"`
-           **双前缀缺陷**（与外层叠加成 `/api/v1/api/v1/prompt-templates`，报告 3.5）
-           随文件删除一并消失。
-
-        ⚠️ **不要再往这里加路由**。需要新的对外能力时：
-        - 在 `_build_dispatch` 里加 invoke action（`/invoke` 注册在
+        对外业务动作仍走 Sidecar `/invoke` 的 action 契约：
+        - 在 `_build_dispatch` 里加 action（`/invoke` 注册在
           `deploy/start_capability.py`，与本方法无关）
         - 同步 `api_gateway/routes/business_domain.py` 与 Sidecar 契约
         """
+        from capabilities.business_domain.api import (
+            create_business_domain_internal_router,
+        )
+
+        router = create_business_domain_internal_router()
+        app.include_router(router, prefix="/api/v1/business-domain")
         return super().register_routes(app)
 
     def _build_dispatch(self) -> dict:
@@ -516,6 +547,8 @@ class BusinessDomainCapability(BaseCapability):
             ),
             "preview_compiled_schema":       lambda r, d: p.compile_preview(r.tenant_id, d["scenario_id"]),
             "list_impacted_knowledge_bases": lambda r, d: p.list_impacted_kbs(r.tenant_id, d["scenario_id"]),
+            # ── 开放 API Key 管理与接入文档（随 business-domain 容器承载）──
+            **OPEN_API_ACTION_HANDLERS,
         }
 
     def _build_metadata(self) -> CapabilityMetadata:
@@ -546,8 +579,17 @@ class BusinessDomainCapability(BaseCapability):
         return True
 
     async def execute(self, request: CapabilityRequest) -> CapabilityResponse:
-        action = request.payload.get("action")
-        data = request.payload.get("data", {})
+        payload = request.payload if isinstance(request.payload, dict) else {}
+        action = payload.get("action")
+        data = payload.get("data")
+        if data is None:
+            data = {}
+        if not isinstance(data, dict):
+            return CapabilityResponse.error(
+                request.request_id,
+                InvalidParameterError.code,
+                "payload.data 必须是对象",
+            )
 
         handler = self._dispatch.get(action)
         if not handler:
@@ -555,14 +597,22 @@ class BusinessDomainCapability(BaseCapability):
 
         try:
             request.tenant_id = require_tenant(request.tenant_id)
-            await _check_action_permission(request)   # ← 新增
-            await _check_prompt_space_access(request, data or {})
+            await _check_action_permission(request)
+            await _check_prompt_space_access(request, data)
+            await require_open_api_action_permissions(request, action)
             result = await handler(request, data)
             return CapabilityResponse.ok(request.request_id, result)
         except TenantIsolationError as e:
             return CapabilityResponse.error(request.request_id, 403, str(e))
         except JonexException as e:
-            return CapabilityResponse.error(request.request_id, e.code, e.message)
+            return CapabilityResponse.error(
+                request.request_id,
+                e.code,
+                e.localized_message(),
+                details=e.details or None,
+                params=e.params or None,
+                error_key=e.error_key,
+            )
         except Exception as e:
             logger.exception(f"执⾏业务领域能力失败: {e}")
             return CapabilityResponse.error(request.request_id, 500, f"执行失败: {str(e)}")
