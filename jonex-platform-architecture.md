@@ -203,17 +203,17 @@ Gateway → Sidecar → 能力服务存在两种代理模式，二者都经过 S
 
 对外集成方使用的稳定入口，与浏览器侧 `/api/v1/**` 分离：
 
-核心端点示例（完整 25 个端点与动作以 `jonex_core/common/open_api_contract.py` 的
+核心端点示例（完整 46 个端点与动作以 `jonex_core/common/open_api_contract.py` 的
 `ALL_PATHS` / `RUNTIME_ACTION_SPECS` 为唯一事实源；接入页文档元数据由
 `open_api_doc_metadata.py` 生成）：
 
 | 端点 | 说明 |
 |---|---|
-| `POST /open/v1/services/{service_id}/search` | 检索（`top_k` 默认 10、上限 50；`with_answer` 默认 false） |
-| `GET /open/v1/services/{service_id}/ask-data` | 结构化问数（`knowledge.ask_data`） |
+| `POST /open/v1/services/{service_id}/search` | 检索（`top_k` 默认 10、上限 50；`with_answer` 默认 false；范围为服务节点当前绑定的知识库） |
+| `GET /open/v1/services/{service_id}/ask-data` | 结构化问数（服务节点 `knowledge.ask_data`） |
 | `POST /open/v1/services/{service_id}/documents` | multipart 提交文档或预签名上传（202 + `Operation-Location` + `Retry-After: 5`） |
 | `GET /open/v1/operations/{operation_id}` | 查询异步任务（`pending/running/succeeded/failed/cancelled`） |
-| `GET /open/v1/services/{service_id}/knowledge-bases` | 分页列已授权知识库（`page_size` 默认 20、上限 100 + `cursor`） |
+| `GET /open/v1/services/{service_id}/knowledge-bases` | 分页列该服务当前绑定且通过密级过滤的知识库（`page_size` 默认 20、上限 100 + `cursor`） |
 | `/open/v1/services/{service_id}/knowledge-bases/{knowledge_base_id}/documents/{document_id}[/archive\|/restore\|/parse\|/result]` | 文档详情、归档、恢复、解析、解析结果 |
 | `/open/v1/services/{service_id}/knowledge-bases/{knowledge_base_id}/ontology[...]` | 本体读取、模型/实例管理、推理、动态本体动作执行 |
 | `/open/v1/services/{service_id}/knowledge-bases/{knowledge_base_id}/data-sources[...]` | 数据源列表、管理、同步 |
@@ -222,16 +222,34 @@ Gateway → Sidecar → 能力服务存在两种代理模式，二者都经过 S
 
 - 网关只做路径 → `{capability_id, action, data}` 静态映射并透传 `Authorization`
   与 `X-Request-ID`；**不读**客户端 `X-Tenant-ID`，租户只由 Sidecar 从 `yxa_` Key 解析。
-- 25 个 `open_api_*` 动作按契约分别路由到 `business.knowledge_base.v1` 与
+- 46 个 `open_api_*` 动作按契约分别路由到 `business.knowledge_base.v1` 与
   `business.task_center.v1`，并把 `X-Intent-Token` 注入 `data["intent_token"]`。
   授权摘要来自 Sidecar 构造的 `context["open_api_grants"]`；公共判定在
   `jonex_core/common/open_api_runtime.py`（权限码、资源快照、可信 Key 上下文）。
   服务/知识库/operation/task 的租户、软删、停用、空间状态实时查库。未授权 → 404
-  （不泄露存在性），档位/权限不足 → 403，服务停用 → 503。
-- **权限目录**：6 类 23 项，22 项 `implemented=true`（仅 `knowledge.review=false`）；
+  （不泄露存在性），权限不足 → 403，服务停用 → 503。
+- **权限目录**：6 类 26 项，25 项 `implemented=true`（仅 `knowledge.review=false`）；
   旧三权限字段兼容集合冻结在 `RUNTIME_COMPAT_PERMISSION_CODES`。每资源授权支持
   `custom=false` 继承态（按全局权限 ∩ 适用范围推导）与 `custom=true` 完整快照；
   管理面高风险/写入类新增权限由目录元数据触发确认字段。
+- **两层资源权限（2026-12-21）**：资源树只有 `service` 与 `knowledge_base` 两类节点。
+  - `service:<sid>` 节点：持有成员资格并通过 `knowledge.search_qa` / `knowledge.ask_data`
+    控制检索问答 / 智能问数（开启后覆盖该服务实时绑定的全部知识库，不再逐库枚举组合权限），
+    并以 `service.read` / `service.manage` 控制服务读取与管理。
+  - `knowledge_base:<kid>` 节点：承载知识库自身操作权限（`document.*`、`knowledge.kb_manage`、
+    `knowledge.parse` / `knowledge.compile` / `knowledge.result_read`、`ontology.*`、`data_source.*`）；
+    未关联任何服务的知识库可独立授权，短期仅支持知识库自身操作（如更新名称/描述），文档、解析、
+    本体与数据源操作仍需经已绑定领域服务通道并校验服务实时绑定关系。
+  - 空间级权限：`knowledge.kb_create` 与 `service.create` 只在全局权限，不落资源节点；动作契约
+    `operation_permission_codes` 将 `operation=create` 映射到对应创建权限，原 `knowledge.kb_manage` /
+    `service.manage` 不再允许创建；`update` / `delete` 仍需全局 manage 权限 + 对应资源节点 manage 权限。
+  - 旧 `service_kb` 资源类型 / `service_kb:*` 资源键在 DTO、存储读取、自省快照与运行时校验中
+    fail-closed 拒绝；存量迁移脚本
+    `deploy/postgres/update/20261221180000_open_api_two_layer_permission_migration.sql` 将旧组合行与
+    知识库节点上的 `knowledge.search_qa` / `knowledge.ask_data` 合并到服务节点、为 manage 持有者
+    补授 create、删除组合行并校验完整性，按「允许自动扩大」口径生效。
+  - `resource_permissions=[]` 是合法的空间级权限快照：只控制创建等空间级动作，任何需要服务成员资格 /
+    知识库节点的资源动作仍 fail-closed 拒绝。
 - **IntentToken 一次性确认**：归档、恢复、数据源管理/同步、服务管理、任务执行
   （含 stop/retry）、动态本体动作执行强制校验 `X-Intent-Token`。令牌绑定
   tenant/key/action/payload_hash/expires_at/jti，默认 Redis 存储、TTL 5 分钟
@@ -240,13 +258,13 @@ Gateway → Sidecar → 能力服务存在两种代理模式，二者都经过 S
   `INTENT_REQUIRED`/`INTENT_INVALID`）。审计只记录 `jti`，绝不记录令牌原文。
 - **开放任务**：模板（`task_center.open_task_templates`）冻结版本字段与
   `resource_manifest`（仅同租户同空间资源、权限码必须已实现），Key 绑定
-  （`platform.open_api_key_task_bindings`）无跨 schema 外键；任务写入
+  （`ecosystem_management.open_api_key_task_bindings`）无跨 schema 外键；任务写入
   `open_api_key_id` 与 `task_source=open_api.task.execute`；步骤执行上下文用
   HMAC-SHA256 签名（`OPEN_API_TASK_SIGNING_SECRET`，空则回落 `JWT_SECRET`），
   输出按模板 `output_redaction_rules` 脱敏，跨 Key/越界统一 404。
-- **开放写动作审计**：Sidecar 对 14 个开放写动作强制采集，记录 `key_id` /
+- **开放写动作审计**：Sidecar 对开放写动作强制采集，记录 `key_id` /
   `key_prefix`（`platform.audit_logs` 可空列 + 索引，管理面审计可按 key_id 检索）；
-  25 个开放动作均已登记到 `audit_enums._ACTION_TO_RESOURCE`，`task` / `operation`
+  46 个开放动作均已登记到 `audit_enums._ACTION_TO_RESOURCE`，`task` / `operation`
   为独立资源类型；`request_params` 仅保留业务定位白名单字段与解析出的
   `intent_jti`，绝不记录令牌原文、凭据或文件正文。
 - **运行时空间隔离**：自省 active 响应携带 Key 所属 `space_id`；Sidecar 把它注入
@@ -254,21 +272,28 @@ Gateway → Sidecar → 能力服务存在两种代理模式，二者都经过 S
   「不限空间」）。能力侧在 search / submit_document / request_upload /
   list_knowledge_bases / get_operation 五条路径统一比对
   `service.space_id == key.space_id`，知识库查询再按 Key 空间过滤；资源被迁出
-  Key 所属空间后统一 404。发布顺序：**先 platform（自省补 `space_id`）再 Sidecar**；
-  滚动窗口内旧 platform 不返回该字段会让新 Sidecar 对全部开放调用 fail-closed。
+  Key 所属空间后统一 404。发布顺序：**先 business_domain（自省补 `space_id`）再 Sidecar**；
+  滚动窗口内旧服务不返回该字段会让新 Sidecar 对全部开放调用 fail-closed。
 - **检索出口不返回原文直链**：`items[]` 由
   `capabilities/knowledge_base/services/open_api_projection.py` 统一投影 ——
   `raw_url` 恒定省略（`should_expose_raw_url()` 固定 `False`），`location` 按白名单
   投影（`asset_url` / `presigned_url` / `download_url` / `url` 与对象键中间量一律
   丢弃），图片只保留平台带 token 的短链 `asset_view_url`（只接受平台相对路径，
   有公开基址时转绝对地址；对象存储直链即使写进该字段也丢弃）。
-- **全量授权是管理面行为**：创建/编辑时前端把当前空间全部可调用服务与实时关联库
-  展开为明细提交，**不新增** `/open/v1` 动作，也不在运行时增加分支；后端按整维度
-  全量替换并校验条数上限（`OPEN_API_MAX_SERVICE_GRANTS` / `OPEN_API_MAX_KB_GRANTS`，
-  超限整单 400、绝不截断），全量默认只读，后续新增资源不自动纳入。
+- **租户超管 API Key（`yxs_`）**：每租户唯一，仅 `tenant:admin` 且不含 `platform:admin` 的用户可创建/编辑/重置/启停/撤销，写操作需 `X-Step-Up-Token` 步进认证（`POST /api/v1/auth/step-up` 校验当前用户密码后签发短期凭证，窗口 `OPEN_API_SUPER_KEY_STEP_UP_MAX_AGE_SECONDS`，缺失默认 300 秒，空串/非法/`<=0` fail-closed）。运行时直通本租户全部空间、等同租户管理员最高密级；管理面拒绝写 `tenant_super_admin_key.access_denied` 审计，运行时拒绝写 `open_api.access_denied`。
+- **数据资产写动作**：`manage` / `publish` / `archive` / `delete` 四个写动作登记 `data_source.manage` 权限、仅超管 Key 可调、属高危审计；手工管理信息与发布/归档/删除状态写入 `knowledge_base.data_asset_overrides` 覆盖层，读取目录时叠加，不改动底层派生数据。
+- **情况追踪分页**：保留 `page`/`page_size` 分页形态（契约例外，不走 cursor），单页上限按接口契约校验。
+- **多 KB 回答反馈**：采纳/取消采纳与删除反馈前按反馈记录的 `knowledge_base_ids` 逐个校验当前 Key 的知识库只读范围，任一不满足即拒绝；普通 Key 的 KB-only 能力面实时校验知识库与可用领域服务的绑定关系。
+- **审计冷存与导出**：热表到期迁入 `platform.audit_logs_cold`（冷保留默认 365 天），`GET /api/v1/platform/audit-logs/export?format=csv|jsonl` 支持原筛选条件、`include_cold` 与 `limit`（默认 10000，最大 50000），容量评估与操作说明见 `docs/permissions/audit-cold-archive-and-export.md`。
+- **集成方归因**：`X-Integration-Name` 由 Gateway 透传到 Sidecar，审计归因优先使用该头（缺失回落 Key 名称）；文档列表项补 `space_id`/`knowledge_base_id`/`kb_type` 并移除不存在的 `links.self`。
+- **全量授权是管理面行为**：创建/编辑时前端把当前空间全部可调用服务、实时绑定知识库与
+  未关联知识库展开为两层资源节点提交，**不新增** `/open/v1` 动作，也不在运行时增加分支；
+  后端按整维度全量替换并校验条数上限（`OPEN_API_MAX_SERVICE_GRANTS` / `OPEN_API_MAX_KB_GRANTS`，
+  超限整单 400、绝不截断）。全量授权按所选接口权限生成继承默认权限（未关联知识库仅获得
+  知识库自身适用权限），后续新增资源不自动纳入快照；空间级权限只落全局权限，不落资源树节点。
 - **资源授权目录（开放 API 独立一套）**：管理面
-  `GET /api/v1/platform/open-api-catalog?space_id=...`（platform REST 透传，
-  网关逐条登记）自包含返回可授权空间 `spaces:[{id,name}]`、指定空间的领域服务
+  `GET /api/v1/platform/open-api-catalog?space_id=...`（网关登记并转 Sidecar invoke
+  `business.business_domain.v1` 的开放 API 管理 action）自包含返回可授权空间 `spaces:[{id,name}]`、指定空间的领域服务
   与 `kbs:[{id,name}]` 成对知识库、以及开放 API 自有 `access`（5 个运行时端点 +
   `base_url`）。数据查询与 access DTO 均为开放 API 自有实现，不依赖 MCP 服务
   仓储 / 服务 / DTO；不关联 `mcp_service_publish`。守卫是
@@ -301,7 +326,8 @@ Gateway → Sidecar → 能力服务存在两种代理模式，二者都经过 S
 Sidecar 是能力调用的治理入口，职责包括：
 
 - 校验用户 JWT、测试 token 和 API Key。
-- 识别 `Authorization: Bearer yxa_...` 外部开放 API Key：调 platform 内部自省端点换身份
+- 识别 `Authorization: Bearer yxa_...` 外部开放 API Key：调 business_domain 内部自省端点换身份
+  （`/api/v1/business-domain/open-api-keys:introspect`）
   （正向缓存 5s、负结果短 TTL；授权收回最坏 5 秒生效），租户**只来自 Key**（客户端 `X-Tenant-ID` 与 body
   `tenant_id` 丢弃），按 Key 独立限流（默认 60 次/分）；自省超时/异常 fail-closed（503）。
   开放 Key 只能调 `open_api_*` 动作，流式端点对它关闭。
@@ -439,7 +465,7 @@ capabilities/{capability_name}/
 - 本体图按 `tenant_id`、`knowledge_base_id`、实体类型和规范名称进行隔离与合并。
 - Neo4j 不可用时，知识库能力应降级到普通 RAG，不阻塞文档基础流程和检索能力。
 - 编译配置以定义层四张 KB 级表为权威：`ontology_object_defs`（对象，含固定内置 Skill / Action）、`ontology_attribute_defs`（属性，含内置只读属性）、`ontology_relation_defs`（关系，含启停与逆关系编码）、`ontology_constraint_defs`（约束，含启停）；写入时经 `OntologyDefinitionCompiler` 投影到 KB 级 `ontology_compiled_schemas`。数据源级 compiled schema 独立保留。
-- 对象 `parent_codes` 与属性 `parent_attributes` 是定义层独立字段，不与 `subClassOf / subPropertyOf` 公理互相同步；运行时 `ReasoningView` 对两处层级取并集去重（环检测告警），并纳入 fingerprint。旧前端整份 `PUT compiled-schema`（KB 级）已停用返回 1004，数据源级/模板/YAML/重编译/重置仍保留。
+- 对象不再保存父类字段，对象层级由启用的 `subClassOf` 公理表达；属性 `parent_attributes` 仍为定义层独立字段，不与 `subPropertyOf` 公理互相同步；运行时 `ReasoningView` 将公理层级纳入计算（环检测告警）并计入 fingerprint。旧前端整份 `PUT compiled-schema`（KB 级）已停用返回 1004，数据源级/模板/YAML/重编译/重置仍保留。
 - 公理（`subClassOf / subPropertyOf` 等）与推理规则分别存 KB 级表 `knowledge_base.ontology_axioms` / `ontology_reasoning_rules`；抽象 schema 的 `axioms` 只作 Studio 往返镜像，读取以公理表为准。公理与规则启停统一用 `status`（仅 `active / inactive`），公理表达式按 OWL Manchester 语法渲染，规则支持结构化配置与 DSL v1 双向转换。
 - 本体动作（抽象 schema get/save/import/merge/快照、公理、规则、定义层读写）由库级 `knowledge_info.ontology_enabled` 控制，独立于 `structured_enabled`；规则推理链另受进程开关 `ONTOLOGY_REASONING_ENABLED` 与库级 `reasoning_enabled` 双重控制。KB 存在 active 抽象 schema 时，定义层读写与写入均返回 1003。
 - 定义层路由集中在 `/api/v1/knowledge-base/ontology/definitions/**`（对象/属性/关系/约束 CRUD、启停与 delete-impact），公理/规则路由扩展列表筛选分页、状态切换、冲突报告；设计与前端契约见 `docs/ontology/ontology-compile-config-and-reasoning-refactor-plan.md`。
