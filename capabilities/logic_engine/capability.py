@@ -60,6 +60,8 @@ REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "list_logic_domain_package_versions": ("scope",),
     "bind_logic_domain_package": ("knowledge_base_id", "scope"),
     "get_logic_domain_binding": ("knowledge_base_id",),
+    "get_logic_kb_constants": ("knowledge_base_id",),
+    "save_logic_kb_constants": ("knowledge_base_id", "constants"),
     "create_logic_domain_package": ("scope",),
     "get_logic_domain_package": ("package_id",),
     # 注意：必填校验把 falsy 当缺失，enabled=False 会被判成缺参，所以这里只要求 package_id
@@ -97,6 +99,8 @@ REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "update_logic_rule_metadata": ("regulation_id", "rule_id"),
     "get_logic_rule_extraction_assessment": ("regulation_id",),
     "update_logic_rule_settings": ("regulation_id", "rule_id"),
+    "delete_logic_rule": ("regulation_id", "rule_id"),
+    "create_logic_rule": ("regulation_id", "rule"),
     "publish_logic_regulation": ("regulation_id",),
     "upsert_logic_regulation_override": ("knowledge_base_id", "regulation_id", "rule_id", "action"),
     "get_logic_effective_ruleset": ("knowledge_base_id", "regulation_id"),
@@ -108,6 +112,9 @@ REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     # scope 必填：一个批次只属于一个 (tenant, KB, scope)；单 scope KB 由服务端自动预填
     "create_logic_batch": ("knowledge_base_id", "scope"),
     "list_logic_batches": ("knowledge_base_id",),
+    "rename_logic_batch": ("batch_id", "name"),
+    "delete_logic_batch": ("batch_id",),
+    "refresh_logic_batch_facts": ("batch_id",),
     # 工作台顶部统计条 + 批次卡片上的计数（与材料列表同一出处）
     "get_logic_materials_summary": ("knowledge_base_id",),
     "list_logic_source_scopes": ("knowledge_base_id",),
@@ -168,6 +175,10 @@ REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "record_logic_decision": ("run_id", "target_type", "target_key", "decision"),
     "list_logic_decisions": ("run_id",),
     "get_logic_run_report": ("run_id",),
+    "list_logic_review_runs": ("batch_id",),
+    "get_logic_document_text": ("doc_id",),
+    "get_logic_document_file": ("doc_id",),
+    "get_logic_document_spans": ("doc_id",),
     "compare_logic_graph_projection": ("run_id",),
     "apply_logic_snapshot_retention": (),
 }
@@ -210,6 +221,8 @@ class LogicEngineCapability(BaseCapability):
             "capability_info": self._capability_info,
             "import_logic_domain_package": lambda r, d: self._config().import_domain_package(
                 r.tenant_id, d["yaml_text"],
+                scope=d.get("scope") or "",
+                name=d.get("name") or "",
             ),
             "list_logic_domain_packages": lambda r, d: self._config().list_domain_packages(
                 r.tenant_id, include_disabled=bool(d.get("include_disabled")),
@@ -244,9 +257,16 @@ class LogicEngineCapability(BaseCapability):
             "get_logic_domain_binding": lambda r, d: self._config().get_domain_binding(
                 r.tenant_id, d["knowledge_base_id"],
             ),
+            "get_logic_kb_constants": lambda r, d: self._config().get_kb_constants(
+                r.tenant_id, d["knowledge_base_id"],
+            ),
+            "save_logic_kb_constants": lambda r, d: self._config().save_kb_constants(
+                r.tenant_id, d["knowledge_base_id"], d.get("constants") or {},
+            ),
             "create_logic_domain_package": lambda r, d: self._config().create_domain_package(
                 r.tenant_id, scope=d["scope"],
                 constants=d.get("constants") or {},
+                name=d.get("name") or "",
             ),
             "get_logic_domain_package": lambda r, d: self._config().get_domain_package(
                 r.tenant_id, d["package_id"],
@@ -258,6 +278,7 @@ class LogicEngineCapability(BaseCapability):
                 r.tenant_id, d["package_id"],
                 constants=d.get("constants") or {},
                 scope=d.get("scope"),
+                name=d.get("name"),
             ),
             "delete_logic_domain_package": lambda r, d: self._config().delete_domain_package(
                 r.tenant_id, d["package_id"],
@@ -275,11 +296,13 @@ class LogicEngineCapability(BaseCapability):
             "create_logic_review_profile": lambda r, d: self._config().create_domain_package(
                 r.tenant_id, scope=d["scope"],
                 constants=d.get("constants") or {},
+                name=d.get("name") or "",
             ),
             "save_logic_review_profile_version": lambda r, d: self._config().save_domain_package_version(
                 r.tenant_id, d.get("profile_id") or d.get("package_id") or "",
                 constants=d.get("constants") or {},
                 scope=d.get("scope"),
+                name=d.get("name"),
             ),
             "list_logic_review_profile_regulations": lambda r, d: (
                 self._config().list_profile_regulations(d["profile_id"])
@@ -321,6 +344,12 @@ class LogicEngineCapability(BaseCapability):
                 missing_fact=d.get("missing_fact"),
                 enabled=d.get("enabled"),
                 minimum_confidence=d.get("minimum_confidence"),
+            ),
+            "delete_logic_rule": lambda r, d: self._config().delete_rule(
+                r.tenant_id, d["regulation_id"], d["rule_id"],
+            ),
+            "create_logic_rule": lambda r, d: self._config().create_rule(
+                r.tenant_id, d["regulation_id"], rule=d["rule"],
             ),
             "suggest_logic_rule_samples": lambda r, d: self._config().suggest_rule_samples(
                 r.tenant_id, d["regulation_id"],
@@ -508,6 +537,15 @@ class LogicEngineCapability(BaseCapability):
             "list_logic_batches": lambda r, d: self._queue().list_batches(
                 r.tenant_id, d["knowledge_base_id"],
             ),
+            "rename_logic_batch": lambda r, d: self._queue().rename_batch(
+                r.tenant_id, d["batch_id"], d["name"],
+            ),
+            "delete_logic_batch": lambda r, d: self._queue().delete_batch(
+                r.tenant_id, d["batch_id"],
+            ),
+            "refresh_logic_batch_facts": lambda r, d: self._queue().refresh_facts(
+                r.tenant_id, d["batch_id"],
+            ),
             "run_logic_batch": lambda r, d: self._queue().enqueue(r.tenant_id, d["batch_id"]),
             "get_logic_review_job": lambda r, d: self._queue().get_job(r.tenant_id, d["job_id"]),
             "claim_logic_review_job": lambda r, d: self._queue().claim_next(d["worker_id"]),
@@ -580,8 +618,15 @@ class LogicEngineCapability(BaseCapability):
             "get_logic_document": lambda r, d: self._documents().get_document(
                 r.tenant_id, d["doc_id"],
             ),
-            "refresh_logic_document_parse": lambda r, d: self._documents().refresh(
+            "get_logic_document_text": self._document_text,
+            "get_logic_document_file": lambda r, d: self._documents().file_data_url(
                 r.tenant_id, d["doc_id"],
+            ),
+            "get_logic_document_spans": lambda r, d: self._documents().chunk_spans(
+                r.tenant_id, d["doc_id"],
+            ),
+            "refresh_logic_document_parse": lambda r, d: self._documents().refresh(
+                r.tenant_id, d["doc_id"], retry_failed=True,
             ),
             "delete_logic_document": lambda r, d: self._documents().soft_delete(
                 r.tenant_id, d["doc_id"],
@@ -652,6 +697,9 @@ class LogicEngineCapability(BaseCapability):
             "get_logic_run_report": lambda r, d: self._decisions().report(
                 r.tenant_id, d["run_id"],
             ),
+            "list_logic_review_runs": lambda r, d: self._queue().list_runs(
+                r.tenant_id, d["batch_id"],
+            ),
             "compare_logic_graph_projection": lambda r, d: self._graph().compare(
                 r.tenant_id, d["run_id"],
             ),
@@ -675,6 +723,11 @@ class LogicEngineCapability(BaseCapability):
         from .services.review_queue_service import ReviewQueueService
 
         return ReviewQueueService()
+
+    async def _document_text(self, request, data) -> dict:
+        """文档正文（解析产物）：审核结果页的原文预览 + 引文高亮用。"""
+        text = await self._documents().parsed_text(request.tenant_id, data["doc_id"])
+        return {"document_id": data["doc_id"], "text": text or ""}
 
     def _capture(self):
         from .services.capture_service import ReviewCaptureService

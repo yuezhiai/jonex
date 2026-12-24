@@ -82,6 +82,7 @@ SHARED_ACTIONS = frozenset({
 READ_ACTIONS = frozenset({
     "list_logic_domains",
     "get_logic_domain_binding",
+    "get_logic_kb_constants",
     "list_logic_regulations",
     "get_logic_regulation",
     "get_logic_regulation_content",
@@ -115,6 +116,10 @@ READ_ACTIONS = frozenset({
     "get_logic_snapshot",
     "get_logic_batch_report",
     "get_logic_run_report",
+    "list_logic_review_runs",
+    "get_logic_document_text",
+    "get_logic_document_file",
+    "get_logic_document_spans",
     "list_logic_assertions",
     "get_logic_assertion",
     "list_logic_decisions",

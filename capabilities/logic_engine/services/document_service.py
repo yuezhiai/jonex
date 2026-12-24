@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
 import uuid
 from datetime import datetime
@@ -239,7 +240,8 @@ class LogicDocumentService:
             # 引擎侧上限 128 字符，且同键不同载荷会被拒（"idempotency_key 已属于另一个作用域"）。
             # 键里必须带文档 id：只用 content_hash 会让"同内容的新文档"和"上次失败重试"
             # 撞在一起 —— 实测重试就被这条挡住过。
-            idempotency_key=f"{snapshot['id']}:{(snapshot.get('content_hash') or '')[:40]}",
+            # 带一次性 nonce：失败后重试必须新建 ingest 任务（同键会命中旧的 FAILED 任务被复用）
+            idempotency_key=f"{snapshot['id']}:{(snapshot.get('content_hash') or '')[:24]}:{uuid.uuid4().hex[:8]}",
         )
 
     async def _stage_to_shared_volume(self, storage, key: str, snapshot: dict) -> Optional[str]:
@@ -274,13 +276,24 @@ class LogicDocumentService:
             return row.to_dict()
 
     # ── 写：推进解析状态 ──────────────────────────────────────────────────
-    async def refresh(self, tenant_id: str, document_id: str) -> dict:
+    async def refresh(
+        self, tenant_id: str, document_id: str, *, retry_failed: bool = False,
+    ) -> dict:
+        """刷新解析状态。
+
+        `retry_failed=True`（用户手动刷新触发）：上次解析失败时重投一次。
+        默认 False（capture 的 ensure_parsed / 轮询）保持「失败即终态、不自动重试」。
+        """
         tenant_id = require_tenant(tenant_id)
         async with self._session_cm() as session:
             row = await self._load(session, tenant_id, document_id)
             snapshot = row.to_dict()
-        if snapshot["status"] in (STATUS_PARSED, STATUS_PARSE_FAILED):
+        if snapshot["status"] == STATUS_PARSED:
             return snapshot
+        if snapshot["status"] == STATUS_PARSE_FAILED:
+            if not retry_failed:
+                return snapshot
+            return await self.start_parse(tenant_id, document_id)
         task_id = snapshot.get("parse_task_id") or ""
         if not task_id:
             return await self.start_parse(tenant_id, document_id)
@@ -367,6 +380,76 @@ class LogicDocumentService:
         tenant_id = require_tenant(tenant_id)
         async with self._session_cm() as session:
             return (await self._load(session, tenant_id, document_id)).parsed_text or ""
+
+    async def file_data_url(self, tenant_id: str, document_id: str) -> dict:
+        """原文图片的 data URL（内联 base64，前端 <img> 直接显示）。
+
+        只处理 image/*；其它类型返回空 data_url（前端仍走文本/正文展示）。
+        """
+        tenant_id = require_tenant(tenant_id)
+        async with self._session_cm() as session:
+            row = await self._load(session, tenant_id, document_id)
+        snapshot = row.to_dict()
+        mime = str(snapshot.get("mime_type") or "").lower()
+        if not mime.startswith("image/"):
+            return {
+                "document_id": document_id,
+                "file_name": snapshot.get("file_name") or "",
+                "mime_type": mime,
+                "data_url": "",
+            }
+        data = await self._storage_for(snapshot.get("storage_backend") or "local").get_bytes(
+            snapshot.get("storage_key") or ""
+        )
+        encoded = base64.b64encode(data).decode("ascii")
+        return {
+            "document_id": document_id,
+            "file_name": snapshot.get("file_name") or "",
+            "mime_type": mime,
+            "data_url": f"data:{mime};base64,{encoded}",
+        }
+
+    async def chunk_spans(self, tenant_id: str, document_id: str) -> dict:
+        """原文坐标（bbox）：按 chunk 返回 span 列表 + chunk 文本。
+
+        前端用 chunk 文本算出「引文 quote → 全局偏移」，再与 span 的 text_start/text_end
+        求交，命中的 span 用 bbox 在图片上画高亮框。
+        """
+        tenant_id = require_tenant(tenant_id)
+        async with self._session_cm() as session:
+            row = await self._load(session, tenant_id, document_id)
+        snapshot = row.to_dict()
+        kb_id = str(snapshot["knowledge_base_id"])
+        chunks = await self._anything_client().list_chunks(
+            document_id=document_id, knowledge_base_id=kb_id, tenant_id=tenant_id,
+        )
+        items = sorted(
+            (chunks or {}).get("chunks") or [],
+            key=lambda item: int(item.get("chunk_index") or 0),
+        )
+        indexes = [int(item.get("chunk_index") or 0) for item in items]
+        spans_by_index: dict[int, list] = {}
+        if indexes:
+            try:
+                spans_resp = await self._anything_client().list_chunk_spans(
+                    document_id=document_id, knowledge_base_id=kb_id,
+                    tenant_id=tenant_id, chunk_indexes=indexes,
+                ) or {}
+                for entry in spans_resp.get("items") or []:
+                    spans_by_index[int(entry.get("chunk_index") or 0)] = entry.get("spans") or []
+            except Exception as exc:  # noqa: BLE001 —— 坐标拿不到就降级为纯文本高亮
+                logger.warning("读取原文坐标失败: doc=%s %s", document_id, exc)
+        return {
+            "document_id": document_id,
+            "chunks": [
+                {
+                    "chunk_index": int(item.get("chunk_index") or 0),
+                    "content": str(item.get("content") or ""),
+                    "spans": spans_by_index.get(int(item.get("chunk_index") or 0), []),
+                }
+                for item in items
+            ],
+        }
 
     async def soft_delete(self, tenant_id: str, document_id: str) -> dict:
         """软删：行留着（历史快照/计划仍按 id 读得到），只是不再出现在清单里。"""

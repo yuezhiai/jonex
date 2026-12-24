@@ -20,7 +20,9 @@ from ..models.fact_decision import LogicFactDecision
 from ..models.review_ledger import LogicReviewRun
 
 
-TARGET_TYPES = ("document", "rule", "fact")
+#: document_rule = 「某份材料的某条规则」，改判只影响这一份材料（target_key = "<document_id>:<rule_id>"）；
+#: rule = 旧版「规则级」改判（对整次 run 所有材料生效）——已停用，账本里的历史事件不再叠加。
+TARGET_TYPES = ("document", "document_rule", "fact")
 
 
 def apply_decisions(summary: dict, events: list[dict]) -> dict:
@@ -52,7 +54,9 @@ def apply_decisions(summary: dict, events: list[dict]) -> dict:
             }
 
         for decision in item["decisions"]:
-            rule_event = latest.get(("rule", str(decision.get("rule_id") or "")))
+            rule_id = str(decision.get("rule_id") or "")
+            # 只认「材料+规则」级；旧的 rule 级事件（对全 run 生效）已停用，不再叠加
+            rule_event = latest.get(("document_rule", f"{document_id}:{rule_id}"))
             if rule_event:
                 decision["auto_decision"] = decision.get("decision")
                 decision["decision"] = rule_event.get("decision") or decision.get("decision")
@@ -62,6 +66,23 @@ def apply_decisions(summary: dict, events: list[dict]) -> dict:
                     "decided_at": rule_event.get("created_at"),
                 }
 
+        # 规则级改判后按求值器同一口径重算这份文档的 overall（reject > manual_review > not_applicable > pass），
+        # 否则规则都改判成 pass 了，文档/批次结论还停在「待复核」。
+        if not document_event:
+            states = [str((d or {}).get("decision") or "") for d in item["decisions"]]
+            if states:
+                if "reject" in states:
+                    recomputed = "reject"
+                elif "manual_review" in states:
+                    recomputed = "manual_review"
+                elif all(state == "not_applicable" for state in states):
+                    recomputed = "not_applicable"
+                else:
+                    recomputed = "pass"
+                if recomputed != str(item.get("overall") or ""):
+                    item["auto_overall"] = item.get("overall")
+                    item["overall"] = recomputed
+
         item["fact_decisions"] = [
             event
             for (target_type, _key), event in latest.items()
@@ -70,6 +91,32 @@ def apply_decisions(summary: dict, events: list[dict]) -> dict:
         documents.append(item)
 
     return {**summary, "documents": documents, "manual_decisions": list(events or [])}
+
+
+def apply_decisions_to_run(run: dict, events: list[dict]) -> dict:
+    """run dict（含 summary）叠加改判，并按文档结论重算整批 overall。
+
+    口径与求值器一致：任何文档 reject → reject；否则有 manual_review → manual_review；
+    否则（有文档）→ pass。机器结论保留在 auto_overall / auto_decision。
+    """
+    summary = apply_decisions(run.get("summary") or {}, events)
+    overalls = [
+        str(item.get("overall") or "")
+        for item in summary.get("documents") or []
+        if isinstance(item, dict)
+    ]
+    if "reject" in overalls:
+        overall = "reject"
+    elif "manual_review" in overalls:
+        overall = "manual_review"
+    elif overalls:
+        overall = "pass"
+    else:
+        overall = str(run.get("overall") or "")
+    result = {**run, "summary": summary, "overall": overall}
+    if run.get("overall") and overall != run.get("overall"):
+        result["auto_overall"] = run.get("overall")
+    return result
 
 
 class FactDecisionService:
@@ -145,7 +192,11 @@ class FactDecisionService:
                 )
             original = run.to_dict()
         events = await self.list_for_run(tenant_id, run_id)
+        applied = apply_decisions_to_run(original, events)
+        from .report_enrichment import enrich_report
+
+        enriched = await enrich_report(tenant_id, applied, session_cm=self._session_cm)
         return {
-            "run": original,
-            "report": apply_decisions(original.get("summary") or {}, events),
+            "run": enriched,
+            "report": enriched.get("summary") or {},
         }

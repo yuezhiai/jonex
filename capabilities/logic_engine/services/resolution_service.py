@@ -115,6 +115,7 @@ async def compute_ruleset_resolution(
         chosen = {item.rule_id: item for item in selections}
         releases = []
         orphans: list[dict] = []
+        regulation_names: dict[str, str] = {}
         release_repo = RegulationReleaseRepository(session)
         regulation_repo = RegulationRepository(session)
         for binding in bindings:
@@ -129,6 +130,7 @@ async def compute_ruleset_resolution(
                     "reason": "orphan_binding",
                 })
                 continue
+            regulation_names[binding.regulation_id] = getattr(regulation, "name", "") or binding.regulation_id
             release = await release_repo.get_by_id(
                 binding.regulation_release_id, tenant_id=tenant_id,
             )
@@ -156,7 +158,7 @@ async def compute_ruleset_resolution(
         sources_pool.append({
             "source_id": release.id,
             "regulation_id": release.regulation_id,
-            "name": release.regulation_id,
+            "name": regulation_names.get(release.regulation_id) or release.regulation_id,
             "payload": release.ruleset_payload or {},
         })
         source_rows.append({

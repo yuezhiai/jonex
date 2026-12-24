@@ -35,17 +35,22 @@ class DomainPackage:
     package_version: int
     constants: dict
     content_hash: str
+    #: 领域显示名称（可选；空则展示时回落 scope）
+    name: str = ""
 
     def to_dict(self) -> dict:
         return {
             "scope": self.scope,
+            "name": self.name,
             "package_version": self.package_version,
             "content_hash": self.content_hash,
             "constants": self.constants,
         }
 
 
-def load_domain_package(text: str) -> DomainPackage:
+def load_domain_package(
+    text: str, *, default_scope: str = "", default_name: str = "",
+) -> DomainPackage:
     """Parse a schema-free ``package.yaml``.
 
     Three fields are intentionally rejected:
@@ -72,7 +77,7 @@ def load_domain_package(text: str) -> DomainPackage:
             message="领域包不再定义事实抽取档位，移除字段: reader",
             details={"hint": "抽取档位由执行侧决定：确定性 reader 起底，关键事实缺失时才补模型抽取"},
         )
-    scope = str(raw.get("scope") or "").strip()
+    scope = str(raw.get("scope") or default_scope or "").strip()
     if not scope:
         raise DomainPackageError(message="package.yaml 缺少 scope")
     try:
@@ -90,6 +95,7 @@ def load_domain_package(text: str) -> DomainPackage:
     })
     return DomainPackage(
         scope=scope,
+        name=str(raw.get("name") or default_name or "").strip(),
         package_version=package_version,
         constants=constants,
         content_hash=content_hash,

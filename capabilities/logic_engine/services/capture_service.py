@@ -207,17 +207,26 @@ class ReviewCaptureService:
             regulation = await RegulationRepository(session).latest_published(tenant_id, kb_id)
             scope = resolved.get("scope") or (regulation.scope if regulation is not None else "")
             package = None
+            domain = None
             if scope:
                 domain = await DomainRepository(session).get_by_scope(tenant_id, kb_id, scope)
-                if domain is not None and domain.package_id:
+                if domain is not None and (domain.profile_id or domain.package_id):
                     package = await ReviewProfileRepository(session).get_by_id_shared(domain.profile_id or domain.package_id)
                 if package is None:
-                    package = await ReviewProfileRepository(session).latest_for_scope(scope)
+                    package = await ReviewProfileRepository(session).latest_for_scope(tenant_id, scope)
+            # KB 自己的审查常量优先（绑定/首次读取时从方案拷进 overrides.constants），
+            # 方案之后发新版本不再影响本库；没有 KB 副本才回落到方案常量。
+            kb_overrides = (domain.overrides_json or {}) if domain is not None else {}
+            kb_constants = kb_overrides.get("constants") if isinstance(kb_overrides, dict) else None
+            constants = (
+                kb_constants if isinstance(kb_constants, dict)
+                else ((package.constants_json if package else {}) or {})
+            )
             package_summary = {
                 "id": package.id if package else None,
                 "package_version": (package.profile_version if package else None),
                 "content_hash": package.content_hash if package else None,
-                "constants": package.constants_json if package else {},
+                "constants": constants,
             }
             # 冻结规则集本体：只存 id+hash 时，执行/回放仍要去库里读「当前的」规制，
             # 一旦期间有人改了规制并发布，同一快照就会评出不同结论 —— 那不叫快照。

@@ -99,7 +99,8 @@ def _document_run(run: Optional[dict], document_id: str) -> Optional[dict]:
     if not run:
         return None
     per_document = (run.get("documents") or {}).get(document_id) or ""
-    return {**run, "overall": per_document or run.get("overall") or ""}
+    counts = (run.get("decision_counts") or {}).get(document_id) or {}
+    return {**run, "overall": per_document or run.get("overall") or "", "counts": counts}
 
 
 class DocumentPlanStateService:
@@ -182,15 +183,41 @@ class DocumentPlanStateService:
                 for item in (summary.get("documents") or [])
                 if isinstance(item, dict) and item.get("document_id")
             }
+            # 每份文档的规则结论计数（通过/不通过/待复核/不适用）：材料列表要显示
+            # 「异常 N 项」，只有一个 overall 词给不出数量
+            decision_counts: dict[str, dict[str, int]] = {}
+            for item in (summary.get("documents") or []):
+                if not isinstance(item, dict) or not item.get("document_id"):
+                    continue
+                counts: dict[str, int] = {}
+                for decision in item.get("decisions") or []:
+                    key = str((decision or {}).get("decision") or "")
+                    if key:
+                        counts[key] = counts.get(key, 0) + 1
+                decision_counts[str(item.get("document_id"))] = counts
             # 抽取口径（确定性档 / 补抽条数）在 run 的 stats 里：材料详情要能回答
             # "这条事实是确定性读到的还是模型补抽的"
             stats = summary.get("stats") or {}
+            overall = row.overall
+            if decisions.get(row.id):
+                states = [
+                    str(item.get("overall") or "")
+                    for item in (summary.get("documents") or [])
+                    if isinstance(item, dict)
+                ]
+                if "reject" in states:
+                    overall = "reject"
+                elif "manual_review" in states:
+                    overall = "manual_review"
+                elif states:
+                    overall = "pass"
             runs[row.snapshot_id] = {
                 "run_id": row.id,
                 "kind": row.kind or "review",
                 "status": row.status,
-                "overall": row.overall,
+                "overall": overall,
                 "documents": per_document,
+                "decision_counts": decision_counts,
                 "reader": stats.get("reader") or "",
                 "readers": stats.get("readers") or {},
                 "created_at": row.created_at.isoformat() if row.created_at else None,
@@ -351,12 +378,19 @@ class DocumentPlanStateService:
             } if plan else None,
             "entries": (plan or {}).get("entries") or [],
             "last_run": run,
-            "decisions": await self._decisions(run.get("run_id") if run else None, document_id),
+            "decisions": await self._decisions(
+                tenant_id, run.get("run_id") if run else None, document_id,
+            ),
             **state,
         }
 
-    async def _decisions(self, run_id: Optional[str], document_id: str) -> list[dict]:
-        """最近一次运行里这份文档的规则结论 + 用到的证据额度（R9 文件详情要摊开给人看）。"""
+    async def _decisions(
+        self, tenant_id: str, run_id: Optional[str], document_id: str,
+    ) -> list[dict]:
+        """最近一次运行里这份文档的规则结论 + 用到的证据额度（R9 文件详情要摊开给人看）。
+
+        人工改判在这里也叠加（否则结果页点完「通过」刷新后还是「待复核」）。
+        """
         if not run_id:
             return []
         async with self._session_cm() as session:
@@ -364,6 +398,16 @@ class DocumentPlanStateService:
             if run is None:
                 return []
             summary = run.summary_json or {}
+            event_rows = (await session.execute(
+                select(LogicFactDecision)
+                .where(
+                    LogicFactDecision.tenant_id == tenant_id,
+                    LogicFactDecision.run_id == run_id,
+                )
+                .order_by(LogicFactDecision.created_at.asc())
+            )).scalars().all()
+            if event_rows:
+                summary = apply_decisions(summary, [row.to_dict() for row in event_rows])
             document = next(
                 (doc for doc in summary.get("documents") or []
                  if str(doc.get("document_id")) == document_id),

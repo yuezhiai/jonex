@@ -13,34 +13,6 @@ from jonex_core.common.database import Base
 from jonex_core.common.entity import TenantMixin, TimestampMixin
 
 
-class LogicDomainPackage(Base, TimestampMixin):
-    """平台内置领域包（镜像内 YAML 导入为默认行）。"""
-
-    __tablename__ = "logic_domain_packages"
-    __table_args__ = {"schema": "logic_engine"}
-
-    id = Column(String(64), primary_key=True)
-    scope = Column(String(128), nullable=False, index=True)
-    package_version = Column(Integer, nullable=False, default=1)
-    content_hash = Column(String(64), nullable=False, default="")
-    constants_json = Column(JSONB, nullable=False, default=dict)
-    # 抽取档位不在这里：它是执行侧的事（确定性 reader 起底 + 缺口补抽），
-    # 包只带常量。曾经的 reader_json 谁也没读，属于看起来能配、实际无效的字段。
-    enabled = Column(Boolean, nullable=False, default=True)
-
-    def to_dict(self) -> dict:
-        return {
-            "id": self.id,
-            "scope": self.scope,
-            "package_version": self.package_version,
-            "content_hash": self.content_hash,
-            "constants": self.constants_json or {},
-            "enabled": bool(self.enabled),
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
-        }
-
-
 class LogicReviewProfile(Base, TimestampMixin):
     """审查方案：一个 scope 的判定口径（常量），可关联本体模板。
 
@@ -56,6 +28,8 @@ class LogicReviewProfile(Base, TimestampMixin):
     template_domain_id = Column(String(64), nullable=True, index=True)
     template_scenario_id = Column(String(64), nullable=True)
     scope = Column(String(128), nullable=False, index=True)
+    # 领域显示名称（scope 是标识/路由键，name 只用于展示；空则回落到 scope）
+    name = Column(String(128), nullable=False, default="")
     profile_version = Column(Integer, nullable=False, default=1)
     content_hash = Column(String(64), nullable=False, default="")
     constants_json = Column(JSONB, nullable=False, default=dict)
@@ -65,6 +39,7 @@ class LogicReviewProfile(Base, TimestampMixin):
         return {
             "id": self.id,
             "scope": self.scope,
+            "name": self.name or "",
             # 兼容别名：前端与既有接口仍用 package_* 命名，切到方案口径后再统一改名
             "package_id": self.id,
             "package_version": int(self.profile_version or 1),
@@ -245,7 +220,6 @@ class LogicRegulationOverride(Base, TenantMixin, TimestampMixin):
 
 __all__ = [
     "LogicDomain",
-    "LogicDomainPackage",
     "LogicRegulation",
     "LogicRegulationOverride",
 ]

@@ -81,7 +81,6 @@ from .ontology_fact_catalog_service import resolve_ontology_fact_catalog
 from ..ruleset_ir import ACTIONS, MISSING_POLICIES
 from ..sample_synthesis import fill_missing_samples
 from ..models.logic_config import (
-    LogicDomainPackage,
     LogicReviewProfile,
     LogicReviewProfileRegulation,
 )
@@ -91,7 +90,6 @@ from ..repository.regulation_release_repository import RegulationReleaseReposito
 from ..repository.rule_selection_repository import RuleSelectionRepository
 from ..repository.logic_config_repository import (
     ReviewProfileRepository,
-    DomainPackageRepository,
     DomainRepository,
     RegulationOverrideRepository,
     RegulationRepository,
@@ -295,14 +293,16 @@ class LogicConfigService:
         )
         return catalog
 
-    async def import_domain_package(self, tenant_id: str, yaml_text: str) -> dict:
+    async def import_domain_package(
+        self, tenant_id: str, yaml_text: str, *, scope: str = "", name: str = "",
+    ) -> dict:
         """解析 package.yaml 并落库。
 
         幂等口径按**内容**：同 scope + 同声明版本且内容一致 → 原样返回（不写库）；
         内容变了但声明版本没变 → **自动升一版**并保留旧行（旧的置 enabled=false），
         否则「改完重新导入」会静默覆盖历史，包升级对照（catalog shadow）就无从谈起。
         """
-        package = load_domain_package(yaml_text)
+        package = load_domain_package(yaml_text, default_scope=scope, default_name=name)
         async with self._session_cm() as session:
             repo = ReviewProfileRepository(session)
             row = await repo.get_by_scope_version(tenant_id, package.scope, package.package_version)
@@ -311,6 +311,8 @@ class LogicConfigService:
                 "constants_json": package.constants,
                 "enabled": True,
             }
+            # 显示名：YAML 给了就用它；没给就新建时回落 scope，已有行保持原名称
+            display_name = package.name or ""
             auto_bumped = False
             from_version = package.package_version
             if row is None:
@@ -318,6 +320,7 @@ class LogicConfigService:
                     id=uuid.uuid4().hex,
                     tenant_id=tenant_id,
                     scope=package.scope,
+                    name=display_name or package.scope,
                     profile_version=package.package_version,
                     **values,
                 )
@@ -325,17 +328,28 @@ class LogicConfigService:
                 # 内容未变：直接复用，重复导入不产生垃圾版本
                 for key, value in values.items():
                     setattr(row, key, value)
+                if display_name:
+                    row.name = display_name
             else:
                 next_version = max(await repo.max_version_for_scope(tenant_id, package.scope), from_version) + 1
+                keep_name = display_name or (row.name or package.scope)
                 row.enabled = False
                 row = await repo.create(
                     id=uuid.uuid4().hex,
                     tenant_id=tenant_id,
                     scope=package.scope,
+                    name=keep_name,
                     profile_version=next_version,
                     **values,
                 )
                 auto_bumped = True
+            # 导入即「把这一版置为启用」：同域其它版本（含自动升版前的旧行）一律停用
+            await session.execute(
+                text("UPDATE logic_engine.logic_review_profiles "
+                     "   SET enabled = false "
+                     " WHERE tenant_id = :tenant AND scope = :scope AND id <> :pid"),
+                {"tenant": tenant_id, "scope": package.scope, "pid": row.id},
+            )
             await session.commit()
             return {
                 **row.to_dict(),
@@ -365,22 +379,26 @@ class LogicConfigService:
 
     async def create_domain_package(
         self,
+        tenant_id: str,
         *,
         scope: str,
         constants: dict,
+        name: str = "",
     ) -> dict:
         """界面新建领域包：直接落成 v1（等价于上传一份 package.yaml）。
 
         同一 scope 已有版本时不允许"创建"，应走「另存新版本」——否则会静默改掉
         别人正在用的目录版本。
         """
+        tenant_id = require_tenant(tenant_id)
         scope = (scope or "").strip()
         if not scope:
             raise InvalidParameterError(message="领域名不能为空")
         async with self._session_cm() as session:
             existing = (await session.execute(
-                text("SELECT count(*) FROM logic_engine.logic_domain_packages WHERE scope = :scope"),
-                {"scope": scope},
+                text("SELECT count(*) FROM logic_engine.logic_review_profiles "
+                     "WHERE tenant_id = :tenant AND scope = :scope"),
+                {"tenant": tenant_id, "scope": scope},
             )).scalar() or 0
             if existing:
                 raise ResourceConflictError(
@@ -397,6 +415,7 @@ class LogicConfigService:
                 id=uuid.uuid4().hex,
                 tenant_id=tenant_id,
                 scope=scope,
+                name=(name or "").strip() or scope,
                 profile_version=1,
                 enabled=True,
                 constants_json=constants or {},
@@ -453,32 +472,48 @@ class LogicConfigService:
     async def set_domain_package_enabled(
         self, tenant_id: str, package_id: str, enabled: bool,
     ) -> dict:
-        """启用 / 停用某个领域包版本（停用不影响历史规制对它的引用）。"""
+        """启用 / 停用某个领域包版本（停用不影响历史规制对它的引用）。
+
+        启用是独占的：同一个 (tenant, scope) 同时只允许一个启用版本 ——
+        启用某版会把同域其它版本一并停用。否则「启用」语义含糊：
+        latest_for_scope 只取版本号最大的启用版，旧版开着并不会生效。
+        """
+        tenant_id = require_tenant(tenant_id)
         async with self._session_cm() as session:
             row = await ReviewProfileRepository(session).get_by_id_shared(package_id)
-            if row is None:
+            if row is None or (row.tenant_id or "") != tenant_id:
                 raise ResourceNotFoundError(
                     message=f"领域包不存在: {package_id}", details={"package_id": package_id},
                 )
             row.enabled = bool(enabled)
+            if enabled:
+                await session.execute(
+                    text("UPDATE logic_engine.logic_review_profiles "
+                         "   SET enabled = false "
+                         " WHERE tenant_id = :tenant AND scope = :scope AND id <> :pid"),
+                    {"tenant": tenant_id, "scope": row.scope, "pid": row.id},
+                )
             await session.commit()
             return row.to_dict()
 
     async def save_domain_package_version(
         self,
+        tenant_id: str,
         package_id: str,
         *,
         constants: dict,
         scope: Optional[str] = None,
+        name: Optional[str] = None,
     ) -> dict:
         """把编辑后的内容**另存为新版本**：版本号 +1，旧版本停用。
 
         为什么不原地改：已经发布的规制把 ruleset_hash 与 package_id 冻在快照里，
         原地改 schema 会让历史判定无法复算 —— 只能升版。
         """
+        tenant_id = require_tenant(tenant_id)
         async with self._session_cm() as session:
             old = await ReviewProfileRepository(session).get_by_id_shared(package_id)
-            if old is None:
+            if old is None or (old.tenant_id or "") != tenant_id:
                 raise ResourceNotFoundError(
                     message=f"领域包不存在: {package_id}", details={"package_id": package_id},
                 )
@@ -500,13 +535,19 @@ class LogicConfigService:
                 id=new_id,
                 tenant_id=tenant_id,
                 scope=target_scope,
+                name=(name or "").strip() or (getattr(old, "name", "") or old.scope),
                 profile_version=new_version,
                 enabled=True,
                 constants_json=constants or {},
                 content_hash=content_hash,
             )
-            if target_scope == old.scope:
-                old.enabled = False
+            # 同域同时只允许一个启用版本：新版本启用 → 该 scope 下其它版本（含 old）一律停用
+            await session.execute(
+                text("UPDATE logic_engine.logic_review_profiles "
+                     "   SET enabled = false "
+                     " WHERE tenant_id = :tenant AND scope = :scope AND id <> :pid"),
+                {"tenant": tenant_id, "scope": target_scope, "pid": row.id},
+            )
             await session.commit()
             return row.to_dict()
 
@@ -687,9 +728,18 @@ class LogicConfigService:
             if not domains:
                 return {"bound": False, "scope": "", "package_id": "", "package_version": None}
             domain = domains[0]
+            repo = ReviewProfileRepository(session)
             package = None
             if domain.package_id:
-                package = await ReviewProfileRepository(session).get_by_id_shared(domain.profile_id or domain.package_id)
+                package = await repo.get_by_id_shared(domain.profile_id or domain.package_id)
+            # 显示名取该领域「当前启用的方案」的 name —— 领域级名称不跟绑定的旧版本走
+            # （绑定时钉住的可能是历史版本，它的 name 还是回填的 scope）
+            current = await repo.latest_for_scope(tenant_id, domain.scope)
+            display_name = (
+                (getattr(current, "name", "") or "")
+                or (getattr(package, "name", "") or "")
+                or domain.scope
+            )
             package_summary = {
                 "package_id": domain.package_id or "",
                 "package_version": int(package.profile_version) if package else None,
@@ -698,6 +748,7 @@ class LogicConfigService:
                 "package_enabled": bool(package.enabled) if package else False,
                 "enabled": bool(package.enabled) if package else False,
                 "package_content_hash": (package.content_hash or "") if package else "",
+                "name": display_name,
             }
         catalog = await self._ontology_catalog(tenant_id, knowledge_base_id)
         return {
@@ -706,6 +757,56 @@ class LogicConfigService:
             **package_summary,
             "catalog_hash": catalog.hash,
         }
+
+    async def get_kb_constants(self, tenant_id: str, knowledge_base_id: str) -> dict:
+        """KB 自己的审查常量（绑定后归 KB 所有，不再随审查方案版本变化）。
+
+        存量绑定（overrides 里没有 constants）首次读取时把绑定方案的那份拷进 KB 落库。
+        审查执行用快照里冻结的 constants（capture 时从这里读），所以改这里只影响
+        **之后新捕获**的快照/批次。
+        """
+        tenant_id = require_tenant(tenant_id)
+        async with self._session_cm() as session:
+            rows = await DomainRepository(session).list_by_kb(tenant_id, knowledge_base_id)
+            if not rows:
+                raise ResourceNotFoundError(
+                    message="知识库未绑定审查领域", details={"knowledge_base_id": knowledge_base_id},
+                )
+            domain = rows[0]
+            overrides = dict(domain.overrides_json or {})
+            constants = overrides.get("constants")
+            if not isinstance(constants, dict):
+                package = None
+                profile_id = domain.profile_id or domain.package_id
+                if profile_id:
+                    package = await ReviewProfileRepository(session).get_by_id_shared(profile_id)
+                if package is None:
+                    package = await ReviewProfileRepository(session).latest_for_scope(tenant_id, domain.scope)
+                constants = copy.deepcopy(package.constants_json or {}) if package is not None else {}
+                overrides["constants"] = constants
+                domain.overrides_json = overrides
+                await session.commit()
+            return {"scope": domain.scope, "constants": constants}
+
+    async def save_kb_constants(
+        self, tenant_id: str, knowledge_base_id: str, constants: dict,
+    ) -> dict:
+        """保存 KB 自己的审查常量：只影响之后新捕获的快照（已冻结的快照不变）。"""
+        tenant_id = require_tenant(tenant_id)
+        if not isinstance(constants, dict):
+            raise InvalidParameterError(message="constants 必须是对象")
+        async with self._session_cm() as session:
+            rows = await DomainRepository(session).list_by_kb(tenant_id, knowledge_base_id)
+            if not rows:
+                raise ResourceNotFoundError(
+                    message="知识库未绑定审查领域", details={"knowledge_base_id": knowledge_base_id},
+                )
+            domain = rows[0]
+            overrides = dict(domain.overrides_json or {})
+            overrides["constants"] = copy.deepcopy(constants)
+            domain.overrides_json = overrides
+            await session.commit()
+            return {"scope": domain.scope, "constants": constants}
 
     async def bind_domain(
         self, tenant_id: str, knowledge_base_id: str, scope: str, package_id: str = "",
@@ -723,7 +824,7 @@ class LogicConfigService:
             packages = ReviewProfileRepository(session)
             if package_id:
                 package = await packages.get_by_id_shared(package_id)
-                if package is None:
+                if package is None or (package.tenant_id or "") != tenant_id:
                     raise ResourceNotFoundError(
                         message=f"领域包不存在: {package_id}", details={"package_id": package_id},
                     )
@@ -731,6 +832,11 @@ class LogicConfigService:
                     raise InvalidParameterError(
                         message="领域包与领域不一致：包属于 scope "
                                 f"{package.scope}，请求的是 {scope}",
+                        details={"package_id": package_id, "scope": scope},
+                    )
+                if not package.enabled:
+                    raise InvalidParameterError(
+                        message="该方案版本已停用，不能绑定；请先启用它，或改选启用中的版本",
                         details={"package_id": package_id, "scope": scope},
                     )
             else:
@@ -768,6 +874,11 @@ class LogicConfigService:
             # 切换期两边都写：读侧优先 profile_id，老快照仍引用 package_id
             row.package_id = package.id
             row.profile_id = package.id
+            # 绑定即把方案常量**拷一份归 KB 所有**：之后本库改常量、方案发新版本互不影响
+            overrides = dict(row.overrides_json or {})
+            if not isinstance(overrides.get("constants"), dict):
+                overrides["constants"] = copy.deepcopy(package.constants_json or {})
+                row.overrides_json = overrides
             await session.commit()
         baseline = {"created": [], "skipped": []}
         if with_baseline:
@@ -823,6 +934,11 @@ class LogicConfigService:
                     {"kind": "manual_import", "name": name},
                     *[{"rule_id": rule.id, "source": rule.rule_source} for rule in ruleset.rules],
                 ],
+                # 质量分口径与抽取一致（100 − 10×非法规则数）。手工导入的 YAML 已经过
+                # load_regulation_yaml 的结构校验（非法 = 0），按同一口径记 100，
+                # 否则「质量均值」在纯手工导入的库里永远是空的。
+                quality_score=100,
+                quality_issues=[],
             )
             await session.commit()
             return row.to_dict()
@@ -1707,6 +1823,114 @@ class LogicConfigService:
                 metadata[rule_id] = entry
                 row.rule_metadata_json = metadata
                 row.rule_metadata_hash = rule_metadata_hash(metadata)
+            await session.commit()
+            return row.to_dict()
+
+    @staticmethod
+    def _rescore_rule_quality(payload: dict) -> tuple[int, list[dict]]:
+        """按抽取同一口径重算质量分：100 − 10 × 非法规则数。
+
+        抽取链路按逐条探针统计 rule_invalid（extraction_service）；手工新增/删除
+        规则后也按同一口径重算一遍，否则 quality_score 会停在旧值（甚至一直是空）。
+        规则集整体已经过 load_ruleset，逐条探针只是让「规范」保持一致。
+        """
+        invalid = 0
+        issues: list[dict] = []
+        for item in (payload or {}).get("rules") or []:
+            try:
+                load_ruleset({"id": "probe", "rules": [item]})
+            except Exception as exc:  # noqa: BLE001 - 与 extraction_service 的逐条校验同款
+                invalid += 1
+                issues.append({
+                    "code": "rule_invalid",
+                    "rule_id": (item or {}).get("id") if isinstance(item, dict) else "",
+                    "message": getattr(exc, "message", str(exc)),
+                })
+        return max(0, 100 - 10 * invalid), issues[:50]
+
+    async def delete_rule(
+        self, tenant_id: str, regulation_id: str, rule_id: str,
+    ) -> dict:
+        """删除一条规则（草稿）：从规则集里摘掉，其余规则原样保留。
+
+        与 update_rule_settings 同口径：只有草稿可以改规则集口径（已发布规则集
+        的判定口径不能被暗改）。规则集至少保留一条 —— 要整份删空请删整条规制
+        （delete_logic_regulation）。
+        """
+        tenant_id = require_tenant(tenant_id)
+        async with self._session_cm() as session:
+            row = await RegulationRepository(session).get_scoped(tenant_id, regulation_id)
+            if row is None:
+                raise ResourceNotFoundError(
+                    message=f"规制不存在: {regulation_id}", details={"regulation_id": regulation_id},
+                )
+            if (row.status or "") != "draft":
+                raise ResourceConflictError(
+                    message=f"只有草稿可以删除规则，当前状态 {row.status}",
+                    details={"regulation_id": regulation_id, "status": row.status},
+                )
+            ruleset = load_ruleset(row.ruleset or {})
+            if not any(rule.id == rule_id for rule in ruleset.rules):
+                raise ResourceNotFoundError(
+                    message=f"规则不存在: {rule_id}", details={"rule_id": rule_id},
+                )
+            remaining = tuple(rule for rule in ruleset.rules if rule.id != rule_id)
+            if not remaining:
+                raise InvalidParameterError(
+                    message="规则集至少需要保留一条规则，最后一条不能删除",
+                    details={"rule_id": rule_id},
+                )
+            updated = RuleSet(
+                id=ruleset.id, rules=remaining, version=ruleset.version, status=ruleset.status,
+            )
+            payload = ruleset_to_dict(updated)
+            # 与整份替换同一口径：元数据随规则集重对齐（消失的规则丢弃），
+            # 内容一改就回 draft，已发布版本（release）不会被就地改掉。
+            await self._sync_rule_metadata(row, payload)
+            row.ruleset = payload
+            row.ruleset_hash = updated.hash()
+            row.status = next_status_after_edit(row.status)
+            row.published = False
+            row.quality_score, row.quality_issues = self._rescore_rule_quality(payload)
+            await session.commit()
+            return row.to_dict()
+
+    async def create_rule(
+        self, tenant_id: str, regulation_id: str, *, rule: dict,
+    ) -> dict:
+        """给草稿规制新增一条规则（追加到规则集末尾）。
+
+        只允许草稿（与 update_rule_settings / delete_rule 同口径）；规则 id 在
+        同一份规制内不能重复。新规则结构合法性仍由 load_ruleset 校验。
+        """
+        tenant_id = require_tenant(tenant_id)
+        async with self._session_cm() as session:
+            row = await RegulationRepository(session).get_scoped(tenant_id, regulation_id)
+            if row is None:
+                raise ResourceNotFoundError(
+                    message=f"规制不存在: {regulation_id}", details={"regulation_id": regulation_id},
+                )
+            if (row.status or "") != "draft":
+                raise ResourceConflictError(
+                    message=f"只有草稿可以新增规则，当前状态 {row.status}",
+                    details={"regulation_id": regulation_id, "status": row.status},
+                )
+            payload = copy.deepcopy(row.ruleset or {})
+            rules = list(payload.get("rules") or [])
+            rule_id = str((rule or {}).get("id") or "").strip()
+            if any(str(item.get("id") or "") == rule_id for item in rules):
+                raise ResourceConflictError(
+                    message=f"规则 id 已存在: {rule_id}", details={"rule_id": rule_id},
+                )
+            rules.append(rule)
+            payload["rules"] = rules
+            updated = load_ruleset(payload)
+            await self._sync_rule_metadata(row, payload)
+            row.ruleset = payload
+            row.ruleset_hash = updated.hash()
+            row.status = next_status_after_edit(row.status)
+            row.published = False
+            row.quality_score, row.quality_issues = self._rescore_rule_quality(payload)
             await session.commit()
             return row.to_dict()
 

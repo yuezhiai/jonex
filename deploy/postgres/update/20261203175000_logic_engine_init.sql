@@ -180,17 +180,6 @@ CREATE TABLE IF NOT EXISTS logic_engine.logic_document_rule_plans (
     updated_at timestamp with time zone DEFAULT now() NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS logic_engine.logic_domain_packages (
-    id text NOT NULL,
-    scope text NOT NULL,
-    package_version integer DEFAULT 1 NOT NULL,
-    content_hash text DEFAULT ''::text NOT NULL,
-    constants_json jsonb DEFAULT '{}'::jsonb NOT NULL,
-    enabled boolean DEFAULT true NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS logic_engine.logic_domains (
     id text NOT NULL,
     tenant_id text NOT NULL,
@@ -803,20 +792,6 @@ DO $$ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'logic_document_rule_plans_pkey' AND conrelid = 'logic_engine.logic_document_rule_plans'::regclass) THEN
         ALTER TABLE ONLY logic_engine.logic_document_rule_plans
     ADD CONSTRAINT logic_document_rule_plans_pkey PRIMARY KEY (id);
-    END IF;
-END $$;
-
-DO $$ BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'logic_domain_packages_pkey' AND conrelid = 'logic_engine.logic_domain_packages'::regclass) THEN
-        ALTER TABLE ONLY logic_engine.logic_domain_packages
-    ADD CONSTRAINT logic_domain_packages_pkey PRIMARY KEY (id);
-    END IF;
-END $$;
-
-DO $$ BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'logic_domain_packages_scope_version_uq' AND conrelid = 'logic_engine.logic_domain_packages'::regclass) THEN
-        ALTER TABLE ONLY logic_engine.logic_domain_packages
-    ADD CONSTRAINT logic_domain_packages_scope_version_uq UNIQUE (scope, package_version);
     END IF;
 END $$;
 

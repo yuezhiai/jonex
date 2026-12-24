@@ -14,6 +14,7 @@ from jonex_core.common import get_logger
 from jonex_core.common.database import get_db_session
 from jonex_core.common.exceptions import ResourceNotFoundError
 from jonex_core.common.exceptions import InvalidParameterError
+from jonex_core.common.exceptions import ResourceConflictError
 from jonex_core.common.tenant import require_tenant
 
 from ..job_state import (
@@ -124,6 +125,57 @@ class ReviewQueueService:
             await session.commit()
             return row.to_dict()
 
+    async def rename_batch(self, tenant_id: str, batch_id: str, name: str) -> dict:
+        """重命名批次（只改显示名，不动目录/folder 归属）。"""
+        tenant_id = require_tenant(tenant_id)
+        clean = str(name or "").strip()
+        if not clean:
+            raise InvalidParameterError(message="批次名称不能为空")
+        async with self._session_cm() as session:
+            row = await BatchRepository(session).get_by_id(batch_id, tenant_id)
+            if row is None:
+                raise ResourceNotFoundError(
+                    message=f"批次不存在: {batch_id}", details={"batch_id": batch_id},
+                )
+            row.name = clean
+            await session.commit()
+            return row.to_dict()
+
+    async def delete_batch(self, tenant_id: str, batch_id: str) -> dict:
+        """删除批次：有正在跑的 job 时拒绝；历史运行/快照账本保留。"""
+        tenant_id = require_tenant(tenant_id)
+        async with self._session_cm() as session:
+            row = await BatchRepository(session).get_by_id(batch_id, tenant_id)
+            if row is None:
+                raise ResourceNotFoundError(
+                    message=f"批次不存在: {batch_id}", details={"batch_id": batch_id},
+                )
+            active = await ReviewJobRepository(session).get_active(tenant_id, batch_id)
+            if active is not None:
+                raise ResourceConflictError(
+                    message="该批次还有正在执行的审查任务，请等它结束后再删除",
+                    details={"batch_id": batch_id, "job_id": active.id},
+                )
+            await session.delete(row)
+            await session.commit()
+        return {"deleted": True, "batch_id": batch_id}
+
+    async def refresh_facts(self, tenant_id: str, batch_id: str) -> dict:
+        """强制刷新事实：重新入队一次审查。
+
+        观测账本是 append-only（按 snapshot 隔离，不能删）；新 job 会新建一份快照，
+        新快照下的事实在执行时重新抽取 —— 这就是「强制刷新事实」；旧快照的结论仍可回放。
+        """
+        tenant_id = require_tenant(tenant_id)
+        async with self._session_cm() as session:
+            batch = await BatchRepository(session).get_by_id(batch_id, tenant_id)
+            if batch is None:
+                raise ResourceNotFoundError(
+                    message=f"批次不存在: {batch_id}", details={"batch_id": batch_id},
+                )
+        job = await self.enqueue(tenant_id, batch_id)
+        return {"batch_id": batch_id, "job": job}
+
     @staticmethod
     async def _known_scopes(session, tenant_id: str, knowledge_base_id: str) -> list[str]:
         """该 KB 已知的 scope：优先取来源 binding，其次取领域绑定。"""
@@ -207,6 +259,36 @@ class ReviewQueueService:
             rows = await ReviewJobRepository(session).list_by_batch(tenant_id, batch_id)
             return [row.to_dict() for row in rows]
 
+    async def list_runs(self, tenant_id: str, batch_id: str) -> list[dict]:
+        """批次的审查运行历史（新 → 旧）。审核次数选择 / 回看历史用。"""
+        from sqlalchemy import select as _select
+
+        from ..models.review_ledger import LogicReviewRun
+
+        tenant_id = require_tenant(tenant_id)
+        async with self._session_cm() as session:
+            rows = (await session.execute(
+                _select(LogicReviewRun)
+                .where(
+                    LogicReviewRun.tenant_id == tenant_id,
+                    LogicReviewRun.batch_id == batch_id,
+                    LogicReviewRun.kind == "review",
+                )
+                .order_by(LogicReviewRun.created_at.desc())
+            )).scalars().all()
+        return [
+            {
+                "id": row.id,
+                "batch_id": row.batch_id,
+                "job_id": row.job_id,
+                "snapshot_id": row.snapshot_id,
+                "status": row.status,
+                "overall": row.overall,
+                "created_at": row.created_at.isoformat() if row.created_at else None,
+            }
+            for row in rows
+        ]
+
     async def latest_report(self, tenant_id: str, batch_id: str) -> dict:
         """批次最新一次已完成 run 的报告（前端只读页用）。"""
         from sqlalchemy import select as _select
@@ -227,7 +309,21 @@ class ReviewQueueService:
             row = result.scalars().first()
             if row is None:
                 return {"batch_id": batch_id, "report": None}
-            return {"batch_id": batch_id, "report": row.to_dict()}
+            data = row.to_dict()
+            data["created_at"] = row.created_at.isoformat() if row.created_at else None
+        # 人工改判在读取时叠加（自动结论保留在 auto_*）：报告页 / 材料列表 / 结果页同一口径
+        from .fact_decision_service import FactDecisionService, apply_decisions_to_run
+
+        events = await FactDecisionService(session_cm=self._session_cm).list_for_run(
+            tenant_id, str(data.get("id") or ""),
+        )
+        if events:
+            data = apply_decisions_to_run(data, events)
+        # 报告读侧补全：规则出处 / 来源定位 / 文档分类 / warnings（不改账本）
+        from .report_enrichment import enrich_report
+
+        data = await enrich_report(tenant_id, data, session_cm=self._session_cm)
+        return {"batch_id": batch_id, "report": data}
 
     async def claim_next(
         self, worker_id: str, *, skip_tenant_prefixes: Sequence[str] = (),

@@ -109,6 +109,29 @@ class KnowledgeBaseClient:
             tenant_id=tenant_id,
         )
 
+    async def project_logic_review_instances(
+        self,
+        knowledge_base_id: str,
+        *,
+        tenant_id: str,
+        document_id: str,
+        run_id: str,
+        file_name: str = "",
+        instances: list[dict] | None = None,
+    ) -> dict:
+        """规则审查合格事实 → KB 本体实例（编译资产），写 Neo4j。"""
+        return await self.invoke(
+            "project_logic_review_instances",
+            {
+                "knowledge_base_id": knowledge_base_id,
+                "document_id": document_id,
+                "run_id": run_id,
+                "file_name": file_name,
+                "instances": instances or [],
+            },
+            tenant_id=tenant_id,
+        )
+
     async def semantic_context(self, knowledge_base_id: str, *, tenant_id: str) -> dict:
         data = await self.invoke(
             "get_ontology_semantic_context", {"knowledge_base_id": knowledge_base_id}, tenant_id=tenant_id,
@@ -125,6 +148,7 @@ class KnowledgeBaseClient:
         ontology_context_hash: str,
         abox_assertions: list[dict],
         mode: str,
+        snapshot_canonicalizer_version: str = "",
     ) -> dict:
         data = await self.invoke(
             "realize_logic_review_abox",
@@ -133,6 +157,7 @@ class KnowledgeBaseClient:
                 "scope": scope,
                 "snapshot_id": snapshot_id,
                 "ontology_context_hash": ontology_context_hash,
+                "snapshot_canonicalizer_version": snapshot_canonicalizer_version,
                 "abox_assertions": abox_assertions,
                 "mode": mode,
             },

@@ -185,8 +185,10 @@ class OntologyEnrichmentService:
         if mode == MODE_OFF:
             return {"mode": MODE_OFF, "by_document": {}, "items": []}
 
-        ontology_hash = str(
-            ((manifest.get("semantic_context") or {}).get("semantic_fingerprint") or "")
+        semantic_manifest = manifest.get("semantic_context") or {}
+        ontology_hash = str(semantic_manifest.get("semantic_fingerprint") or "")
+        snapshot_canonicalizer_version = str(
+            semantic_manifest.get("canonicalizer_version") or ""
         )
         by_input = {str(item.get("id") or ""): item for item in inputs if item.get("id")}
         mappings = _mapping_by_path(config.get("mappings") or {})
@@ -264,6 +266,7 @@ class OntologyEnrichmentService:
                         scope=scope,
                         snapshot_id=snapshot_id,
                         ontology_context_hash=ontology_hash,
+                        snapshot_canonicalizer_version=snapshot_canonicalizer_version,
                         abox_assertions=assertions,
                         mode=mode,
                     )

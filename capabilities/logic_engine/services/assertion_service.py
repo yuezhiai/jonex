@@ -328,12 +328,17 @@ class AssertionService:
             if profile_id:
                 package = await ReviewProfileRepository(session).get_by_id_shared(profile_id)
             if package is None:
-                package = await ReviewProfileRepository(session).latest_for_scope(scope)
+                package = await ReviewProfileRepository(session).latest_for_scope(tenant_id, scope)
             if package is None:
                 raise ResourceNotFoundError(
                     message=f"领域包不存在: {scope}", details={"scope": scope},
                 )
-            constants = package.constants_json or {}
+            overrides = (domain.overrides_json or {}) if domain is not None else {}
+            kb_constants = overrides.get("constants") if isinstance(overrides, dict) else None
+            constants = (
+                kb_constants if isinstance(kb_constants, dict)
+                else (package.constants_json or {})
+            )
         catalog, _semantic = await resolve_ontology_fact_catalog(
             self._kb,
             tenant_id=tenant_id,

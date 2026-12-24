@@ -52,6 +52,7 @@ from .planning_service import (
     load_plans,
     verify_plan_set,
 )
+from .review_ontology_projection import build_review_instances
 
 
 ENHANCEMENT_ENV = "LOGIC_ONTOLOGY_ENHANCEMENT_ENABLED"
@@ -206,7 +207,7 @@ class ReviewExecutionService:
             if profile_id:
                 package = await ReviewProfileRepository(session).get_by_id_shared(profile_id)
             if package is None and scope:
-                package = await ReviewProfileRepository(session).latest_for_scope(scope)
+                package = await ReviewProfileRepository(session).latest_for_scope(tenant_id, scope)
             if package is None:
                 raise ResourceNotFoundError(
                     message=f"领域包不存在: {scope}", details={"scope": scope},
@@ -266,6 +267,8 @@ class ReviewExecutionService:
         evaluation_rows: list[LogicRuleEvaluation] = []
         observation_total = 0
         reader_profile = READER_PROFILE_HASH
+        # 审查完成后投影成本体实例（编译资产）用的载荷：按文档收集，run 落账后统一送 KB
+        ontology_projections: list[dict] = []
 
         for item in inputs:
             input_id = str(item.get("id") or "")
@@ -329,6 +332,13 @@ class ReviewExecutionService:
             observation_total += int(material.get("count") or len(observations))
             reader_profile = materialized_doc.get("reader") or reader_profile
             skipped_values = list(materialized_doc.get("skipped") or [])
+            ontology_projections.append({
+                "document_id": str(document_id or ""),
+                "file_name": str(item.get("file_name") or ""),
+                "instances": build_review_instances(
+                    catalog, observations, file_name=str(item.get("file_name") or ""),
+                ),
+            })
             documents.append({
                 "ontology_explanation": ontology_explanation,
                 "document_id": document_id,
@@ -423,6 +433,27 @@ class ReviewExecutionService:
             session.add(run)
             await session.commit()
             run_payload = run.to_dict()
+
+        # ── 阶段 6：合格事实 → 本体实例（编译资产）──────────────────────
+        # 审查落账后把每份文档的合格观测投影成 KB 本体图里的实体实例；
+        # 投影失败只记 issue，不回滚已完成的审查（结论在账本里，投影可重放）。
+        try:
+            from ..clients.knowledge_base_client import KnowledgeBaseClient
+
+            kb_client = KnowledgeBaseClient()
+            for projection in ontology_projections:
+                if not projection["document_id"]:
+                    continue
+                await kb_client.project_logic_review_instances(
+                    kb_id,
+                    tenant_id=tenant_id,
+                    document_id=projection["document_id"],
+                    run_id=run_id,
+                    file_name=projection["file_name"],
+                    instances=projection["instances"],
+                )
+        except Exception as exc:  # noqa: BLE001
+            issues.append({"code": "ontology_projection_failed", "message": str(exc)[:200]})
 
         return {
             "executed": True,

@@ -12,67 +12,9 @@ from jonex_core.common.tenant import require_tenant
 from ..models.logic_config import (
     LogicReviewProfile,
     LogicDomain,
-    LogicDomainPackage,
     LogicRegulation,
     LogicRegulationOverride,
 )
-
-
-class DomainPackageRepository(BaseRepository[LogicDomainPackage]):
-    """平台内置领域包（无 tenant_id，属于平台共享配置）。"""
-
-    model = LogicDomainPackage
-
-    async def get_by_scope_version(self, scope: str, package_version: int) -> Optional[LogicDomainPackage]:
-        result = await self.session.execute(
-            select(LogicDomainPackage).where(
-                LogicDomainPackage.scope == scope,
-                LogicDomainPackage.package_version == package_version,
-            )
-        )
-        return result.scalar_one_or_none()
-
-    async def latest_for_scope(self, scope: str) -> Optional[LogicDomainPackage]:
-        result = await self.session.execute(
-            select(LogicDomainPackage)
-            .where(LogicDomainPackage.scope == scope, LogicDomainPackage.enabled.is_(True))
-            .order_by(LogicDomainPackage.package_version.desc())
-            .limit(1)
-        )
-        return result.scalar_one_or_none()
-
-    async def max_version_for_scope(self, scope: str) -> int:
-        result = await self.session.execute(
-            select(func.max(LogicDomainPackage.package_version)).where(
-                LogicDomainPackage.scope == scope,
-            )
-        )
-        return int(result.scalar() or 0)
-
-    async def list_versions(self, scope: str) -> Sequence[LogicDomainPackage]:
-        result = await self.session.execute(
-            select(LogicDomainPackage)
-            .where(LogicDomainPackage.scope == scope)
-            .order_by(LogicDomainPackage.package_version.desc())
-        )
-        return result.scalars().all()
-
-    async def list_enabled(self) -> Sequence[LogicDomainPackage]:
-        """只有启用中的包（知识库绑定领域时用：停用的版本不该出现在候选里）。"""
-        result = await self.session.execute(
-            select(LogicDomainPackage)
-            .where(LogicDomainPackage.enabled.is_(True))
-            .order_by(LogicDomainPackage.scope, LogicDomainPackage.package_version.desc())
-        )
-        return result.scalars().all()
-
-    async def list_all(self) -> Sequence[LogicDomainPackage]:
-        """全部包，含已停用/被新版取代的版本（平台管理页要看到完整清单）。"""
-        result = await self.session.execute(
-            select(LogicDomainPackage)
-            .order_by(LogicDomainPackage.scope, LogicDomainPackage.package_version.desc())
-        )
-        return result.scalars().all()
 
 
 class ReviewProfileRepository(BaseRepository[LogicReviewProfile]):
