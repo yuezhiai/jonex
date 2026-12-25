@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  Alert, Button, Card, Divider, Drawer, Input, Popconfirm, Select, Space, Switch, Table, Tag, Typography,
+  Alert, Button, Card, Divider, Drawer, Input, Modal, Popconfirm, Select, Space, Switch, Table, Tag, Typography,
   Upload,
   message,
 } from 'antd';
@@ -32,6 +32,10 @@ import {
  * Review facts come from the bound KB's ontology; the fact-extraction profile is an
  * execution-side concern (deterministic reader first, model only for gaps).
  */
+/** 「导入方案 YAML」示例：scope 是领域标识、name 是显示名称（都可省 → 用弹窗里的输入补） */
+const IMPORT_YAML_EXAMPLE = `# 审查方案（领域包）：只定义这个领域的判定常量；事实词表来自绑定知识库的 ontology\nscope: food_label          # 领域标识（唯一键的一部分，建了不要改）\nname: 食品标签审核         # 显示名称（可选；为空时显示 scope）\npackage_version: 1         # 方案版本（同 scope 同版本内容变了会自动升一版）\nconstants:\n  nrv:\n    values:\n      energy_kj: 8400\n      protein_g: 60\n      sodium_mg: 2000\n  tolerance:\n    ratio: 1.2
+`;
+
 export default function LogicDomainPackages() {
   const { t } = useTranslation();
   const [items, setItems] = useState<LogicDomainPackage[]>([]);
@@ -44,9 +48,17 @@ export default function LogicDomainPackages() {
   const [compareOpen, setCompareOpen] = useState(false);
   const [compareScope, setCompareScope] = useState('');
   const [editScope, setEditScope] = useState('');
+  const [editName, setEditName] = useState('');
   const [editBusy, setEditBusy] = useState(false);
   const [creating, setCreating] = useState(false);
+  // 导入方案 YAML（弹窗：scope/name 可在这里补 + YAML 内容）
+  const [importOpen, setImportOpen] = useState(false);
+  const [importScope, setImportScope] = useState('');
+  const [importName, setImportName] = useState('');
+  const [importYaml, setImportYaml] = useState('');
+  const [importBusy, setImportBusy] = useState(false);
   const [createScope, setCreateScope] = useState('');
+  const [createName, setCreateName] = useState('');
   const [createConstants, setCreateConstants] = useState('{}');
   const [createTemplateId, setCreateTemplateId] = useState('');
   const [createBaselineDrafts, setCreateBaselineDrafts] = useState<{ name: string; folder: string; yamlText: string }[]>([]);
@@ -117,6 +129,7 @@ export default function LogicDomainPackages() {
     try {
       const created = await createLogicDomainPackage({
         scope: createScope.trim(),
+        name: createName.trim() || undefined,
         ...config,
       });
       if (createTemplateId) {
@@ -133,6 +146,7 @@ export default function LogicDomainPackages() {
       message.success(t('reviewProfile.msgCreated', { scope: created.scope, version: created.packageVersion }));
       setCreating(false);
       setCreateScope('');
+      setCreateName('');
       setCreateConstants('{}');
       setCreateTemplateId('');
       setCreateBaselineDrafts([]);
@@ -155,6 +169,7 @@ export default function LogicDomainPackages() {
       setEditing(detail);
       setConstantsText(JSON.stringify(detail.constants ?? {}, null, 2));
       setEditScope(copyAsCustom ? `${detail.scope}_custom` : detail.scope);
+      setEditName(copyAsCustom ? `${detail.name || detail.scope}（复制）` : (detail.name || detail.scope));
     } catch (err) {
       setError(err instanceof Error ? err.message : t('reviewProfile.detailLoadFailed'));
     } finally {
@@ -234,6 +249,7 @@ export default function LogicDomainPackages() {
         packageId: editing.id,
         ...config,
         scope: editScope.trim() || undefined,
+        name: editName.trim() || undefined,
       });
       message.success(t('reviewProfile.msgSaved', { scope: saved.scope, version: saved.packageVersion }));
       setEditing(null);
@@ -271,17 +287,36 @@ export default function LogicDomainPackages() {
     }
   };
 
-  const handleUpload = async (file: File) => {
+  const openImport = () => {
+    setImportScope('');
+    setImportName('');
+    setImportYaml('');
+    setImportOpen(true);
+  };
+
+  const submitImport = async () => {
+    const text = importYaml.trim();
+    if (!text) {
+      message.warning(t('reviewProfile.importRequired'));
+      return;
+    }
+    setImportBusy(true);
     try {
-      const imported = await importLogicDomainPackage(await file.text());
+      const imported = await importLogicDomainPackage(text, {
+        scope: importScope.trim() || undefined,
+        name: importName.trim() || undefined,
+      });
       message.success(
         imported.autoBumped
           ? t('reviewProfile.msgImportedBumped', { scope: imported.scope, version: imported.packageVersion })
           : t('reviewProfile.msgImported', { scope: imported.scope, version: imported.packageVersion }),
       );
+      setImportOpen(false);
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : t('reviewProfile.importFailed'));
+    } finally {
+      setImportBusy(false);
     }
   };
 
@@ -290,12 +325,7 @@ export default function LogicDomainPackages() {
       <PageHeader title={t('reviewProfile.title')} subtitle={t('reviewProfile.subtitle')} />
       <Card size="small" style={{ marginBottom: 12 }}>
         <Space wrap>
-          <Upload accept=".yaml,.yml" showUploadList={false} beforeUpload={(file) => {
-            void handleUpload(file as unknown as File);
-            return false;
-          }}>
-            <Button type="primary" icon={<UploadOutlined />}>{t('reviewProfile.importYaml')}</Button>
-          </Upload>
+          <Button type="primary" icon={<UploadOutlined />} onClick={openImport}>{t('reviewProfile.importYaml')}</Button>
           <Button icon={<PlusOutlined />} onClick={() => setCreating(true)}>{t('reviewProfile.create')}</Button>
           <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void load()}>{t('reviewProfile.refresh')}</Button>
         </Space>
@@ -323,7 +353,14 @@ export default function LogicDomainPackages() {
         pagination={false}
         locale={{ emptyText: t('reviewProfile.empty') }}
         columns={[
-          { title: t('reviewProfile.colScope'), dataIndex: 'scope', key: 'scope' },
+          {
+            title: t('reviewProfile.colName'), key: 'name',
+            render: (_: unknown, row: LogicDomainPackage) => row.name || row.scope,
+          },
+          {
+            title: t('reviewProfile.colScope'), key: 'scope',
+            render: (_: unknown, row: LogicDomainPackage) => <Typography.Text code>{row.scope}</Typography.Text>,
+          },
           { title: t('reviewProfile.colVersion'), key: 'version', width: 90, render: (_, row) => `v${row.packageVersion}` },
           {
             title: t('reviewProfile.colHash'), key: 'hash', width: 170,
@@ -371,6 +408,8 @@ export default function LogicDomainPackages() {
       }>
         <Space direction="vertical" style={{ width: '100%' }} size={12}>
           <Alert type="info" showIcon message={t('reviewProfile.editInfo')} />
+          <Typography.Text>{t('reviewProfile.nameLabel')}</Typography.Text>
+          <Input placeholder={t('reviewProfile.namePlaceholder')} value={createName} onChange={(event) => setCreateName(event.target.value)} />
           <Typography.Text>{t('reviewProfile.scopeName')}</Typography.Text>
           <Input placeholder={t('reviewProfile.scopePlaceholder')} value={createScope} onChange={(event) => setCreateScope(event.target.value)} />
           <Typography.Text>{t('reviewProfile.templateLabel')}</Typography.Text>
@@ -420,6 +459,8 @@ export default function LogicDomainPackages() {
         }>
         <Space direction="vertical" style={{ width: '100%' }} size={12}>
           <Alert type="info" showIcon message={t('reviewProfile.editInfo')} />
+          <Typography.Text>{t('reviewProfile.nameLabel')}</Typography.Text>
+          <Input placeholder={t('reviewProfile.namePlaceholder')} value={editName} onChange={(event) => setEditName(event.target.value)} />
           <Typography.Text>{t('reviewProfile.scopeName')}</Typography.Text>
           <Input value={editScope} onChange={(event) => setEditScope(event.target.value)} />
           <Typography.Text>{t('reviewProfile.templateLabel')}</Typography.Text>
@@ -466,6 +507,58 @@ export default function LogicDomainPackages() {
           )}
         </Space>
       </Drawer>
+
+      <Modal
+        open={importOpen}
+        onCancel={() => { if (!importBusy) setImportOpen(false); }}
+        width={720}
+        title={t('reviewProfile.importTitle')}
+        okText={t('reviewProfile.importOk')}
+        cancelText={t('reviewProfile.cancel')}
+        confirmLoading={importBusy}
+        onOk={() => void submitImport()}
+      >
+        <Space direction="vertical" style={{ width: '100%' }} size={10}>
+          <Alert type="info" showIcon message={t('reviewProfile.importHint')} />
+          <Typography.Text>{t('reviewProfile.nameLabel')}</Typography.Text>
+          <Input
+            placeholder={t('reviewProfile.namePlaceholder')}
+            value={importName}
+            onChange={(event) => setImportName(event.target.value)}
+          />
+          <Typography.Text>{t('reviewProfile.scopeName')}</Typography.Text>
+          <Input
+            placeholder={t('reviewProfile.scopePlaceholder')}
+            value={importScope}
+            onChange={(event) => setImportScope(event.target.value)}
+          />
+          <Space style={{ width: '100%', justifyContent: 'space-between' }}>
+            <Typography.Text>{t('reviewProfile.importYamlLabel')}</Typography.Text>
+            <Space>
+              <Upload
+                accept=".yaml,.yml"
+                showUploadList={false}
+                beforeUpload={(file) => {
+                  void (file as File).text().then(setImportYaml);
+                  return false;
+                }}
+              >
+                <Button size="small">{t('reviewProfile.importPickFile')}</Button>
+              </Upload>
+              <Button size="small" onClick={() => setImportYaml(IMPORT_YAML_EXAMPLE)}>
+                {t('reviewProfile.importExample')}
+              </Button>
+            </Space>
+          </Space>
+          <Input.TextArea
+            rows={12}
+            style={{ fontFamily: 'monospace' }}
+            placeholder={t('reviewProfile.importPlaceholder')}
+            value={importYaml}
+            onChange={(event) => setImportYaml(event.target.value)}
+          />
+        </Space>
+      </Modal>
     </PageContent>
   );
 }

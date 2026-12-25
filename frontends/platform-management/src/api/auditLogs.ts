@@ -31,6 +31,11 @@ export interface AuditLogItem {
   service_name?: string | null;
   method?: string | null;
   path?: string | null;
+  /** 开放 API Key 标识（不展示明文 secret） */
+  key_id?: string | null;
+  key_prefix?: string | null;
+  /** 高危动作标识（服务端按静态白名单派生） */
+  is_high_risk?: boolean | null;
 }
 
 export interface AuditLogListResponse {
@@ -44,18 +49,30 @@ export interface AuditActionOption {
   label_en: string;
 }
 
+export interface AuditActionGroupOption {
+  group_code: string;
+  label_zh: string;
+  label_en: string;
+}
+
 export async function listAuditLogs(
   params: {
     page?: number;
     page_size?: number;
     user_id?: number;
     action?: string;
+    /** 动作大类筛选（静态白名单，非法值由后端 400 拒绝） */
+    action_group?: string;
     /** 执行结果筛选：SUCCESS / FAILED（后端 query 已支持） */
     outcome?: string;
     /** 日志类型筛选（预留：bridge.log 等投递日志用） */
     log_type?: string;
     resource?: string;
     keyword?: string;
+    /** 开放 API Key ID 精确筛选 */
+    key_id?: string;
+    /** 开放 API Key 前缀精确筛选 */
+    key_prefix?: string;
     start_time?: string;
     end_time?: string;
   } = {},
@@ -70,6 +87,11 @@ export async function getAuditLog(id: number): Promise<AuditLogItem> {
 export async function listAuditActions(): Promise<AuditActionOption[]> {
   const data = await apiClient.get<{ actions: AuditActionOption[] }>('/platform/audit-logs/actions');
   return data?.actions ?? [];
+}
+
+export async function listAuditActionGroups(): Promise<AuditActionGroupOption[]> {
+  const data = await apiClient.get<{ groups: AuditActionGroupOption[] }>('/platform/audit-logs/action-groups');
+  return data?.groups ?? [];
 }
 
 export interface AuditResourceType {

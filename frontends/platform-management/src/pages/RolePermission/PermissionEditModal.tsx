@@ -4,6 +4,7 @@ import { Modal, Checkbox, Col, Row, Spin, Typography, message } from 'antd';
 import { getRolePermissions, setRolePermissions, type RoleItem, type PermissionItem } from '../../api/roles';
 import './PermissionEditModal.css';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 export interface PermissionEditModalRef {
   open: (role: RoleItem) => void;
 }
@@ -84,8 +85,8 @@ const PermissionEditModal = forwardRef<PermissionEditModalRef, Props>(({ perms, 
       try {
         const ids = await getRolePermissions(r.id);
         setChecked(ids);
-      } catch (err: any) {
-        message.error(err?.message || t('rolePermission.loadPermsFailed'));
+      } catch (err) {
+        message.error(getErrorMessage(err, t('rolePermission.loadPermsFailed')));
       } finally {
         setLoading(false);
       }
@@ -99,8 +100,8 @@ const PermissionEditModal = forwardRef<PermissionEditModalRef, Props>(({ perms, 
       message.success(t('rolePermission.permsUpdated'));
       setOpen(false);
       onSaved();
-    } catch (err: any) {
-      message.error(err?.message || t('rolePermission.saveFailed'));
+    } catch (err) {
+      message.error(getErrorMessage(err, t('rolePermission.saveFailed')));
     }
   };
 

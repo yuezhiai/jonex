@@ -337,6 +337,7 @@
     "title": "任务中心",
     "definition": {
       "subtitle": "任务定义列表。点任务名查看它的执行记录",
+      "spaceRequired": "请在空间切换器中选择空间，再查看任务定义",
       "searchPlaceholder": "搜索任务名称",
       "statusPlaceholder": "全部状态",
       "status": {
@@ -466,11 +467,15 @@
     },
     "column": {
       "name": "任务名称",
+      "version": "版本",
+      "createdAt": "创建时间",
       "source": "任务来源",
       "startedAt": "开始时间",
       "finishedAt": "结束时间",
       "duration": "耗时",
-      "tokens": "Token 消耗"
+      "latestDuration": "最近耗时",
+      "tokens": "Token 消耗",
+      "latestTokens": "最近 Token 消耗"
     },
     "action": {
       "detail": "查看详情",
@@ -489,9 +494,21 @@
       "subtaskRetried": "子任务已重新开始",
       "subtaskRetryFailed": "重试子任务失败"
     },
+    "history": {
+      "attempt": "运行次数",
+      "attemptNo": "第 {{n}} 次",
+      "reasonValue": {
+        "initial": "首次运行",
+        "task_retry": "任务重试",
+        "subtask_retry": "子任务重试",
+        "auto_retry": "自动重试"
+      },
+      "empty": "还没有运行记录"
+    },
     "detail": {
       "title": "任务详情",
       "taskId": "任务 ID",
+      "createdAt": "创建时间",
       "basic": "基本信息",
       "source": "任务来源",
       "subtasks": "子任务",
@@ -509,7 +526,9 @@
       "stageWiki": "Wiki 编译",
       "stageKbCompile": "整库编译",
       "kbCompileShared": "本批 {{count}} 份共享",
-      "stageBreakdownHint": "本体抽取与 Wiki 编译在任务收口后才跑完；整库编译一次服务整个库，按本批文档数平摊。单独列出以免被合计漏掉"
+      "stageBreakdownHint": "本体抽取与 Wiki 编译在任务收口后才跑完；整库编译一次服务整个库，按本批文档数平摊。单独列出以免被合计漏掉",
+      "runRecords": "运行记录",
+      "tokenPerRunHint": "Token 按任务/文档归集，不区分运行。任务完成或停止后才展示合计；运行中与失败的任务不展示"
     },
     "result": {
       "pending": "{{name}}等待执行",
@@ -559,6 +578,13 @@
       "notFound": "任务不存在",
       "systemReadOnly": "系统级任务为只读",
       "draftHint": "该任务还没有草稿版本。保存会新建一个草稿版本，发布前线上版本不受影响。",
+      "version": {
+        "label": "版本",
+        "switchDirtyTitle": "有未保存的修改",
+        "switchDirtyContent": "切换版本会丢弃当前未保存的修改。确定切换吗？",
+        "switchConfirm": "切换",
+        "loadFailed": "版本加载失败"
+      },
       "node": {
         "start": "开始",
         "parse": "文档解析",
@@ -1669,6 +1695,28 @@
     "techInfo": "技术信息",
     "unknownAction": "未知操作",
     "detail": "详情",
+    "keyId": "Key ID",
+    "keyPrefix": "Key 前缀",
+    "highRisk": "高危",
+    "actorSource": "操作者来源",
+    "actorSourceTenantAdmin": "租户管理员",
+    "actorSourcePlatformAdmin": "平台管理员",
+    "actorSourceImpersonation": "模拟登录",
+    "actorSourceSystem": "系统",
+    "actorSourceOrdinaryUser": "普通用户",
+    "riskSelfGrant": "自授",
+    "riskPlatformAdminGrant": "平台管理员授予",
+    "riskCreateUserGrant": "新建账号授予",
+    "riskSuperKeyCreate": "超管 Key 创建",
+    "riskSuperKeyUpdate": "超管 Key 更新",
+    "riskSuperKeyReset": "超管 Key 重置密钥",
+    "riskSuperKeyEnable": "超管 Key 启用",
+    "riskSuperKeyDisable": "超管 Key 停用",
+    "riskSuperKeyToggle": "超管 Key 启停被拒",
+    "riskSuperKeyRevoke": "超管 Key 撤销",
+    "riskSuperKeyAutoDisable": "超管 Key 自动停用",
+    "riskSuperKeyAccessDenied": "超管 Key 访问被拒",
+    "keyPrefixPlaceholder": "如 yxa_7vyk",
     "errorMessageLabel": "失败原因",
     "errorStackLabel": "错误堆栈",
     "failed": "失败",
@@ -3537,6 +3585,17 @@
     }
   },
   "reviewProfile": {
+    "importTitle": "导入方案 YAML",
+    "importHint": "YAML 字段：scope（领域标识，必填）、name（显示名称，可选）、package_version（版本）、constants（判定常量）。上方「显示名称 / 领域标识」在 YAML 没写时用来补；YAML 里写了以 YAML 为准。",
+    "importYamlLabel": "方案 YAML 内容",
+    "importPickFile": "选择文件",
+    "importExample": "填入示例",
+    "importPlaceholder": "粘贴 package YAML（或点「填入示例」）",
+    "importOk": "导入",
+    "importRequired": "请先粘贴方案 YAML 内容",
+    "colName": "显示名称",
+    "nameLabel": "显示名称",
+    "namePlaceholder": "如 食品标签审核",
     "title": "审查方案",
     "subtitle": "一个审查领域的判定常量（规则里用 ref 引用）；本体基线由「本体模板」提供，两者可关联但不互相包含",
     "importYaml": "导入方案 YAML",
@@ -3545,7 +3604,7 @@
     "infoAlert": "方案只定义判定常量与审查领域；事实来自绑定知识库的 ontology，本体基线请到「本体模板」维护。",
     "tenantBlocked": "审查方案是租户级数据：请在右上角「切换租户」选择一个业务租户后再访问本页",
     "empty": "还没有审查方案，先上传一份只含 scope 与 constants 的 YAML",
-    "colScope": "审查领域",
+    "colScope": "领域标识",
     "colVersion": "方案版本",
     "colHash": "常量指纹",
     "colEnabled": "启用",
@@ -3558,7 +3617,7 @@
     "confirmDelete": "删除该版本？",
     "cancel": "取消",
     "createBtn": "创建",
-    "scopeName": "领域名",
+    "scopeName": "领域标识（scope）",
     "scopePlaceholder": "如 food_label",
     "constantsLabel": "constants（阈值与常量）",
     "editTitle": "编辑领域包 {{scope}} v{{version}}",

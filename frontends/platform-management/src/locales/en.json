@@ -337,6 +337,7 @@
     "title": "Task Center",
     "definition": {
       "subtitle": "Task definitions. Click a task name to view its executions",
+      "spaceRequired": "Select a space before viewing task definitions",
       "searchPlaceholder": "Search task name",
       "statusPlaceholder": "All statuses",
       "status": {
@@ -466,11 +467,15 @@
     },
     "column": {
       "name": "Task name",
+      "version": "Version",
+      "createdAt": "Created at",
       "source": "Task source",
       "startedAt": "Started at",
       "finishedAt": "Finished at",
       "duration": "Duration",
-      "tokens": "Tokens"
+      "latestDuration": "Latest duration",
+      "tokens": "Tokens",
+      "latestTokens": "Latest token usage"
     },
     "action": {
       "detail": "View details",
@@ -489,9 +494,21 @@
       "subtaskRetried": "Subtask restarted",
       "subtaskRetryFailed": "Failed to retry the subtask"
     },
+    "history": {
+      "attempt": "Run",
+      "attemptNo": "Run {{n}}",
+      "reasonValue": {
+        "initial": "Initial run",
+        "task_retry": "Task retry",
+        "subtask_retry": "Subtask retry",
+        "auto_retry": "Auto retry"
+      },
+      "empty": "No runs yet"
+    },
     "detail": {
       "title": "Task details",
       "taskId": "Task ID",
+      "createdAt": "Created at",
       "basic": "Basic info",
       "source": "Task source",
       "subtasks": "Subtasks",
@@ -509,7 +526,9 @@
       "stageWiki": "Wiki compile",
       "stageKbCompile": "KB compile",
       "kbCompileShared": "shared by {{count}} docs in this batch",
-      "stageBreakdownHint": "Ontology extraction and Wiki compile finish after the task closes; a KB compile serves the whole library and is split across this batch. Listed separately so they are not dropped from the total"
+      "stageBreakdownHint": "Ontology extraction and Wiki compile finish after the task closes; a KB compile serves the whole library and is split across this batch. Listed separately so they are not dropped from the total",
+      "runRecords": "Run records",
+      "tokenPerRunHint": "Tokens are aggregated per task/document, not per run. The total is shown only after the task completes or is stopped; running and failed tasks show no value"
     },
     "result": {
       "pending": "{{name}} waiting to run",
@@ -559,6 +578,13 @@
       "notFound": "Task not found",
       "systemReadOnly": "System tasks are read-only",
       "draftHint": "This task has no draft yet. Saving creates a new draft version; the published version is untouched until you publish again.",
+      "version": {
+        "label": "Version",
+        "switchDirtyTitle": "Unsaved changes",
+        "switchDirtyContent": "Switching versions discards your unsaved changes. Switch anyway?",
+        "switchConfirm": "Switch",
+        "loadFailed": "Failed to load the version"
+      },
       "node": {
         "start": "Start",
         "parse": "Document parsing",
@@ -1669,6 +1695,28 @@
     "techInfo": "Technical details",
     "unknownAction": "Unknown action",
     "detail": "Details",
+    "keyId": "Key ID",
+    "keyPrefix": "Key prefix",
+    "highRisk": "High risk",
+    "actorSource": "Actor source",
+    "actorSourceTenantAdmin": "Tenant admin",
+    "actorSourcePlatformAdmin": "Platform admin",
+    "actorSourceImpersonation": "Impersonation",
+    "actorSourceSystem": "System",
+    "actorSourceOrdinaryUser": "Ordinary user",
+    "riskSelfGrant": "Self grant",
+    "riskPlatformAdminGrant": "Platform admin grant",
+    "riskCreateUserGrant": "New account grant",
+    "riskSuperKeyCreate": "Super key created",
+    "riskSuperKeyUpdate": "Super key updated",
+    "riskSuperKeyReset": "Super key secret reset",
+    "riskSuperKeyEnable": "Super key enabled",
+    "riskSuperKeyDisable": "Super key disabled",
+    "riskSuperKeyToggle": "Super key toggle denied",
+    "riskSuperKeyRevoke": "Super key revoked",
+    "riskSuperKeyAutoDisable": "Super key auto-disabled",
+    "riskSuperKeyAccessDenied": "Super key access denied",
+    "keyPrefixPlaceholder": "e.g. yxa_7vyk",
     "errorMessageLabel": "Error Message",
     "errorStackLabel": "Error Stack",
     "failed": "Failed",
@@ -3537,6 +3585,17 @@
     }
   },
   "reviewProfile": {
+    "importTitle": "Import profile YAML",
+    "importHint": "YAML fields: scope (domain key, required), name (display name, optional), package_version, constants. The inputs above only fill scope/name when the YAML omits them (YAML wins).",
+    "importYamlLabel": "Profile YAML content",
+    "importPickFile": "Choose file",
+    "importExample": "Fill example",
+    "importPlaceholder": "Paste package YAML (or click Fill example)",
+    "importOk": "Import",
+    "importRequired": "Paste the profile YAML content first",
+    "colName": "Display name",
+    "nameLabel": "Display name",
+    "namePlaceholder": "e.g. Food label review",
     "title": "Review Profiles",
     "subtitle": "Decision constants for a review domain (referenced by ref in rules); the ontology baseline comes from Ontology Templates — they can be linked, but neither contains the other",
     "importYaml": "Import profile YAML",
@@ -3545,7 +3604,7 @@
     "infoAlert": "A profile defines only decision constants and the review domain; facts come from the bound knowledge base's ontology — maintain the ontology baseline in Ontology Templates.",
     "tenantBlocked": "Review profiles are tenant-scoped: switch to a business tenant (top right \"Switch tenant\") before viewing this page",
     "empty": "No review profiles yet — upload a YAML containing only scope and constants first",
-    "colScope": "Review domain",
+    "colScope": "Domain key",
     "colVersion": "Profile version",
     "colHash": "Constants fingerprint",
     "colEnabled": "Enabled",
@@ -3558,7 +3617,7 @@
     "confirmDelete": "Delete this version?",
     "cancel": "Cancel",
     "createBtn": "Create",
-    "scopeName": "Domain name",
+    "scopeName": "Domain key (scope)",
     "scopePlaceholder": "e.g. food_label",
     "constantsLabel": "constants (thresholds & values)",
     "editTitle": "Edit profile {{scope}} v{{version}}",

@@ -1,3 +1,4 @@
+import { getErrorMessage } from '@jonex/shared-lib';
 /** 诊断抽屉归因段「采纳为概念别名」表单：概念下拉来自该 KB 抽象 schema（GET /concept-options），
  * 采纳走桥接 POST /dislikes/{id}/adopt-alias（subprocess 调 CLI，含备份/乐观锁/回读/反馈标记）。
  * 单步提交（无预览，镜像 MetricAdoptForm 的 spec v1 口径）。 */
@@ -39,8 +40,8 @@ export default function ConceptAdoptForm({ kb, feedbackId }: Props) {
       const base = ok ? (out || t('evolutionConsole.conceptAdoptDone'))
                       : (err || out || t('evolutionConsole.conceptAdoptFailed'));
       setResult({ ok, text: ok ? `${base}\n${t('evolutionConsole.conceptAdoptVerifyHint')}` : base });
-    } catch (e: any) {
-      setResult({ ok: false, text: e?.message || String(e) });
+    } catch (e) {
+      setResult({ ok: false, text: getErrorMessage(e, String(e)) });
     } finally {
       setBusy(false);
     }

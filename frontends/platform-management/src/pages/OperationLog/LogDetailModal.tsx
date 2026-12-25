@@ -1,11 +1,11 @@
 import { useState } from 'react';
-import { Button, Modal, message } from 'antd';
+import { Button, Modal, Tag, message } from 'antd';
 import { CheckCircleFilled, CloseCircleFilled, CopyOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import dayjs from 'dayjs';
 import copyToClipboard from 'copy-to-clipboard';
 import type { AuditLogItem, AuditActionOption, AuditResourceType } from '../../api/auditLogs';
-import { getActionLabel, getResourceLabel, formatDuration } from './index';
+import { getOperationLabel, getResourceLabel, formatDuration } from './index';
 import './LogDetailModal.css';
 
 interface LogDetailModalProps {
@@ -15,6 +15,46 @@ interface LogDetailModalProps {
   actionOptions: AuditActionOption[];
   resourceOptions: AuditResourceType[];
   locale: string;
+}
+
+const ACTOR_SOURCE_LABEL_KEYS: Record<string, string> = {
+  tenant_admin: 'operationLog.actorSourceTenantAdmin',
+  platform_admin: 'operationLog.actorSourcePlatformAdmin',
+  impersonation: 'operationLog.actorSourceImpersonation',
+  system: 'operationLog.actorSourceSystem',
+  ordinary_user: 'operationLog.actorSourceOrdinaryUser',
+};
+
+const RISK_TAG_LABEL_KEYS: Record<string, string> = {
+  self_grant: 'operationLog.riskSelfGrant',
+  platform_admin_grant: 'operationLog.riskPlatformAdminGrant',
+  create_user_grant: 'operationLog.riskCreateUserGrant',
+  super_key_create: 'operationLog.riskSuperKeyCreate',
+  super_key_update: 'operationLog.riskSuperKeyUpdate',
+  super_key_reset: 'operationLog.riskSuperKeyReset',
+  super_key_enable: 'operationLog.riskSuperKeyEnable',
+  super_key_disable: 'operationLog.riskSuperKeyDisable',
+  super_key_toggle: 'operationLog.riskSuperKeyToggle',
+  super_key_revoke: 'operationLog.riskSuperKeyRevoke',
+  super_key_auto_disable: 'operationLog.riskSuperKeyAutoDisable',
+  super_key_access_denied: 'operationLog.riskSuperKeyAccessDenied',
+};
+
+/** 从 request_params 中提取操作者来源与风险标签（仅用于审计页展示）。 */
+function getActorAndRiskContext(item: AuditLogItem | null): {
+  actorSource: string | null;
+  riskTags: string[];
+} {
+  const params = item?.request_params;
+  if (!params || typeof params !== 'object' || Array.isArray(params)) {
+    return { actorSource: null, riskTags: [] };
+  }
+  const record = params as Record<string, unknown>;
+  const actorSource = typeof record.actor_source === 'string' ? record.actor_source : null;
+  const riskTags = Array.isArray(record.risk_tags)
+    ? record.risk_tags.filter((tag): tag is string => typeof tag === 'string')
+    : [];
+  return { actorSource, riskTags };
 }
 
 /** 把接口返回的 request_params / response_body 统一转成可读文本 */
@@ -73,9 +113,20 @@ export default function LogDetailModal({
     ? getResourceLabel(detailItem.resource, detailItem.resource_name, detailItem.resource_id, resourceOptions, locale)
     : '';
   const actionLabel = detailItem
-    ? getActionLabel(locale, actionOptions, detailItem.action, t('operationLog.unknownAction'))
+    ? getOperationLabel(
+        locale,
+        actionOptions,
+        detailItem.action,
+        detailItem.method,
+        detailItem.path,
+        t('operationLog.unknownAction'),
+      )
     : '';
 
+  const { actorSource, riskTags } = getActorAndRiskContext(detailItem);
+  const actorSourceLabel = actorSource
+    ? t(ACTOR_SOURCE_LABEL_KEYS[actorSource] ?? actorSource)
+    : '';
   const requestText = toReadable(detailItem?.request_params);
   const responseText = toReadable(detailItem?.response_body);
   const hasRequestLine = !!(detailItem?.method || detailItem?.path);
@@ -83,7 +134,9 @@ export default function LogDetailModal({
     detailItem?.trace_id ||
     detailItem?.resource_id ||
     detailItem?.service_name ||
-    detailItem?.log_type
+    detailItem?.log_type ||
+    detailItem?.key_id ||
+    detailItem?.key_prefix
   );
 
   /** 头部一行元信息：时间 · 用户 · IP · 耗时 · HTTP 状态码 */
@@ -117,6 +170,21 @@ export default function LogDetailModal({
             <div className="lod-head-main">
               <div className="lod-head-title">
                 <span className="lod-head-action">{actionLabel}</span>
+                {detailItem.is_high_risk && (
+                  <Tag color="red" style={{ marginInlineStart: 6 }}>
+                    {t('operationLog.highRisk')}
+                  </Tag>
+                )}
+                {actorSource && (
+                  <Tag color="blue" style={{ marginInlineStart: 6 }}>
+                    {t('operationLog.actorSource')}: {actorSourceLabel}
+                  </Tag>
+                )}
+                {riskTags.map((tag) => (
+                  <Tag color="magenta" key={tag} style={{ marginInlineStart: 6 }}>
+                    {RISK_TAG_LABEL_KEYS[tag] ? t(RISK_TAG_LABEL_KEYS[tag]) : tag}
+                  </Tag>
+                ))}
                 <span className="lod-head-sep">/</span>
                 <span className="lod-head-res">{resourceLabel}</span>
               </div>
@@ -220,6 +288,18 @@ export default function LogDetailModal({
                   <div className="lod-row">
                     <span className="lod-row-label">{t('operationLog.logType')}</span>
                     <span className="lod-row-value">{detailItem.log_type}</span>
+                  </div>
+                )}
+                {detailItem.key_prefix && (
+                  <div className="lod-row">
+                    <span className="lod-row-label">{t('operationLog.keyPrefix')}</span>
+                    <span className="lod-row-value">{detailItem.key_prefix}</span>
+                  </div>
+                )}
+                {detailItem.key_id && (
+                  <div className="lod-row">
+                    <span className="lod-row-label">{t('operationLog.keyId')}</span>
+                    <span className="lod-row-value lod-mono">{detailItem.key_id}</span>
                   </div>
                 )}
                 {detailItem.trace_id && (

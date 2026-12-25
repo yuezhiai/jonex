@@ -1,7 +1,7 @@
 import React, { useState, forwardRef, useImperativeHandle } from 'react';
 import { message } from 'antd';
 import { useTranslation } from 'react-i18next';
-import { DangerConfirmModal } from '@jonex/shared-lib';
+import { DangerConfirmModal, getErrorMessage } from '@jonex/shared-lib';
 import { deleteUser, type UserItem } from '../../api/users';
 
 export interface DeleteConfirmModalHandle {
@@ -39,8 +39,8 @@ const DeleteConfirmModal = forwardRef<DeleteConfirmModalHandle, Props>(({ getUse
       message.success(t('common.deleteSuccess'));
       setTarget(null);
       await onSaved();
-    } catch (err: any) {
-      message.error(err?.message || t('userManagement.deleteFailed'));
+    } catch (err) {
+      message.error(getErrorMessage(err, t('userManagement.deleteFailed')));
     }
   };
 

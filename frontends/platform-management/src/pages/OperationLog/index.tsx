@@ -6,13 +6,16 @@ import dayjs from 'dayjs';
 import { CommonTable, PageContent, PageHeader } from '@jonex/shared-lib';
 import type { FilterConfig, FilterContext, TableQueryParams } from '@jonex/shared-lib';
 import LogDetailModal from './LogDetailModal';
+import { getHttpOperationLabel } from './httpOperationLabels';
 import {
   listAuditLogs,
   getAuditLog,
   listAuditActions,
+  listAuditActionGroups,
   listAuditResourceTypes,
   type AuditLogItem,
   type AuditActionOption,
+  type AuditActionGroupOption,
   type AuditResourceType,
 } from '../../api/auditLogs';
 
@@ -27,7 +30,8 @@ const { RangePicker } = DatePicker;
  */
 type LogFilters = {
   keyword?: string;
-  action?: string;
+  actionGroup?: string;
+  keyPrefix?: string;
   range?: [dayjs.Dayjs, dayjs.Dayjs] | null;
 };
 
@@ -67,6 +71,11 @@ export function getOptionLabel(opt: AuditActionOption, locale: string, fallback?
   return label;
 }
 
+/** 获取动作大类的当前语言显示名（后端静态注册表提供中英文名）。 */
+export function getActionGroupLabel(opt: AuditActionGroupOption, locale: string): string {
+  return locale.startsWith('zh') ? opt.label_zh : opt.label_en;
+}
+
 /** 获取操作类型的显示名。 */
 export function getActionLabel(
   locale: string,
@@ -77,6 +86,26 @@ export function getActionLabel(
   const found = options.find((o) => o.action === action);
   if (found) return getOptionLabel(found, locale, fallback);
   return fallback ?? actionToLabel(action);
+}
+
+/**
+ * 获取单条日志的操作显示名。
+ *
+ * `http.*` 是 Sidecar 采集的平台 REST 写请求，只靠 action 只能得到 POST/PUT，
+ * 需结合行上的 method/path 转成客户可读的业务操作名；其余动作沿用动作标签。
+ */
+export function getOperationLabel(
+  locale: string,
+  options: AuditActionOption[],
+  action: string,
+  method?: string | null,
+  path?: string | null,
+  fallback?: string,
+): string {
+  if (action.startsWith('http.')) {
+    return getHttpOperationLabel(method || action.slice(5), path, locale);
+  }
+  return getActionLabel(locale, options, action, fallback);
 }
 
 /** 操作类型的标签颜色。 */
@@ -120,6 +149,7 @@ export default function OperationLog() {
 
   // ---- 操作类型下拉动态数据 ----
   const [actionOptions, setActionOptions] = useState<AuditActionOption[]>([]);
+  const [actionGroupOptions, setActionGroupOptions] = useState<AuditActionGroupOption[]>([]);
 
   // ---- 资源类型映射 ----
   // 资源筛选已下线，但表格「资源」列与详情弹窗仍用它把码值翻成可读名；
@@ -137,6 +167,13 @@ export default function OperationLog() {
       })
       .catch(() => {
         /* 下拉拿不到就退化成「只用关键词筛」，列表本身照常可用 */
+      });
+    listAuditActionGroups()
+      .then((opts) => {
+        if (!cancelled) setActionGroupOptions(opts);
+      })
+      .catch(() => {
+        /* 大类选项不可用时，操作筛选暂为空；列表与关键词筛选仍可用 */
       });
     listAuditResourceTypes()
       .then((opts) => {
@@ -179,12 +216,41 @@ export default function OperationLog() {
         title: t('operationLog.action'),
         dataIndex: 'action',
         key: 'action',
-        width: 90,
-        render: (v: string) => (
-          <Tag color={actionTagColor(v)}>
-            {getActionLabel(locale, actionOptions, v, t('operationLog.unknownAction'))}
-          </Tag>
+        width: 120,
+        render: (v: string, r: AuditLogItem) => (
+          <span>
+            <Tag color={actionTagColor(v)}>
+              {getOperationLabel(
+                locale,
+                actionOptions,
+                v,
+                r.method,
+                r.path,
+                t('operationLog.unknownAction'),
+              )}
+            </Tag>
+            {r.is_high_risk && <Tag color="red">{t('operationLog.highRisk')}</Tag>}
+          </span>
         ),
+      },
+      {
+        title: t('operationLog.keyPrefix'),
+        dataIndex: 'key_prefix',
+        key: 'key_prefix',
+        width: 140,
+        render: (_: unknown, r: AuditLogItem) =>
+          r.key_prefix || r.key_id ? (
+            <span>
+              <span className="yx-mono">{r.key_prefix || '--'}</span>
+              {r.key_id && (
+                <div style={{ fontSize: 11, color: 'var(--yx-text-muted)', lineHeight: 1.4 }}>
+                  {r.key_id.length > 12 ? `${r.key_id.slice(0, 12)}…` : r.key_id}
+                </div>
+              )}
+            </span>
+          ) : (
+            <span style={{ color: 'var(--yx-text-muted)' }}>--</span>
+          ),
       },
       {
         title: t('operationLog.resource'),
@@ -252,18 +318,23 @@ export default function OperationLog() {
         placeholder: t('operationLog.searchLog'),
       },
       {
-        key: 'action',
+        key: 'actionGroup',
         label: t('operationLog.action'),
         type: 'select',
         placeholder: t('operationLog.allActions'),
-        // 码 → 文案复用详情那一份：两处各写一套，加了新 action 迟早只补一处
-        options: actionOptions.map((o) => ({
-          label: getOptionLabel(o, locale, t('operationLog.unknownAction')),
-          value: o.action,
+        options: actionGroupOptions.map((o) => ({
+          label: getActionGroupLabel(o, locale),
+          value: o.group_code,
         })),
       },
+      {
+        key: 'keyPrefix',
+        label: t('operationLog.keyPrefix'),
+        type: 'input',
+        placeholder: t('operationLog.keyPrefixPlaceholder'),
+      },
     ],
-    [t, locale, actionOptions],
+    [t, locale, actionGroupOptions],
   );
 
   /**
@@ -295,8 +366,9 @@ export default function OperationLog() {
     const res = await listAuditLogs({
       page: params.page,
       page_size: params.pageSize,
-      action: params.action,
+      action_group: params.actionGroup,
       keyword: params.keyword,
+      key_prefix: params.keyPrefix?.trim() || undefined,
       start_time: start?.startOf('day').toISOString(),
       end_time: end?.endOf('day').toISOString(),
     });

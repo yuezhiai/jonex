@@ -4,6 +4,8 @@ import apiClient from './request';
 export interface LogicDomainPackage {
   id: string;
   scope: string;
+  /** 领域显示名称（scope 是标识，name 只用于展示；空则回落 scope） */
+  name: string;
   packageVersion: number;
   contentHash: string;
   enabled: boolean;
@@ -26,6 +28,7 @@ function mapPackage(raw: Raw | undefined): LogicDomainPackage {
   return {
     id: str(data.id),
     scope: str(data.scope),
+    name: str(data.name) || str(data.scope),
     packageVersion: num(data.package_version, 1),
     contentHash: str(data.content_hash),
     enabled: data.enabled !== false,
@@ -44,10 +47,12 @@ export async function listLogicDomainPackages(
 
 export async function createLogicDomainPackage(params: {
   scope: string;
+  name?: string;
   constants: Record<string, unknown>;
 }): Promise<LogicDomainPackage> {
   const data = await apiClient.post<Raw>('/logic-engine/create_logic_domain_package', {
     scope: params.scope,
+    name: params.name || undefined,
     constants: params.constants,
   });
   return mapPackage(data);
@@ -74,10 +79,16 @@ export async function getLogicDomainPackage(packageId: string): Promise<LogicDom
 
 export async function importLogicDomainPackage(
   yamlText: string,
+  params?: { scope?: string; name?: string },
 ): Promise<LogicDomainPackage & { autoBumped: boolean }> {
   const data = await apiClient.post<Raw & { auto_bumped?: boolean }>(
     '/logic-engine/import_logic_domain_package',
-    { yaml_text: yamlText },
+    {
+      yaml_text: yamlText,
+      // YAML 里没写 scope/name 时用这两个补（YAML 里写了以 YAML 为准）
+      scope: params?.scope || undefined,
+      name: params?.name || undefined,
+    },
   );
   return { ...mapPackage(data), autoBumped: data?.auto_bumped === true };
 }
@@ -86,11 +97,13 @@ export async function saveLogicDomainPackageVersion(params: {
   packageId: string;
   constants: Record<string, unknown>;
   scope?: string;
+  name?: string;
 }): Promise<LogicDomainPackage> {
   const data = await apiClient.post<Raw>('/logic-engine/save_logic_domain_package_version', {
     package_id: params.packageId,
     constants: params.constants,
     scope: params.scope,
+    name: params.name || undefined,
   });
   return mapPackage(data);
 }

@@ -1,3 +1,4 @@
+import { getErrorMessage } from '@jonex/shared-lib';
 /** 失败行展开区「采纳为指标别名」表单：指标下拉来自该 KB 的抽象 schema（GET /metric-options），
  * 采纳走桥接 POST /failures/adopt-metric（subprocess 调 CLI，含登录+回读）。单步提交（无预览，spec v1）。
  * kb 取不到（空串）时整体不渲染——由父组件（FailuresTab）从失败行解析后传入。 */
@@ -45,8 +46,8 @@ export default function MetricAdoptForm({ kb }: Props) {
         text: ok ? (out || t('evolutionConsole.metricAdoptDone'))
                  : (err || out || t('evolutionConsole.metricAdoptFailed')),
       });
-    } catch (e: any) {
-      setResult({ ok: false, text: e?.message || String(e) });
+    } catch (e) {
+      setResult({ ok: false, text: getErrorMessage(e, String(e)) });
     } finally {
       setBusy(false);
     }

@@ -4,6 +4,7 @@ import { ExclamationCircleOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { updateUser, type UserItem } from '../../api/users';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 export interface ToggleStatusModalHandle {
   open: (user: UserItem) => void;
   close: () => void;
@@ -42,8 +43,8 @@ const ToggleStatusModal = forwardRef<ToggleStatusModalHandle, Props>(({ getUserD
       message.success(newStatus === 1 ? t('userManagement.enabled') : t('userManagement.disabled'));
       setTarget(null);
       await onSaved();
-    } catch (err: any) {
-      message.error(err?.message || t('userManagement.operationFailed'));
+    } catch (err) {
+      message.error(getErrorMessage(err, t('userManagement.operationFailed')));
     }
   };
 
