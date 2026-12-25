@@ -1,13 +1,11 @@
 """开放 API Key 自省端点（内部 REST，仅 Sidecar 调用）。
 
-platform 能力不提供 invoke dispatch，Sidecar 自省与登录代理走同一通道：
-Sidecar → platform REST（内部服务 JWT 认证，短超时）。因此本端点的准入是
-:func:`verify_internal_service`，**而不是**用户权限码 —— 外部调用方手里只有
-``yxa_...``，没有用户 JWT。
+本端点准入是 :func:`verify_internal_service`（内部服务 JWT）+ 服务名白名单
+``sidecar``，**而不是**用户权限码 —— 外部调用方手里只有 ``yxa_...``，没有
+用户 JWT。
 
-路径刻意写成 ``open-api-keys:introspect``（与 ``audit-logs:ingest`` 同风格）：
-若写成 ``/open-api-keys/introspect``，会被同前缀的 ``/open-api-keys/{key_id}``
-路由先匹配，key_id 的格式校验会直接 400。
+路径刻意写成 ``open-api-keys:introspect``（与 ``audit-logs:ingest`` 同风格），
+避免被同前缀的路径参数路由先匹配。
 """
 
 from typing import Optional
@@ -17,18 +15,25 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 try:
     from pydantic.v1 import BaseModel, Field
-except ImportError:
+except ImportError:  # pragma: no cover
     from pydantic import BaseModel, Field
 
-from capabilities.platform.repository.open_api_key_repository import OpenApiKeyRepository
-from capabilities.platform.services.open_api_introspection import introspect_api_key
+from capabilities.business_domain.repository.open_api_key_repository import (
+    OpenApiKeyRepository,
+)
+from capabilities.business_domain.repository.open_api_tenant_super_key_repository import (
+    OpenApiTenantSuperKeyRepository,
+)
+from capabilities.business_domain.services.open_api_introspection import (
+    introspect_api_key,
+)
 from jonex_core.common.database import get_db
 from jonex_core.common.exceptions import PermissionDeniedError
 from jonex_core.common.logger import get_logger
 from jonex_core.common.response import success_response
 from jonex_core.security.internal_auth import verify_internal_service
 
-logger = get_logger("platform")
+logger = get_logger("business_domain")
 
 router = APIRouter()
 
@@ -75,12 +80,21 @@ async def introspect_open_api_key(
     响应不含哈希、明文与授权明细全文。
     """
     data = await introspect_api_key(db, req.key_hash)
-    # 顺带刷新最近使用时间/IP。缓存命中时不会调用本端点（默认每 5s 才可能一次，`OPEN_API_KEY_CACHE_TTL` 可配），
-    # 这个粒度足够；写失败不能影响认证判定 —— Sidecar 侧是 fail-closed 的，
-    # 这里抛错会把一次正常的 Key 调用变成 503。
+    # 顺带刷新最近使用时间/IP。缓存命中时不会调用本端点（默认每 5s 才可能一次，
+    # `OPEN_API_KEY_CACHE_TTL` 可配），这个粒度足够；写失败不能影响认证判定 ——
+    # Sidecar 侧是 fail-closed 的，这里抛错会把一次正常的 Key 调用变成 503。
     if data.get("status") == "active" and data.get("key_id"):
         try:
-            await OpenApiKeyRepository(db).touch_last_used(data["key_id"], req.ip)
+            if data.get("key_kind") == "tenant_super_admin":
+                await OpenApiTenantSuperKeyRepository(db).touch_last_used(
+                    data["key_id"], req.ip
+                )
+            else:
+                await OpenApiKeyRepository(db).touch_last_used(
+                    data["key_id"], req.ip
+                )
         except Exception:  # noqa: BLE001 - 使用痕迹刷新失败不阻断认证
-            logger.warning("开放 API Key 最近使用时间刷新失败: key_id=%s", data["key_id"])
+            logger.warning(
+                "开放 API Key 最近使用时间刷新失败: key_id=%s", data["key_id"]
+            )
     return success_response(data=data, message="自省完成")

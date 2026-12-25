@@ -1,6 +1,6 @@
-"""开放 API Key 自省缓存主动失效（platform → Sidecar 内部端点）。
+"""开放 API Key 自省缓存主动失效（business_domain → Sidecar 内部端点）。
 
-platform 不直连 Sidecar 的 Redis：写授权后调用 Sidecar 内部端点清理该 Key
+business_domain 不直连 Sidecar 的 Redis：写授权后调用 Sidecar 内部端点清理该 Key
 的自省缓存；端点失败只告警，由 Sidecar 默认 5 秒 TTL 兜底。
 
 ``SIDECAR_URL`` 未配置时跳过（单测 / 非完整部署环境不应发起外部连接）。
@@ -28,7 +28,7 @@ async def invalidate_open_api_key_cache(key_hash: str | None) -> None:
     if not base_url:
         return
     try:
-        token = get_internal_auth().generate_token("platform")
+        token = get_internal_auth().generate_token("business_domain")
         async with httpx.AsyncClient(timeout=1.0) as client:
             response = await client.post(
                 f"{base_url.rstrip('/')}{_INVALIDATE_PATH}",

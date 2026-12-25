@@ -6,6 +6,7 @@ import {
   type OpenApiCatalogSpace,
   type OpenApiCatalogResponse,
 } from '@/api/openApiCatalog';
+import { listKnowledgeBases } from '@/api/spaces';
 import type { ApiAccessInfo } from '@/api/mcpServices';
 
 export interface CatalogService {
@@ -66,7 +67,10 @@ function validateCatalogResponse(response: OpenApiCatalogResponse): void {
   });
 }
 
-function toCatalogData(response: OpenApiCatalogResponse): CatalogData {
+function toCatalogData(
+  response: OpenApiCatalogResponse,
+  extraKnowledgeBases: Array<{ id: string; name?: string | null }> | null = null,
+): CatalogData {
   const items = response.items;
   const kbMap = new Map<string, string>();
   const services: CatalogService[] = items.map((item: OpenApiCatalogItem) => {
@@ -93,6 +97,11 @@ function toCatalogData(response: OpenApiCatalogResponse): CatalogData {
       base_url: item.access?.base_url ?? response.base_url ?? null,
     };
   });
+  // 目录只返回服务及其绑定知识库；补充空间知识库清单以展示「未关联知识库」分组
+  (extraKnowledgeBases ?? []).forEach((kb) => {
+    if (typeof kb.id !== 'string' || !kb.id) return;
+    if (!kbMap.has(kb.id)) kbMap.set(kb.id, kb.name || kb.id);
+  });
   return {
     baseUrl: response.base_url ?? null,
     spaceName: items.find((item) => item.space_name)?.space_name ?? '',
@@ -103,8 +112,18 @@ function toCatalogData(response: OpenApiCatalogResponse): CatalogData {
   };
 }
 
+export interface OpenApiCatalogOptions {
+  /** 是否补充拉取空间知识库清单（用于未关联知识库分组；文档页等不需要） */
+  includeAllKbs?: boolean;
+}
+
 /** 开放 API 创建/复核/详情/文档用的目录数据：服务、权威知识库配对与开放 API 接入信息 */
-export default function useOpenApiCatalog(spaceId: string | null, locale?: string) {
+export default function useOpenApiCatalog(
+  spaceId: string | null,
+  locale?: string,
+  options?: OpenApiCatalogOptions,
+) {
+  const includeAllKbs = options?.includeAllKbs ?? false;
   const [data, setData] = useState<CatalogData>(EMPTY);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -121,11 +140,14 @@ export default function useOpenApiCatalog(spaceId: string | null, locale?: strin
     let cancelled = false;
     setLoading(true);
     setError(null);
-    getOpenApiCatalog(spaceId)
-      .then((response) => {
+    const allKbsPromise = includeAllKbs
+      ? listKnowledgeBases(spaceId).catch(() => null)
+      : Promise.resolve(null);
+    Promise.all([getOpenApiCatalog(spaceId), allKbsPromise])
+      .then(([response, allKbs]) => {
         if (cancelled) return;
         validateCatalogResponse(response);
-        setData(toCatalogData(response));
+        setData(toCatalogData(response, allKbs));
         setError(null);
       })
       .catch((err: unknown) => {
@@ -139,7 +161,7 @@ export default function useOpenApiCatalog(spaceId: string | null, locale?: strin
     return () => {
       cancelled = true;
     };
-  }, [spaceId, reloadToken, locale]);
+  }, [spaceId, reloadToken, locale, includeAllKbs]);
 
   return { ...data, loading, error, reload };
 }

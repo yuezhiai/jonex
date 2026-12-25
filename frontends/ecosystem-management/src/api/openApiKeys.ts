@@ -11,24 +11,11 @@ export function isValidOpenApiKeyId(keyId: string): boolean {
 
 export type OpenApiKeyStatus = 'active' | 'disabled' | 'expired' | 'revoked';
 export type OpenApiReviewStatus = 'normal' | 'needs_review';
-export type OpenApiPermissionLevel = 'call' | 'view';
-export type OpenApiPermissionModel = 'legacy' | 'resource';
-export type OpenApiResourceType = 'service' | 'knowledge_base' | 'service_kb';
-
-export interface OpenApiServiceGrant {
-  service_id: string;
-  permission_level: OpenApiPermissionLevel;
-}
-
-export interface OpenApiKbGrant {
-  service_id: string;
-  knowledge_base_id: string;
-  /** 1 = 允许写入；0 = 只读 */
-  can_write: 0 | 1;
-}
+export type OpenApiResourceType = 'service' | 'knowledge_base';
 
 export interface OpenApiResourcePermission {
   resource_type: OpenApiResourceType;
+  /** service 节点带 service_id；knowledge_base 节点带 knowledge_base_id，两者互斥 */
   service_id: string | null;
   knowledge_base_id: string | null;
   /** 当前生效权限（按目录顺序稳定排序）；继承节点也返回推导结果 */
@@ -59,8 +46,6 @@ export interface OpenApiKeyItem {
   note: string | null;
   key_prefix: string;
   space_id: string | null;
-  service_permissions: OpenApiServiceGrant[];
-  kb_grants: OpenApiKbGrant[];
   status: OpenApiKeyStatus;
   review_status: OpenApiReviewStatus;
   client_request_id: string | null;
@@ -79,9 +64,7 @@ export interface OpenApiKeyItem {
   permissions: string[];
   /** 为 false 表示历史未初始化行，permissions 按兼容集合解析 */
   permissions_initialized: boolean;
-  /** legacy=旧三字段语义；resource=每资源权限快照 */
-  permission_model: OpenApiPermissionModel;
-  /** 每资源有效权限视图（legacy 为读时展开，resource 为落库快照） */
+  /** 每资源有效权限视图（落库快照） */
   resource_permissions: OpenApiResourcePermission[];
 }
 
@@ -108,18 +91,14 @@ export interface OpenApiKeyCreateInput {
   name: string;
   note: string | null;
   space_id: string;
-  /** legacy 模型必填；resource 模型不要传 */
-  service_permissions?: OpenApiServiceGrant[];
-  /** legacy 模型必填；resource 模型不要传 */
-  kb_grants?: OpenApiKbGrant[];
   expires_at: string | null;
   client_request_id: string;
   /** 授权来源，仅进审计：manual=逐项手选，full=按空间全量展开 */
   grant_source?: 'manual' | 'full' | 'full_readonly' | 'full_with_write_confirm';
-  /** 接口权限码（6 类 23 项）；创建时始终显式提交，含空数组 */
+  /** 接口权限码；创建时始终显式提交，含空数组 */
   permissions: string[];
-  /** 每资源权限完整快照；显式提交即创建为 resource 模型 */
-  resource_permissions?: OpenApiResourcePermissionInput[];
+  /** 每资源权限完整快照；创建时必须显式提交 */
+  resource_permissions: OpenApiResourcePermissionInput[];
   confirm_high_risk?: boolean;
   confirm_write?: boolean;
 }
@@ -127,12 +106,10 @@ export interface OpenApiKeyCreateInput {
 export interface OpenApiKeyUpdateInput {
   name?: string;
   note?: string | null;
-  service_permissions?: OpenApiServiceGrant[];
-  kb_grants?: OpenApiKbGrant[];
   expires_at?: string | null;
   grant_source?: 'manual' | 'full' | 'full_readonly' | 'full_with_write_confirm';
   permissions?: string[];
-  /** 每资源权限完整快照；显式提交才升级/保持 resource 模型，不修改请省略 */
+  /** 每资源权限完整快照；不修改请省略 */
   resource_permissions?: OpenApiResourcePermissionInput[];
   confirm_high_risk?: boolean;
   confirm_write?: boolean;
@@ -145,13 +122,73 @@ export interface OpenApiKeyRecreateInput {
 
 export interface OpenApiKeyReviewInput {
   decision: 'keep' | 'narrow';
-  /** legacy 模型使用；resource 模型不要传 */
-  service_permissions?: OpenApiServiceGrant[];
-  /** legacy 模型使用；resource 模型不要传 */
-  kb_grants?: OpenApiKbGrant[];
   permissions?: string[];
-  /** resource 模型收窄必须提交的完整快照（只减不增） */
+  /** 收窄时必须提交的完整资源权限快照（只减不增） */
   resource_permissions?: OpenApiResourcePermissionInput[];
+}
+
+// ══ 租户级超管 API Key（来源 /api/v1/platform/open-api-keys/tenant-super）══
+
+export type TenantSuperKeyStatus = 'active' | 'disabled' | 'expired' | 'revoked';
+
+/** 停用原因：manual=管理员手动停用；no_tenant_admin=租户无可用租户管理员被系统自动停用 */
+export type TenantSuperKeyDisabledReason = 'manual' | 'no_tenant_admin';
+
+export interface TenantSuperKeyWarning {
+  code: string;
+  message: string;
+}
+
+export interface TenantSuperKeyItem {
+  id: string;
+  key_kind: 'tenant_super_admin' | string;
+  name: string;
+  note: string | null;
+  key_prefix: string;
+  status: TenantSuperKeyStatus;
+  purpose: string | null;
+  owner: string | null;
+  created_by: string;
+  created_at: string;
+  updated_at: string | null;
+  expires_at: string | null;
+  disabled_at: string | null;
+  disabled_reason: TenantSuperKeyDisabledReason | null;
+  revoked_at: string | null;
+  revoked_by: string | null;
+  last_used_at: string | null;
+  secret_version: number;
+  retiring_until: string | null;
+  can_manage: boolean;
+  warnings: TenantSuperKeyWarning[];
+}
+
+export interface TenantSuperKeyGetResponse {
+  key: TenantSuperKeyItem | null;
+}
+
+export interface TenantSuperKeyCreateInput {
+  name?: string;
+  note?: string | null;
+  expires_at?: string | null;
+  confirm_never_expire?: boolean;
+  purpose?: string;
+  owner?: string;
+}
+
+export type TenantSuperKeyUpdateInput = TenantSuperKeyCreateInput;
+
+export interface TenantSuperKeyCreateResponse {
+  key: TenantSuperKeyItem;
+  /** 仅创建成功时一次性返回 */
+  secret: string;
+}
+
+export interface TenantSuperKeyResetResponse {
+  key: TenantSuperKeyItem;
+  /** 仅重置成功时一次性返回 */
+  secret: string;
+  retiring_until: string | null;
 }
 
 export interface AuthorizedKeySummary {
@@ -213,6 +250,81 @@ export async function reviewOpenApiKey(
   input: OpenApiKeyReviewInput,
 ): Promise<OpenApiKeyItem> {
   return apiClient.post<OpenApiKeyItem>(`/platform/open-api-keys/${encodeURIComponent(keyId)}/review`, input);
+}
+
+// ══ 租户级超管 API Key（所有领域空间共用同一张）══
+
+const TENANT_SUPER_KEY_BASE = '/platform/open-api-keys/tenant-super';
+
+export async function getTenantSuperAdminKey(): Promise<TenantSuperKeyGetResponse> {
+  return apiClient.get<TenantSuperKeyGetResponse>(TENANT_SUPER_KEY_BASE);
+}
+
+function stepUpConfig(stepUpToken?: string | null) {
+  return stepUpToken ? { headers: { 'X-Step-Up-Token': stepUpToken } } : undefined;
+}
+
+/** 高危操作重新认证：校验当前账号密码并换取短期步进凭证。 */
+export async function requestStepUp(password: string): Promise<string> {
+  const result = await apiClient.post<{ step_up_token: string; expires_in: number }>(
+    '/auth/step-up',
+    { password },
+  );
+  return result.step_up_token;
+}
+
+export async function createTenantSuperAdminKey(
+  input: TenantSuperKeyCreateInput,
+  stepUpToken?: string | null,
+): Promise<TenantSuperKeyCreateResponse> {
+  return apiClient.post<TenantSuperKeyCreateResponse>(
+    TENANT_SUPER_KEY_BASE,
+    input,
+    stepUpConfig(stepUpToken),
+  );
+}
+
+export async function updateTenantSuperAdminKey(
+  input: TenantSuperKeyUpdateInput,
+  stepUpToken?: string | null,
+): Promise<TenantSuperKeyItem> {
+  return apiClient.put<TenantSuperKeyItem>(
+    TENANT_SUPER_KEY_BASE,
+    input,
+    stepUpConfig(stepUpToken),
+  );
+}
+
+export async function resetTenantSuperAdminKey(
+  immediate = false,
+  stepUpToken?: string | null,
+): Promise<TenantSuperKeyResetResponse> {
+  return apiClient.post<TenantSuperKeyResetResponse>(
+    `${TENANT_SUPER_KEY_BASE}/reset`,
+    { immediate },
+    stepUpConfig(stepUpToken),
+  );
+}
+
+export async function toggleTenantSuperAdminKey(
+  enabled: boolean,
+  stepUpToken?: string | null,
+): Promise<TenantSuperKeyItem> {
+  return apiClient.post<TenantSuperKeyItem>(
+    `${TENANT_SUPER_KEY_BASE}/toggle`,
+    { enabled },
+    stepUpConfig(stepUpToken),
+  );
+}
+
+export async function revokeTenantSuperAdminKey(
+  stepUpToken?: string | null,
+): Promise<TenantSuperKeyItem> {
+  return apiClient.post<TenantSuperKeyItem>(
+    `${TENANT_SUPER_KEY_BASE}/revoke`,
+    {},
+    stepUpConfig(stepUpToken),
+  );
 }
 
 /** 领域服务已授权 Key 数量（MCP + 开放 API），两个权限码都要求 */

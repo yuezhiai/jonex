@@ -65,6 +65,8 @@ export interface OpenApiDocEndpoint {
   summary?: string;
   description?: string;
   permission_code?: string | null;
+  /** 按 operation 分支覆盖的接口权限码（如 create 走空间级创建权限） */
+  operation_permission_codes?: Record<string, string> | null;
   resource_authorization?: OpenApiDocResourceAuthorization | null;
   parameters: OpenApiDocParameter[];
   request_body?: OpenApiDocRequestBody | null;

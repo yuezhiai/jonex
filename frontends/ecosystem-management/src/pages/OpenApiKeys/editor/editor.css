@@ -173,6 +173,10 @@
   border-bottom: 0;
 }
 
+.open-api-key-editor-unbound-row .open-api-key-editor-row-name {
+  font-weight: 600;
+}
+
 .open-api-key-editor-empty {
   padding: 24px 8px;
   color: var(--yx-text-muted);

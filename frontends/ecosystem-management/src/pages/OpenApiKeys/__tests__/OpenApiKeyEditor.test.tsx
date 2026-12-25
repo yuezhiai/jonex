@@ -8,6 +8,7 @@ import zhLocales from '@/locales/zh.json';
 import enLocales from '@/locales/en.json';
 import { getOpenApiCatalog } from '@/api/openApiCatalog';
 import { getOpenApiPermissionCatalog } from '@/api/openApiPermissions';
+import { listKnowledgeBases } from '@/api/spaces';
 import {
   createOpenApiKey,
   getOpenApiKey,
@@ -24,6 +25,10 @@ vi.mock('@/api/openApiCatalog', () => ({
 
 vi.mock('@/api/openApiPermissions', () => ({
   getOpenApiPermissionCatalog: vi.fn(),
+}));
+
+vi.mock('@/api/spaces', () => ({
+  listKnowledgeBases: vi.fn(),
 }));
 
 vi.mock('@/api/openApiKeys', async () => {
@@ -56,6 +61,7 @@ vi.mock('@jonex/shared-lib', async () => {
 
 const mockedCatalog = vi.mocked(getOpenApiCatalog);
 const mockedPermissionCatalog = vi.mocked(getOpenApiPermissionCatalog);
+const mockedListKnowledgeBases = vi.mocked(listKnowledgeBases);
 const mockedCreate = vi.mocked(createOpenApiKey);
 const mockedGetKey = vi.mocked(getOpenApiKey);
 const mockedUpdate = vi.mocked(updateOpenApiKey);
@@ -162,11 +168,15 @@ beforeEach(() => {
         order: 2,
         count: 1,
         items: [
-          permission('knowledge.search_qa', '问答检索', 1, ['service_kb'], 'normal'),
+          permission('knowledge.search_qa', '问答检索', 1, ['service'], 'normal'),
         ],
       },
     ],
   });
+  mockedListKnowledgeBases.mockReset();
+  mockedListKnowledgeBases.mockResolvedValue([
+    { id: 'kb_1', name: '制度库', space_id: 'space_1' },
+  ]);
   mockedQuota.mockResolvedValue({
     tenant: { limit: 0, used: 0, remaining: -1 },
     space: null,
@@ -180,10 +190,7 @@ beforeEach(() => {
     space_id: 'space_1',
     permissions: [],
     permissions_initialized: true,
-    permission_model: 'resource',
     resource_permissions: [],
-    service_permissions: [],
-    kb_grants: [],
     status: 'active',
     review_status: 'normal',
     client_request_id: 'req',
@@ -236,13 +243,12 @@ function fullResourceRecord(): OpenApiKeyItem {
     space_id: 'space_1',
     permissions: ['knowledge.resource_read', 'document.write', 'knowledge.search_qa'],
     permissions_initialized: true,
-    permission_model: 'resource',
     resource_permissions: [
       {
         resource_type: 'service',
         service_id: 'svc_1',
         knowledge_base_id: null,
-        permissions: ['knowledge.resource_read'],
+        permissions: ['knowledge.resource_read', 'knowledge.search_qa'],
         custom: false,
       },
       {
@@ -252,16 +258,7 @@ function fullResourceRecord(): OpenApiKeyItem {
         permissions: ['knowledge.resource_read', 'document.write'],
         custom: false,
       },
-      {
-        resource_type: 'service_kb',
-        service_id: 'svc_1',
-        knowledge_base_id: 'kb_1',
-        permissions: ['knowledge.search_qa'],
-        custom: false,
-      },
     ],
-    service_permissions: [{ service_id: 'svc_1', permission_level: 'call' }],
-    kb_grants: [{ service_id: 'svc_1', knowledge_base_id: 'kb_1', can_write: 1 }],
     status: 'active',
     review_status: 'normal',
     client_request_id: null,
@@ -278,7 +275,7 @@ function fullResourceRecord(): OpenApiKeyItem {
 }
 
 describe('OpenApiKeyEditor resource model', () => {
-  it('创建时提交三类资源节点快照，并为高风险/写入权限带上确认标记', async () => {
+  it('创建时提交两类资源节点快照，并为高风险/写入权限带上确认标记', async () => {
     const { container } = render(
       <I18nextProvider i18n={i18n}>
         <MemoryRouter initialEntries={['/open-api-keys/new']}>
@@ -326,7 +323,7 @@ describe('OpenApiKeyEditor resource model', () => {
         resource_type: 'service',
         service_id: 'svc_1',
         knowledge_base_id: null,
-        permissions: ['knowledge.resource_read'],
+        permissions: ['knowledge.resource_read', 'knowledge.search_qa'],
         custom: false,
       },
       {
@@ -336,18 +333,11 @@ describe('OpenApiKeyEditor resource model', () => {
         permissions: ['knowledge.resource_read', 'document.write'],
         custom: false,
       },
-      {
-        resource_type: 'service_kb',
-        service_id: 'svc_1',
-        knowledge_base_id: 'kb_1',
-        permissions: ['knowledge.search_qa'],
-        custom: false,
-      },
     ]);
     expect(payload.confirm_high_risk).toBe(true);
     expect(payload.confirm_write).toBe(true);
-    expect(payload.service_permissions).toBeUndefined();
-    expect(payload.kb_grants).toBeUndefined();
+    expect(payload).not.toHaveProperty('service_permissions');
+    expect(payload).not.toHaveProperty('kb_grants');
   });
 
   it('新建页资源节点仅展示权限胶囊，不渲染继承/自定义 Tag 与灰色权限名', async () => {
@@ -382,7 +372,8 @@ describe('OpenApiKeyEditor resource model', () => {
     fireEvent.click(serviceCheckbox);
     expect(
       serviceRow.querySelector('.open-api-key-node-permission-capsule')?.textContent,
-    ).toContain('继承 · 1 项');
+    ).toBe('2 项');
+    expect(serviceRow.textContent).not.toContain('继承');
     expect(resourcePanel.querySelector('.open-api-key-editor-permission-text')).toBeNull();
     expect(resourcePanel.textContent).not.toContain('读取资源');
 
@@ -396,17 +387,21 @@ describe('OpenApiKeyEditor resource model', () => {
         '.open-api-key-editor-kb-row .open-api-key-node-permission-capsule',
       ),
     ).map((item) => item.textContent ?? '');
-    expect(kbCapsules).toEqual(expect.arrayContaining(['继承 · 1 项', '继承 · 2 项']));
+    expect(kbCapsules).toEqual(['2 项']);
     expect(resourcePanel.textContent).not.toContain('读取资源');
     expect(resourcePanel.textContent).not.toContain('写入文档');
     expect(resourcePanel.textContent).not.toContain('问答检索');
 
-    // 打开知识库节点权限弹窗切换自定义，胶囊同步更新为自定义与权限数量
+    // 权限弹窗隐藏继承默认权限页签，仅保留自定义权限
     const kbGroup = Array.from(
       resourcePanel.querySelectorAll('.open-api-key-editor-permission-group'),
     ).find((item) => item.textContent?.includes('知识库权限')) as HTMLElement;
     await openPermissionModal(kbGroup);
-    fireEvent.click(screen.getByRole('radio', { name: '自定义权限' }));
+    expect(screen.queryByRole('radio', { name: '继承默认权限' })).toBeNull();
+    expect(screen.queryByText('继承默认权限')).toBeNull();
+    expect(
+      (screen.getByRole('radio', { name: '自定义权限' }) as HTMLInputElement).checked,
+    ).toBe(true);
     await confirmPermissionModal();
     expect(
       Array.from(
@@ -417,7 +412,7 @@ describe('OpenApiKeyEditor resource model', () => {
     ).toContain('自定义 · 2 项');
   });
 
-  it('创建时可将三类节点显式切换为自定义权限，并以默认权限集合提交 custom=true', async () => {
+  it('创建时可将两类节点显式切换为自定义权限，并以默认权限集合提交 custom=true', async () => {
     const { container } = render(
       <I18nextProvider i18n={i18n}>
         <MemoryRouter initialEntries={['/open-api-keys/new']}>
@@ -454,10 +449,10 @@ describe('OpenApiKeyEditor resource model', () => {
 
     const serviceRow = resourcePanel.querySelector('.open-api-key-editor-row') as HTMLElement;
     await openPermissionModal(serviceRow);
+    expect(screen.queryByRole('radio', { name: '继承默认权限' })).toBeNull();
     expect(
-      (screen.getByRole('radio', { name: '继承默认权限' }) as HTMLInputElement).checked,
+      (screen.getByRole('radio', { name: '自定义权限' }) as HTMLInputElement).checked,
     ).toBe(true);
-    fireEvent.click(screen.getByRole('radio', { name: '自定义权限' }));
     const permissionCheckbox = screen.getByRole('checkbox', {
       name: '读取资源',
     }) as HTMLInputElement;
@@ -473,12 +468,11 @@ describe('OpenApiKeyEditor resource model', () => {
       expect(resourcePanel.querySelector('.open-api-key-editor-kb-row')).toBeTruthy(),
     );
 
-    await openPermissionModal(getKbPermissionGroup(resourcePanel, '组合权限'));
-    fireEvent.click(screen.getByRole('radio', { name: '自定义权限' }));
-    await confirmPermissionModal();
-
     await openPermissionModal(getKbPermissionGroup(resourcePanel, '知识库权限'));
-    fireEvent.click(screen.getByRole('radio', { name: '自定义权限' }));
+    expect(screen.queryByRole('radio', { name: '继承默认权限' })).toBeNull();
+    expect(
+      (screen.getByRole('radio', { name: '自定义权限' }) as HTMLInputElement).checked,
+    ).toBe(true);
     await confirmPermissionModal();
 
     fireEvent.click(screen.getByRole('button', { name: /创\s*建/ }));
@@ -492,7 +486,7 @@ describe('OpenApiKeyEditor resource model', () => {
         resource_type: 'service',
         service_id: 'svc_1',
         knowledge_base_id: null,
-        permissions: ['knowledge.resource_read'],
+        permissions: ['knowledge.resource_read', 'knowledge.search_qa'],
         custom: true,
       },
       {
@@ -500,13 +494,6 @@ describe('OpenApiKeyEditor resource model', () => {
         service_id: null,
         knowledge_base_id: 'kb_1',
         permissions: ['knowledge.resource_read', 'document.write'],
-        custom: true,
-      },
-      {
-        resource_type: 'service_kb',
-        service_id: 'svc_1',
-        knowledge_base_id: 'kb_1',
-        permissions: ['knowledge.search_qa'],
         custom: true,
       },
     ]);
@@ -532,11 +519,13 @@ describe('OpenApiKeyEditor resource model', () => {
     const panels = container.querySelector('.open-api-key-editor-panels');
     const resourcePanel = panels?.children[1] as HTMLElement;
     const serviceRow = resourcePanel.querySelector('.open-api-key-editor-row') as HTMLElement;
-    await openPermissionModal(serviceRow);
     expect(
-      (screen.getByRole('radio', { name: '继承默认权限' }) as HTMLInputElement).checked,
-    ).toBe(true);
-    fireEvent.click(screen.getByRole('radio', { name: '自定义权限' }));
+      serviceRow.querySelector('.open-api-key-node-permission-capsule')?.textContent,
+    ).toBe('2 项');
+    expect(serviceRow.textContent).not.toContain('继承');
+    await openPermissionModal(serviceRow);
+    expect(screen.queryByRole('radio', { name: '继承默认权限' })).toBeNull();
+    expect(screen.queryByText('继承默认权限')).toBeNull();
     expect(
       (screen.getByRole('radio', { name: '自定义权限' }) as HTMLInputElement).checked,
     ).toBe(true);
@@ -554,7 +543,7 @@ describe('OpenApiKeyEditor resource model', () => {
         resource_type: 'service',
         service_id: 'svc_1',
         knowledge_base_id: null,
-        permissions: ['knowledge.resource_read'],
+        permissions: ['knowledge.resource_read', 'knowledge.search_qa'],
         custom: true,
       },
       {
@@ -564,30 +553,21 @@ describe('OpenApiKeyEditor resource model', () => {
         permissions: ['knowledge.resource_read', 'document.write'],
         custom: false,
       },
-      {
-        resource_type: 'service_kb',
-        service_id: 'svc_1',
-        knowledge_base_id: 'kb_1',
-        permissions: ['knowledge.search_qa'],
-        custom: false,
-      },
     ]);
     expect(payload.permissions).toBeUndefined();
     expect(payload.confirm_high_risk).toBeUndefined();
     expect(payload.confirm_write).toBeUndefined();
   });
 
-  it('legacy 编辑页不展示允许知识库区域', async () => {
-    const legacyRecord: OpenApiKeyItem = {
+  it('存量旧授权行仅返回 resource_permissions 视图时正常渲染，编辑授权时提交 resource_permissions', async () => {
+    const resourceViewOnlyRecord: OpenApiKeyItem = {
       ...fullResourceRecord(),
-      permission_model: 'legacy',
-      resource_permissions: [],
-      kb_grants: [{ service_id: 'svc_1', knowledge_base_id: 'kb_1', can_write: 0 }],
+      permissions_initialized: false,
     };
-    mockedGetKey.mockResolvedValue(legacyRecord);
-    mockedUpdate.mockResolvedValue(legacyRecord);
+    mockedGetKey.mockResolvedValue(resourceViewOnlyRecord);
+    mockedUpdate.mockResolvedValue(resourceViewOnlyRecord);
 
-    render(
+    const { container } = render(
       <I18nextProvider i18n={i18n}>
         <MemoryRouter initialEntries={['/open-api-keys/0123456789abcdef0123456789abcdef/edit']}>
           <Routes>
@@ -597,11 +577,44 @@ describe('OpenApiKeyEditor resource model', () => {
       </I18nextProvider>,
     );
 
-    expect(await screen.findByText('领域服务授权')).toBeTruthy();
-    expect(screen.queryByText('允许知识库')).toBeNull();
+    expect(await screen.findByText('检索服务')).toBeTruthy();
+    expect(screen.getByText('资源授权')).toBeTruthy();
+    expect(screen.queryByText('领域服务授权')).toBeNull();
+    const panels = container.querySelector('.open-api-key-editor-panels');
+    const resourcePanel = panels?.children[1] as HTMLElement;
+    const serviceRow = resourcePanel.querySelector('.open-api-key-editor-row') as HTMLElement;
+    await openPermissionModal(serviceRow);
+    fireEvent.click(screen.getByRole('radio', { name: '自定义权限' }));
+    await confirmPermissionModal();
+
+    fireEvent.click(screen.getByRole('button', { name: /保\s*存/ }));
+    expect(await screen.findByText('确认保存授权？')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /确认保存/ }));
+
+    await waitFor(() => expect(mockedUpdate).toHaveBeenCalledTimes(1));
+    const payload = mockedUpdate.mock.calls[0][1];
+    expect(payload.resource_permissions).toEqual([
+      {
+        resource_type: 'service',
+        service_id: 'svc_1',
+        knowledge_base_id: null,
+        permissions: ['knowledge.resource_read', 'knowledge.search_qa'],
+        custom: true,
+      },
+      {
+        resource_type: 'knowledge_base',
+        service_id: null,
+        knowledge_base_id: 'kb_1',
+        permissions: ['knowledge.resource_read', 'document.write'],
+        custom: false,
+      },
+    ]);
+    expect(payload.permissions).toBeUndefined();
+    expect(payload).not.toHaveProperty('service_permissions');
+    expect(payload).not.toHaveProperty('kb_grants');
   });
 
-  it('编辑时将自定义节点切回继承会以 custom=false 与默认权限集合提交', async () => {
+  it('编辑页隐藏继承默认权限页签，仅保留自定义权限', async () => {
     const baseRecord = fullResourceRecord();
     const customRecord: OpenApiKeyItem = {
       ...baseRecord,
@@ -628,48 +641,15 @@ describe('OpenApiKeyEditor resource model', () => {
     const resourcePanel = panels?.children[1] as HTMLElement;
     const serviceRow = resourcePanel.querySelector('.open-api-key-editor-row') as HTMLElement;
     await openPermissionModal(serviceRow);
+    expect(screen.queryByRole('radio', { name: '继承默认权限' })).toBeNull();
+    expect(screen.queryByText('继承默认权限')).toBeNull();
     expect(
       (screen.getByRole('radio', { name: '自定义权限' }) as HTMLInputElement).checked,
     ).toBe(true);
-    fireEvent.click(screen.getByRole('radio', { name: '继承默认权限' }));
     await confirmPermissionModal();
-
-    fireEvent.click(screen.getByRole('button', { name: /保\s*存/ }));
-    expect(await screen.findByText('确认保存授权？')).toBeTruthy();
-    expect(screen.queryByText('本次授权将新增高风险或写入权限')).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: /确认保存/ }));
-
-    await waitFor(() => expect(mockedUpdate).toHaveBeenCalledTimes(1));
-    const payload = mockedUpdate.mock.calls[0][1];
-    expect(payload.resource_permissions).toEqual([
-      {
-        resource_type: 'service',
-        service_id: 'svc_1',
-        knowledge_base_id: null,
-        permissions: ['knowledge.resource_read'],
-        custom: false,
-      },
-      {
-        resource_type: 'knowledge_base',
-        service_id: null,
-        knowledge_base_id: 'kb_1',
-        permissions: ['knowledge.resource_read', 'document.write'],
-        custom: false,
-      },
-      {
-        resource_type: 'service_kb',
-        service_id: 'svc_1',
-        knowledge_base_id: 'kb_1',
-        permissions: ['knowledge.search_qa'],
-        custom: false,
-      },
-    ]);
-    expect(payload.permissions).toBeUndefined();
-    expect(payload.confirm_high_risk).toBeUndefined();
-    expect(payload.confirm_write).toBeUndefined();
   });
 
-  it('新建页隐藏全量授权按钮，且空权限时不展示服务与组合权限的灰色提示', async () => {
+  it('新建页隐藏全量授权按钮，且空权限时不展示服务权限提示且知识库显示无适用权限', async () => {
     const { container } = render(
       <I18nextProvider i18n={i18n}>
         <MemoryRouter initialEntries={['/open-api-keys/new']}>
@@ -745,13 +725,12 @@ describe('OpenApiKeyEditor resource model', () => {
         'knowledge.search_qa',
       ],
       permissions_initialized: true,
-      permission_model: 'resource',
       resource_permissions: [
         {
           resource_type: 'service',
           service_id: 'svc_1',
           knowledge_base_id: null,
-          permissions: ['knowledge.resource_read'],
+          permissions: ['knowledge.resource_read', 'knowledge.search_qa'],
           custom: false,
         },
         {
@@ -761,16 +740,7 @@ describe('OpenApiKeyEditor resource model', () => {
           permissions: ['knowledge.resource_read', 'document.write'],
           custom: false,
         },
-        {
-          resource_type: 'service_kb',
-          service_id: 'svc_1',
-          knowledge_base_id: 'kb_1',
-          permissions: ['knowledge.search_qa'],
-          custom: false,
-        },
       ],
-      service_permissions: [{ service_id: 'svc_1', permission_level: 'call' }],
-      kb_grants: [{ service_id: 'svc_1', knowledge_base_id: 'kb_1', can_write: 1 }],
       status: 'active',
       review_status: 'normal',
       client_request_id: null,
@@ -826,7 +796,7 @@ describe('OpenApiKeyEditor resource model', () => {
         resource_type: 'service',
         service_id: 'svc_1',
         knowledge_base_id: null,
-        permissions: [],
+        permissions: ['knowledge.search_qa'],
         custom: false,
       },
       {
@@ -834,13 +804,6 @@ describe('OpenApiKeyEditor resource model', () => {
         service_id: null,
         knowledge_base_id: 'kb_1',
         permissions: [],
-        custom: false,
-      },
-      {
-        resource_type: 'service_kb',
-        service_id: 'svc_1',
-        knowledge_base_id: 'kb_1',
-        permissions: ['knowledge.search_qa'],
         custom: false,
       },
     ]);
@@ -859,25 +822,15 @@ describe('OpenApiKeyEditor resource model', () => {
       space_id: 'space_1',
       permissions: ['knowledge.resource_read', 'document.write', 'knowledge.search_qa'],
       permissions_initialized: true,
-      permission_model: 'resource',
       resource_permissions: [
         {
           resource_type: 'service',
           service_id: 'svc_1',
           knowledge_base_id: null,
-          permissions: ['knowledge.resource_read'],
-          custom: false,
-        },
-        {
-          resource_type: 'service_kb',
-          service_id: 'svc_1',
-          knowledge_base_id: 'kb_1',
-          permissions: ['knowledge.search_qa'],
+          permissions: ['knowledge.resource_read', 'knowledge.search_qa'],
           custom: false,
         },
       ],
-      service_permissions: [{ service_id: 'svc_1', permission_level: 'call' }],
-      kb_grants: [{ service_id: 'svc_1', knowledge_base_id: 'kb_1', can_write: 0 }],
       status: 'active',
       review_status: 'normal',
       client_request_id: null,
@@ -917,6 +870,8 @@ describe('OpenApiKeyEditor resource model', () => {
     expect(payload.name).toBe('资源 Key 2');
     expect(payload.resource_permissions).toBeUndefined();
     expect(payload.permissions).toBeUndefined();
+    expect(payload).not.toHaveProperty('service_permissions');
+    expect(payload).not.toHaveProperty('kb_grants');
   });
 
   it('精细化授权跳转带入基础信息，接口权限与资源授权保持空白', async () => {
@@ -947,5 +902,231 @@ describe('OpenApiKeyEditor resource model', () => {
     expect(await screen.findByDisplayValue('带入名称')).toBeTruthy();
     expect(screen.getByDisplayValue('带入说明')).toBeTruthy();
     expect(await screen.findByText('0 项接口权限 / 0 个领域服务 / 0 个知识库')).toBeTruthy();
+  });
+
+  it('服务节点可勾选检索问答与智能问数，知识库节点不展示服务专属权限，未关联知识库可独立授权', async () => {
+    mockedListKnowledgeBases.mockResolvedValue([
+      { id: 'kb_1', name: '制度库', space_id: 'space_1' },
+      { id: 'kb_unbound', name: '未关联库', space_id: 'space_1' },
+    ]);
+    mockedPermissionCatalog.mockResolvedValue({
+      total: 4,
+      locale: 'zh-CN',
+      categories: [
+        {
+          code: 'knowledge_resource',
+          name: '知识资源',
+          names: {},
+          order: 1,
+          count: 2,
+          items: [
+            permission(
+              'knowledge.resource_read',
+              '读取资源',
+              1,
+              ['service', 'knowledge_base'],
+              'normal',
+            ),
+            permission('document.write', '写入文档', 2, ['knowledge_base'], 'high'),
+          ],
+        },
+        {
+          code: 'knowledge_service',
+          name: '知识服务',
+          names: {},
+          order: 2,
+          count: 2,
+          items: [
+            permission('knowledge.search_qa', '问答检索', 1, ['service'], 'normal'),
+            permission('knowledge.ask_data', '智能问数', 2, ['service'], 'normal'),
+          ],
+        },
+      ],
+    });
+
+    const { container } = render(
+      <I18nextProvider i18n={i18n}>
+        <MemoryRouter initialEntries={['/open-api-keys/new']}>
+          <Routes>
+            <Route path="/open-api-keys/new" element={<OpenApiKeyEditor />} />
+          </Routes>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    expect(await screen.findByText('检索服务')).toBeTruthy();
+    expect(await screen.findByText('未关联知识库')).toBeTruthy();
+    const panels = container.querySelector('.open-api-key-editor-panels') as HTMLElement;
+    const permissionPanel = panels.children[0] as HTMLElement;
+    const resourcePanel = panels.children[1] as HTMLElement;
+    await waitFor(() =>
+      expect(
+        permissionPanel.querySelectorAll('.open-api-key-editor-row input[type="checkbox"]').length,
+      ).toBe(2),
+    );
+    const categoryChecks = permissionPanel.querySelectorAll(
+      '.open-api-key-editor-row input[type="checkbox"]',
+    );
+    fireEvent.click(categoryChecks[0]);
+    fireEvent.click(categoryChecks[1]);
+
+    // 仅勾选未关联知识库时不产生服务节点
+    const unboundGroupRow = resourcePanel.querySelector(
+      '.open-api-key-editor-unbound-row',
+    ) as HTMLElement;
+    const unboundChevron = unboundGroupRow.querySelector(
+      '.open-api-key-editor-chevron',
+    ) as HTMLButtonElement;
+    fireEvent.click(unboundChevron);
+    const unboundRow = await waitFor(() => {
+      const row = Array.from(
+        resourcePanel.querySelectorAll('.open-api-key-editor-kb-row'),
+      ).find((item) => item.textContent?.includes('未关联库')) as HTMLElement | undefined;
+      expect(row).toBeTruthy();
+      return row!;
+    });
+    const unboundCheckbox = unboundRow.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    fireEvent.click(unboundCheckbox);
+    expect(screen.getByText('0 个领域服务 / 1 个知识库')).toBeTruthy();
+
+    // 未关联知识库权限弹窗仅提供知识库自身权限，不包含检索问答/智能问数
+    const unboundCapsule = unboundRow.querySelector(
+      '.open-api-key-node-permission-capsule',
+    ) as HTMLButtonElement;
+    await waitFor(() => expect(unboundCapsule.disabled).toBe(false));
+    fireEvent.click(unboundCapsule);
+    expect(await screen.findByText('调整资源权限')).toBeTruthy();
+    expect(screen.getByText('写入文档')).toBeTruthy();
+    expect(screen.queryByText('问答检索')).toBeNull();
+    expect(screen.queryByText('智能问数')).toBeNull();
+    await confirmPermissionModal();
+
+    // 领域服务节点权限弹窗可勾选检索问答与智能问数
+    const serviceRow = resourcePanel.querySelector('.open-api-key-editor-row') as HTMLElement;
+    const serviceCheckbox = serviceRow.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    await waitFor(() => expect(serviceCheckbox.disabled).toBe(false));
+    fireEvent.click(serviceCheckbox);
+    await openPermissionModal(serviceRow);
+    expect(screen.getByText('问答检索')).toBeTruthy();
+    expect(screen.getByText('智能问数')).toBeTruthy();
+    await confirmPermissionModal();
+
+    fireEvent.change(screen.getByPlaceholderText('请输入 Key 名称'), {
+      target: { value: '两层授权 Key' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /创\s*建/ }));
+    expect(await screen.findByText('本次授权将新增高风险或写入权限')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /确认保存/ }));
+
+    await waitFor(() => expect(mockedCreate).toHaveBeenCalledTimes(1));
+    const payload = mockedCreate.mock.calls[0][0];
+    expect(payload.permissions).toEqual([
+      'knowledge.resource_read',
+      'document.write',
+      'knowledge.search_qa',
+      'knowledge.ask_data',
+    ]);
+    expect(payload.resource_permissions).toEqual([
+      {
+        resource_type: 'service',
+        service_id: 'svc_1',
+        knowledge_base_id: null,
+        permissions: [
+          'knowledge.resource_read',
+          'knowledge.search_qa',
+          'knowledge.ask_data',
+        ],
+        custom: true,
+      },
+      {
+        resource_type: 'knowledge_base',
+        service_id: null,
+        knowledge_base_id: 'kb_1',
+        permissions: ['knowledge.resource_read', 'document.write'],
+        custom: false,
+      },
+      {
+        resource_type: 'knowledge_base',
+        service_id: null,
+        knowledge_base_id: 'kb_unbound',
+        permissions: ['knowledge.resource_read', 'document.write'],
+        custom: true,
+      },
+    ]);
+  });
+
+  it('左侧展示可勾选的空间级创建权限，确认标记生效且允许仅空间级权限提交空资源快照', async () => {
+    mockedPermissionCatalog.mockResolvedValue({
+      total: 2,
+      locale: 'zh-CN',
+      categories: [
+        {
+          code: 'knowledge_resource',
+          name: '知识资源',
+          names: {},
+          order: 1,
+          count: 1,
+          items: [
+            permission('knowledge.kb_create', '创建知识库', 1, ['space'], 'high'),
+          ],
+        },
+        {
+          code: 'knowledge_service',
+          name: '知识服务',
+          names: {},
+          order: 2,
+          count: 1,
+          items: [
+            permission('service.create', '创建领域服务', 1, ['space'], 'high'),
+          ],
+        },
+      ],
+    });
+
+    const { container } = render(
+      <I18nextProvider i18n={i18n}>
+        <MemoryRouter initialEntries={['/open-api-keys/new']}>
+          <Routes>
+            <Route path="/open-api-keys/new" element={<OpenApiKeyEditor />} />
+          </Routes>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    expect(await screen.findByText('检索服务')).toBeTruthy();
+    const panels = container.querySelector('.open-api-key-editor-panels') as HTMLElement;
+    const permissionPanel = panels.children[0] as HTMLElement;
+    const chevrons = permissionPanel.querySelectorAll(
+      '.open-api-key-editor-row .open-api-key-editor-chevron',
+    ) as NodeListOf<HTMLButtonElement>;
+    fireEvent.click(chevrons[0]);
+    const kbCreateCheckbox = (await screen.findByRole('checkbox', {
+      name: /创建知识库/,
+    })) as HTMLInputElement;
+    expect(kbCreateCheckbox.disabled).toBe(false);
+    expect(screen.getAllByText('空间级').length).toBeGreaterThan(0);
+    fireEvent.click(kbCreateCheckbox);
+    fireEvent.click(chevrons[1]);
+    const serviceCreateCheckbox = (await screen.findByRole('checkbox', {
+      name: /创建领域服务/,
+    })) as HTMLInputElement;
+    expect(serviceCreateCheckbox.disabled).toBe(false);
+    fireEvent.click(serviceCreateCheckbox);
+    expect(screen.getByText('已选 2 / 2')).toBeTruthy();
+
+    fireEvent.change(screen.getByPlaceholderText('请输入 Key 名称'), {
+      target: { value: '空间级权限 Key' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /创\s*建/ }));
+    expect(await screen.findByText('本次授权将新增高风险或写入权限')).toBeTruthy();
+    expect(screen.getByText(/高风险权限：.*创建知识库/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /确认保存/ }));
+
+    await waitFor(() => expect(mockedCreate).toHaveBeenCalledTimes(1));
+    const payload = mockedCreate.mock.calls[0][0];
+    expect(payload.permissions).toEqual(['knowledge.kb_create', 'service.create']);
+    expect(payload.resource_permissions).toEqual([]);
+    expect(payload.confirm_high_risk).toBe(true);
+    expect(payload.confirm_write).toBe(true);
   });
 });

@@ -32,10 +32,15 @@ from jonex_core.common.open_api_intent import (
     intent_ttl_seconds,
     issue_intent_record,
 )
+from jonex_core.common.open_api_contract import RUNTIME_ACTION_SPECS
 from jonex_core.common.open_api_permissions import permission_for_runtime_action
 from jonex_core.common.open_api_runtime import (
     require_open_api_context,
     require_permission_code,
+)
+from jonex_core.common.open_api_space_scope import (
+    is_super_admin_context,
+    resolve_space_id_for_context,
 )
 from jonex_core.common.tenant import require_tenant
 
@@ -71,8 +76,12 @@ def _target_action(data: dict[str, Any]) -> str:
     return action
 
 
-def _target_permission(action: str) -> str:
-    permission_code = permission_for_runtime_action(action)
+def _target_permission(action: str, payload: dict[str, Any]) -> str:
+    operation = payload.get("operation")
+    permission_code = permission_for_runtime_action(
+        action,
+        operation=operation if isinstance(operation, str) else None,
+    )
     if not isinstance(permission_code, str) or not permission_code:
         # 强制动作未映射权限码属于契约不一致：fail-closed，不放行签发。
         raise PermissionDeniedError(
@@ -102,8 +111,6 @@ async def issue_intent(
     grants = _grants(context)
 
     target_action = _target_action(data)
-    required_permission = _target_permission(target_action)
-    require_permission_code(grants, required_permission, action=target_action)
 
     payload = data.get("payload")
     if not isinstance(payload, dict):
@@ -113,10 +120,25 @@ async def issue_intent(
                 "payload 必须是 JSON 对象，且与目标动作的请求数据一致",
             )
         )
+    required_permission = _target_permission(target_action, payload)
+    require_permission_code(grants, required_permission, action=target_action)
 
     key_id = str(context["open_api_key_id"])
-    key_space_id = str(context["open_api_key_space_id"])
-    await _require_key_space_active(tenant_id, key_space_id)
+    if is_super_admin_context(context):
+        # 超管 Key 没有绑定空间：目标动作若需要空间（新能力面 / 任务执行 / 服务管理），
+        # 或 payload 主动带了 space_id，就在签发前校验格式并确认空间属于本租户且启用。
+        target_spec = RUNTIME_ACTION_SPECS.get(target_action)
+        needs_space = (
+            target_action == "open_api_manage_service"
+            or bool(target_spec and "space_id" in target_spec.required_fields)
+        )
+        payload_space = payload.get("space_id")
+        if needs_space or payload_space:
+            key_space_id = resolve_space_id_for_context(context, payload_space)
+            await _require_key_space_active(tenant_id, key_space_id)
+    else:
+        key_space_id = str(context["open_api_key_space_id"])
+        await _require_key_space_active(tenant_id, key_space_id)
 
     ttl = intent_ttl_seconds()
     payload_hash = intent_payload_hash(payload)

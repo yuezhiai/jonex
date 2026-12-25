@@ -5,9 +5,10 @@
 ``open_api_key_service``）。
 
 存储形态：每个资源一行，``resource_key`` 规范为
-``service:<sid>``、``knowledge_base:<kid>``、``service_kb:<sid>::<kid>``；
-``is_custom=true`` 存自定义完整权限数组，``is_custom=false`` 存空数组，
-读取时按当前全局权限与资源适用范围推导默认权限。内存/响应形态为规范化字典列表。
+``service:<sid>``、``knowledge_base:<kid>``（仅领域服务与知识库两层，组合权限
+``service_kb`` 已移除并 fail-closed 拒绝）；``is_custom=true`` 存自定义完整
+权限数组，``is_custom=false`` 存空数组，读取时按当前全局权限与资源适用范围
+推导默认权限。内存/响应形态为规范化字典列表。
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from jonex_core.common.open_api_permissions import (
     order_permission_codes,
 )
 
-RESOURCE_TYPE_ORDER = {"service": 0, "knowledge_base": 1, "service_kb": 2}
+RESOURCE_TYPE_ORDER = {"service": 0, "knowledge_base": 1}
 
 #: 权限模型取值。
 MODEL_LEGACY = "legacy"
@@ -40,8 +41,6 @@ def build_resource_key(
         return f"service:{service_id or ''}"
     if resource_type == "knowledge_base":
         return f"knowledge_base:{knowledge_base_id or ''}"
-    if resource_type == "service_kb":
-        return f"service_kb:{service_id or ''}::{knowledge_base_id or ''}"
     raise InvalidParameterError(
         message=f"无效的资源类型: {resource_type!r}",
         details={"field": "resource_type", "reason": "invalid_resource_type"},
@@ -51,13 +50,6 @@ def build_resource_key(
 def parse_resource_key(resource_key: str) -> dict:
     """解析存储键为规范化条目骨架（不含权限）。"""
     key = (resource_key or "").strip()
-    if key.startswith("service_kb:") and "::" in key:
-        service_id, kb_id = key[len("service_kb:"):].split("::", 1)
-        return {
-            "resource_type": "service_kb",
-            "service_id": service_id or None,
-            "knowledge_base_id": kb_id or None,
-        }
     if key.startswith("service:"):
         return {
             "resource_type": "service",
@@ -74,6 +66,32 @@ def parse_resource_key(resource_key: str) -> dict:
         message=f"非法的资源键: {resource_key!r}",
         details={"field": "resource_key", "reason": "invalid_resource_key"},
     )
+
+
+def _stored_resource_key_prefix(resource_key: str) -> str:
+    key = (resource_key or "").strip()
+    if not key:
+        return ""
+    return key.split(":", 1)[0]
+
+
+def _parse_stored_resource_key(resource_key: str) -> dict:
+    """读取存储行时的宽容解析：不可解析的脏行保留为非法资源节点。
+
+    写入 / 规范化路径仍必须走严格的 :func:`parse_resource_key`；这里只处理
+    存量脏数据（例如已移除的 ``service_kb:<sid>::<kid>`` 旧键），保留原键
+    前缀作为 ``resource_type``、节点 ID 置空，下游运行时校验会据此判定
+    ``resource_snapshot_invalid`` 并 fail-closed 拒绝，而不是让自省 / 读取
+    路径因解析异常整体失败。
+    """
+    try:
+        return parse_resource_key(resource_key)
+    except InvalidParameterError:
+        return {
+            "resource_type": _stored_resource_key_prefix(resource_key),
+            "service_id": None,
+            "knowledge_base_id": None,
+        }
 
 
 def _item_field(item: Any, name: str) -> Any:
@@ -151,7 +169,7 @@ def rows_to_snapshot(rows: Iterable[tuple]) -> list[dict]:
         else:
             resource_key, permissions = row
             is_custom = True
-        entry = parse_resource_key(resource_key)
+        entry = _parse_stored_resource_key(resource_key)
         entry["permissions"] = order_permission_codes(permissions or [])
         entry["custom"] = bool(is_custom)
         entries.append(entry)
@@ -484,90 +502,80 @@ def normalize_resource_snapshot(
 
 
 def project_to_legacy(snapshot: Iterable[dict]) -> tuple[list[tuple[str, str]], list[tuple[str, str, int]]]:
-    """把每资源权限快照派生为兼容投影（旧 ``service_permissions`` / ``kb_grants``）。
+    """把每资源权限快照派生为兼容投影（仅审计 / legacy 运行字段留存）。
 
-    规则：
-    * 服务集合 = ``service`` 节点 ∪ ``service_kb`` 节点引用的服务；
-    * 服务档位：有关联 KB 且该 KB 可写，或该服务下含 ``knowledge.search_qa``
-      时为 ``call``，否则 ``view``；
-    * 知识库行按每个 ``service_kb`` 节点生成，``can_write`` 取对应
-      ``knowledge_base`` 节点是否含 ``document.write``（同库跨服务共享）。
+    两层模型已移除 ``service_kb`` 组合层，服务与知识库各自独立授权，快照中
+    不再携带「服务 × 知识库」绑定关系，因此无法也不应伪造知识库授权行：
+
+    * 服务集合 = 所有 ``service`` 节点；
+    * 服务档位：服务节点含 ``knowledge.search_qa`` 或 ``knowledge.ask_data``
+      时为 ``call``（仅用于 legacy 投影语义），否则 ``view``；
+    * ``kb_grants`` 恒为空列表 —— 知识库自身权限由 ``knowledge_base`` 节点
+      承载，运行时按实时服务-知识库绑定校验。
     """
-    entries = list(snapshot)
-    service_ids: set[str] = set()
-    call_services: set[str] = set()
-    writable_kbs: set[str] = set()
-    kb_rows: list[tuple[str, str, int]] = []
-    kb_direct: dict[str, set[str]] = {}
-
-    for item in entries:
-        rtype = item["resource_type"]
-        if rtype == "knowledge_base" and item.get("knowledge_base_id"):
-            kb_direct[item["knowledge_base_id"]] = set(
-                item.get("permissions") or []
-            )
-            if "document.write" in (item.get("permissions") or []):
-                writable_kbs.add(item["knowledge_base_id"])
-
-    for item in entries:
-        rtype = item["resource_type"]
-        if rtype == "service" and item.get("service_id"):
-            service_ids.add(item["service_id"])
-        elif rtype == "service_kb" and item.get("service_id") and item.get(
-            "knowledge_base_id"
-        ):
-            sid = item["service_id"]
-            kb_id = item["knowledge_base_id"]
-            service_ids.add(sid)
-            codes = set(item.get("permissions") or [])
-            if "knowledge.search_qa" in codes:
-                call_services.add(sid)
-            can_write = 1 if kb_id in writable_kbs else 0
-            if can_write:
-                call_services.add(sid)
-            kb_rows.append((sid, kb_id, can_write))
-
-    services = [
-        (sid, "call" if sid in call_services else "view")
-        for sid in sorted(service_ids)
-    ]
-    kb_rows = sorted(set(kb_rows), key=lambda row: (row[0], row[1]))
-    return services, kb_rows
+    services: list[tuple[str, str]] = []
+    for item in snapshot:
+        if item.get("resource_type") != "service" or not item.get("service_id"):
+            continue
+        codes = set(item.get("permissions") or [])
+        level = (
+            "call"
+            if codes & {"knowledge.search_qa", "knowledge.ask_data"}
+            else "view"
+        )
+        services.append((str(item["service_id"]), level))
+    return sorted(set(services), key=lambda row: row[0]), []
 
 
 def validate_resource_members(snapshot: Iterable[dict]) -> None:
-    """资源成员关系校验。
+    """资源节点结构校验（fail-closed）。
 
-    每个 ``knowledge_base`` 直接节点必须至少被一条 ``service_kb`` 组合引用
-    （直接库权限通过组合挂到服务，避免出现无服务承载的孤儿库授权）。
-    ``service_kb`` 节点本身即隐含服务与服务成员（无需另建 ``service`` 节点）。
+    资源树只有 ``service`` / ``knowledge_base`` 两层：``service_kb``、未知
+    类型、节点字段错配（service 带 knowledge_base_id 或反之）一律整单拒绝。
+    知识库节点不再要求被组合节点引用：未关联任何服务的知识库按两层模型独立
+    存在（短期仅支持知识库自身管理，运行时文档/解析/本体/数据源等仍需经
+    领域服务通道校验实时绑定）。
     """
-    entries = list(snapshot)
-    service_kb_pairs = {
-        (item.get("service_id"), item.get("knowledge_base_id"))
-        for item in entries
-        if item["resource_type"] == "service_kb"
-    }
-    referenced_kbs = {kb for _sid, kb in service_kb_pairs}
-    orphan_kbs = sorted(
-        {
-            item["knowledge_base_id"]
-            for item in entries
-            if item["resource_type"] == "knowledge_base"
-            and item.get("knowledge_base_id")
-        }
-        - referenced_kbs
-    )
-    if orphan_kbs:
+    for item in snapshot:
+        rtype = item.get("resource_type")
+        service_id = item.get("service_id")
+        kb_id = item.get("knowledge_base_id")
+        if rtype == "service":
+            if (
+                not isinstance(service_id, str)
+                or not service_id.strip()
+                or kb_id is not None
+            ):
+                raise InvalidParameterError(
+                    message="service 节点必须且只能提供 service_id",
+                    details={
+                        "field": "resource_permissions",
+                        "reason": "invalid_resource_member",
+                        "resource_type": rtype,
+                    },
+                )
+            continue
+        if rtype == "knowledge_base":
+            if (
+                not isinstance(kb_id, str)
+                or not kb_id.strip()
+                or service_id is not None
+            ):
+                raise InvalidParameterError(
+                    message="knowledge_base 节点必须且只能提供 knowledge_base_id",
+                    details={
+                        "field": "resource_permissions",
+                        "reason": "invalid_resource_member",
+                        "resource_type": rtype,
+                    },
+                )
+            continue
         raise InvalidParameterError(
-            message=(
-                "知识库节点未关联任何服务: "
-                f"{', '.join(orphan_kbs)}"
-            ),
+            message=f"无效的资源类型: {rtype!r}",
             details={
                 "field": "resource_permissions",
-                "reason": "resource_kb_orphan",
-                "knowledge_base_ids": orphan_kbs,
+                "reason": "invalid_resource_type",
+                "resource_type": rtype,
             },
         )
 
@@ -575,34 +583,14 @@ def validate_resource_members(snapshot: Iterable[dict]) -> None:
 def filter_snapshot_live_pairs(
     snapshot: Iterable[dict], live_pairs: Iterable[tuple[str, str]]
 ) -> list[dict]:
-    """按实时服务-知识库绑定过滤快照（仅用于管理端只读展示）。
+    """管理端只读展示快照（两层模型下保留全部资源节点）。
 
-    被解绑的组合节点不展示；失去全部组合引用的 ``knowledge_base`` 直接节点
-    一并隐藏（与运行时的实时绑定口径一致，不改变已落库的权威快照）。
+    ``live_pairs`` 参数保留仅为调用兼容：服务与知识库独立授权，未关联服务
+    的知识库也要在「未关联知识库」分组展示（按知识库 ID 统一管理），不能在
+    读取层隐藏；实时绑定在运行时校验，展示层不做裁切。
     """
-    live = set(live_pairs)
-    entries = [
-        item
-        for item in snapshot
-        if item["resource_type"] != "service_kb"
-        or (
-            item.get("service_id"),
-            item.get("knowledge_base_id"),
-        )
-        in live
-    ]
-    referenced = {
-        item.get("knowledge_base_id")
-        for item in entries
-        if item["resource_type"] == "service_kb"
-    }
-    kept = [
-        item
-        for item in entries
-        if item["resource_type"] != "knowledge_base"
-        or item.get("knowledge_base_id") in referenced
-    ]
-    return _sort_snapshot(kept)
+    del live_pairs
+    return _sort_snapshot(list(snapshot))
 
 
 def expand_legacy_snapshot(
@@ -610,79 +598,109 @@ def expand_legacy_snapshot(
     kb_grants: Iterable[tuple[str, str, int]],
     global_permissions: Iterable[str],
 ) -> list[dict]:
-    """legacy 旧三字段读时展开为每资源权限快照。
+    """legacy 旧三字段读时展开为两层每资源权限快照。
 
-    仅映射当前 3 个运行时权限码：
-    * ``knowledge.resource_read`` → 服务节点（存在服务授权时）；
-    * ``knowledge.search_qa`` → ``service_kb`` 节点（服务 call 档时）；
-    * ``document.write`` → ``knowledge_base`` 节点（``can_write=1`` 时）。
-    未实现权限不预授；空权限节点不输出（每资源至少一项有效权限）。
+    映射口径（只展开全局已授予且适用于节点的权限，不凭空扩权）：
+
+    * 服务节点：
+      - ``knowledge.resource_read`` / ``service.read`` 映射到全部服务授权；
+      - ``knowledge.search_qa`` / ``knowledge.ask_data`` 映射到 ``call`` 档且
+        至少有一条知识库授权的服务（服务层统一开关，符合存量迁移允许自动
+        扩大口径）；
+      - ``service.manage`` 映射到 ``call`` 档服务；
+      - ``task.execute`` 映射到全部服务授权；
+    * 知识库节点：每个 ``call`` 档服务下的知识库授权映射全局适用于知识库的
+      权限；写敏感权限仅在该授权 ``can_write=1`` 时映射，避免借升级放大写权限；
+      - 未实现权限不预授；空权限节点不输出（每资源至少一项有效权限）。
     """
     global_set = set(global_permissions or [])
-    entries: list[dict] = []
-    service_levels = {sid: level for sid, level in services}
-    kb_rows = list(kb_grants)
+    service_levels = {str(sid): str(level) for sid, level in services}
+    kb_rows = [
+        (str(sid), str(kb), int(can_write))
+        for sid, kb, can_write in kb_grants
+    ]
+    kb_by_service: dict[str, set[str]] = {}
+    for sid, kb, _can_write in kb_rows:
+        kb_by_service.setdefault(sid, set()).add(kb)
 
-    if (
-        "knowledge.resource_read" in global_set
-        and "knowledge.resource_read"
-        in applicable_permissions_for_resource_type("service")
-    ):
-        for sid in sorted(service_levels):
-            entries.append(
-                {
-                    "resource_type": "service",
-                    "service_id": sid,
-                    "knowledge_base_id": None,
-                    "permissions": ["knowledge.resource_read"],
-                }
-            )
+    entries: dict[str, dict] = {}
 
-    kb_write: set[str] = set()
-    if (
-        "document.write" in global_set
-        and "document.write"
-        in applicable_permissions_for_resource_type("knowledge_base")
-    ):
-        kb_write = {kb for _sid, kb, can_write in kb_rows if int(can_write) == 1}
-        for kb_id in sorted(kb_write):
-            entries.append(
-                {
-                    "resource_type": "knowledge_base",
-                    "service_id": None,
-                    "knowledge_base_id": kb_id,
-                    "permissions": ["document.write"],
-                }
-            )
+    def _add(
+        resource_type: str,
+        *,
+        service_id: Optional[str],
+        knowledge_base_id: Optional[str],
+        code: str,
+    ) -> None:
+        if code not in IMPLEMENTED_PERMISSION_CODES:
+            return
+        if code not in applicable_permissions_for_resource_type(resource_type):
+            return
+        key = build_resource_key(resource_type, service_id, knowledge_base_id)
+        entry = entries.get(key)
+        if entry is None:
+            entry = {
+                "resource_type": resource_type,
+                "service_id": service_id,
+                "knowledge_base_id": knowledge_base_id,
+                "permissions": [],
+            }
+            entries[key] = entry
+        if code not in entry["permissions"]:
+            entry["permissions"].append(code)
 
-    if (
-        "knowledge.search_qa" in global_set
-        and "knowledge.search_qa"
-        in applicable_permissions_for_resource_type("service_kb")
-    ):
-        for sid, kb_id, _can_write in sorted(
-            kb_rows, key=lambda row: (row[0], row[1])
-        ):
-            if service_levels.get(sid) == "call":
-                entries.append(
-                    {
-                        "resource_type": "service_kb",
-                        "service_id": sid,
-                        "knowledge_base_id": kb_id,
-                        "permissions": ["knowledge.search_qa"],
-                    }
-                )
+    service_applicable = applicable_permissions_for_resource_type("service")
+    for sid, level in sorted(service_levels.items()):
+        if "knowledge.resource_read" in global_set:
+            _add("service", service_id=sid, knowledge_base_id=None,
+                 code="knowledge.resource_read")
+        if "service.read" in global_set:
+            _add("service", service_id=sid, knowledge_base_id=None,
+                 code="service.read")
+        if "task.execute" in global_set and "task.execute" in service_applicable:
+            _add("service", service_id=sid, knowledge_base_id=None,
+                 code="task.execute")
+        if level == "call":
+            has_kb_grant = bool(kb_by_service.get(sid))
+            if has_kb_grant and "knowledge.search_qa" in global_set:
+                _add("service", service_id=sid, knowledge_base_id=None,
+                     code="knowledge.search_qa")
+            if has_kb_grant and "knowledge.ask_data" in global_set:
+                _add("service", service_id=sid, knowledge_base_id=None,
+                     code="knowledge.ask_data")
+            if "service.manage" in global_set:
+                _add("service", service_id=sid, knowledge_base_id=None,
+                     code="service.manage")
 
-    # 同一 resource_key 去重（理论上不会重复，防御历史脏数据）。
-    deduped: dict[str, dict] = {}
-    for item in entries:
-        key = build_resource_key(
-            item["resource_type"],
-            item.get("service_id"),
-            item.get("knowledge_base_id"),
-        )
-        deduped.setdefault(key, item)
-    return _sort_snapshot(list(deduped.values()))
+    write_sensitive = frozenset({
+        "knowledge.kb_manage",
+        "document.write",
+        "document.delete",
+        "document.restore",
+        "knowledge.parse",
+        "knowledge.compile",
+        "ontology.model_manage",
+        "ontology.instance_manage",
+        "ontology.action_execute",
+        "data_source.manage",
+        "data_source.sync",
+    })
+    kb_applicable = applicable_permissions_for_resource_type("knowledge_base")
+    global_kb_codes = sorted(global_set & kb_applicable)
+    for sid, kb, can_write in kb_rows:
+        if service_levels.get(sid) != "call":
+            continue
+        for code in global_kb_codes:
+            if code in write_sensitive and can_write != 1:
+                continue
+            _add("knowledge_base", service_id=None, knowledge_base_id=kb,
+                 code=code)
+
+    result = []
+    for entry in entries.values():
+        entry["permissions"] = order_permission_codes(entry["permissions"])
+        result.append(entry)
+    return _sort_snapshot(result)
 
 
 __all__ = [

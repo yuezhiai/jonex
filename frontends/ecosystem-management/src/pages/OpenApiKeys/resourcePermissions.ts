@@ -16,7 +16,7 @@ export interface ResourcePermissionNode {
   custom: boolean;
 }
 
-/** 以规范资源键（service:/knowledge_base:/service_kb:）为键的草稿 */
+/** 以规范资源键（service:/knowledge_base:）为键的草稿 */
 export interface OpenApiResourceDraft {
   nodes: Record<string, ResourcePermissionNode>;
 }
@@ -36,13 +36,11 @@ export type PermissionMetaMap = Map<string, PermissionMeta>;
 const RESOURCE_TYPE_ORDER: Record<OpenApiResourceType, number> = {
   service: 0,
   knowledge_base: 1,
-  service_kb: 2,
 };
 
 export const RESOURCE_SCOPE_BY_TYPE: Record<OpenApiResourceType, string> = {
   service: 'service',
   knowledge_base: 'knowledge_base',
-  service_kb: 'service_kb',
 };
 
 /** 权限 resource_scopes → 资源锚点类型（与后端 SCOPE_ANCHOR_KINDS 同口径） */
@@ -50,11 +48,19 @@ const SCOPE_ANCHOR_KIND: Record<string, string> = {
   space: 'key_space',
   service: 'service',
   knowledge_base: 'knowledge_base',
-  service_kb: 'service_kb',
   ontology: 'knowledge_base',
   data_source: 'knowledge_base',
   task: 'key_space',
 };
+
+/**
+ * 是否为「空间级权限」：全部适用资源范围都落在 Key 空间（不落资源树节点）。
+ * 例如创建知识库、创建领域服务；未知范围按 fail-closed 返回 false。
+ */
+export function isSpaceLevelPermissionScopes(scopes: string[] | undefined): boolean {
+  if (!Array.isArray(scopes) || scopes.length === 0) return false;
+  return scopes.every((scope) => SCOPE_ANCHOR_KIND[scope] === 'key_space');
+}
 
 export function buildPermissionMetaMap(
   categories: OpenApiPermissionCategory[],
@@ -99,9 +105,8 @@ export function resourceNodeKey(
   serviceId?: string | null,
   knowledgeBaseId?: string | null,
 ): string {
-  if (resourceType === 'service') return `service:${serviceId ?? ''}`;
   if (resourceType === 'knowledge_base') return `knowledge_base:${knowledgeBaseId ?? ''}`;
-  return `service_kb:${serviceId ?? ''}::${knowledgeBaseId ?? ''}`;
+  return `service:${serviceId ?? ''}`;
 }
 
 export function parseResourceNodeKey(key: string): {
@@ -109,15 +114,6 @@ export function parseResourceNodeKey(key: string): {
   serviceId: string | null;
   knowledgeBaseId: string | null;
 } {
-  if (key.startsWith('service_kb:')) {
-    const rest = key.slice('service_kb:'.length);
-    const index = rest.indexOf('::');
-    return {
-      resourceType: 'service_kb',
-      serviceId: rest.slice(0, index),
-      knowledgeBaseId: rest.slice(index + 2),
-    };
-  }
   if (key.startsWith('knowledge_base:')) {
     return {
       resourceType: 'knowledge_base',
@@ -145,6 +141,19 @@ export function sortPermissionCodes(
   });
 }
 
+/** 权限码是否适用于指定资源类型（按 resource_scopes → 锚点映射，未知码 fail-closed） */
+export function isPermissionApplicableToType(
+  code: string,
+  resourceType: OpenApiResourceType,
+  metaMap: PermissionMetaMap,
+): boolean {
+  if (metaMap.size === 0) return true;
+  const meta = metaMap.get(code);
+  if (!meta) return false;
+  const anchor = RESOURCE_SCOPE_BY_TYPE[resourceType];
+  return meta.resource_scopes.some((scope) => SCOPE_ANCHOR_KIND[scope] === anchor);
+}
+
 /** 全局权限中适用于某类资源的权限码（按目录顺序） */
 export function applicablePermissionsForType(
   resourceType: OpenApiResourceType,
@@ -152,15 +161,10 @@ export function applicablePermissionsForType(
   metaMap: PermissionMetaMap,
 ): string[] {
   if (metaMap.size === 0) return sortPermissionCodes(globalCodes, metaMap);
-  const anchor = RESOURCE_SCOPE_BY_TYPE[resourceType];
   return sortPermissionCodes(
-    globalCodes.filter((code) => {
-      const meta = metaMap.get(code);
-      if (!meta) return false;
-      return meta.resource_scopes.some(
-        (scope) => SCOPE_ANCHOR_KIND[scope] === anchor,
-      );
-    }),
+    globalCodes.filter((code) =>
+      isPermissionApplicableToType(code, resourceType, metaMap),
+    ),
     metaMap,
   );
 }
@@ -231,7 +235,12 @@ export function syncReviewNodesWithGlobal(
       }
       return;
     }
-    const filtered = node.permissions.filter((code) => globalSet.has(code));
+    const resourceType = parseResourceNodeKey(key).resourceType;
+    const filtered = node.permissions.filter(
+      (code) =>
+        globalSet.has(code) &&
+        isPermissionApplicableToType(code, resourceType, metaMap),
+    );
     if (samePermissionSet(filtered, node.permissions)) {
       nodes[key] = node;
     } else {
@@ -242,57 +251,6 @@ export function syncReviewNodesWithGlobal(
   return changed ? { nodes } : draft;
 }
 
-function legacyFallbackNodes(
-  record: OpenApiKeyItem,
-  globalCodes: string[],
-  metaMap: PermissionMetaMap,
-): OpenApiResourceDraft {
-  const nodes: Record<string, ResourcePermissionNode> = {};
-  const globalSet = new Set(globalCodes);
-  const addNode = (key: string, permissions: string[]) => {
-    if (nodes[key]) return;
-    const defaultCodes = defaultPermissionsForKey(key, globalCodes, metaMap);
-    nodes[key] = {
-      permissions,
-      custom: !samePermissionSet(permissions, defaultCodes),
-    };
-  };
-  const serviceLevels = new Map(
-    (record.service_permissions ?? []).map((grant) => [
-      grant.service_id,
-      grant.permission_level,
-    ]),
-  );
-  (record.service_permissions ?? []).forEach((grant) => {
-    addNode(
-      resourceNodeKey('service', grant.service_id, null),
-      globalSet.has('knowledge.resource_read') ? ['knowledge.resource_read'] : [],
-    );
-  });
-  const kbIds = new Set<string>();
-  (record.kb_grants ?? []).forEach((grant) => {
-    const callable = serviceLevels.get(grant.service_id) === 'call';
-    addNode(
-      resourceNodeKey('service_kb', grant.service_id, grant.knowledge_base_id),
-      callable && globalSet.has('knowledge.search_qa') ? ['knowledge.search_qa'] : [],
-    );
-    kbIds.add(grant.knowledge_base_id);
-    if (grant.can_write === 1) {
-      addNode(
-        resourceNodeKey('knowledge_base', null, grant.knowledge_base_id),
-        globalSet.has('document.write') ? ['document.write'] : [],
-      );
-    }
-  });
-  kbIds.forEach((kbId) => {
-    const key = resourceNodeKey('knowledge_base', null, kbId);
-    if (!nodes[key] && globalSet.has('document.write')) {
-      addNode(key, []);
-    }
-  });
-  return { nodes };
-}
-
 export function draftFromKey(
   record: OpenApiKeyItem,
   globalCodes: string[],
@@ -300,10 +258,7 @@ export function draftFromKey(
 ): OpenApiResourceDraft {
   const snapshot = Array.isArray(record.resource_permissions)
     ? record.resource_permissions
-    : null;
-  if (!snapshot || (record.permission_model === 'legacy' && snapshot.length === 0)) {
-    return legacyFallbackNodes(record, globalCodes, metaMap);
-  }
+    : [];
   const nodes: Record<string, ResourcePermissionNode> = {};
   snapshot.forEach((item) => {
     const key = resourceNodeKey(
@@ -432,34 +387,27 @@ export function hasAnyResourceNode(draft: OpenApiResourceDraft): boolean {
   return Object.keys(draft.nodes).length > 0;
 }
 
-function removeOrphanKbNodes(
-  nodes: Record<string, ResourcePermissionNode>,
-): Record<string, ResourcePermissionNode> {
-  const referenced = new Set<string>();
-  Object.keys(nodes).forEach((key) => {
-    const parsed = parseResourceNodeKey(key);
-    if (parsed.resourceType === 'service_kb' && parsed.knowledgeBaseId) {
-      referenced.add(parsed.knowledgeBaseId);
-    }
-  });
-  const next: Record<string, ResourcePermissionNode> = {};
-  Object.entries(nodes).forEach(([key, node]) => {
-    const parsed = parseResourceNodeKey(key);
-    if (
-      parsed.resourceType === 'knowledge_base' &&
-      parsed.knowledgeBaseId &&
-      !referenced.has(parsed.knowledgeBaseId)
-    ) {
-      return;
-    }
-    next[key] = node;
-  });
-  return next;
-}
-
 interface ToggleServiceLike {
   id: string;
   kb_ids: string[];
+}
+
+/** 已绑定到任一服务的知识库 ID 集合 */
+export function boundKbIdsOfServices(services: ToggleServiceLike[]): Set<string> {
+  const ids = new Set<string>();
+  services.forEach((service) => {
+    service.kb_ids.forEach((kbId) => ids.add(kbId));
+  });
+  return ids;
+}
+
+/** 未关联到任何领域服务的知识库 ID（按传入知识库清单顺序） */
+export function unboundKbIdsOfServices(
+  services: ToggleServiceLike[],
+  knowledgeBases: Array<{ id: string }>,
+): string[] {
+  const bound = boundKbIdsOfServices(services);
+  return knowledgeBases.filter((kb) => !bound.has(kb.id)).map((kb) => kb.id);
 }
 
 export function toggleServiceDraft(
@@ -468,37 +416,44 @@ export function toggleServiceDraft(
   checked: boolean,
   globalCodes: string[],
   metaMap: PermissionMetaMap,
-  options?: { baseline?: OpenApiResourceDraft },
+  options?: { baseline?: OpenApiResourceDraft; allServices?: ToggleServiceLike[] },
 ): OpenApiResourceDraft {
   const nodes: Record<string, ResourcePermissionNode> = { ...draft.nodes };
+  const serviceKey = resourceNodeKey('service', service.id, null);
   if (!checked) {
-    delete nodes[resourceNodeKey('service', service.id, null)];
+    delete nodes[serviceKey];
+    const remainingServiceIds = new Set<string>();
     Object.keys(nodes).forEach((key) => {
       const parsed = parseResourceNodeKey(key);
-      if (parsed.resourceType === 'service_kb' && parsed.serviceId === service.id) {
-        delete nodes[key];
-      }
+      if (parsed.serviceId) remainingServiceIds.add(parsed.serviceId);
     });
-    return { nodes: removeOrphanKbNodes(nodes) };
-  }
-
-  const baseline = options?.baseline;
-  if (baseline) {
-    const serviceKey = resourceNodeKey('service', service.id, null);
-    if (baseline.nodes[serviceKey]) nodes[serviceKey] = baseline.nodes[serviceKey];
-    Object.keys(baseline.nodes).forEach((key) => {
-      const parsed = parseResourceNodeKey(key);
-      if (parsed.serviceId !== service.id) return;
-      if (parsed.resourceType === 'service_kb') {
-        nodes[key] = baseline.nodes[key];
-        const kbKey = resourceNodeKey('knowledge_base', null, parsed.knowledgeBaseId);
-        if (baseline.nodes[kbKey]) nodes[kbKey] = baseline.nodes[kbKey];
-      }
+    const stillBoundKbIds = new Set<string>();
+    if (options?.allServices) {
+      options.allServices.forEach((item) => {
+        if (!remainingServiceIds.has(item.id)) return;
+        item.kb_ids.forEach((kbId) => stillBoundKbIds.add(kbId));
+      });
+    } else if (remainingServiceIds.size > 0) {
+      // 缺少全量服务绑定信息时保守保留，避免误删仍被其他服务引用的知识库节点
+      service.kb_ids.forEach((kbId) => stillBoundKbIds.add(kbId));
+    }
+    service.kb_ids.forEach((kbId) => {
+      if (stillBoundKbIds.has(kbId)) return;
+      delete nodes[resourceNodeKey('knowledge_base', null, kbId)];
     });
     return { nodes };
   }
 
-  const serviceKey = resourceNodeKey('service', service.id, null);
+  const baseline = options?.baseline;
+  if (baseline) {
+    if (baseline.nodes[serviceKey]) nodes[serviceKey] = baseline.nodes[serviceKey];
+    service.kb_ids.forEach((kbId) => {
+      const kbKey = resourceNodeKey('knowledge_base', null, kbId);
+      if (baseline.nodes[kbKey]) nodes[kbKey] = baseline.nodes[kbKey];
+    });
+    return { nodes };
+  }
+
   if (!nodes[serviceKey]) {
     nodes[serviceKey] = {
       permissions: defaultPermissionsForType('service', globalCodes, metaMap),
@@ -506,13 +461,6 @@ export function toggleServiceDraft(
     };
   }
   service.kb_ids.forEach((kbId) => {
-    const pairKey = resourceNodeKey('service_kb', service.id, kbId);
-    if (!nodes[pairKey]) {
-      nodes[pairKey] = {
-        permissions: defaultPermissionsForType('service_kb', globalCodes, metaMap),
-        custom: false,
-      };
-    }
     const kbKey = resourceNodeKey('knowledge_base', null, kbId);
     if (!nodes[kbKey]) {
       nodes[kbKey] = {
@@ -524,9 +472,8 @@ export function toggleServiceDraft(
   return { nodes };
 }
 
-export function toggleKbPairDraft(
+export function toggleKbDraft(
   draft: OpenApiResourceDraft,
-  serviceId: string,
   kbId: string,
   checked: boolean,
   globalCodes: string[],
@@ -534,23 +481,15 @@ export function toggleKbPairDraft(
   options?: { baseline?: OpenApiResourceDraft },
 ): OpenApiResourceDraft {
   const nodes: Record<string, ResourcePermissionNode> = { ...draft.nodes };
-  const pairKey = resourceNodeKey('service_kb', serviceId, kbId);
   const kbKey = resourceNodeKey('knowledge_base', null, kbId);
   if (!checked) {
-    delete nodes[pairKey];
-    return { nodes: removeOrphanKbNodes(nodes) };
+    delete nodes[kbKey];
+    return { nodes };
   }
   const baseline = options?.baseline;
   if (baseline) {
-    if (baseline.nodes[pairKey]) nodes[pairKey] = baseline.nodes[pairKey];
     if (baseline.nodes[kbKey]) nodes[kbKey] = baseline.nodes[kbKey];
     return { nodes };
-  }
-  if (!nodes[pairKey]) {
-    nodes[pairKey] = {
-      permissions: defaultPermissionsForType('service_kb', globalCodes, metaMap),
-      custom: false,
-    };
   }
   if (!nodes[kbKey]) {
     nodes[kbKey] = {
@@ -565,23 +504,22 @@ export function buildFullGrantDraft(
   services: ToggleServiceLike[],
   globalCodes: string[],
   metaMap: PermissionMetaMap,
+  unboundKbIds: string[] = [],
 ): OpenApiResourceDraft {
   const nodes: Record<string, ResourcePermissionNode> = {};
+  const kbIds = new Set<string>(unboundKbIds);
   services.forEach((service) => {
     nodes[resourceNodeKey('service', service.id, null)] = {
       permissions: defaultPermissionsForType('service', globalCodes, metaMap),
       custom: false,
     };
-    service.kb_ids.forEach((kbId) => {
-      nodes[resourceNodeKey('service_kb', service.id, kbId)] = {
-        permissions: defaultPermissionsForType('service_kb', globalCodes, metaMap),
-        custom: false,
-      };
-      nodes[resourceNodeKey('knowledge_base', null, kbId)] = {
-        permissions: defaultPermissionsForType('knowledge_base', globalCodes, metaMap),
-        custom: false,
-      };
-    });
+    service.kb_ids.forEach((kbId) => kbIds.add(kbId));
+  });
+  kbIds.forEach((kbId) => {
+    nodes[resourceNodeKey('knowledge_base', null, kbId)] = {
+      permissions: defaultPermissionsForType('knowledge_base', globalCodes, metaMap),
+      custom: false,
+    };
   });
   return { nodes };
 }
@@ -622,55 +560,33 @@ export function collectAddedRiskPermissions(
   draft: OpenApiResourceDraft,
   baseline: OpenApiKeyItem | null,
   metaMap: PermissionMetaMap,
+  globalPermissions: string[] = [],
 ): { highRisk: string[]; write: string[] } {
-  const existing = snapshotMap(
-    baseline?.permission_model === 'resource' ? baseline.resource_permissions : undefined,
-  );
+  const existing = snapshotMap(baseline?.resource_permissions);
+  const existingGlobal = new Set(baseline?.permissions ?? []);
   const highRisk = new Set<string>();
   const write = new Set<string>();
+  const recordRisk = (code: string) => {
+    const flags = metaMap.get(code)?.confirmation_flags ?? [];
+    if (flags.includes('high_risk')) highRisk.add(code);
+    if (flags.includes('write')) write.add(code);
+  };
   Object.entries(draft.nodes).forEach(([key, node]) => {
     const held = existing.get(key) ?? new Set<string>();
     node.permissions.forEach((code) => {
       if (held.has(code)) return;
-      const flags = metaMap.get(code)?.confirmation_flags ?? [];
-      if (flags.includes('high_risk')) highRisk.add(code);
-      if (flags.includes('write')) write.add(code);
+      recordRisk(code);
     });
   });
-  return {
-    highRisk: sortPermissionCodes(Array.from(highRisk), metaMap),
-    write: sortPermissionCodes(Array.from(write), metaMap),
-  };
-}
-
-/** 按全局权限集合新增差量识别高风险与写入类权限（legacy 等无每资源快照的路径） */
-export function collectAddedRiskFromCodes(
-  codes: string[],
-  baselineCodes: string[],
-  metaMap: PermissionMetaMap,
-): { highRisk: string[]; write: string[] } {
-  const held = new Set(baselineCodes);
-  const highRisk = new Set<string>();
-  const write = new Set<string>();
-  codes.forEach((code) => {
-    if (held.has(code)) return;
-    const flags = metaMap.get(code)?.confirmation_flags ?? [];
-    if (flags.includes('high_risk')) highRisk.add(code);
-    if (flags.includes('write')) write.add(code);
+  // 空间级权限不落资源节点，需按全局权限差量纳入确认范围
+  globalPermissions.forEach((code) => {
+    if (existingGlobal.has(code)) return;
+    recordRisk(code);
   });
   return {
     highRisk: sortPermissionCodes(Array.from(highRisk), metaMap),
     write: sortPermissionCodes(Array.from(write), metaMap),
   };
-}
-
-/** 取单个权限码在某类确认标记下的归类（如 legacy 知识库写入变更） */
-export function confirmationCodesForFlag(
-  code: string,
-  flag: 'high_risk' | 'write' | 'destructive',
-  metaMap: PermissionMetaMap,
-): boolean {
-  return (metaMap.get(code)?.confirmation_flags ?? []).includes(flag);
 }
 
 export function originalSnapshotMap(

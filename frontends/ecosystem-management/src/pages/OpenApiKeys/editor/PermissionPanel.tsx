@@ -4,6 +4,7 @@ import { Alert, Button, Checkbox, Input, Spin, Tag, Typography } from 'antd';
 import { CaretRightOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons';
 import { SectionCard } from '@jonex/shared-lib';
 import type { OpenApiPermissionCategory } from '@/api/openApiPermissions';
+import { isSpaceLevelPermissionScopes } from '../resourcePermissions';
 
 interface PermissionPanelProps {
   categories: OpenApiPermissionCategory[];
@@ -207,6 +208,11 @@ export default function PermissionPanel({
                               onChange={(event) => toggleItem(item.code, event.target.checked)}
                             >
                               {itemLabel(item.name, item.code)}
+                              {isSpaceLevelPermissionScopes(item.resource_scopes) && (
+                                <Tag color="blue" style={{ marginInlineStart: 8 }}>
+                                  {t('openApiKeys.permissions.spaceLevel')}
+                                </Tag>
+                              )}
                               {isUnavailable(item) && (
                                 <Tag style={{ marginInlineStart: 8 }}>
                                   {t('openApiKeys.permissions.unavailable')}

@@ -38,7 +38,7 @@ class OpenApiKey(Base):
     """
 
     __tablename__ = "open_api_keys"
-    __table_args__ = {"schema": "platform"}
+    __table_args__ = {"schema": "ecosystem_management"}
 
     @staticmethod
     def _derive_status(key) -> str:
@@ -97,7 +97,7 @@ class OpenApiServiceGrant(Base):
     """
 
     __tablename__ = "open_api_key_service_grants"
-    __table_args__ = {"schema": "platform"}
+    __table_args__ = {"schema": "ecosystem_management"}
 
     api_key_id = Column(String(64), primary_key=True)
     service_id = Column(String(64), primary_key=True)
@@ -112,7 +112,7 @@ class OpenApiKbGrant(Base):
     """
 
     __tablename__ = "open_api_key_kb_grants"
-    __table_args__ = {"schema": "platform"}
+    __table_args__ = {"schema": "ecosystem_management"}
 
     api_key_id = Column(String(64), primary_key=True)
     service_id = Column(String(64), primary_key=True)
@@ -123,13 +123,13 @@ class OpenApiKbGrant(Base):
 class OpenApiKeyPermission(Base):
     """Key ↔ 接口权限（联合主键 ``(api_key_id, permission_code)``）。
 
-    权限码来自 ``jonex_core.common.open_api_permissions`` 的 6 类 23 项目录；
+    权限码来自 ``jonex_core.common.open_api_permissions`` 的 6 类 26 项目录；
     与 RBAC 权限表分属不同命名空间，禁止互相 JOIN。无外键约束，与授权表同风格，
     由应用层在 Key 生命周期内维护。
     """
 
     __tablename__ = "open_api_key_permissions"
-    __table_args__ = {"schema": "platform"}
+    __table_args__ = {"schema": "ecosystem_management"}
 
     api_key_id = Column(String(64), primary_key=True)
     permission_code = Column(String(128), primary_key=True)
@@ -138,16 +138,16 @@ class OpenApiKeyPermission(Base):
 class OpenApiResourcePermission(Base):
     """Key × 资源 × 权限码数组（联合主键 ``(api_key_id, resource_key)``）。
 
-    ``resource_key`` 采用应用层规范格式：
-    ``service:<service_id>`` / ``knowledge_base:<knowledge_base_id>`` /
-    ``service_kb:<service_id>::<knowledge_base_id>``。
+    ``resource_key`` 采用应用层规范格式（两层模型）：
+    ``service:<service_id>`` / ``knowledge_base:<knowledge_base_id>``；
+    历史 ``service_kb`` 组合键已移除，存储层读取一律 fail-closed 拒绝。
     每资源一行，``permissions`` 为权限码字符串数组（JSONB）；``is_custom``
     区分自定义（保存完整快照）与沿用默认（permissions 为空，读取时推导）。
     无外键约束，与现有授权表同风格，由应用层在 Key 生命周期内维护。
     """
 
     __tablename__ = "open_api_key_resource_permissions"
-    __table_args__ = {"schema": "platform"}
+    __table_args__ = {"schema": "ecosystem_management"}
 
     api_key_id = Column(String(64), primary_key=True)
     resource_key = Column(String(200), primary_key=True)
@@ -163,7 +163,7 @@ class OpenApiOperation(Base):
     """
 
     __tablename__ = "open_api_operations"
-    __table_args__ = {"schema": "platform"}
+    __table_args__ = {"schema": "ecosystem_management"}
 
     STATUS_PENDING = OP_STATUS_PENDING
     STATUS_RUNNING = OP_STATUS_RUNNING
@@ -205,7 +205,7 @@ class OpenApiKeyTaskBinding(Base):
     """
 
     __tablename__ = "open_api_key_task_bindings"
-    __table_args__ = {"schema": "platform"}
+    __table_args__ = {"schema": "ecosystem_management"}
 
     key_id = Column(String(64), primary_key=True)
     template_id = Column(String(64), primary_key=True)

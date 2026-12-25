@@ -11,14 +11,16 @@ import { SectionCard } from '@jonex/shared-lib';
 import type { OpenApiResourceType } from '@/api/openApiKeys';
 import type { CatalogKb, CatalogService } from '../useOpenApiCatalog';
 import {
+  boundKbIdsOfServices,
   canSwitchToInherited,
   defaultPermissionsForType,
+  isPermissionApplicableToType,
   parseResourceNodeKey,
   resourceDraftSummary,
   resourceNodeKey,
   sortPermissionCodes,
   syncReviewNodesWithGlobal,
-  toggleKbPairDraft,
+  toggleKbDraft,
   toggleServiceDraft,
   updateNodePermissions,
   type OpenApiResourceDraft,
@@ -53,9 +55,14 @@ interface ResourcePanelProps {
   baselineDraft?: OpenApiResourceDraft;
   /** 全量授权确认后的统一编排回调（由编辑器同步全选接口权限与资源授权） */
   onFullGrant?: () => void;
+  /** 隐藏「继承默认权限」页签，权限弹窗仅保留自定义权限（新建/编辑页使用） */
+  hideInheritMode?: boolean;
+  /** 继承态权限胶囊只展示数量，不展示「继承 · 」前缀（复核收窄页使用） */
+  hideInheritLabel?: boolean;
 }
 
 const EMPTY_META: PermissionMetaMap = new Map();
+const UNBOUND_GROUP_KEY = '__unbound_knowledge_bases__';
 
 type PermissionMode = 'inherit' | 'custom';
 
@@ -69,7 +76,7 @@ interface PermissionModalState {
   customSelected: string[];
 }
 
-/** 资源授权：按服务 / 知识库 / 服务-知识库三类规范节点维护接口权限 */
+/** 资源授权：按领域服务 / 知识库两类规范节点维护接口权限 */
 export default function ResourcePanel({
   services,
   knowledgeBases,
@@ -87,6 +94,8 @@ export default function ResourcePanel({
   showFullGrant = true,
   baselineDraft,
   onFullGrant,
+  hideInheritMode = false,
+  hideInheritLabel = false,
 }: ResourcePanelProps) {
   const { t } = useTranslation();
   const [search, setSearch] = useState('');
@@ -110,16 +119,12 @@ export default function ResourcePanel({
   );
   const query = search.trim().toLowerCase();
 
-  const selectedPairSet = useMemo(() => {
+  const selectedKbIds = useMemo(() => {
     const set = new Set<string>();
     Object.keys(nodes).forEach((key) => {
       const parsed = parseResourceNodeKey(key);
-      if (
-        parsed.resourceType === 'service_kb' &&
-        parsed.serviceId &&
-        parsed.knowledgeBaseId
-      ) {
-        set.add(`${parsed.serviceId}::${parsed.knowledgeBaseId}`);
+      if (parsed.resourceType === 'knowledge_base' && parsed.knowledgeBaseId) {
+        set.add(parsed.knowledgeBaseId);
       }
     });
     return set;
@@ -129,7 +134,9 @@ export default function ResourcePanel({
     const set = new Set<string>();
     Object.keys(nodes).forEach((key) => {
       const parsed = parseResourceNodeKey(key);
-      if (parsed.serviceId) set.add(parsed.serviceId);
+      if (parsed.resourceType === 'service' && parsed.serviceId) {
+        set.add(parsed.serviceId);
+      }
     });
     return set;
   }, [nodes]);
@@ -141,9 +148,16 @@ export default function ResourcePanel({
   // 目录返回的关联库即权威来源，不能再按另一份知识库清单过滤，否则会静默漏掉授权
   const boundKbIds = (service: CatalogService) => service.kb_ids;
   const serviceSelectedKbCount = (service: CatalogService) =>
-    boundKbIds(service).filter((kbId) =>
-      selectedPairSet.has(`${service.id}::${kbId}`),
-    ).length;
+    boundKbIds(service).filter((kbId) => selectedKbIds.has(kbId)).length;
+
+  const boundKbSet = useMemo(() => boundKbIdsOfServices(services), [services]);
+  const unboundKbs = useMemo(
+    () => knowledgeBases.filter((kb) => !boundKbSet.has(kb.id)),
+    [knowledgeBases, boundKbSet],
+  );
+  const selectedUnboundKbCount = unboundKbs.filter((kb) =>
+    selectedKbIds.has(kb.id),
+  ).length;
 
   const emit = (next: OpenApiResourceDraft, source?: 'manual' | 'full') => {
     if (disabled || readOnly) return;
@@ -162,23 +176,18 @@ export default function ResourcePanel({
       finalizeToggle(
         toggleServiceDraft(value, service, checked, defaultPermissions, permissionMeta, {
           baseline: narrowMode ? baselineDraft : undefined,
+          allServices: services,
         }),
       ),
     );
   };
 
-  const toggleKb = (serviceId: string, kbId: string, checked: boolean) => {
+  const toggleKb = (kbId: string, checked: boolean) => {
     emit(
       finalizeToggle(
-        toggleKbPairDraft(
-          value,
-          serviceId,
-          kbId,
-          checked,
-          defaultPermissions,
-          permissionMeta,
-          { baseline: narrowMode ? baselineDraft : undefined },
-        ),
+        toggleKbDraft(value, kbId, checked, defaultPermissions, permissionMeta, {
+          baseline: narrowMode ? baselineDraft : undefined,
+        }),
       ),
     );
   };
@@ -190,8 +199,9 @@ export default function ResourcePanel({
     selectableServices.forEach((service) => {
       service.kb_ids.forEach((kbId) => kbIds.add(kbId));
     });
+    unboundKbs.forEach((kb) => kbIds.add(kb.id));
     return kbIds.size;
-  }, [selectableServices]);
+  }, [selectableServices, unboundKbs]);
 
   const fullGrantPermissionCount = useMemo(
     () =>
@@ -208,7 +218,7 @@ export default function ResourcePanel({
       disabled ||
       readOnly ||
       narrowMode ||
-      selectableServices.length === 0 ||
+      (selectableServices.length === 0 && fullGrantKbCount === 0) ||
       !onFullGrant
     ) {
       return;
@@ -218,21 +228,33 @@ export default function ResourcePanel({
     setFullGrantAck(false);
   };
 
-  const isExpanded = (serviceId: string) =>
-    !!query || onlySelected || expanded.includes(serviceId);
-  const toggleExpanded = (serviceId: string) => {
+  const isExpanded = (key: string) => !!query || onlySelected || expanded.includes(key);
+  const toggleExpanded = (key: string) => {
     setExpanded((prev) =>
-      prev.includes(serviceId) ? prev.filter((id) => id !== serviceId) : [...prev, serviceId],
+      prev.includes(key) ? prev.filter((id) => id !== key) : [...prev, key],
     );
   };
+
+  const unboundGroupLabel = t('openApiKeys.resource.unboundGroup');
+  const visibleUnboundKbs = useMemo(() => {
+    const groupMatched = !!query && unboundGroupLabel.toLowerCase().includes(query);
+    return unboundKbs.filter((kb) => {
+      if (onlySelected && !selectedKbIds.has(kb.id)) return false;
+      if (!query || groupMatched) return true;
+      return kb.name.toLowerCase().includes(query);
+    });
+  }, [onlySelected, query, selectedKbIds, unboundGroupLabel, unboundKbs]);
+  const showUnboundGroup =
+    unboundKbs.length > 0 &&
+    (!query || unboundGroupLabel.toLowerCase().includes(query) ||
+      unboundKbs.some((kb) => kb.name.toLowerCase().includes(query))) &&
+    (!onlySelected || selectedUnboundKbCount > 0);
 
   const visibleKbIds = (service: CatalogService) => {
     const serviceSelected = selectedServiceIds.has(service.id);
     let ids = boundKbIds(service);
     if (onlySelected) {
-      ids = ids.filter((kbId) =>
-        serviceSelected && selectedPairSet.has(`${service.id}::${kbId}`),
-      );
+      ids = ids.filter((kbId) => serviceSelected && selectedKbIds.has(kbId));
     }
     if (query && !service.name.toLowerCase().includes(query)) {
       ids = ids.filter((kbId) => kbLabel(service, kbId).toLowerCase().includes(query));
@@ -262,8 +284,11 @@ export default function ResourcePanel({
       defaultPermissions,
       permissionMeta,
     );
-    const mode: PermissionMode = node.custom ? 'custom' : 'inherit';
-    const customSelected = mode === 'custom' ? [...node.permissions] : [...defaultCodes];
+    const mode: PermissionMode = hideInheritMode || node.custom ? 'custom' : 'inherit';
+    const nodeCodes = node.permissions.filter((code) =>
+      isPermissionApplicableToType(code, resourceType, permissionMeta),
+    );
+    const customSelected = mode === 'custom' ? [...nodeCodes] : [...defaultCodes];
     setPermissionModal({
       key,
       name,
@@ -282,20 +307,40 @@ export default function ResourcePanel({
     return !meta || (meta.implemented && meta.grantable);
   };
 
+  const isApplicablePermission = (
+    code: string,
+    resourceType: OpenApiResourceType,
+  ) => isPermissionApplicableToType(code, resourceType, permissionMeta);
+
   const modalOptions = (modal: PermissionModalState): string[] => {
     const defaultCodes = modalDefaultCodes(modal);
     if (modal.mode === 'inherit') {
-      return sortPermissionCodes(defaultCodes.filter(isSelectablePermission), permissionMeta);
+      return sortPermissionCodes(
+        defaultCodes.filter(
+          (code) =>
+            isSelectablePermission(code) &&
+            isApplicablePermission(code, modal.resourceType),
+        ),
+        permissionMeta,
+      );
     }
     const node = nodes[modal.key];
     if (narrowMode) {
       return sortPermissionCodes(
-        (node?.permissions ?? []).filter(isSelectablePermission),
+        (node?.permissions ?? []).filter(
+          (code) =>
+            isSelectablePermission(code) &&
+            isApplicablePermission(code, modal.resourceType),
+        ),
         permissionMeta,
       );
     }
     return sortPermissionCodes(
-      [...defaultCodes, ...(node?.permissions ?? [])].filter(isSelectablePermission),
+      [...defaultCodes, ...(node?.permissions ?? [])].filter(
+        (code) =>
+          isSelectablePermission(code) &&
+          isApplicablePermission(code, modal.resourceType),
+      ),
       permissionMeta,
     );
   };
@@ -318,6 +363,7 @@ export default function ResourcePanel({
 
   const switchPermissionMode = (mode: PermissionMode) => {
     if (!permissionModal || permissionModal.mode === mode) return;
+    if (hideInheritMode && mode === 'inherit') return;
     if (mode === 'inherit') {
       const defaultCodes = resolveInheritSelection(permissionModal);
       if (!defaultCodes) return;
@@ -340,6 +386,15 @@ export default function ResourcePanel({
     if (!permissionModal) return;
     const defaultCodes = resolveInheritSelection(permissionModal);
     if (!defaultCodes) return;
+    if (hideInheritMode) {
+      setPermissionModal({
+        ...permissionModal,
+        mode: 'custom',
+        selected: defaultCodes,
+        customSelected: defaultCodes,
+      });
+      return;
+    }
     setPermissionModal({
       ...permissionModal,
       mode: 'inherit',
@@ -354,6 +409,7 @@ export default function ResourcePanel({
   const toggleModalPermission = (code: string, checked: boolean) => {
     setPermissionModal((prev) => {
       if (!prev || prev.mode === 'inherit') return prev;
+      if (checked && !isApplicablePermission(code, prev.resourceType)) return prev;
       if (checked && narrowMode) {
         const node = nodes[prev.key];
         if (!(node?.permissions ?? []).includes(code)) return prev;
@@ -401,14 +457,17 @@ export default function ResourcePanel({
       setPermissionModal(null);
       return;
     }
-    if (permissionModal.selected.length === 0) {
+    const selectedCodes = permissionModal.selected.filter((code) =>
+      isApplicablePermission(code, permissionModal.resourceType),
+    );
+    if (selectedCodes.length === 0) {
       message.warning(t('openApiKeys.resource.permissionRequired'));
       return;
     }
     if (narrowMode) {
       const node = nodes[permissionModal.key];
       const original = new Set(node?.permissions ?? []);
-      const extra = permissionModal.selected.filter((code) => !original.has(code));
+      const extra = selectedCodes.filter((code) => !original.has(code));
       if (extra.length > 0) {
         message.error(t('openApiKeys.errorReasons.resource_permission_not_subset'));
         return;
@@ -418,7 +477,7 @@ export default function ResourcePanel({
       updateNodePermissions(
         value,
         permissionModal.key,
-        permissionModal.selected,
+        selectedCodes,
         defaultCodes,
         permissionMeta,
         true,
@@ -475,10 +534,12 @@ export default function ResourcePanel({
       : t('openApiKeys.permissions.inheritTag');
     const capsuleText = isEmpty
       ? t('openApiKeys.resource.noApplicablePermissions')
-      : t('openApiKeys.resource.permissionCapsule', {
-          state: stateLabel,
-          count: effective.length,
-        });
+      : (hideInheritMode || hideInheritLabel) && !node.custom
+        ? t('openApiKeys.resource.permissionCount', { count: effective.length })
+        : t('openApiKeys.resource.permissionCapsule', {
+            state: stateLabel,
+            count: effective.length,
+          });
     const capsule = (
       <Button
         type="text"
@@ -505,56 +566,52 @@ export default function ResourcePanel({
     );
   };
 
-  const renderKbPermissions = (service: CatalogService, kbId: string) => {
-    const pairKey = resourceNodeKey('service_kb', service.id, kbId);
+  const renderKbPermissions = (kbId: string, kbName: string) => {
     const kbKey = resourceNodeKey('knowledge_base', null, kbId);
-    const serviceKbNode = nodes[pairKey];
     const kbNode = nodes[kbKey];
-    if (!serviceKbNode && !kbNode) return null;
-    const kbName = kbLabel(service, kbId);
+    if (!kbNode) return null;
     // 详情页左侧已勾选适用于该资源的接口权限时，继承态的权限文本与左侧重复，整组隐藏
-    const hideInheritedPair =
-      readOnly &&
-      !!serviceKbNode &&
-      !serviceKbNode.custom &&
-      defaultPermissionsForType('service_kb', defaultPermissions, permissionMeta).length > 0;
     const hideInheritedKb =
       readOnly &&
-      !!kbNode &&
       !kbNode.custom &&
       defaultPermissionsForType('knowledge_base', defaultPermissions, permissionMeta).length > 0;
-    // 组合权限暂无适用权限时隐藏整组，避免出现「组合权限 无适用权限」
-    const showPairGroup =
-      !!serviceKbNode && serviceKbNode.permissions.length > 0 && !hideInheritedPair;
-    const showKbGroup = !!kbNode && !hideInheritedKb;
-    if (!showPairGroup && !showKbGroup) return null;
+    if (hideInheritedKb) return null;
     return (
       <span className="open-api-key-editor-kb-permissions">
-        {showPairGroup && (
-          <span className="open-api-key-editor-permission-group">
-            <span className="open-api-key-editor-permission-label">
-              {t('openApiKeys.resource.pairPermissionLabel')}
-            </span>
-            {renderNodePermission(
-              pairKey,
-              'service_kb',
-              `${kbName} · ${t('openApiKeys.resource.pairPermissionLabel')}`,
-            )}
+        <span className="open-api-key-editor-permission-group">
+          <span className="open-api-key-editor-permission-label">
+            {t('openApiKeys.resource.kbPermissionLabel')}
           </span>
-        )}
-        {showKbGroup && (
-          <span className="open-api-key-editor-permission-group">
-            <span className="open-api-key-editor-permission-label">
-              {t('openApiKeys.resource.kbPermissionLabel')}
-            </span>
-            {renderNodePermission(
-              kbKey,
-              'knowledge_base',
-              `${kbName} · ${t('openApiKeys.resource.kbPermissionLabel')}`,
-            )}
-          </span>
-        )}
+          {renderNodePermission(
+            kbKey,
+            'knowledge_base',
+            `${kbName} · ${t('openApiKeys.resource.kbPermissionLabel')}`,
+          )}
+        </span>
       </span>
+    );
+  };
+
+  const renderKbRow = (kbId: string, kbName: string, extraDisabled = false) => {
+    const kbKey = resourceNodeKey('knowledge_base', null, kbId);
+    const granted = selectedKbIds.has(kbId);
+    const originallySelected = narrowMode ? !!baselineDraft?.nodes[kbKey] : true;
+    return (
+      <div className="open-api-key-editor-kb-row" key={kbId}>
+        <Checkbox
+          checked={granted}
+          disabled={
+            disabled ||
+            readOnly ||
+            extraDisabled ||
+            (narrowMode && !granted && !originallySelected)
+          }
+          onChange={(event) => toggleKb(kbId, event.target.checked)}
+        >
+          {kbName}
+        </Checkbox>
+        {renderKbPermissions(kbId, kbName)}
+      </div>
     );
   };
 
@@ -613,7 +670,11 @@ export default function ResourcePanel({
             <Tooltip title={t('openApiKeys.resource.fullGrantHint')}>
               <Button
                 size="small"
-                disabled={disabled || incomplete || selectableServices.length === 0}
+                disabled={
+                  disabled ||
+                  incomplete ||
+                  (selectableServices.length === 0 && fullGrantKbCount === 0)
+                }
                 onClick={() => {
                   setFullGrantAck(false);
                   setFullGrantOpen(true);
@@ -633,7 +694,7 @@ export default function ResourcePanel({
         </div>
 
         <div className="open-api-key-editor-list">
-          {rows.length === 0 ? (
+          {rows.length === 0 && !showUnboundGroup ? (
             <div className="open-api-key-editor-empty">
               {t('openApiKeys.resource.empty')}
               {onReload && (
@@ -649,7 +710,8 @@ export default function ResourcePanel({
               )}
             </div>
           ) : (
-            rows.map((service) => {
+            <>
+              {rows.map((service) => {
               const selected = selectedServiceIds.has(service.id);
               const kbIds = visibleKbIds(service);
               const boundCount = boundKbIds(service).length;
@@ -719,39 +781,57 @@ export default function ResourcePanel({
                           {t('openApiKeys.resource.emptyKbs')}
                         </div>
                       ) : (
-                        kbIds.map((kbId) => {
-                          const pairKey = `${service.id}::${kbId}`;
-                          const pairNodeKey = resourceNodeKey('service_kb', service.id, kbId);
-                          const granted = selectedPairSet.has(pairKey);
-                          const originallySelected = narrowMode
-                            ? !!baselineDraft?.nodes[pairNodeKey]
-                            : true;
-                          return (
-                            <div className="open-api-key-editor-kb-row" key={kbId}>
-                              <Checkbox
-                                checked={granted}
-                                disabled={
-                                  disabled ||
-                                  readOnly ||
-                                  !selected ||
-                                  (narrowMode && !granted && !originallySelected)
-                                }
-                                onChange={(event) =>
-                                  toggleKb(service.id, kbId, event.target.checked)
-                                }
-                              >
-                                {kbLabel(service, kbId)}
-                              </Checkbox>
-                              {renderKbPermissions(service, kbId)}
-                            </div>
-                          );
-                        })
+                        kbIds.map((kbId) =>
+                          renderKbRow(kbId, kbLabel(service, kbId), !selected),
+                        )
                       )}
                     </div>
                   )}
                 </div>
               );
-            })
+            })}
+              {showUnboundGroup && (
+                <div className="open-api-key-editor-unbound-group">
+                  <div className="open-api-key-editor-row open-api-key-editor-unbound-row">
+                    <Button
+                      type="text"
+                      size="small"
+                      className="open-api-key-editor-chevron"
+                      icon={
+                        <CaretRightOutlined
+                          rotate={isExpanded(UNBOUND_GROUP_KEY) ? 90 : 0}
+                          style={{ transition: 'transform 0.15s' }}
+                        />
+                      }
+                      onClick={() => toggleExpanded(UNBOUND_GROUP_KEY)}
+                      disabled={disabled}
+                    />
+                    <Tooltip title={t('openApiKeys.resource.unboundHint')}>
+                      <span className="open-api-key-editor-row-name">
+                        {unboundGroupLabel}
+                      </span>
+                    </Tooltip>
+                    <span className="open-api-key-editor-count">
+                      {t('openApiKeys.resource.unboundCount', {
+                        selected: selectedUnboundKbCount,
+                        total: unboundKbs.length,
+                      })}
+                    </span>
+                  </div>
+                  {isExpanded(UNBOUND_GROUP_KEY) && (
+                    <div className="open-api-key-editor-kb-list">
+                      {visibleUnboundKbs.length === 0 ? (
+                        <div className="open-api-key-editor-empty">
+                          {t('openApiKeys.resource.unboundEmpty')}
+                        </div>
+                      ) : (
+                        visibleUnboundKbs.map((kb) => renderKbRow(kb.id, kb.name))
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
           )}
         </div>
       </SectionCard>
@@ -786,9 +866,11 @@ export default function ResourcePanel({
                   switchPermissionMode(event.target.value as PermissionMode)
                 }
               >
-                <Radio.Button value="inherit">
-                  {t('openApiKeys.resource.permissionModeInherit')}
-                </Radio.Button>
+                {!hideInheritMode && (
+                  <Radio.Button value="inherit">
+                    {t('openApiKeys.resource.permissionModeInherit')}
+                  </Radio.Button>
+                )}
                 <Radio.Button value="custom">
                   {t('openApiKeys.resource.permissionModeCustom')}
                 </Radio.Button>

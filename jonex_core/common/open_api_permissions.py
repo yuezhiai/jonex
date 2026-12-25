@@ -1,6 +1,6 @@
 """开放 API 接口权限目录 —— 唯一事实来源。
 
-6 类 23 项接口权限、「资源范围 → 锚点类型」唯一映射与「运行时动作 → 权限码」
+6 类 26 项接口权限、「资源范围 → 锚点类型」唯一映射与「运行时动作 → 权限码」
 映射集中在这里。本模块必须留在 ``jonex_core/common``：knowledge_base 与
 data_governance 镜像都不含 platform 代码，放到能力目录会 ImportError。
 
@@ -36,30 +36,29 @@ class PermissionCategory:
 
 
 #: 权限可作用的资源范围值域，按固定顺序输出。
+#: 资源树只有领域服务与知识库两层；不存在组合权限(service_kb)范围。
 RESOURCE_SCOPE_ORDER: tuple[str, ...] = (
     "space",
     "service",
     "knowledge_base",
-    "service_kb",
     "ontology",
     "data_source",
     "task",
 )
 
 #: 资源锚点类型：权限落地到哪类资源节点或 Key 空间。
-#: ``key_space`` 不落资源树，按 Key 所属空间判定；其余三类即现有资源树节点。
-AnchorKind = Literal["service", "knowledge_base", "service_kb", "key_space"]
+#: ``key_space`` 不落资源树，按 Key 所属空间判定；其余两类即现有资源树节点。
+AnchorKind = Literal["service", "knowledge_base", "key_space"]
 
 #: 资源锚点类型值域（唯一集合）。
 ANCHOR_KINDS: tuple[AnchorKind, ...] = (
     "service",
     "knowledge_base",
-    "service_kb",
     "key_space",
 )
 
 #: 现有资源树节点对应的锚点类型（``key_space`` 不在资源树中）。
-_RESOURCE_TREE_ANCHORS = frozenset({"service", "knowledge_base", "service_kb"})
+_RESOURCE_TREE_ANCHORS = frozenset({"service", "knowledge_base"})
 
 #: 「资源范围 → 资源锚点」唯一映射：本体与数据源权限锚定知识库节点，
 #: 空间/任务权限锚定 Key 空间，不扩展资源树节点。键集合必须与
@@ -68,7 +67,6 @@ SCOPE_ANCHOR_KINDS: Mapping[str, AnchorKind] = MappingProxyType({
     "space": "key_space",
     "service": "service",
     "knowledge_base": "knowledge_base",
-    "service_kb": "service_kb",
     "ontology": "knowledge_base",
     "data_source": "knowledge_base",
     "task": "key_space",
@@ -90,7 +88,7 @@ CONFIRMATION_FLAG_ORDER: tuple[str, ...] = (
 
 @dataclass(frozen=True)
 class PermissionDefinition:
-    """单个接口权限项（23 项之一）。
+    """单个接口权限项（26 项之一）。
 
     ``resource_scopes`` 记录权限允许作用的资源范围；``risk_level`` 取值
     ``normal`` 或 ``high``；``implemented`` 表示当前是否已有可运行的对外动作；
@@ -146,28 +144,36 @@ CATEGORIES: tuple[PermissionCategory, ...] = (
     ),
 )
 
-#: 23 个权限项，按「分类 order → 项 order」排列。
+#: 26 个权限项，按「分类 order → 项 order」排列。
 #: resource_scopes / risk_level / implemented 按资源授权领域模型的元数据表填写。
 PERMISSIONS: tuple[PermissionDefinition, ...] = (
-    # 知识资源 (5)
+    # 知识资源 (6)
     PermissionDefinition(
         "knowledge.resource_read", "knowledge_resource",
         "openApi.permission.knowledge_resource.resource_read", 1,
-        resource_scopes=("space", "service", "knowledge_base"),
+        resource_scopes=("service", "knowledge_base"),
         risk_level="normal",
         implemented=True,
     ),
     PermissionDefinition(
+        "knowledge.kb_create", "knowledge_resource",
+        "openApi.permission.knowledge_resource.kb_create", 2,
+        resource_scopes=("space",),
+        risk_level="high",
+        confirmation_flags=("high_risk", "write"),
+        implemented=True,
+    ),
+    PermissionDefinition(
         "knowledge.kb_manage", "knowledge_resource",
-        "openApi.permission.knowledge_resource.kb_manage", 2,
-        resource_scopes=("space", "knowledge_base"),
+        "openApi.permission.knowledge_resource.kb_manage", 3,
+        resource_scopes=("knowledge_base",),
         risk_level="high",
         confirmation_flags=("high_risk", "write"),
         implemented=True,
     ),
     PermissionDefinition(
         "document.write", "knowledge_resource",
-        "openApi.permission.knowledge_resource.document_write", 3,
+        "openApi.permission.knowledge_resource.document_write", 4,
         resource_scopes=("knowledge_base",),
         risk_level="high",
         implemented=True,
@@ -175,7 +181,7 @@ PERMISSIONS: tuple[PermissionDefinition, ...] = (
     ),
     PermissionDefinition(
         "document.delete", "knowledge_resource",
-        "openApi.permission.knowledge_resource.document_delete", 4,
+        "openApi.permission.knowledge_resource.document_delete", 5,
         resource_scopes=("knowledge_base",),
         risk_level="high",
         implemented=True,
@@ -183,7 +189,7 @@ PERMISSIONS: tuple[PermissionDefinition, ...] = (
     ),
     PermissionDefinition(
         "document.restore", "knowledge_resource",
-        "openApi.permission.knowledge_resource.document_restore", 5,
+        "openApi.permission.knowledge_resource.document_restore", 6,
         resource_scopes=("knowledge_base",),
         risk_level="high",
         implemented=True,
@@ -256,14 +262,14 @@ PERMISSIONS: tuple[PermissionDefinition, ...] = (
     PermissionDefinition(
         "data_source.read", "data_access",
         "openApi.permission.data_access.read", 1,
-        resource_scopes=("space", "knowledge_base", "data_source"),
+        resource_scopes=("knowledge_base", "data_source"),
         risk_level="normal",
         implemented=True,
     ),
     PermissionDefinition(
         "data_source.manage", "data_access",
         "openApi.permission.data_access.manage", 2,
-        resource_scopes=("space", "knowledge_base", "data_source"),
+        resource_scopes=("knowledge_base", "data_source"),
         risk_level="high",
         confirmation_flags=("high_risk", "write"),
         implemented=True,
@@ -271,12 +277,12 @@ PERMISSIONS: tuple[PermissionDefinition, ...] = (
     PermissionDefinition(
         "data_source.sync", "data_access",
         "openApi.permission.data_access.sync", 3,
-        resource_scopes=("space", "data_source", "knowledge_base"),
+        resource_scopes=("data_source", "knowledge_base"),
         risk_level="high",
         confirmation_flags=("high_risk", "write"),
         implemented=True,
     ),
-    # 知识服务 (5)
+    # 知识服务 (7)
     PermissionDefinition(
         "service.read", "knowledge_service",
         "openApi.permission.knowledge_service.service_read", 1,
@@ -285,30 +291,45 @@ PERMISSIONS: tuple[PermissionDefinition, ...] = (
         implemented=True,
     ),
     PermissionDefinition(
+        "service.create", "knowledge_service",
+        "openApi.permission.knowledge_service.service_create", 2,
+        resource_scopes=("space",),
+        risk_level="high",
+        confirmation_flags=("high_risk", "write"),
+        implemented=True,
+    ),
+    PermissionDefinition(
         "service.manage", "knowledge_service",
-        "openApi.permission.knowledge_service.service_manage", 2,
-        resource_scopes=("space", "service", "knowledge_base"),
+        "openApi.permission.knowledge_service.service_manage", 3,
+        resource_scopes=("service",),
         risk_level="high",
         confirmation_flags=("high_risk", "write"),
         implemented=True,
     ),
     PermissionDefinition(
         "knowledge.search_qa", "knowledge_service",
-        "openApi.permission.knowledge_service.search_qa", 3,
-        resource_scopes=("service_kb",),
+        "openApi.permission.knowledge_service.search_qa", 4,
+        resource_scopes=("service",),
         risk_level="normal",
         implemented=True,
     ),
     PermissionDefinition(
         "knowledge.review", "knowledge_service",
-        "openApi.permission.knowledge_service.review", 4,
+        "openApi.permission.knowledge_service.review", 5,
         resource_scopes=("knowledge_base",),
         risk_level="normal",
     ),
     PermissionDefinition(
         "knowledge.ask_data", "knowledge_service",
-        "openApi.permission.knowledge_service.ask_data", 5,
-        resource_scopes=("space", "knowledge_base", "service_kb", "data_source"),
+        "openApi.permission.knowledge_service.ask_data", 6,
+        resource_scopes=("service",),
+        risk_level="normal",
+        implemented=True,
+    ),
+    PermissionDefinition(
+        "knowledge.tracking", "knowledge_service",
+        "openApi.permission.knowledge_service.tracking", 7,
+        resource_scopes=("knowledge_base",),
         risk_level="normal",
         implemented=True,
     ),
@@ -335,7 +356,7 @@ PERMISSIONS_BY_CODE: Mapping[str, PermissionDefinition] = MappingProxyType(
     {permission.code: permission for permission in PERMISSIONS}
 )
 
-#: 全部 23 个权限码。
+#: 全部 26 个权限码。
 PERMISSION_CODES: frozenset[str] = frozenset(PERMISSIONS_BY_CODE)
 
 #: 高风险权限码集合（``risk_level == "high"``）。
@@ -404,7 +425,7 @@ def anchor_kinds_for_permission(permission_code: str) -> frozenset[AnchorKind]:
 def applicable_permissions_for_resource_type(resource_type: str) -> frozenset[str]:
     """返回某资源树节点类型适用的权限码集合（复用锚点唯一映射）。
 
-    - ``service`` / ``knowledge_base`` / ``service_kb`` 为现有资源树节点；
+    - ``service`` / ``knowledge_base`` 为现有资源树节点；
     - ``ontology`` / ``data_source`` 范围映射到 ``knowledge_base`` 锚点，
       因此本体/数据源权限自然落入知识库节点适用集合；
     - ``space`` / ``task`` 映射到 ``key_space``，不落资源树；
@@ -438,14 +459,6 @@ def _resource_key_for_snapshot_item(item: MappingABC) -> Optional[str]:
         and knowledge_base_id
     ):
         return f"knowledge_base:{knowledge_base_id}"
-    if (
-        resource_type == "service_kb"
-        and isinstance(service_id, str)
-        and service_id
-        and isinstance(knowledge_base_id, str)
-        and knowledge_base_id
-    ):
-        return f"service_kb:{service_id}::{knowledge_base_id}"
     return None
 
 
@@ -591,10 +604,11 @@ CATEGORY_DISPLAY_NAMES: Mapping[str, Mapping[str, str]] = _ReadOnlyDict({
     "task_center": _bilingual("任务中心", "Task Center"),
 })
 
-#: 23 个权限项 → 中英文展示名（只读，JSON 友好）。
+#: 26 个权限项 → 中英文展示名（只读，JSON 友好）。
 PERMISSION_DISPLAY_NAMES: Mapping[str, Mapping[str, str]] = _ReadOnlyDict({
-    # 知识资源 (5)
+    # 知识资源 (6)
     "knowledge.resource_read": _bilingual("知识资源读取", "Knowledge resource read"),
+    "knowledge.kb_create": _bilingual("创建知识库", "Create knowledge base"),
     "knowledge.kb_manage": _bilingual("知识库管理", "Knowledge base management"),
     "document.write": _bilingual("文档写入", "Document write"),
     "document.delete": _bilingual("文档删除", "Document delete"),
@@ -613,12 +627,14 @@ PERMISSION_DISPLAY_NAMES: Mapping[str, Mapping[str, str]] = _ReadOnlyDict({
     "data_source.read": _bilingual("数据源读取", "Data source read"),
     "data_source.manage": _bilingual("数据源管理", "Data source management"),
     "data_source.sync": _bilingual("数据接入与同步", "Data ingestion and sync"),
-    # 知识服务 (5)
+    # 知识服务 (7)
     "service.read": _bilingual("领域服务读取", "Domain service read"),
+    "service.create": _bilingual("创建领域服务", "Create domain service"),
     "service.manage": _bilingual("领域服务管理", "Domain service management"),
     "knowledge.search_qa": _bilingual("知识检索与问答", "Knowledge retrieval and Q&A"),
     "knowledge.review": _bilingual("智能审核", "Intelligent review"),
     "knowledge.ask_data": _bilingual("智能问数", "Intelligent data query"),
+    "knowledge.tracking": _bilingual("情况追踪", "Situation tracking"),
     # 任务中心 (2)
     "task.read": _bilingual("任务读取", "Task read"),
     "task.execute": _bilingual("任务执行与控制", "Task execution and control"),
@@ -640,13 +656,23 @@ def order_permission_codes(codes: Iterable[str]) -> list[str]:
     return known + unknown
 
 
-def permission_for_runtime_action(action: str) -> Optional[str]:
+def permission_for_runtime_action(
+    action: str, operation: Optional[str] = None
+) -> Optional[str]:
     """返回运行时动作所需的权限码；未知动作 fail-closed 抛 ``KeyError``。
 
     动态权限动作（如 ``open_api_issue_intent``）返回 ``None``，调用方必须
-    显式解析目标动作后再校验，不能把它当作「无需权限」。
+    显式解析目标动作后再校验，不能把它当作「无需权限」。传入 ``operation``
+    时优先命中动作契约里的 operation 覆盖表（如 create 走空间级创建权限）；
+    未命中或 operation 缺失时回落到动作默认权限码。
     """
-    return runtime_action_spec(action).permission_code
+    spec = runtime_action_spec(action)
+    if isinstance(operation, str):
+        normalized = operation.strip().lower()
+        for op, code in spec.operation_permission_codes:
+            if op == normalized:
+                return code
+    return spec.permission_code
 
 
 __all__ = [

@@ -11,7 +11,7 @@ export interface PermissionCatalogData {
 
 const EMPTY: PermissionCatalogData = { categories: [], total: 0 };
 
-/** 接口权限目录：6 类 23 项，展示名由后端按当前语言下发 */
+/** 接口权限目录：展示名与适用资源范围由后端按当前语言下发 */
 export default function useOpenApiPermissionCatalog(enabled = true, locale?: string) {
   const [data, setData] = useState<PermissionCatalogData>(EMPTY);
   const [loading, setLoading] = useState(enabled);

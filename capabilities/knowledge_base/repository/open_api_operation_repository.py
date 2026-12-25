@@ -1,14 +1,14 @@
-"""开放 API 异步任务凭据（``platform.open_api_operations``）的 KB 侧仓储。
+"""开放 API 异步任务凭据（``ecosystem_management.open_api_operations``）的 KB 侧仓储。
 
 ⚠️ **为什么用 Core Table 而不是 ORM 模型**：知识库镜像不包含
-``capabilities/platform``（见 ``deploy/docker/capability.Dockerfile`` 与
-``evolution/audit.py`` 的同类说明），而 platform 侧已经有一个同表的 ORM 模型。
+``capabilities/business_domain``（见 ``deploy/docker/capability.Dockerfile`` 与
+``evolution/audit.py`` 的同类说明），而生态管理能力侧已经有一个同表的 ORM 模型。
 如果再声明一个同名的 declarative 映射，**同一个进程里同时 import 两边**
 （测试套件就是这种进程）会撞 SQLAlchemy 的「表已定义」错误。这里用独立的
 ``MetaData`` + Core ``Table``，不注册进全局 ``Base.metadata``，两边可以共存。
 
-表本身由 ``deploy/postgres/migrations/002_platform.sql`` 创建，两个能力共享
-同一个数据库、不同 schema。列名与 platform 模型必须保持一致；守卫见
+表本身由 ``deploy/postgres/migrations/013_ecosystem_management.sql`` 创建，两个能力
+共享同一个数据库、不同 schema。列名与生态管理能力模型必须保持一致；守卫见
 ``tests/unit/test_open_api_operation.py`` 的列集断言。
 """
 from __future__ import annotations
@@ -45,7 +45,7 @@ from jonex_core.common.open_api_operation import (
 )
 from jonex_core.common.tenant import require_tenant
 
-_open_api_metadata = MetaData(schema="platform")
+_open_api_metadata = MetaData(schema="ecosystem_management")
 
 open_api_operations = Table(
     "open_api_operations",

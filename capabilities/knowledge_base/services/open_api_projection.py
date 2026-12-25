@@ -104,8 +104,10 @@ def _absolute_asset_view_url(
     """平台短链绝对化。
 
     只接受平台相对路径（``/`` 开头、非 ``//`` 协议相对）；其它形态（对象存储
-    直链、带 scheme 的外部地址）一律丢弃。没有可用基址时保留相对路径——安全上
-    不构成原文直链泄露，调用方可用自己的网关基址拼接。
+    直链、带 scheme 的外部地址）一律丢弃。``public_base_url`` 由调用方通过
+    ``resolve_open_api_base_url()`` 解析并归一化后传入；为 ``None``（未配置 /
+    空串 / 非法）时保留相对路径——安全上不构成原文直链泄露，调用方可用自己的
+    网关基址拼接。
     """
     if not isinstance(candidate, str):
         return None

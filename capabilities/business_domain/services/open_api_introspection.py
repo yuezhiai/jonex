@@ -34,20 +34,35 @@ from typing import Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from capabilities.platform.models.open_api_key import OpenApiKey
-from capabilities.platform.repository.open_api_key_repository import (
+from capabilities.business_domain.models.open_api_key import OpenApiKey
+from capabilities.business_domain.models.open_api_tenant_super_key import (
+    KEY_KIND_NORMAL,
+    KEY_KIND_TENANT_SUPER_ADMIN,
+    OpenApiTenantSuperKey,
+    OpenApiTenantSuperKeySecret,
+)
+from capabilities.business_domain.repository.open_api_key_repository import (
     OpenApiKbGrantRepository,
     OpenApiKeyRepository,
     OpenApiPermissionRepository,
     OpenApiResourcePermissionRepository,
     OpenApiServiceGrantRepository,
 )
-from capabilities.platform.services.open_api_resource_permissions import (
+from capabilities.business_domain.repository.open_api_tenant_super_key_repository import (
+    OpenApiTenantSuperKeyRepository,
+    OpenApiTenantSuperKeySecretRepository,
+)
+from capabilities.business_domain.services.open_api_resource_permissions import (
     MODEL_RESOURCE,
     add_custom_flags,
     rows_to_snapshot,
 )
+from capabilities.business_domain.services.open_api_super_key_audit import (
+    build_super_key_audit_entry,
+)
+from jonex_core.common.open_api_contract import SUPER_KEY_PERMISSION_MODEL
 from jonex_core.common.open_api_permissions import (
+    PERMISSION_CODES,
     RUNTIME_COMPAT_PERMISSION_CODES,
     order_permission_codes,
 )
@@ -60,6 +75,8 @@ KEY_REVOKED = "KEY_REVOKED"
 KEY_EXPIRED = "KEY_EXPIRED"
 KEY_DISABLED = "KEY_DISABLED"
 TENANT_DISABLED = "TENANT_DISABLED"
+#: 超管 Key 专用：租户当前不存在任何可用 tenant:admin 用户（对外统一 401）
+TENANT_ADMIN_ABSENT = "TENANT_ADMIN_ABSENT"
 STATUS_ACTIVE = "active"
 
 #: ``hash_mcp_key()`` 产出的小写十六进制 HMAC-SHA256（64 字符）
@@ -122,6 +139,69 @@ def _build_grants(
     return payload
 
 
+async def _introspect_super_key(
+    session: AsyncSession, secret: OpenApiTenantSuperKeySecret
+) -> dict:
+    """超管 Key 判定链：secret 有效性 → 逻辑 Key 状态 → 租户可用 → 租户管理员存在。
+
+    租户无可用 tenant:admin 时持久化自动停用（D6）：后续即便新管理员出现也保持
+    disabled，直到管理员手动启用并记审计。
+    """
+    if not OpenApiTenantSuperKeySecret.is_usable(secret):
+        return _denied(KEY_INVALID)
+    key_repo = OpenApiTenantSuperKeyRepository(session)
+    key = await key_repo.get_by_id_any(secret.key_id)
+    if key is None or key.is_deleted:
+        return _denied(KEY_INVALID)
+
+    status = OpenApiTenantSuperKey._derive_status(key)
+    if status != STATUS_ACTIVE:
+        return _denied(_STATUS_TO_REASON.get(status, KEY_INVALID))
+
+    if not await is_tenant_active(key.tenant_id, session=session):
+        return _denied(TENANT_DISABLED)
+
+    if not await key_repo.has_usable_tenant_admin(key.tenant_id):
+        await key_repo.mark_auto_disabled(key)
+        try:
+            from jonex_core.common.audit import emit_audit
+
+            await emit_audit(
+                build_super_key_audit_entry(
+                    action="tenant_super_admin_key.auto_disable",
+                    tenant_id=key.tenant_id,
+                    outcome="SUCCESS",
+                    username="system",
+                    ip=None,
+                    actor_source="system",
+                    key_id=key.id,
+                    key_prefix=secret.key_prefix,
+                    request_params={"reason": TENANT_ADMIN_ABSENT},
+                ),
+                sync=False,
+            )
+        except Exception:  # noqa: BLE001 - 自动停用已生效，审计旁路失败不改变判定
+            pass
+        return _denied(TENANT_ADMIN_ABSENT)
+
+    return {
+        "key_id": key.id,
+        "tenant_id": key.tenant_id,
+        "key_kind": KEY_KIND_TENANT_SUPER_ADMIN,
+        "is_tenant_super_admin": True,
+        # 超管 Key 不绑定单一空间：由请求路径/服务实时确定空间。
+        "space_id": None,
+        "status": STATUS_ACTIVE,
+        "grants": {
+            "services": {},
+            "knowledge_bases": {},
+            "permissions": order_permission_codes(PERMISSION_CODES),
+            "permissions_initialized": True,
+            "permission_model": SUPER_KEY_PERMISSION_MODEL,
+        },
+    }
+
+
 async def introspect_api_key(session: AsyncSession, key_hash: Optional[str]) -> dict:
     """按哈希自省开放 API Key；任意一步不通过即短路返回判定结果。
 
@@ -139,6 +219,14 @@ async def introspect_api_key(session: AsyncSession, key_hash: Optional[str]) -> 
     normalized = key_hash.strip().lower()
     if not _KEY_HASH_PATTERN.fullmatch(normalized):
         return _denied(KEY_INVALID)
+
+    # 超管 Key 独立表按 secret 哈希单点命中；前缀虽不同，但自省只拿到哈希，
+    # 因此先查超管 secret 表，未命中再走普通 Key 表。
+    super_secret = await OpenApiTenantSuperKeySecretRepository(
+        session
+    ).get_by_key_hash(normalized)
+    if super_secret is not None:
+        return await _introspect_super_key(session, super_secret)
 
     key = await OpenApiKeyRepository(session).get_by_key_hash(normalized)
     if key is None or key.is_deleted:
@@ -175,6 +263,8 @@ async def introspect_api_key(session: AsyncSession, key_hash: Optional[str]) -> 
     return {
         "key_id": key.id,
         "tenant_id": key.tenant_id,
+        "key_kind": KEY_KIND_NORMAL,
+        "is_tenant_super_admin": False,
         # Key 所属领域空间：Sidecar 据此在运行时与资源当前空间比对，
         # 资源被迁出 Key 空间后授权快照即失效。
         "space_id": key.space_id,
@@ -197,6 +287,7 @@ __all__ = [
     "KEY_MISSING",
     "KEY_REVOKED",
     "STATUS_ACTIVE",
+    "TENANT_ADMIN_ABSENT",
     "TENANT_DISABLED",
     "introspect_api_key",
 ]

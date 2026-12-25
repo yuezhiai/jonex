@@ -89,7 +89,9 @@ export default function OpenApiKeyDetail() {
     };
   }, [canView, keyId, reloadToken, t]);
 
-  const catalog = useOpenApiCatalog(record?.space_id ?? null, locale);
+  const catalog = useOpenApiCatalog(record?.space_id ?? null, locale, {
+    includeAllKbs: true,
+  });
   const permissionCatalog = useOpenApiPermissionCatalog(!!record, locale);
   const permissionNameMap = useMemo(
     () => buildPermissionNameMap(permissionCatalog.categories),
@@ -107,28 +109,11 @@ export default function OpenApiKeyDetail() {
     () => (record ? draftFromKey(record, permissionCodes, permissionMetaMap) : EMPTY_DRAFT),
     [record, permissionCodes, permissionMetaMap],
   );
-  const kbNameMap = useMemo(
-    () => new Map(catalog.knowledgeBases.map((kb) => [kb.id, kb.name])),
-    [catalog.knowledgeBases],
-  );
-  const grantedKbByService = useMemo(() => {
-    const map = new Map<string, string[]>();
-    Object.keys(resourceDraft.nodes).forEach((key) => {
-      const parsed = parseResourceNodeKey(key);
-      if (parsed.resourceType !== 'service_kb' || !parsed.serviceId || !parsed.knowledgeBaseId) {
-        return;
-      }
-      const list = map.get(parsed.serviceId) ?? [];
-      if (!list.includes(parsed.knowledgeBaseId)) list.push(parsed.knowledgeBaseId);
-      map.set(parsed.serviceId, list);
-    });
-    return map;
-  }, [resourceDraft]);
   const grantedServiceIds = useMemo(() => {
     const ids = new Set<string>();
     Object.keys(resourceDraft.nodes).forEach((key) => {
       const parsed = parseResourceNodeKey(key);
-      if (parsed.serviceId) ids.add(parsed.serviceId);
+      if (parsed.resourceType === 'service' && parsed.serviceId) ids.add(parsed.serviceId);
     });
     return ids;
   }, [resourceDraft]);
@@ -136,7 +121,9 @@ export default function OpenApiKeyDetail() {
     const ids = new Set<string>();
     Object.keys(resourceDraft.nodes).forEach((key) => {
       const parsed = parseResourceNodeKey(key);
-      if (parsed.knowledgeBaseId) ids.add(parsed.knowledgeBaseId);
+      if (parsed.resourceType === 'knowledge_base' && parsed.knowledgeBaseId) {
+        ids.add(parsed.knowledgeBaseId);
+      }
     });
     return ids;
   }, [resourceDraft]);
@@ -151,50 +138,26 @@ export default function OpenApiKeyDetail() {
   // 目录中的服务按实时绑定展示；历史授权里目录已缺失的服务/知识库也要保留，不能静默消失
   const { displayServices, missingServiceIds } = useMemo(() => {
     if (!record) return { displayServices: [] as CatalogService[], missingServiceIds: [] as string[] };
-    const services = catalog.services.map((service) => {
-      const granted = grantedKbByService.get(service.id) ?? [];
-      const extra = granted.filter((kbId) => !service.kb_ids.includes(kbId));
-      if (extra.length === 0) return service;
-      const kbPairs = service.kb_pairs.slice();
-      extra.forEach((kbId) => {
-        kbPairs.push({ id: kbId, name: kbNameMap.get(kbId) ?? kbId });
-      });
-      return {
-        ...service,
-        kb_ids: [...service.kb_ids, ...extra],
-        kb_pairs: kbPairs,
-      };
-    });
     const catalogIds = new Set(catalog.services.map((service) => service.id));
     const missing = Array.from(grantedServiceIds).filter((id) => !catalogIds.has(id));
-    const placeholders: CatalogService[] = missing.map((id) => {
-      const granted = grantedKbByService.get(id) ?? [];
-      return {
-        id,
-        name: id,
-        space_id: record.space_id ?? '',
-        space_name: catalog.spaceName,
-        service_status: 'inactive',
-        enabled: 0,
-        selectable: false,
-        kb_ids: granted,
-        kb_pairs: granted.map((kbId) => ({ id: kbId, name: kbNameMap.get(kbId) ?? kbId })),
-        access: null,
-        base_url: null,
-      };
-    });
+    const placeholders: CatalogService[] = missing.map((id) => ({
+      id,
+      name: id,
+      space_id: record.space_id ?? '',
+      space_name: catalog.spaceName,
+      service_status: 'inactive',
+      enabled: 0,
+      selectable: false,
+      kb_ids: [],
+      kb_pairs: [],
+      access: null,
+      base_url: null,
+    }));
     return {
-      displayServices: [...services, ...placeholders],
+      displayServices: [...catalog.services, ...placeholders],
       missingServiceIds: missing,
     };
-  }, [
-    catalog.services,
-    catalog.spaceName,
-    grantedKbByService,
-    grantedServiceIds,
-    kbNameMap,
-    record,
-  ]);
+  }, [catalog.services, catalog.spaceName, grantedServiceIds, record]);
 
   if (!canView) {
     return (

@@ -360,3 +360,32 @@
   padding-bottom: 0;
   border-bottom: 0;
 }
+
+/* ── 租户超管 API Key ── */
+.open-api-super-key-panel {
+  margin-bottom: 16px;
+  padding: 16px 20px;
+  border: 1px solid var(--yx-border-light);
+  border-radius: var(--yx-card-radius);
+  background: var(--yx-bg-card, var(--yx-bg-subtle));
+}
+
+.open-api-super-key-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.open-api-super-key-desc {
+  margin: 6px 0 12px;
+  font-size: 12px;
+}
+
+.open-api-super-key-state {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 120px;
+}

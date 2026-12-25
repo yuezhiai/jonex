@@ -8,12 +8,13 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Mapping, Optional
 
-from capabilities.platform.dtos.open_api_permission_catalog_dto import (
+from capabilities.business_domain.dtos.open_api_permission_catalog_dto import (
     OpenApiPermissionCatalogCategory,
     OpenApiPermissionCatalogItem,
     OpenApiPermissionCatalogResponse,
 )
-from capabilities.platform.services.open_api_docs_service import resolve_doc_locale
+from capabilities.business_domain.services.open_api_docs_service import resolve_doc_locale
+from jonex_core.common.open_api_contract import RUNTIME_ACTION_SPECS
 from jonex_core.common.open_api_permissions import (
     CATEGORIES,
     CATEGORY_DISPLAY_NAMES,
@@ -42,16 +43,18 @@ class OpenApiPermissionCatalogService:
     """组装接口权限目录（无状态、无写副作用）。"""
 
     def build_catalog(self, *, locale: Optional[str] = None) -> Dict[str, Any]:
-        """返回当前语言下的 6 类 23 项权限目录（JSON 可序列化）。"""
+        """返回当前语言下的 6 类 26 项权限目录（JSON 可序列化）。"""
         resolved_locale = resolve_doc_locale(locale)
 
         actions_by_permission: Dict[str, List[str]] = {}
         for action, permission_code in RUNTIME_ACTION_PERMISSIONS.items():
-            if permission_code is None:
-                # 动态权限动作（如 open_api_issue_intent）按目标动作校验，
-                # 不归属任何权限项，避免 None 混入目录。
-                continue
-            actions_by_permission.setdefault(permission_code, []).append(action)
+            if permission_code is not None:
+                actions_by_permission.setdefault(permission_code, []).append(action)
+            spec = RUNTIME_ACTION_SPECS[action]
+            for _operation, operation_code in spec.operation_permission_codes:
+                bucket = actions_by_permission.setdefault(operation_code, [])
+                if action not in bucket:
+                    bucket.append(action)
 
         items_by_category: Dict[str, List[OpenApiPermissionCatalogItem]] = {}
         for permission in PERMISSIONS:

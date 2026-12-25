@@ -24,6 +24,10 @@ from jonex_core.common.exceptions import (
 from jonex_core.common.i18n import translate
 from jonex_core.common.open_api_errors import map_internal_code
 from jonex_core.common.open_api_intent import require_intent_token
+from jonex_core.common.open_api_space_scope import (
+    validate_resource_id,
+    validate_space_id,
+)
 from jonex_core.common.open_api_operation import (
     OPERATION_TTL_DAYS,
     STATUS_FAILED,
@@ -88,6 +92,17 @@ _RELATION_UPDATE_FIELDS = frozenset({"relation_type", "attributes"})
 _ONTOLOGY_REASONING_LIMIT_MIN = 1
 _ONTOLOGY_REASONING_LIMIT_MAX = 1000
 _ONTOLOGY_REASONING_LIMIT_DEFAULT = 200
+#: 开放 API 推理试跑不接受自定义规则输入（只允许 rule_keys 引用已保存规则）。
+#: 键出现即拒绝（含显式 null/空值），fail-closed：公开契约未声明这些字段，
+#: 携带它们表明调用方意图传入自定义规则 AST，不得静默忽略。
+_ONTOLOGY_REASONING_CUSTOM_RULE_FIELDS = frozenset({
+    "rule_ast",
+    "rule",
+    "rule_mode",
+    "structured_rule",
+    "dsl",
+    "text",
+})
 _ONTOLOGY_INTERNAL_KEYS = frozenset({
     "tenant_id", "doc_ids", "raw_url", "storage_key", "file_path",
     "element_id", "neo4j_id", "internal_id",
@@ -242,6 +257,7 @@ async def manage_knowledge_base(
             data,
             action="open_api_manage_knowledge_base",
             permission="knowledge.kb_manage",
+            operation=operation,
         )
     )
     kb_service = KnowledgeInfoService()
@@ -273,7 +289,7 @@ async def manage_knowledge_base(
         raise ResourceNotFoundError(
             message=_err("err.open_api.kb_not_found", "知识库不存在")
         )
-    if runtime._is_resource_model(grants):
+    if runtime._uses_live_grants(grants):
         runtime._resource_require(
             grants,
             f"knowledge_base:{kb_id}",
@@ -335,21 +351,27 @@ async def get_service(
     context = runtime._require_context(request)
     grants = runtime._grants(context)
     runtime._require_action_permission(grants, "open_api_get_service")
-    key_space_id = str(context["open_api_key_space_id"])
     service_id = _require_nonblank(
         data, "service_id",
         _err("err.open_api.service_required", "缺少 service_id"),
     )
-    runtime._require_service_grant(grants, service_id, level="view")
-    if runtime._is_resource_model(grants):
+    if runtime._uses_live_grants(grants):
+        runtime._require_resource_service_member(
+            grants, service_id, action="open_api_get_service"
+        )
         runtime._resource_require(
             grants,
             f"service:{service_id}",
             "service.read",
             action="open_api_get_service",
         )
+    else:
+        runtime._require_service_grant(grants, service_id, level="view")
     service_space_id = await runtime._assert_service_available(tenant_id, service_id)
-    runtime._assert_key_space_matches(service_space_id, key_space_id)
+    await runtime._key_space_for_request(
+        tenant_id, context, service_space_id=service_space_id,
+        requested_space_id=data.get("space_id"),
+    )
     result = await DomainServiceService().get(service_id, tenant_id)
     return _redact_internal(result, _SERVICE_INTERNAL_KEYS)
 
@@ -364,12 +386,14 @@ async def manage_service(
         raise InvalidParameterError(
             message=_err("err.open_api.invalid_operation", "operation 不合法")
         )
+    context = runtime._require_context(request)
     tenant_id, _key_id, key_space_id, grants = (
         await service._require_space_action_scope(
             request,
             data,
             action="open_api_manage_service",
             permission="service.manage",
+            operation=operation,
         )
     )
     await require_intent_token(request, data, action="open_api_manage_service")
@@ -407,16 +431,23 @@ async def manage_service(
         data, "service_id",
         _err("err.open_api.service_required", "缺少 service_id"),
     )
-    runtime._require_service_grant(grants, service_id, level="call")
-    service_space_id = await runtime._service_space_id(tenant_id, service_id)
-    runtime._assert_key_space_matches(service_space_id, key_space_id)
-    if runtime._is_resource_model(grants):
+    if runtime._uses_live_grants(grants):
+        runtime._require_resource_service_member(
+            grants, service_id, action="open_api_manage_service"
+        )
         runtime._resource_require(
             grants,
             f"service:{service_id}",
             "service.manage",
             action="open_api_manage_service",
         )
+    else:
+        runtime._require_service_grant(grants, service_id, level="call")
+    service_space_id = await runtime._service_space_id(tenant_id, service_id)
+    key_space_id = await runtime._key_space_for_request(
+        tenant_id, context, service_space_id=service_space_id,
+        requested_space_id=key_space_id,
+    )
     if operation == "update":
         updatable = {"name", "description", "domain_type", "status", "enabled", "kb_ids"}
         payload = {k: data[k] for k in updatable if k in data}
@@ -447,6 +478,222 @@ async def manage_service(
 # ---------------------------------------------------------------------------
 # 文档读取 / 解析 / 成果（knowledge.resource_read / knowledge.parse / knowledge.result_read）
 # ---------------------------------------------------------------------------
+def _escape_like_literal(value: str) -> str:
+    """LIKE/ILIKE 字面子串转义：反斜杠、百分号、下划线一律按字面匹配。"""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _document_file_type_condition(raw: Any):
+    """构造文件类型过滤谓词（扩展名或 MIME 类型，参数绑定且按字面匹配）。"""
+    from sqlalchemy import func, or_
+
+    from ..models.document import KnowledgeDocument
+
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise InvalidParameterError(
+            message=_err("err.open_api.invalid_file_type", "file_type 不合法")
+        )
+    value = raw.strip().lower()
+    if not value:
+        return None
+    if len(value) > 128 or any(ch in value for ch in ("%", "_", " ", "\n", "\r", "\t")):
+        raise InvalidParameterError(
+            message=_err("err.open_api.invalid_file_type", "file_type 不合法")
+        )
+    if "/" in value:
+        parts = value.split("/")
+        if len(parts) != 2 or not all(parts):
+            raise InvalidParameterError(
+                message=_err("err.open_api.invalid_file_type", "file_type 不合法")
+            )
+        return func.lower(KnowledgeDocument.mime_type) == value
+    if not all(ch.isalnum() or ch in ".+-" for ch in value):
+        raise InvalidParameterError(
+            message=_err("err.open_api.invalid_file_type", "file_type 不合法")
+        )
+    escaped = _escape_like_literal(value)
+    return func.lower(KnowledgeDocument.file_name).like(
+        f"%.{escaped}", escape="\\"
+    )
+
+
+def _document_cursor_decode(cursor: str) -> tuple[datetime, str]:
+    raw = runtime._cursor_decode(cursor)
+    if "|" not in raw:
+        raise InvalidParameterError(
+            message=_err("err.open_api.invalid_cursor", "cursor 无效")
+        )
+    ts_text, document_id = raw.split("|", 1)
+    try:
+        created_at = datetime.fromisoformat(ts_text)
+    except ValueError:
+        raise InvalidParameterError(
+            message=_err("err.open_api.invalid_cursor", "cursor 无效")
+        )
+    validate_resource_id(document_id, field="document_id")
+    return created_at, document_id
+
+
+def _public_list_document(
+    document: Any,
+    *,
+    space_id: str,
+    knowledge_base_id: str,
+    kb_type: str,
+) -> dict[str, Any]:
+    """列表项：复用文档公开字段白名单并补充自描述公共外壳字段。"""
+    projected = _project_document(document.to_dict())
+    document_id = projected.get("id")
+    return {
+        "object": "document",
+        "schema_version": "1.0",
+        **projected,
+        "kind": "document",
+        "display_name": projected.get("file_name"),
+        "space_id": space_id,
+        "knowledge_base_id": knowledge_base_id,
+        "kb_type": kb_type,
+        "location": {
+            "space_id": space_id,
+            "knowledge_base_id": knowledge_base_id,
+            "document_id": document_id,
+        },
+    }
+
+
+async def list_documents(
+    service, request: CapabilityRequest, data: dict[str, Any]
+) -> dict[str, Any]:
+    from sqlalchemy import func, or_, select
+
+    from jonex_core.common import get_db_session
+
+    from ..models.document import DocStatus, KnowledgeDocument
+
+    tenant_id, _key_id, space_id, kb_id, _grants = (
+        await service._require_kb_only_action_scope(
+            request,
+            data,
+            action="open_api_list_documents",
+            permission="knowledge.resource_read",
+        )
+    )
+
+    conditions = [
+        KnowledgeDocument.tenant_id == tenant_id,
+        KnowledgeDocument.knowledge_base_id == kb_id,
+        KnowledgeDocument.is_deleted == 0,
+    ]
+
+    raw_status = data.get("status")
+    if raw_status is not None and str(raw_status).strip():
+        status_value = str(raw_status).strip().lower()
+        allowed_statuses = {item.value for item in DocStatus}
+        if status_value not in allowed_statuses:
+            raise InvalidParameterError(
+                message=_err(
+                    "err.open_api.invalid_status",
+                    "status 不合法",
+                )
+            )
+        conditions.append(KnowledgeDocument.status == status_value)
+    else:
+        conditions.append(KnowledgeDocument.status != DocStatus.ARCHIVED.value)
+
+    file_type = data.get("file_type")
+    if file_type is None and data.get("document_type") is not None:
+        file_type = data.get("document_type")
+    file_type_condition = _document_file_type_condition(file_type)
+    if file_type_condition is not None:
+        conditions.append(file_type_condition)
+
+    raw_keyword = data.get("keyword")
+    if raw_keyword is not None and str(raw_keyword).strip():
+        keyword = str(raw_keyword).strip()
+        if len(keyword) > 200:
+            raise InvalidParameterError(
+                message=_err(
+                    "err.open_api.keyword_too_long",
+                    "keyword 超过 200 字符",
+                )
+            )
+        escaped = _escape_like_literal(keyword)
+        conditions.append(
+            KnowledgeDocument.file_name.ilike(f"%{escaped}%", escape="\\")
+        )
+
+    page_size = runtime._clamp_int(data.get("page_size"), default=20, low=1, high=100)
+    cursor = str(data.get("cursor") or "").strip()
+    page_conditions = list(conditions)
+    if cursor:
+        cursor_dt, cursor_id = _document_cursor_decode(cursor)
+        page_conditions.append(
+            or_(
+                KnowledgeDocument.created_at < cursor_dt,
+                (KnowledgeDocument.created_at == cursor_dt)
+                & (KnowledgeDocument.id < cursor_id),
+            )
+        )
+
+    async with get_db_session() as session:
+        total = int(
+            (
+                await session.execute(
+                    select(func.count())
+                    .select_from(KnowledgeDocument)
+                    .where(*conditions)
+                )
+            ).scalar_one()
+            or 0
+        )
+        rows = list(
+            (
+                await session.execute(
+                    select(KnowledgeDocument)
+                    .where(*page_conditions)
+                    .order_by(
+                        KnowledgeDocument.created_at.desc(),
+                        KnowledgeDocument.id.desc(),
+                    )
+                    .limit(page_size + 1)
+                )
+            ).scalars().all()
+        )
+
+    has_more = len(rows) > page_size
+    page_rows = rows[:page_size]
+    next_cursor = None
+    if has_more and page_rows:
+        last = page_rows[-1]
+        created_at = last.created_at or datetime.min
+        next_cursor = runtime._cursor_encode(
+            f"{created_at.isoformat()}|{last.id}"
+        )
+
+    from .kb_type_service import get_kb_type
+
+    kb_type = await get_kb_type(tenant_id, kb_id)
+    return {
+        "object": "document_list",
+        "schema_version": "1.0",
+        "space_id": space_id,
+        "knowledge_base_id": kb_id,
+        "items": [
+            _public_list_document(
+                row,
+                space_id=space_id,
+                knowledge_base_id=kb_id,
+                kb_type=kb_type,
+            )
+            for row in page_rows
+        ],
+        "next_cursor": next_cursor,
+        "total": total,
+    }
+
+
 async def get_document(
     service, request: CapabilityRequest, data: dict[str, Any]
 ) -> dict[str, Any]:
@@ -591,6 +838,17 @@ async def ontology_reasoning(
             permission="ontology.reasoning",
         )
     )
+    custom_fields = sorted(
+        key for key in _ONTOLOGY_REASONING_CUSTOM_RULE_FIELDS if key in data
+    )
+    if custom_fields:
+        raise InvalidParameterError(
+            message=_err(
+                "err.open_api.ontology_reasoning_custom_rule_not_allowed",
+                "开放 API 推理试跑不接受自定义规则（rule_ast 等），仅支持 rule_keys",
+            )
+        )
+
     raw_limit = data.get("limit")
     if raw_limit is None:
         limit = _ONTOLOGY_REASONING_LIMIT_DEFAULT
@@ -1144,6 +1402,7 @@ async def ask_data(
             data,
             action="open_api_ask_data",
             permission="knowledge.ask_data",
+            resource_anchor="service",
         )
     )
     question = _require_nonblank(

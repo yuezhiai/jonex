@@ -221,6 +221,12 @@ def _build_operation(
     }
     if localized.get("resource_authorization") is not None:
         operation["x-resource-authorization"] = localized["resource_authorization"]
+    if localized.get("operation_permission_codes"):
+        operation["x-operation-permission-codes"] = localized[
+            "operation_permission_codes"
+        ]
+    if localized.get("key_scope") is not None:
+        operation["x-jonex-key-scope"] = localized["key_scope"]
     if localized.get("request_body") is not None:
         operation["requestBody"] = _build_request_body(localized["request_body"])
     return operation

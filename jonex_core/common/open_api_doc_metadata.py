@@ -30,6 +30,26 @@ from jonex_core.common.open_api_contract import (
     DOCUMENT_RESULT_PATH,
     GET_OPERATION_PATH,
     INTENTS_PATH,
+    LIST_DOCUMENTS_PATH,
+    COMPILE_ASSETS_PATH,
+    COMPILE_ASSET_DETAIL_PATH,
+    DATA_ASSETS_PATH,
+    DATA_ASSET_DETAIL_PATH,
+    DATA_ASSET_COLUMNS_PATH,
+    DATA_ASSET_LINEAGE_PATH,
+    DATA_ASSET_PROFILE_PATH,
+    DATA_ASSET_MANAGE_PATH,
+    DATA_ASSET_DELETE_PATH,
+    DATA_ASSET_PUBLISH_PATH,
+    DATA_ASSET_ARCHIVE_PATH,
+    TRACKING_SEARCH_FEEDBACK_PATH,
+    TRACKING_SEARCH_FEEDBACK_STATS_PATH,
+    TRACKING_SEARCH_FEEDBACK_ADOPT_PATH,
+    TRACKING_SEARCH_FEEDBACK_DETAIL_PATH,
+    TRACKING_ANSWER_FEEDBACK_PATH,
+    TRACKING_ANSWER_FEEDBACK_STATS_PATH,
+    TRACKING_ANSWER_FEEDBACK_ADOPT_PATH,
+    TRACKING_ANSWER_FEEDBACK_DETAIL_PATH,
     LIST_KNOWLEDGE_BASES_PATH,
     MANAGE_DATA_SOURCE_PATH,
     MANAGE_KNOWLEDGE_BASE_PATH,
@@ -51,10 +71,10 @@ from jonex_core.common.open_api_contract import (
 from jonex_core.common.open_api_permissions import RUNTIME_ACTION_PERMISSIONS
 
 #: 文档元数据版本。
-DOC_VERSION: str = "1.1.0"
+DOC_VERSION: str = "1.3.0"
 
 #: 文档元数据更新时间（ISO 8601 UTC）。
-DOC_UPDATED_AT: str = "2026-12-17T00:00:00Z"
+DOC_UPDATED_AT: str = "2026-12-23T00:00:00Z"
 
 #: 支持的语言列表；第一个为本地化失败时的最终回落。
 DOC_LOCALES: tuple[str, ...] = ("zh-CN", "en-US")
@@ -177,7 +197,7 @@ def _operation_location_header() -> Dict[str, Any]:
 _ERROR_STATUS_TEXT: Dict[str, Dict[str, str]] = {
     "400": _b("请求参数不合法", "Invalid request argument"),
     "401": _b("未提供有效的开放 API Key", "Missing or invalid Open API key"),
-    "403": _b("Key 授权档位或权限不足", "The key scope or permission is insufficient"),
+    "403": _b("Key 接口权限或资源节点权限不足", "The key permission or resource node permission is insufficient"),
     "404": _b("资源不存在或无权访问", "Resource not found or not accessible"),
     "409": _b("重复请求或载荷冲突", "Duplicate request or payload conflict"),
     "413": _b("上传内容超过大小上限", "Uploaded payload exceeds the size limit"),
@@ -390,17 +410,18 @@ DOC_AUTH: Dict[str, Any] = {
     "header_name": "Authorization",
     "header_template": AUTH_HEADER_TEMPLATE,
     "key_prefix": "yxa_",
+    "key_prefixes": ["yxa_", "yxs_"],
     "key_format": _b(
-        "明文形如 ``yxa_<32 字节 URL-safe 随机串>``，仅在创建时展示一次；平台只保存哈希。",
-        "Plaintext key has the form ``yxa_<32-byte URL-safe random string>`` and is shown only once at creation; only a hash is stored.",
+        "普通 Key 明文形如 ``yxa_<32 字节 URL-safe 随机串>``；租户超管 Key 形如 ``yxs_<32 字节 URL-safe 随机串>``。明文仅在创建时展示一次；平台只保存哈希。",
+        "Plain keys have the form ``yxa_<32-byte URL-safe random string>``; tenant super admin keys have the form ``yxs_<32-byte URL-safe random string>``. Plaintext is shown only once at creation; only a hash is stored.",
     ),
     "key_source": _b(
-        "在平台管理界面创建 API Key 并配置服务与知识库授权；Key 绑定租户、所属空间与授权明细。",
-        "Create the API key in the platform management UI and configure service/knowledge-base grants; the key is bound to a tenant, space and grant set.",
+        "在平台管理界面创建 API Key 并配置接口权限与领域服务/知识库两层资源权限；Key 绑定租户、所属空间与授权明细。租户超管 Key 每租户唯一，由精确租户管理员在超管 Key 面板创建，可访问本租户全部空间，路径必须显式携带空间标识。",
+        "Create API keys in the platform management UI and configure interface permissions plus two-layer resource grants for domain services and knowledge bases; the key is bound to a tenant, space and grant set. The tenant super admin key is unique per tenant, created by an exact tenant admin in the super key panel, may access all spaces of the tenant, and requests must explicitly carry the space identifier in the path.",
     ),
     "description": _b(
-        "所有开放 API 端点都要求请求头携带 ``Authorization: Bearer yxa_...``。",
-        "Every Open API endpoint requires the ``Authorization: Bearer yxa_...`` request header.",
+        "所有开放 API 端点都要求请求头携带 ``Authorization: Bearer yxa_...``（普通 Key）或 ``Bearer yxs_...``（租户超管 Key）。",
+        "Every Open API endpoint requires ``Authorization: Bearer yxa_...`` (normal key) or ``Bearer yxs_...`` (tenant super admin key).",
     ),
     "tenant_resolution": _b(
         "租户、所属空间与授权范围只从 Key 解析；客户端传入的 X-Tenant-ID 或请求体 tenant_id 一律忽略。",
@@ -408,7 +429,7 @@ DOC_AUTH: Dict[str, Any] = {
     ),
     "client_tenant_header_ignored": True,
     "required_headers": ["Authorization"],
-    "optional_headers": ["X-Request-ID", "X-Lang"],
+    "optional_headers": ["X-Request-ID", "X-Lang", "X-Integration-Name"],
     "on_invalid": _b(
         "缺少、格式错误、已撤销、已过期或停用的 Key 统一返回 401。",
         "Missing, malformed, revoked, expired or disabled keys all return 401.",
@@ -425,6 +446,10 @@ DOC_AUTH: Dict[str, Any] = {
         _b(
             "客户端不需要也不应在请求体中传 tenant_id 或 space_id。",
             "Clients do not need to, and must not, send tenant_id or space_id in request bodies.",
+        ),
+        _b(
+            "资源授权只有两层：领域服务节点承载检索问答、智能问数及服务管理（检索问答与智能问数开启后覆盖该服务实时绑定的全部知识库），知识库节点承载知识库自身操作；创建知识库与创建领域服务分别由空间级 knowledge.kb_create / service.create 控制，旧 service_kb 组合权限已移除。",
+            "Resource grants have two layers only: the domain service node carries search Q&A, ask-data and service management (when enabled, search Q&A and ask-data cover every knowledge base currently bound to the service), while the knowledge base node carries knowledge-base operations. Creating a knowledge base or domain service is controlled by the space-level knowledge.kb_create / service.create permission respectively; the legacy service_kb combined grant has been removed.",
         ),
     ],
 }
@@ -620,8 +645,8 @@ _SEARCH_REQUEST_SCHEMA: Dict[str, Any] = {
             "type": "array",
             "items": {"type": "string"},
             "description": _b(
-                "可选限定知识库列表。空数组按默认授权范围处理；非空时每个 KB 都必须已授权、当前仍关联且密级允许，否则返回 400/403/404。",
-                "Optional knowledge base filter. An empty array uses the default granted scope; non-empty entries must be granted, live and cleared, otherwise 400/403/404 is returned.",
+                "可选限定知识库列表。空数组按该服务当前绑定的全部知识库处理；非空时每个 KB 都必须属于该服务当前绑定范围且密级允许，否则返回 400/403/404。",
+                "Optional knowledge base filter. An empty array uses all knowledge bases currently bound to the service; non-empty entries must belong to that live bound set and pass clearance, otherwise 400/403/404 is returned.",
             ),
         },
     },
@@ -880,22 +905,22 @@ def _build_search_endpoint() -> Dict[str, Any]:
         "group": "search",
         "group_name": _b("知识检索", "Knowledge Search"),
         "title": _b("检索知识库", "Search Knowledge Bases"),
-        "summary": _b("在领域服务授权的知识库中执行混合检索。", "Run hybrid retrieval across knowledge bases granted to the domain service."),
+        "summary": _b("在领域服务当前绑定的知识库中执行混合检索。", "Run hybrid retrieval across knowledge bases currently bound to the domain service."),
         "description": _b(
-            "按问题检索服务下已授权的知识库，返回按分数排序的片段、位置锚点与可选聚合答案。结果不包含对象存储原文直链。",
-            "Search knowledge bases granted under the service and return score-sorted snippets, location anchors and an optional aggregated answer. Results never include direct object-storage URLs.",
+            "按问题检索该服务当前实时绑定的知识库（由服务节点 knowledge.search_qa 开关覆盖），返回按分数排序的片段、位置锚点与可选聚合答案。结果不包含对象存储原文直链。",
+            "Search knowledge bases currently bound to the service (covered by the service node's knowledge.search_qa switch) and return score-sorted snippets, location anchors and an optional aggregated answer. Results never include direct object-storage URLs.",
         ),
         "permission_code": RUNTIME_ACTION_PERMISSIONS["open_api_search"],
         "resource_authorization": {
-            "service_scope": "call",
-            "kb_scope": "granted",
+            "service_scope": "service_member",
+            "kb_scope": "service_bindings",
             "summary": _b(
-                "要求服务 call 档授权；默认检索该服务下全部已授权知识库，显式指定的 knowledge_base_ids 必须是已授权子集。服务需存在、可用且与 Key 属于同一空间；受密级过滤。",
-                "Requires the call scope on the service. By default all granted knowledge bases of the service are searched; explicit knowledge_base_ids must be a granted subset. The service must exist, be available and share the key's space; clearance filtering applies.",
+                "要求 Key 持有该服务节点成员资格且服务节点具备 knowledge.search_qa；默认检索该服务当前绑定的全部知识库，显式指定的 knowledge_base_ids 必须属于该绑定范围。服务需存在、可用且与 Key 属于同一空间；受密级过滤。",
+                "Requires membership of the service node with knowledge.search_qa on that node. By default all knowledge bases currently bound to the service are searched; explicit knowledge_base_ids must belong to that bound set. The service must exist, be available and share the key's space; clearance filtering applies.",
             ),
             "checks": [
-                _b("未授权的服务或知识库返回 404，不泄露资源存在性。", "Unauthorized services or knowledge bases return 404 without revealing existence."),
-                _b("服务授权档位不足返回 403。", "Insufficient service scope returns 403."),
+                _b("服务不在 Key 资源快照内返回 404，不泄露资源存在性。", "A service outside the key's resource snapshot returns 404 without revealing existence."),
+                _b("服务节点缺少 knowledge.search_qa 返回 403。", "Missing knowledge.search_qa on the service node returns 403."),
                 _b("服务停用、空间停用或不可检索时返回 503。", "Disabled services/spaces or non-searchable services return 503."),
                 _b("显式请求超密级知识库返回 403；默认范围中超密级知识库被静默剔除。", "Explicitly requesting a knowledge base above machine clearance returns 403; such bases are silently removed from default scope."),
             ],
@@ -949,8 +974,12 @@ def _build_search_endpoint() -> Dict[str, Any]:
                 "with_answer only produces the answer field when literally true; otherwise the field is omitted. Internal fallback markers are never exposed.",
             ),
             _b(
-                "knowledge_base_ids 为空数组时按默认授权范围处理；非数组返回 400，显式包含未授权或当前不可用知识库返回 404。",
-                "An empty knowledge_base_ids array uses the default granted scope; non-arrays return 400 and explicit unauthorized or unavailable bases return 404.",
+                "knowledge_base_ids 为空数组时按该服务当前绑定的全部知识库处理；非数组返回 400，显式包含不在服务绑定范围或当前不可用的知识库返回 404。",
+                "An empty knowledge_base_ids array uses all knowledge bases currently bound to the service; non-arrays return 400 and explicit bases outside the service binding or currently unavailable return 404.",
+            ),
+            _b(
+                "开放 API 不支持流式检索：请求体出现 stream 字段（无论取值）一律返回 400 stream_not_supported。",
+                "Streaming is not supported: any stream field in the request body (regardless of value) returns 400 stream_not_supported.",
             ),
             _b(
                 "部分知识库瞬时失败时响应带 degraded=true 与 degraded_reason=partial_kb_failure；全部失败时返回 503。",
@@ -1002,14 +1031,14 @@ def _build_submit_document_endpoint() -> Dict[str, Any]:
         ),
         "permission_code": RUNTIME_ACTION_PERMISSIONS["open_api_submit_document"],
         "resource_authorization": {
-            "service_scope": "call",
-            "kb_scope": "can_write",
+            "service_scope": "service_member",
+            "kb_scope": "knowledge_base_node",
             "summary": _b(
-                "要求服务 call 档授权，且目标知识库具有 can_write 写入授权；服务与知识库需实时存在、与 Key 同空间、服务可用且目标知识库密级允许。",
-                "Requires the call scope on the service and can_write on the target knowledge base; both must exist live, share the key's space, the service must be available and the knowledge base must pass clearance.",
+                "要求 Key 持有该服务节点成员资格，且目标知识库节点具备 document.write；服务与知识库需实时存在、与 Key 同空间、服务可用、目标知识库当前绑定该服务且密级允许。",
+                "Requires membership of the service node and document.write on the target knowledge base node; both must exist live, share the key's space, the service must be available, the target knowledge base must currently be bound to the service and pass clearance.",
             ),
             "checks": [
-                _b("未授权的服务或知识库返回 404；无写入授权返回 403。", "Unauthorized services or knowledge bases return 404; missing write grant returns 403."),
+                _b("服务不在 Key 资源快照内或目标知识库不在服务实时绑定内返回 404；知识库节点缺少 document.write 返回 403。", "A service outside the key's resource snapshot or a target knowledge base outside the service's live bindings returns 404; missing document.write on the knowledge base node returns 403."),
                 _b("服务或空间停用返回 503；服务不可检索时返回 503。", "Disabled services or spaces return 503; non-searchable services also return 503."),
                 _b("目标知识库超密级返回 403。", "A target knowledge base above machine clearance returns 403."),
             ],
@@ -1184,15 +1213,15 @@ def _build_request_upload_endpoint() -> Dict[str, Any]:
         ),
         "permission_code": RUNTIME_ACTION_PERMISSIONS["open_api_request_upload"],
         "resource_authorization": {
-            "service_scope": "call",
-            "kb_scope": "can_write",
+            "service_scope": "service_member",
+            "kb_scope": "knowledge_base_node",
             "summary": _b(
-                "与提交文档相同的授权门槛：服务 call 档 + 目标知识库 can_write，且服务可用、同空间、目标知识库密级允许。",
-                "Same authorization as document submission: call scope on the service plus can_write on the target knowledge base, with service availability, space match and clearance checks.",
+                "与提交文档相同的授权门槛：服务节点成员资格 + 目标知识库节点 document.write，且服务可用、同空间、目标知识库当前绑定该服务且密级允许。",
+                "Same authorization as document submission: service node membership plus document.write on the target knowledge base node, with service availability, space match, live service binding and clearance checks.",
             ),
             "checks": [
-                _b("申请上传地址时就要求写入权限，防止拿到写其他知识库的地址。", "Write permission is checked when requesting the URL to prevent obtaining URLs for other knowledge bases."),
-                _b("未授权资源返回 404，无写入权限返回 403，服务/空间停用返回 503。", "Unauthorized resources return 404, missing write grant returns 403 and disabled services/spaces return 503."),
+                _b("申请上传地址时就要求知识库节点写入权限，防止拿到写其他知识库的地址。", "Write permission on the knowledge base node is checked when requesting the URL to prevent obtaining URLs for other knowledge bases."),
+                _b("服务不在 Key 资源快照内或目标知识库不在服务实时绑定内返回 404；知识库节点缺少写入权限返回 403；服务/空间停用返回 503。", "A service outside the key's resource snapshot or a target knowledge base outside the service's live bindings returns 404; missing write permission on the knowledge base node returns 403; disabled services/spaces return 503."),
             ],
         },
         "parameters": [
@@ -1317,15 +1346,15 @@ def _build_get_operation_endpoint() -> Dict[str, Any]:
         ),
         "permission_code": RUNTIME_ACTION_PERMISSIONS["open_api_get_operation"],
         "resource_authorization": {
-            "service_scope": "any",
-            "kb_scope": "none",
+            "service_scope": "operation_target",
+            "kb_scope": "operation_target",
             "summary": _b(
-                "任务必须属于同一租户与同一个 API Key，且该服务授权仍存在、服务仍在 Key 所属空间内；不要求服务当前处于可用状态，以免在途结果不可读。",
-                "The operation must belong to the same tenant and API key, the service grant must still exist and the service must remain in the key's space. Current service availability is intentionally not required so in-flight results stay readable.",
+                "任务必须属于同一租户与同一个 API Key，并按 operation 目标做实时两层授权校验：服务节点成员资格、目标知识库节点所需权限及目标知识库仍在服务绑定内；不要求服务当前处于可用状态，以免在途结果不可读。",
+                "The operation must belong to the same tenant and API key and is checked against the operation target's live two-layer grants: service node membership, required permission on the target knowledge base node and a live binding to the service. Current service availability is intentionally not required so in-flight results stay readable.",
             ),
             "checks": [
                 _b("其他租户、其他 Key、不存在或已过期的任务统一返回 404，不泄露存在性。", "Operations from other tenants or keys, missing or expired return 404 without revealing existence."),
-                _b("授权被撤销或服务被迁出 Key 空间后历史任务返回 404。", "Operations return 404 after the grant is revoked or the service leaves the key's space."),
+                _b("服务节点成员资格或目标知识库节点权限缺失、目标库已解绑或服务迁出 Key 空间后历史任务返回 404。", "Historical operations return 404 when service node membership or target knowledge base node permission is missing, the target base is unbound or the service leaves the key's space."),
             ],
         },
         "parameters": [
@@ -1392,19 +1421,20 @@ def _build_list_knowledge_bases_endpoint() -> Dict[str, Any]:
         "title": _b("列出知识库", "List Knowledge Bases"),
         "summary": _b("分页列出当前 Key 在指定服务下可访问的知识库。", "List knowledge bases accessible to the key under a service."),
         "description": _b(
-            "列出服务下已被授权、当前仍关联且通过密级过滤的知识库摘要，按知识库 ID 升序排列并支持页大小钳制与游标分页。",
-            "List knowledge bases granted to the key, still associated with the service and passing clearance, sorted by knowledge base ID with clamped page size and cursor pagination.",
+            "列出服务当前绑定、通过密级过滤且服务节点具备 knowledge.resource_read 的知识库摘要，按知识库 ID 升序排列并支持页大小钳制与游标分页。",
+            "List knowledge bases currently bound to the service and passing clearance; the service node must hold knowledge.resource_read. Items are sorted by knowledge base ID with clamped page size and cursor pagination.",
         ),
         "permission_code": RUNTIME_ACTION_PERMISSIONS["open_api_list_knowledge_bases"],
         "resource_authorization": {
-            "service_scope": "view",
-            "kb_scope": "granted_read",
+            "service_scope": "service_member",
+            "kb_scope": "service_bindings",
             "summary": _b(
-                "只要求对该服务有授权（view 或 call 档均可）；仅返回该 Key 已授权的知识库，且要求服务可用、与 Key 同空间。",
-                "Only a service grant is required (view or call). Only knowledge bases granted to the key are returned, and the service must be available and share the key's space.",
+                "要求 Key 持有该服务节点成员资格且服务节点具备 knowledge.resource_read；返回该服务当前绑定且通过密级过滤的知识库，且要求服务可用、与 Key 同空间。",
+                "Requires membership of the service node with knowledge.resource_read on that node. Returns knowledge bases currently bound to the service and passing clearance; the service must be available and share the key's space.",
             ),
             "checks": [
-                _b("无服务授权或服务不存在返回 404；授权被撤销或迁出空间的资源不再出现。", "Missing service grants or services return 404; revoked or moved resources are no longer listed."),
+                _b("服务不在 Key 资源快照内或服务不存在返回 404；解绑或迁出空间的资源不再出现。", "A service outside the key's resource snapshot or a missing service returns 404; unbound or moved resources are no longer listed."),
+                _b("服务节点缺少 knowledge.resource_read 返回 403。", "Missing knowledge.resource_read on the service node returns 403."),
                 _b("服务或空间停用返回 503；超密级知识库在默认范围内被静默剔除。", "Disabled services or spaces return 503; knowledge bases above clearance are silently filtered out."),
             ],
         },
@@ -1468,8 +1498,8 @@ def _build_list_knowledge_bases_endpoint() -> Dict[str, Any]:
                 "Use next_cursor from the previous page; malformed or undecodable cursors return 400.",
             ),
             _b(
-                "列表按知识库 ID 升序排列；授权撤销、解除关联、迁出空间或超密级的知识库会被静默排除。",
-                "Items are sorted by ascending knowledge base ID; revoked, unbound, moved or over-clearance knowledge bases are silently excluded.",
+                "列表按知识库 ID 升序排列；解除关联、迁出空间或超密级的知识库会被静默排除。",
+                "Items are sorted by ascending knowledge base ID; unbound, moved or over-clearance knowledge bases are silently excluded.",
             ),
             _b(
                 "没有更多数据时 next_cursor 为 null；total 是过滤后的可见知识库总数。",
@@ -1486,6 +1516,1069 @@ def _build_list_knowledge_bases_endpoint() -> Dict[str, Any]:
             "response": _LIST_KB_RESPONSE_EXAMPLE,
         },
     }
+
+
+_LIST_DOCUMENTS_ITEM_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "required": [
+        "object",
+        "schema_version",
+        "id",
+        "kind",
+        "display_name",
+        "status",
+        "knowledge_base_id",
+        "file_name",
+        "space_id",
+        "kb_type",
+        "location",
+    ],
+    "properties": {
+        "object": {"type": "string", "const": "document"},
+        "schema_version": {"type": "string", "const": "1.0"},
+        "id": {"type": "string"},
+        "kind": {"type": "string", "const": "document"},
+        "display_name": {"type": "string"},
+        "file_name": {"type": "string"},
+        "file_size": {"type": "integer"},
+        "mime_type": {"type": "string", "nullable": True},
+        "knowledge_base_id": {"type": "string"},
+        "status": {"type": "string"},
+        "archived_at": {"type": "string", "nullable": True},
+        "folder_id": {"type": "string", "nullable": True},
+        "data_source_type": {"type": "string", "nullable": True},
+        "ontology_status": {"type": "string", "nullable": True},
+        "llm_wiki_compile_status": {"type": "string", "nullable": True},
+        "created_at": {"type": "string", "nullable": True},
+        "updated_at": {"type": "string", "nullable": True},
+        "location": {
+            "type": "object",
+            "required": ["space_id", "knowledge_base_id", "document_id"],
+            "properties": {
+                "space_id": {"type": "string"},
+                "knowledge_base_id": {"type": "string"},
+                "document_id": {"type": "string"},
+            },
+        },
+        "space_id": {"type": "string"},
+        "kb_type": {"type": "string"},
+    },
+}
+
+_LIST_DOCUMENTS_RESPONSE_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "required": [
+        "object",
+        "schema_version",
+        "space_id",
+        "knowledge_base_id",
+        "items",
+        "next_cursor",
+        "total",
+    ],
+    "properties": {
+        "object": {"type": "string", "const": "document_list"},
+        "schema_version": {"type": "string", "const": "1.0"},
+        "space_id": {"type": "string"},
+        "knowledge_base_id": {"type": "string"},
+        "items": {"type": "array", "items": _LIST_DOCUMENTS_ITEM_SCHEMA},
+        "next_cursor": {
+            "type": "string",
+            "nullable": True,
+            "description": _b(
+                "下一页游标；没有更多数据时为 null。",
+                "Cursor for the next page; null when there are no more results.",
+            ),
+        },
+        "total": {
+            "type": "integer",
+            "description": _b(
+                "过滤后可见文档总数（不含游标位置限制）。",
+                "Total visible documents after filtering (cursor position not applied).",
+            ),
+        },
+    },
+}
+
+_LIST_DOCUMENTS_RESPONSE_EXAMPLE: Dict[str, Any] = {
+    "object": "document_list",
+    "schema_version": "1.0",
+    "space_id": "space_demo",
+    "knowledge_base_id": "kb_demo",
+    "items": [
+        {
+            "object": "document",
+            "schema_version": "1.0",
+            "id": "doc_demo",
+            "kind": "document",
+            "display_name": "manual.pdf",
+            "file_name": "manual.pdf",
+            "file_size": 1048576,
+            "mime_type": "application/pdf",
+            "knowledge_base_id": "kb_demo",
+            "space_id": "space_demo",
+            "kb_type": "lightrag",
+            "status": "ready",
+            "created_at": "2026-12-01T08:00:00+08:00",
+            "updated_at": "2026-12-01T08:05:00+08:00",
+            "location": {
+                "space_id": "space_demo",
+                "knowledge_base_id": "kb_demo",
+                "document_id": "doc_demo",
+            },
+            "links": {
+                "self": "/open/v1/spaces/space_demo/knowledge-bases/kb_demo/documents/doc_demo",
+            },
+        }
+    ],
+    "next_cursor": None,
+    "total": 1,
+}
+
+
+def _build_list_documents_endpoint() -> Dict[str, Any]:
+    return _extended_endpoint(
+        action="open_api_list_documents",
+        method="GET",
+        path=LIST_DOCUMENTS_PATH,
+        group="documents",
+        group_name=_b("文档管理", "Document Management"),
+        title=_b("列出知识库文档", "List Knowledge Base Documents"),
+        summary=_b(
+            "按空间与知识库分页列出文档元数据（无需服务绑定）。",
+            "List document metadata under a knowledge base by space and knowledge base without requiring a service binding.",
+        ),
+        description=_b(
+            "返回指定空间下知识库的文档公开元数据列表，覆盖全部 kb_type；支持状态、文件类型与关键字过滤及稳定游标分页。"
+            "每项包含 object / schema_version / kind / display_name / location / links 等自描述字段，并复用文档公开字段白名单，不返回存储路径、对象键或内部直链。",
+            "List public document metadata of a knowledge base in the specified space across all kb types, with status, file type and keyword filters plus stable cursor pagination. "
+            "Each item carries self-describing object / schema_version / kind / display_name / location / links fields and reuses the public document whitelist; storage paths, object keys and internal direct links are never returned.",
+        ),
+        service_scope="space_scoped",
+        kb_scope="knowledge_base",
+        auth_summary=_b(
+            "普通 Key 须绑定路径 space_id 且知识库节点具备 knowledge.resource_read；超管 Key 可访问本租户任意可用空间。知识库须实时属于该空间并通过密级过滤。",
+            "Normal keys must be bound to the path space_id with knowledge.resource_read on the knowledge base node; tenant super admin keys may access any active space of their tenant. The knowledge base must belong to that space in real time and pass clearance.",
+        ),
+        auth_checks=[
+            _b("space_id 缺失或格式非法返回 400；普通 Key 跨空间、知识库不存在或不属于该空间返回 404，跨租户空间返回 404。", "Missing or malformed space_id returns 400; for normal keys a cross-space request, missing knowledge base, or knowledge base outside the space returns 404, as does a cross-tenant space."),
+            _b("普通 Key 缺少知识库节点 knowledge.resource_read 返回 403；超管 Key 跳过逐资源快照但仍校验租户、空间与知识库归属。", "Missing knowledge.resource_read on the knowledge base node for normal keys returns 403; super admin keys bypass per-resource snapshots but still validate tenant, space and knowledge base ownership."),
+            _b("空间停用返回 503；超密级知识库返回 403。", "Disabled spaces return 503; over-clearance knowledge bases return 403."),
+        ],
+        parameters=[
+            _param("space_id", "path", required=True, description=_b("领域空间 ID，格式为 1-64 位字母、数字、下划线或连字符。", "Domain space ID; 1-64 letters, digits, underscore or hyphen."), example="space_demo"),
+            _p_kb(),
+            _param(
+                "page_size", "query", type_="integer", default=20, minimum=1, maximum=100,
+                clamp=True,
+                clamp_behavior=_b(
+                    "默认 20，非整数回落 20，越界按 1..100 钳制而不是报错。",
+                    "Defaults to 20; non-integer values fall back to 20 and out-of-range values are clamped to 1..100 rather than rejected.",
+                ),
+                description=_b("每页条数，默认 20，取值被钳制到 1..100。", "Page size, default 20, clamped to 1..100."),
+                example=20,
+            ),
+            _param(
+                "cursor", "query",
+                description=_b("下一页游标，取自上一页的 next_cursor；无效游标返回 400。", "Next-page cursor from the previous next_cursor; invalid cursors return 400."),
+                example="MjAyNi0xMi0wMVQwODowMDowMHxkb2NfZGVtbw",
+            ),
+            _param(
+                "status", "query",
+                description=_b("文档状态过滤（pending/parsing/ingesting/ready/failed/deleting/deleted/archived）；缺省排除 archived。", "Filter by document status (pending/parsing/ingesting/ready/failed/deleting/deleted/archived); archived is excluded by default."),
+                example="ready",
+            ),
+            _param(
+                "file_type", "query",
+                description=_b("文件类型过滤：扩展名（如 pdf，按字面匹配）或 MIME 类型（如 application/pdf）。", "Filter by file type: extension (e.g. pdf, matched literally) or MIME type (e.g. application/pdf)."),
+                example="pdf",
+            ),
+            _param(
+                "keyword", "query", max_length=200,
+                description=_b("按文件名做字面包含匹配的关键字（转义 % 与 _，最长 200 字符）。", "Literal substring keyword matched against file name (escapes % and _, max 200 chars)."),
+                example="manual",
+            ),
+        ],
+        request_body=None,
+        success_status="200",
+        success_description=_b("文档分页列表查询成功。", "Document page retrieved."),
+        success_schema=_LIST_DOCUMENTS_RESPONSE_SCHEMA,
+        success_example=_LIST_DOCUMENTS_RESPONSE_EXAMPLE,
+        errors=["400", "401", "403", "404", "429", "503", "504"],
+        notes=[
+            _b("列表按 created_at 降序、id 降序稳定排序；游标基于上一页末项，分页稳定终止。", "Items are ordered by created_at desc then id desc; the cursor is based on the last item of the previous page and terminates deterministically."),
+            _b("keyword 仅匹配 file_name 并按字面子串处理（统一转义 \\、% 和 _ 并显式声明 ESCAPE）。", "keyword matches file_name only as a literal substring (escapes \\, % and _ with explicit ESCAPE)."),
+            _b("列表项仅包含公开字段白名单与自描述外壳字段，不返回 tenant_id、存储路径、对象键或原文直链。", "Items include only the public whitelist and self-describing envelope fields; tenant_id, storage paths, object keys and raw links are never returned."),
+            _b("超管 Key 的列表读取会进入全量审计；普通 Key 维持现役读调用不强制采集口径。", "List reads by super admin keys are fully audited; normal keys keep the current read-audit policy."),
+        ],
+        request_example={
+            "method": "GET",
+            "path": with_prefix("/spaces/space_demo/knowledge-bases/kb_demo/documents"),
+            "query": {"page_size": 20, "status": "ready"},
+            "headers": {"Authorization": "Bearer yxa_..."},
+        },
+    )
+
+
+
+def _build_list_compile_assets_endpoint() -> Dict[str, Any]:
+    return _extended_endpoint(
+        action="open_api_list_compile_assets",
+        method="GET",
+        path=COMPILE_ASSETS_PATH,
+        group="compile_assets",
+        group_name=_b("编译资产", "Compile Assets"),
+        title=_b("列出编译资产", "List Compile Assets"),
+        summary=_b(
+            "按空间与知识库分页列出编译产物摘要（不要求服务绑定）。",
+            "List compile asset summaries under a knowledge base by space and knowledge base without a service binding.",
+        ),
+        description=_b(
+            "按知识库类型返回编译产物摘要：lightrag / jonex_logic 返回 compiled_schema、ontology_types、ontology_graph（规则审查库另含 review_rules）；"
+            "openkb / jonex_wiki 返回 wiki_index、wiki_graph 与每个 wiki_page。列表只返回摘要，详情返回类型化 payload。",
+            "Returns compile asset summaries by kb_type: lightrag / jonex_logic expose compiled_schema, ontology_types and ontology_graph (jonex_logic also review_rules); "
+            "openkb / jonex_wiki expose wiki_index, wiki_graph and each wiki_page. The list returns summaries only; detail returns a typed payload.",
+        ),
+        service_scope="space_scoped",
+        kb_scope="knowledge_base",
+        auth_summary=_b(
+            "普通 Key 须绑定路径 space_id 且知识库节点具备 knowledge.result_read；超管 Key 可访问本租户任意可用空间。知识库须实时属于该空间并通过密级过滤。",
+            "Normal keys must be bound to the path space_id with knowledge.result_read on the knowledge base node; tenant super admin keys may access any active space of their tenant. The knowledge base must belong to that space in real time and pass clearance.",
+        ),
+        auth_checks=[
+            _b("space_id 缺失或格式非法返回 400；普通 Key 跨空间、知识库不存在或不属于该空间返回 404，跨租户空间返回 404。", "Missing or malformed space_id returns 400; for normal keys a cross-space request, missing knowledge base, or knowledge base outside the space returns 404, as does a cross-tenant space."),
+            _b("普通 Key 缺少知识库节点 knowledge.result_read 返回 403；超管 Key 跳过逐资源快照但仍校验租户、空间与知识库归属。", "Missing knowledge.result_read on the knowledge base node for normal keys returns 403; super admin keys bypass per-resource snapshots but still validate tenant, space and knowledge base ownership."),
+            _b("空间停用返回 503；超密级知识库返回 403。", "Disabled spaces return 503; over-clearance knowledge bases return 403."),
+        ],
+        parameters=[
+            _param("space_id", "path", required=True, description=_b("领域空间 ID，格式为 1-64 位字母、数字、下划线或连字符。", "Domain space ID; 1-64 letters, digits, underscore or hyphen."), example="space_demo"),
+            _p_kb(),
+            _param(
+                "kind", "query",
+                description=_b(
+                    "按资产 kind 过滤；未知 kind 返回 400，当前 kb_type 不支持的 kind 返回 400。",
+                    "Filter by asset kind; unknown kinds or kinds unsupported by the knowledge base type return 400.",
+                ),
+                example="compiled_schema",
+            ),
+            _param(
+                "page_size", "query", type_="integer", default=20, minimum=1, maximum=100,
+                clamp=True,
+                clamp_behavior=_b("默认 20，非整数回落 20，越界按 1..100 钳制而不是报错。", "Defaults to 20; non-integer values fall back to 20 and out-of-range values are clamped to 1..100 rather than rejected."),
+                description=_b("每页条数，默认 20，取值被钳制到 1..100。", "Page size, default 20, clamped to 1..100."),
+                example=20,
+            ),
+            _param(
+                "cursor", "query",
+                description=_b("下一页游标，取自上一页的 next_cursor；无效游标返回 400。", "Next-page cursor from the previous next_cursor; invalid cursors return 400."),
+                example="Y29tcGlsZWRfc2NoZW1h",
+            ),
+        ],
+        request_body=None,
+        success_status="200",
+        success_description=_b("编译资产分页列表查询成功。", "Compile asset page retrieved."),
+        success_schema=_LIST_COMPILE_ASSETS_RESPONSE_SCHEMA,
+        success_example=_LIST_COMPILE_ASSETS_RESPONSE_EXAMPLE,
+        errors=["400", "401", "403", "404", "429", "503", "504"],
+        notes=[
+            _b("列表按资产 id 升序稳定排序；游标为上一页末项 id，分页稳定终止。", "Items are ordered by asset id ascending; the cursor is the previous page's last id and terminates deterministically."),
+            _b("lightrag / jonex_logic 的资产为 compiled_schema、ontology_types、ontology_graph（jonex_logic 附加 review_rules）；openkb / jonex_wiki 为 wiki_index、wiki_graph 及每个 wiki_page。", "lightrag / jonex_logic expose compiled_schema, ontology_types, ontology_graph (jonex_logic also review_rules); openkb / jonex_wiki expose wiki_index, wiki_graph and each wiki_page."),
+            _b("条目只包含公开字段与自描述外壳，不返回 tenant_id、内部存储键或图数据库内部 ID。", "Items include only public fields and self-describing envelope fields; tenant_id, internal storage keys and graph database internal IDs are never returned."),
+            _b("超管 Key 的列表读取会进入全量审计；普通 Key 维持现役读调用不强制采集口径。", "List reads by super admin keys are fully audited; normal keys keep the current read-audit policy."),
+        ],
+        request_example={
+            "method": "GET",
+            "path": with_prefix("/spaces/space_demo/knowledge-bases/kb_demo/compile-assets"),
+            "query": {"page_size": 20},
+            "headers": {"Authorization": "Bearer yxa_..."},
+        },
+    )
+
+
+def _build_get_compile_asset_endpoint() -> Dict[str, Any]:
+    return _extended_endpoint(
+        action="open_api_get_compile_asset",
+        method="GET",
+        path=COMPILE_ASSET_DETAIL_PATH,
+        group="compile_assets",
+        group_name=_b("编译资产", "Compile Assets"),
+        title=_b("读取编译资产详情", "Get Compile Asset"),
+        summary=_b(
+            "按空间、知识库与资产 ID 读取编译产物详情及类型化 payload。",
+            "Read a compile asset's detail and typed payload by space, knowledge base and asset id.",
+        ),
+        description=_b(
+            "返回指定编译资产的元数据与 payload；未知 kind 或不属于当前知识库类型的资产返回 400/404。"
+            "compiled_schema 支持 section 子资源（entity_types / relation_types / constraints / disambiguation）与游标分页；"
+            "ontology_graph / wiki_graph 支持 limit 截断；wiki_page 支持 content_offset / content_limit 分片；review_rules 支持分页。",
+            "Returns metadata and payload for the compile asset; unknown kinds or assets not belonging to the knowledge base type return 400/404. "
+            "compiled_schema supports section subresources (entity_types / relation_types / constraints / disambiguation) with cursor paging; "
+            "ontology_graph / wiki_graph support limit truncation; wiki_page supports content_offset / content_limit slicing; review_rules supports paging.",
+        ),
+        service_scope="space_scoped",
+        kb_scope="knowledge_base",
+        auth_summary=_b(
+            "普通 Key 须绑定路径 space_id 且知识库节点具备 knowledge.result_read；超管 Key 可访问本租户任意可用空间。知识库须实时属于该空间并通过密级过滤。",
+            "Normal keys must be bound to the path space_id with knowledge.result_read on the knowledge base node; tenant super admin keys may access any active space of their tenant. The knowledge base must belong to that space in real time and pass clearance.",
+        ),
+        auth_checks=[
+            _b("space_id / knowledge_base_id / asset_id 缺失或格式非法返回 400；普通 Key 跨空间或资产不存在返回 404。", "Missing or malformed space_id / knowledge_base_id / asset_id returns 400; for normal keys cross-space access or missing assets return 404."),
+            _b("普通 Key 缺少知识库节点 knowledge.result_read 返回 403；超管 Key 跳过逐资源快照但仍校验租户、空间与知识库归属。", "Missing knowledge.result_read on the knowledge base node for normal keys returns 403; super admin keys bypass per-resource snapshots but still validate tenant, space and knowledge base ownership."),
+            _b("空间停用返回 503；超密级知识库返回 403。", "Disabled spaces return 503; over-clearance knowledge bases return 403."),
+        ],
+        parameters=[
+            _param("space_id", "path", required=True, description=_b("领域空间 ID，格式为 1-64 位字母、数字、下划线或连字符。", "Domain space ID; 1-64 letters, digits, underscore or hyphen."), example="space_demo"),
+            _p_kb(),
+            _param("asset_id", "path", required=True, description=_b("资产稳定标识；未知标识返回 404。", "Stable asset identifier; unknown ids return 404."), example="compiled_schema"),
+            _param(
+                "section", "query",
+                description=_b("compiled_schema 子资源：all（默认）/ entity_types / relation_types / constraints / disambiguation；其它资产忽略。", "compiled_schema subresource: all (default) / entity_types / relation_types / constraints / disambiguation; ignored by other assets."),
+                example="all",
+            ),
+            _param(
+                "page_size", "query", type_="integer", default=100, minimum=1, maximum=500,
+                clamp=True,
+                clamp_behavior=_b("默认 100，非整数回落 100，越界按 1..500 钳制。", "Defaults to 100; non-integer values fall back to 100 and out-of-range values are clamped to 1..500."),
+                description=_b("compiled_schema 子资源或 review_rules 的分页条数。", "Page size for compiled_schema subresources or review_rules."),
+                example=100,
+            ),
+            _param(
+                "cursor", "query",
+                description=_b("上一页 next_cursor；无效游标返回 400。", "Previous next_cursor; invalid cursors return 400."),
+                example="YXNzZXQ",
+            ),
+            _param(
+                "limit", "query", type_="integer", default=200, minimum=1, maximum=1000,
+                clamp=True,
+                clamp_behavior=_b("默认 200，非整数回落 200，越界按 1..1000 钳制。", "Defaults to 200; non-integer values fall back to 200 and out-of-range values are clamped to 1..1000."),
+                description=_b("ontology_graph / wiki_graph 返回的最大节点数。", "Maximum nodes returned for ontology_graph / wiki_graph."),
+                example=200,
+            ),
+            _param(
+                "content_offset", "query", type_="integer", default=0, minimum=0,
+                clamp=True,
+                clamp_behavior=_b("非整数回落 0。", "Non-integer values fall back to 0."),
+                description=_b("wiki_page 正文起始字符偏移。", "Character offset for wiki_page content."),
+                example=0,
+            ),
+            _param(
+                "content_limit", "query", type_="integer", default=50000, minimum=1, maximum=200000,
+                clamp=True,
+                clamp_behavior=_b("默认 50000，非整数回落 50000，越界按 1..200000 钳制。", "Defaults to 50000; non-integer values fall back to 50000 and out-of-range values are clamped to 1..200000."),
+                description=_b("wiki_page 正文字符上限；返回 content_truncated 标记。", "Character limit for wiki_page content; content_truncated indicates more data."),
+                example=50000,
+            ),
+        ],
+        request_body=None,
+        success_status="200",
+        success_description=_b("编译资产详情查询成功。", "Compile asset retrieved."),
+        success_schema=_COMPILE_ASSET_DETAIL_SCHEMA,
+        success_example=_COMPILE_ASSET_DETAIL_EXAMPLE,
+        errors=["400", "401", "403", "404", "429", "503", "504"],
+        notes=[
+            _b("kind 为静态枚举；列表 kind 过滤传入未知值或当前 kb_type 不支持的 kind 返回 400，详情未知 asset_id 返回 404。", "kind is a static enum; unknown list kind filters or kinds unsupported by the knowledge base type return 400, unknown detail asset_ids return 404."),
+            _b("大 payload 处理：compiled_schema 支持 section + cursor 分页；ontology_graph / wiki_graph 用 limit 截断并返回 truncated；wiki_page 用 content_offset/content_limit 切片；review_rules 支持 cursor 分页。", "Large payloads: compiled_schema supports section + cursor paging; ontology_graph / wiki_graph truncate via limit and report truncated; wiki_page slices via content_offset/content_limit; review_rules supports cursor paging."),
+            _b("响应只含公开投影，不返回 tenant_id、图数据库内部 ID、存储键或对象存储直链。", "Responses contain public projections only; tenant_id, graph database internal IDs, storage keys and object storage direct links are never returned."),
+            _b("超管 Key 的详情读取会进入全量审计；普通 Key 维持现役读调用不强制采集口径。", "Detail reads by super admin keys are fully audited; normal keys keep the current read-audit policy."),
+        ],
+        request_example={
+            "method": "GET",
+            "path": with_prefix("/spaces/space_demo/knowledge-bases/kb_demo/compile-assets/compiled_schema"),
+            "query": {"section": "all"},
+            "headers": {"Authorization": "Bearer yxa_..."},
+        },
+    )
+
+
+_DATA_ASSET_LIST_EXAMPLE = {
+    "object": "data_asset_list",
+    "schema_version": "1.0",
+    "space_id": "space_demo",
+    "items": [{
+        "object": "data_asset",
+        "schema_version": "1.0",
+        "id": "ds_0123456789abcdef01234567",
+        "kind": "data_source",
+        "display_name": "订单库",
+        "status": "active",
+        "summary": {"access_type": "database", "document_count": 0, "has_schema": True, "virtual_active": False},
+        "space_id": "space_demo",
+        "knowledge_base_id": "kb_demo",
+        "kb_type": "lightrag",
+        "location": {"space_id": "space_demo", "knowledge_base_id": "kb_demo", "asset_id": "ds_0123456789abcdef01234567", "data_source_id": "ds_demo"},
+        "links": {"self": "/open/v1/spaces/space_demo/data-assets/ds_0123456789abcdef01234567"},
+    }],
+    "next_cursor": None,
+    "total": 1,
+}
+_DATA_ASSET_DETAIL_EXAMPLE = {**_DATA_ASSET_LIST_EXAMPLE["items"][0], "payload": {"data_source_id": "ds_demo", "access_type": "database", "document_count": 0, "has_schema": True, "virtual_active": False}}
+_DATA_ASSET_SUBRESOURCE_NOTE = _b(
+    "仅租户级超管 API Key 可调用；普通 Key 返回 403 SCOPE_DENIED，不暴露资产存在性或数量。",
+    "Only tenant super admin API keys may call this endpoint; normal keys receive 403 SCOPE_DENIED without leaking asset existence or counts.",
+)
+_DATA_ASSET_AUTH_SUMMARY = _b(
+    "仅租户级超管 Key 可调用；路径 space_id 必填且须属于本租户并处于可用状态。普通 Key 在鉴权阶段即被拒绝。",
+    "Only tenant super admin keys may call this endpoint; space_id is required in the path and must belong to the same tenant and be active. Normal keys are rejected during authorization.",
+)
+_DATA_ASSET_AUTH_CHECKS = [
+    _b("普通 Key 调用任何数据资产动作一律返回 403 SCOPE_DENIED，不查库、不泄露资产存在性或数量。", "Normal keys calling any data asset action receive 403 SCOPE_DENIED before any query and without leaking asset existence or counts."),
+    _b("超管 Key 缺少或非法 space_id 返回 400；跨租户/不存在空间返回 404；停用空间返回 503。", "For super admin keys, missing or malformed space_id returns 400; cross-tenant or missing spaces return 404; disabled spaces return 503."),
+    _b("响应只包含公开投影，剔除配置、连接串、密钥、租户 ID、内部存储键与图数据库内部 ID。", "Responses contain public projections only, removing config, connection strings, secrets, tenant IDs, internal storage keys and graph database internal IDs."),
+]
+_DATA_ASSET_ERRORS = ["400", "401", "403", "404", "429", "503", "504"]
+
+
+def _data_asset_space_params() -> List[Dict[str, Any]]:
+    return [
+        _param("space_id", "path", required=True, description=_b("领域空间 ID，格式为 1-64 位字母、数字、下划线或连字符。", "Domain space ID; 1-64 letters, digits, underscore or hyphen."), example="space_demo"),
+    ]
+
+
+def _data_asset_id_param() -> Dict[str, Any]:
+    return _param("asset_id", "path", required=True, description=_b("数据资产稳定标识；未知标识返回 404。", "Stable data asset identifier; unknown ids return 404."), example="ds_0123456789abcdef01234567")
+
+
+def _build_list_data_assets_endpoint() -> Dict[str, Any]:
+    return _extended_endpoint(
+        action="open_api_list_data_assets",
+        method="GET",
+        path=DATA_ASSETS_PATH,
+        group="data_assets",
+        group_name=_b("数据资产", "Data Assets"),
+        title=_b("列出数据资产", "List Data Assets"),
+        summary=_b("按空间分页列出数据源、表、列、指标与血缘资产摘要（仅超管 Key）。", "List data source, table, column, metric and lineage asset summaries in a space (super admin key only)."),
+        description=_b("聚合指定空间内全部知识库关联的数据资产，覆盖四种 kb_type；支持 kind、knowledge_base_id、data_source_id 与关键字过滤及游标分页。响应为自描述外壳且不含凭据、连接串或密钥。", "Aggregates data assets across all knowledge bases in the space for all four kb types, with kind, knowledge_base_id, data_source_id and keyword filters plus cursor paging. Responses use a self-describing envelope and never include credentials, connection strings or secrets."),
+        service_scope="space_scoped",
+        kb_scope="space",
+        auth_summary=_DATA_ASSET_AUTH_SUMMARY,
+        auth_checks=_DATA_ASSET_AUTH_CHECKS,
+        parameters=[
+            *_data_asset_space_params(),
+            _param("kind", "query", description=_b("按资产类型过滤：data_source/table/column/metric/lineage；未知值返回 400。", "Filter by asset kind: data_source/table/column/metric/lineage; unknown values return 400."), example="table"),
+            _param("knowledge_base_id", "query", description=_b("可选，限定知识库 ID。", "Optional knowledge base ID filter."), example="kb_demo"),
+            _param("data_source_id", "query", description=_b("可选，限定数据源 ID。", "Optional data source ID filter."), example="ds_demo"),
+            _param("keyword", "query", max_length=200, description=_b("按展示名/ID 做字面子串过滤（最长 200 字符）。", "Literal substring filter on display name/id (max 200 chars)."), example="orders"),
+            _param("page_size", "query", type_="integer", default=20, minimum=1, maximum=100, clamp=True, clamp_behavior=_b("默认 20，越界钳制到 1..100。", "Defaults to 20; clamped to 1..100."), description=_b("每页条数。", "Page size."), example=20),
+            _param("cursor", "query", description=_b("上一页 next_cursor；无效游标返回 400。", "Previous next_cursor; invalid cursors return 400."), example="ZHNfMDEyMzQ1"),
+        ],
+        request_body=None,
+        success_status="200",
+        success_description=_b("数据资产分页列表查询成功。", "Data asset page retrieved."),
+        success_schema=_DATA_ASSET_LIST_SCHEMA,
+        success_example=_DATA_ASSET_LIST_EXAMPLE,
+        errors=_DATA_ASSET_ERRORS,
+        notes=[
+            _b("仅租户级超管 API Key 可调用；普通 Key 在 Sidecar 与能力层双重拒绝，返回稳定 403 且无信息泄露。", "Only tenant super admin API keys may call this endpoint; normal keys are rejected in both Sidecar and capability layers with a stable 403 and no information leakage."),
+            _b("超管 Key 的每次数据资产调用进入全量审计，并标记为高危审计动作。", "Every data asset call by a super admin key is fully audited and marked as a high-risk audit action."),
+            _b("列表按资产 id 升序稳定排序；响应仅包含公开字段，不返回配置、连接串、密钥或内部存储键。", "Items are ordered by asset id ascending; responses contain public fields only and never return config, connection strings, secrets or internal storage keys."),
+        ],
+        request_example={"method": "GET", "path": with_prefix("/spaces/space_demo/data-assets"), "query": {"page_size": 20}, "headers": {"Authorization": "Bearer yxs_..."}},
+        key_scope="tenant_admin",
+    )
+
+
+def _build_get_data_asset_endpoint() -> Dict[str, Any]:
+    return _extended_endpoint(
+        action="open_api_get_data_asset",
+        method="GET",
+        path=DATA_ASSET_DETAIL_PATH,
+        group="data_assets",
+        group_name=_b("数据资产", "Data Assets"),
+        title=_b("读取数据资产详情", "Get Data Asset"),
+        summary=_b("按空间与资产 ID 读取数据资产详情（仅超管 Key）。", "Read a data asset's detail by space and asset id (super admin key only)."),
+        description=_b("返回指定数据资产的自描述外壳与类型化 payload；未知资产返回 404。响应不含凭据、连接串、密钥或内部存储键。", "Returns the self-describing envelope and typed payload of a data asset; unknown assets return 404. Responses contain no credentials, connection strings, secrets or internal storage keys."),
+        service_scope="space_scoped",
+        kb_scope="space",
+        auth_summary=_DATA_ASSET_AUTH_SUMMARY,
+        auth_checks=_DATA_ASSET_AUTH_CHECKS,
+        parameters=[*_data_asset_space_params(), _data_asset_id_param()],
+        request_body=None,
+        success_status="200",
+        success_description=_b("数据资产详情查询成功。", "Data asset retrieved."),
+        success_schema=_DATA_ASSET_DETAIL_SCHEMA,
+        success_example=_DATA_ASSET_DETAIL_EXAMPLE,
+        errors=_DATA_ASSET_ERRORS,
+        notes=[_DATA_ASSET_SUBRESOURCE_NOTE, _b("超管 Key 的数据资产读取进入全量审计并触发高危审计标记。", "Data asset reads by super admin keys are fully audited and marked high-risk.")],
+        request_example={"method": "GET", "path": with_prefix("/spaces/space_demo/data-assets/ds_0123456789abcdef01234567"), "headers": {"Authorization": "Bearer yxs_..."}},
+        key_scope="tenant_admin",
+    )
+
+
+def _build_get_data_asset_columns_endpoint() -> Dict[str, Any]:
+    return _extended_endpoint(
+        action="open_api_get_data_asset_columns",
+        method="GET",
+        path=DATA_ASSET_COLUMNS_PATH,
+        group="data_assets",
+        group_name=_b("数据资产", "Data Assets"),
+        title=_b("读取表列信息", "Get Data Asset Columns"),
+        summary=_b("读取表或列资产的列定义（仅超管 Key）。", "Read column definitions of a table or column asset (super admin key only)."),
+        description=_b("返回表资产的公开列契约，或列资产自身的定义；非表/列资产返回 404。", "Returns the public column contract of a table asset or the definition of a column asset; other kinds return 404."),
+        service_scope="space_scoped",
+        kb_scope="space",
+        auth_summary=_DATA_ASSET_AUTH_SUMMARY,
+        auth_checks=_DATA_ASSET_AUTH_CHECKS,
+        parameters=[*_data_asset_space_params(), _data_asset_id_param()],
+        request_body=None,
+        success_status="200",
+        success_description=_b("列信息查询成功。", "Columns retrieved."),
+        success_schema=_obj_schema({"object": _str_schema("固定为 data_asset_column_list。", "Always data_asset_column_list."), "items": {"type": "array"}}, required=["object", "items"]),
+        success_example={"object": "data_asset_column_list", "schema_version": "1.0", "space_id": "space_demo", "asset_id": "table_demo", "kind": "table", "items": [{"name": "order_id", "type": "bigint"}], "total": 1},
+        errors=_DATA_ASSET_ERRORS,
+        notes=[_DATA_ASSET_SUBRESOURCE_NOTE, _b("列信息仅含公开字段，不含样本值或内部字段映射。", "Column info contains public fields only, without sample values or internal mappings.")],
+        request_example={"method": "GET", "path": with_prefix("/spaces/space_demo/data-assets/table_demo/columns"), "headers": {"Authorization": "Bearer yxs_..."}},
+        key_scope="tenant_admin",
+    )
+
+
+def _build_get_data_asset_lineage_endpoint() -> Dict[str, Any]:
+    return _extended_endpoint(
+        action="open_api_get_data_asset_lineage",
+        method="GET",
+        path=DATA_ASSET_LINEAGE_PATH,
+        group="data_assets",
+        group_name=_b("数据资产", "Data Assets"),
+        title=_b("读取数据资产血缘", "Get Data Asset Lineage"),
+        summary=_b("读取数据源、表或列资产相关的血缘边（仅超管 Key）。", "Read lineage edges related to a data source, table or column asset (super admin key only)."),
+        description=_b("支持 direction=upstream/downstream/both（默认 both）；返回血缘边公开字段与总数。", "Supports direction=upstream/downstream/both (default both); returns public lineage edge fields and total."),
+        service_scope="space_scoped",
+        kb_scope="space",
+        auth_summary=_DATA_ASSET_AUTH_SUMMARY,
+        auth_checks=_DATA_ASSET_AUTH_CHECKS,
+        parameters=[*_data_asset_space_params(), _data_asset_id_param(), _param("direction", "query", description=_b("血缘方向：upstream/downstream/both。", "Lineage direction: upstream/downstream/both."), example="both")],
+        request_body=None,
+        success_status="200",
+        success_description=_b("血缘查询成功。", "Lineage retrieved."),
+        success_schema=_obj_schema({"object": _str_schema("固定为 data_asset_lineage。", "Always data_asset_lineage."), "items": {"type": "array"}, "total": {"type": "integer"}}, required=["object", "items", "total"]),
+        success_example={"object": "data_asset_lineage", "schema_version": "1.0", "space_id": "space_demo", "asset_id": "table_demo", "kind": "table", "direction": "both", "items": [{"from_table": "orders", "from_column": "id", "to_table": "items", "to_column": "order_id", "origin": "manual"}], "total": 1},
+        errors=_DATA_ASSET_ERRORS,
+        notes=[_DATA_ASSET_SUBRESOURCE_NOTE, _b("direction 只接受静态白名单值，非法值返回 400。", "direction accepts only a static whitelist; invalid values return 400.")],
+        request_example={"method": "GET", "path": with_prefix("/spaces/space_demo/data-assets/table_demo/lineage"), "headers": {"Authorization": "Bearer yxs_..."}},
+        key_scope="tenant_admin",
+    )
+
+
+def _build_get_data_asset_profile_endpoint() -> Dict[str, Any]:
+    return _extended_endpoint(
+        action="open_api_get_data_asset_profile",
+        method="GET",
+        path=DATA_ASSET_PROFILE_PATH,
+        group="data_assets",
+        group_name=_b("数据资产", "Data Assets"),
+        title=_b("读取数据资产画像", "Get Data Asset Profile"),
+        summary=_b("读取数据资产的公开统计画像（仅超管 Key）。", "Read public statistical profile of a data asset (super admin key only)."),
+        description=_b("按资产类型返回结构化/行数/列数、列定义或关联资产计数等公开统计，不返回行级样本数据。", "Returns public statistics such as row/column counts, column definitions or related asset counts by kind; never returns row-level samples."),
+        service_scope="space_scoped",
+        kb_scope="space",
+        auth_summary=_DATA_ASSET_AUTH_SUMMARY,
+        auth_checks=_DATA_ASSET_AUTH_CHECKS,
+        parameters=[*_data_asset_space_params(), _data_asset_id_param()],
+        request_body=None,
+        success_status="200",
+        success_description=_b("资产画像查询成功。", "Asset profile retrieved."),
+        success_schema=_obj_schema({"object": _str_schema("固定为 data_asset_profile。", "Always data_asset_profile."), "payload": {"type": "object"}}, required=["object", "payload"]),
+        success_example={"object": "data_asset_profile", "schema_version": "1.0", "space_id": "space_demo", "asset_id": "table_demo", "kind": "table", "payload": {"table": "orders", "column_count": 3, "row_count": 120}},
+        errors=_DATA_ASSET_ERRORS,
+        notes=[_DATA_ASSET_SUBRESOURCE_NOTE, _b("画像只包含统计与元数据，不返回数据行样本或内部存储细节。", "Profile contains only statistics and metadata, without data row samples or internal storage details.")],
+        request_example={"method": "GET", "path": with_prefix("/spaces/space_demo/data-assets/table_demo/profile"), "headers": {"Authorization": "Bearer yxs_..."}},
+        key_scope="tenant_admin",
+    )
+
+
+
+
+
+def _data_asset_write_schema() -> Dict[str, Any]:
+    return _obj_schema(
+        {
+            "object": _str_schema("固定为 data_asset。", "Always data_asset.", const="data_asset"),
+            "schema_version": _str_schema("结构版本号。", "Schema version."),
+            "id": _str_schema("数据资产稳定标识。", "Stable data asset identifier."),
+            "kind": _str_schema("资产类型。", "Asset kind."),
+            "display_name": _str_schema("资产展示名。", "Asset display name."),
+            "status": _str_schema("资产状态。", "Asset status."),
+            "operation": _str_schema("本次写操作：manage/publish/archive。", "Write operation: manage/publish/archive."),
+            "payload": {"type": "object", "description": _b("公开资产载荷。", "Public asset payload.")},
+        },
+        required=["object", "schema_version", "id", "kind", "display_name", "status", "operation"],
+    )
+
+
+def _build_manage_data_asset_endpoint() -> Dict[str, Any]:
+    return _extended_endpoint(
+        action="open_api_manage_data_asset",
+        method="POST",
+        path=DATA_ASSET_MANAGE_PATH,
+        group="data_assets",
+        group_name=_b("数据资产", "Data Assets"),
+        title=_b("管理数据资产展示信息", "Manage Data Asset"),
+        summary=_b("设置数据资产展示名与描述（仅超管 Key）。", "Set data asset display name and description (super admin key only)."),
+        description=_b("在数据资产治理覆盖层写入展示名/描述，不修改底层数据源、图投影或发布记录；至少提供 display_name 或 description 之一。", "Writes display name/description to the governance overlay without modifying underlying data sources, graph projections or publications; at least one of display_name or description is required."),
+        service_scope="space_scoped",
+        kb_scope="space",
+        auth_summary=_DATA_ASSET_AUTH_SUMMARY,
+        auth_checks=_DATA_ASSET_AUTH_CHECKS,
+        parameters=[*_data_asset_space_params()],
+        request_body={
+            "content_types": ["application/json"],
+            "schema": _obj_schema(
+                {
+                    "asset_id": _str_schema("数据资产稳定标识。", "Stable data asset identifier."),
+                    "display_name": _str_schema("展示名（1-255 字符）。", "Display name (1-255 chars)."),
+                    "description": _str_schema("描述（最长 2000 字符，空串清空）。", "Description (max 2000 chars, empty string clears)."),
+                },
+                required=["asset_id"],
+            ),
+            "example": {"asset_id": "table_demo", "display_name": "订单主表", "description": "订单业务明细"},
+        },
+        success_status="200",
+        success_description=_b("数据资产更新成功。", "Data asset updated."),
+        success_schema=_data_asset_write_schema(),
+        success_example={"object": "data_asset", "schema_version": "1.0", "id": "table_demo", "kind": "table", "display_name": "订单主表", "status": "available", "operation": "manage", "payload": {}},
+        errors=[*_DATA_ASSET_ERRORS, "400"],
+        notes=[_b("治理覆盖层不删除底层数据；写动作进入高危审计。", "The governance overlay never deletes underlying data; writes are audited as high-risk.")],
+        request_example={"method": "POST", "path": with_prefix("/spaces/space_demo/data-assets/manage"), "headers": {"Authorization": "Bearer yxs_..."}, "body": {"asset_id": "table_demo", "display_name": "订单主表"}},
+        key_scope="tenant_admin",
+    )
+
+
+def _build_publish_data_asset_endpoint() -> Dict[str, Any]:
+    return _extended_endpoint(
+        action="open_api_publish_data_asset",
+        method="POST",
+        path=DATA_ASSET_PUBLISH_PATH,
+        group="data_assets",
+        group_name=_b("数据资产", "Data Assets"),
+        title=_b("发布数据资产", "Publish Data Asset"),
+        summary=_b("将数据资产标记为已发布（仅超管 Key）。", "Mark a data asset as published (super admin key only)."),
+        description=_b("将数据资产治理覆盖层状态置为 published；资产由底层派生来源实时组装，不存在时返回 404。", "Sets the governance overlay status to published; assets are assembled from underlying derived sources in real time, returning 404 when absent."),
+        service_scope="space_scoped",
+        kb_scope="space",
+        auth_summary=_DATA_ASSET_AUTH_SUMMARY,
+        auth_checks=_DATA_ASSET_AUTH_CHECKS,
+        parameters=[*_data_asset_space_params(), _data_asset_id_param()],
+        request_body=None,
+        success_status="200",
+        success_description=_b("数据资产发布成功。", "Data asset published."),
+        success_schema=_data_asset_write_schema(),
+        success_example={"object": "data_asset", "schema_version": "1.0", "id": "table_demo", "kind": "table", "display_name": "orders", "status": "published", "operation": "publish", "payload": {}},
+        errors=_DATA_ASSET_ERRORS,
+        notes=[_b("发布状态写入治理覆盖层并进入高危审计。", "Publication status is stored in the governance overlay and audited as high-risk.")],
+        request_example={"method": "POST", "path": with_prefix("/spaces/space_demo/data-assets/table_demo/publish"), "headers": {"Authorization": "Bearer yxs_..."}, "body": {}},
+        key_scope="tenant_admin",
+    )
+
+
+def _build_archive_data_asset_endpoint() -> Dict[str, Any]:
+    return _extended_endpoint(
+        action="open_api_archive_data_asset",
+        method="POST",
+        path=DATA_ASSET_ARCHIVE_PATH,
+        group="data_assets",
+        group_name=_b("数据资产", "Data Assets"),
+        title=_b("归档数据资产", "Archive Data Asset"),
+        summary=_b("将数据资产标记为已归档（仅超管 Key）。", "Mark a data asset as archived (super admin key only)."),
+        description=_b("将数据资产治理覆盖层状态置为 archived；不删除底层派生数据。", "Sets the governance overlay status to archived without deleting underlying derived data."),
+        service_scope="space_scoped",
+        kb_scope="space",
+        auth_summary=_DATA_ASSET_AUTH_SUMMARY,
+        auth_checks=_DATA_ASSET_AUTH_CHECKS,
+        parameters=[*_data_asset_space_params(), _data_asset_id_param()],
+        request_body=None,
+        success_status="200",
+        success_description=_b("数据资产归档成功。", "Data asset archived."),
+        success_schema=_data_asset_write_schema(),
+        success_example={"object": "data_asset", "schema_version": "1.0", "id": "table_demo", "kind": "table", "display_name": "orders", "status": "archived", "operation": "archive", "payload": {}},
+        errors=_DATA_ASSET_ERRORS,
+        notes=[_b("归档状态写入治理覆盖层并进入高危审计。", "Archive status is stored in the governance overlay and audited as high-risk.")],
+        request_example={"method": "POST", "path": with_prefix("/spaces/space_demo/data-assets/table_demo/archive"), "headers": {"Authorization": "Bearer yxs_..."}, "body": {}},
+        key_scope="tenant_admin",
+    )
+
+
+def _build_delete_data_asset_endpoint() -> Dict[str, Any]:
+    return _extended_endpoint(
+        action="open_api_delete_data_asset",
+        method="DELETE",
+        path=DATA_ASSET_DELETE_PATH,
+        group="data_assets",
+        group_name=_b("数据资产", "Data Assets"),
+        title=_b("删除数据资产视图", "Delete Data Asset"),
+        summary=_b("软删除数据资产视图（仅超管 Key）。", "Soft-delete a data asset view (super admin key only)."),
+        description=_b("在治理覆盖层隐藏数据资产，不删除底层数据源、图投影或发布记录；可通过 manage 恢复。", "Hides the data asset in the governance overlay without deleting underlying data sources, graph projections or publications; manage restores it."),
+        service_scope="space_scoped",
+        kb_scope="space",
+        auth_summary=_DATA_ASSET_AUTH_SUMMARY,
+        auth_checks=_DATA_ASSET_AUTH_CHECKS,
+        parameters=[*_data_asset_space_params(), _data_asset_id_param()],
+        request_body=None,
+        success_status="200",
+        success_description=_b("数据资产视图删除成功。", "Data asset view deleted."),
+        success_schema=_obj_schema(
+            {
+                "object": _str_schema("固定为 data_asset。", "Always data_asset.", const="data_asset"),
+                "schema_version": _str_schema("结构版本号。", "Schema version."),
+                "id": _str_schema("数据资产稳定标识。", "Stable data asset identifier."),
+                "kind": _str_schema("资产类型。", "Asset kind."),
+                "space_id": _str_schema("空间 ID。", "Space ID."),
+                "deleted": {"type": "boolean"},
+            },
+            required=["object", "schema_version", "id", "kind", "space_id", "deleted"],
+        ),
+        success_example={"object": "data_asset", "schema_version": "1.0", "id": "table_demo", "kind": "table", "space_id": "space_demo", "deleted": True},
+        errors=_DATA_ASSET_ERRORS,
+        notes=[_b("软删除只影响开放 API 数据资产视图，底层派生数据保持不变，并进入高危审计。", "Soft delete affects the open API data asset view only; underlying derived data remains unchanged and the action is audited as high-risk.")],
+        request_example={"method": "DELETE", "path": with_prefix("/spaces/space_demo/data-assets/table_demo/delete"), "headers": {"Authorization": "Bearer yxs_..."}},
+        key_scope="tenant_admin",
+    )
+
+
+_TRACKING_AUTH_SUMMARY = _b(
+    "普通 Key 须绑定路径 space_id，并在目标知识库节点具备 knowledge.tracking 权限；超管 Key 可访问本租户任意可用空间并直通。知识库须实时属于该空间并通过密级过滤。",
+    "Normal keys must be bound to the path space_id with knowledge.tracking on the target knowledge base node; tenant super admin keys may access any active space of their tenant. The knowledge base must belong to that space in real time and pass clearance.",
+)
+_TRACKING_AUTH_CHECKS = [
+    _b("space_id / knowledge_base_id / feedback_id 缺失或格式非法返回 400；普通 Key 跨空间、知识库不存在或越权返回 404。", "Missing or malformed space_id / knowledge_base_id / feedback_id returns 400; for normal keys cross-space access, missing knowledge bases or unauthorized resources return 404."),
+    _b("普通 Key 缺少知识库节点 knowledge.tracking 返回 403 SCOPE_DENIED；超管 Key 跳过逐资源快照但仍校验租户、空间与知识库归属。", "Missing knowledge.tracking on the knowledge base node for normal keys returns 403 SCOPE_DENIED; super admin keys bypass per-resource snapshots but still validate tenant, space and knowledge base ownership."),
+    _b("空间停用返回 503；超密级知识库返回 403。删除与采纳切换只作用于目标知识库归属的反馈记录。", "Disabled spaces return 503; over-clearance knowledge bases return 403. Deletes and adoption toggles only apply to feedback owned by the target knowledge base."),
+]
+_TRACKING_ERRORS = ["400", "401", "403", "404", "429", "503", "504"]
+
+def _p_feedback_id() -> Dict[str, Any]:
+    return _param(
+        "feedback_id", "path", required=True,
+        description=_b("反馈记录稳定标识；未知或不属于目标知识库返回 404。", "Stable feedback record identifier; unknown or not owned by the target knowledge base returns 404."),
+        example="3f2a7c1e-8b4d-4c2a-9f10-1a2b3c4d5e6f",
+    )
+
+
+def _tracking_list_params(kind: str) -> List[Dict[str, Any]]:
+    params = [
+        _param("space_id", "path", required=True, description=_b("领域空间 ID，格式为 1-64 位字母、数字、下划线或连字符。", "Domain space ID; 1-64 letters, digits, underscore or hyphen."), example="space_demo"),
+        _p_kb(),
+        _param("feedback_type", "query", description=_b("按反馈类型过滤：like / dislike；其它值返回 400。", "Filter by feedback type: like / dislike; other values return 400."), example="dislike"),
+    ]
+    if kind == "answer_feedback":
+        params.append(_param("source", "query", description=_b("按来源筛选：web / mcp；缺省不过滤。", "Filter by source: web / mcp; omitted means all."), example="web"))
+    params.extend([
+        _param("page", "query", type_="integer", default=1, minimum=1, clamp=True, clamp_behavior=_b("默认 1，非整数回落 1，小于 1 按 1 处理。", "Defaults to 1; non-integer falls back to 1 and values below 1 are clamped to 1."), description=_b("页码，从 1 开始。", "Page number starting at 1."), example=1),
+        _param("page_size", "query", type_="integer", default=50, minimum=1, maximum=100, clamp=True, clamp_behavior=_b("默认 50，非整数回落 50，越界按 1..100 钳制。", "Defaults to 50; non-integer falls back to 50 and out-of-range values are clamped to 1..100."), description=_b("每页条数，默认 50，上限 100。", "Page size, default 50, max 100."), example=50),
+    ])
+    return params
+
+
+def _tracking_list_schema(kind: str) -> Dict[str, Any]:
+    return _obj_schema(
+        {
+            "object": _str_schema("固定为 tracking_feedback_list。", "Always tracking_feedback_list.", const="tracking_feedback_list"),
+            "schema_version": _str_schema("结构版本号。", "Schema version."),
+            "space_id": _str_schema("空间 ID。", "Space ID."),
+            "knowledge_base_id": _str_schema("知识库 ID。", "Knowledge base ID."),
+            "kb_type": _str_schema("知识库类型。", "Knowledge base type."),
+            "kind": _str_schema("反馈类型。", "Feedback kind.", enum=[kind]),
+            "items": {"type": "array", "items": {"type": "object", "description": _b("脱敏后的反馈记录。", "Desensitized feedback record.")}},
+            "total": {"type": "integer", "description": _b("当前筛选命中总数。", "Total matching the current filter.")},
+            "like_count": {"type": "integer", "description": _b("知识库全量点赞数（不随筛选变化）。", "Knowledge-base-wide like count (not affected by filters).")},
+            "dislike_count": {"type": "integer", "description": _b("知识库全量点踩数（不随筛选变化）。", "Knowledge-base-wide dislike count (not affected by filters).")},
+            "page": {"type": "integer"},
+            "page_size": {"type": "integer"},
+            "has_more": {"type": "boolean"},
+        },
+        required=["object", "schema_version", "space_id", "knowledge_base_id", "kb_type", "kind", "items", "total", "like_count", "dislike_count", "page", "page_size", "has_more"],
+    )
+
+
+def _tracking_stats_schema(kind: str) -> Dict[str, Any]:
+    return _obj_schema(
+        {
+            "object": _str_schema("固定为 tracking_stats。", "Always tracking_stats.", const="tracking_stats"),
+            "schema_version": _str_schema("结构版本号。", "Schema version."),
+            "space_id": _str_schema("空间 ID。", "Space ID."),
+            "knowledge_base_id": _str_schema("知识库 ID。", "Knowledge base ID."),
+            "kb_type": _str_schema("知识库类型。", "Knowledge base type."),
+            "kind": _str_schema("反馈类型。", "Feedback kind.", enum=[kind]),
+            "total": {"type": "integer"},
+            "like_count": {"type": "integer"},
+            "dislike_count": {"type": "integer"},
+            "satisfaction_rate": {"type": "number", "nullable": True, "description": _b("点赞占比（like/total，0..1）；无记录时为 null。", "Like ratio (like/total, 0..1); null when there are no records.")},
+        },
+        required=["object", "schema_version", "space_id", "knowledge_base_id", "kb_type", "kind", "total", "like_count", "dislike_count", "satisfaction_rate"],
+    )
+
+
+def _tracking_item_schema(kind: str) -> Dict[str, Any]:
+    return _obj_schema(
+        {
+            "object": _str_schema("固定为 tracking_feedback。", "Always tracking_feedback.", const="tracking_feedback"),
+            "schema_version": _str_schema("结构版本号。", "Schema version."),
+            "space_id": _str_schema("空间 ID。", "Space ID."),
+            "knowledge_base_id": _str_schema("知识库 ID。", "Knowledge base ID."),
+            "kb_type": _str_schema("知识库类型。", "Knowledge base type."),
+            "kind": _str_schema("反馈类型。", "Feedback kind.", enum=[kind]),
+            "item": {"type": "object", "description": _b("脱敏后的反馈记录（user/session/history/MCP Key 标识为不可逆引用）。", "Desensitized feedback record (user/session/history/MCP key identifiers are irreversible references).")},
+            "adopted": {"type": "boolean"},
+        },
+        required=["object", "schema_version", "space_id", "knowledge_base_id", "kb_type", "kind", "item", "adopted"],
+    )
+
+
+def _tracking_delete_schema(kind: str) -> Dict[str, Any]:
+    return _obj_schema(
+        {
+            "object": _str_schema("固定为 tracking_feedback_delete。", "Always tracking_feedback_delete.", const="tracking_feedback_delete"),
+            "schema_version": _str_schema("结构版本号。", "Schema version."),
+            "space_id": _str_schema("空间 ID。", "Space ID."),
+            "knowledge_base_id": _str_schema("知识库 ID。", "Knowledge base ID."),
+            "kb_type": _str_schema("知识库类型。", "Knowledge base type."),
+            "kind": _str_schema("反馈类型。", "Feedback kind.", enum=[kind]),
+            "feedback_id": _str_schema("被删除的反馈记录 ID。", "Deleted feedback record ID."),
+            "deleted": {"type": "boolean"},
+        },
+        required=["object", "schema_version", "space_id", "knowledge_base_id", "kb_type", "kind", "feedback_id", "deleted"],
+    )
+
+
+def _tracking_list_example(kind: str) -> Dict[str, Any]:
+    return {
+        "object": "tracking_feedback_list",
+        "schema_version": "1.0",
+        "space_id": "space_demo",
+        "knowledge_base_id": "kb_demo",
+        "kb_type": "lightrag",
+        "kind": kind,
+        "items": [{
+            "id": "3f2a7c1e-8b4d-4c2a-9f10-1a2b3c4d5e6f",
+            "query": "变压器油温告警如何处理",
+            "feedback_type": "dislike",
+            "feedback_reason": "incomplete",
+            "adopted": False,
+            "channel": "web",
+            "user_ref": "usr_0123456789ab",
+            "session_ref": "ses_0123456789ab",
+            "created_at": "2026-12-01T08:00:00Z",
+        }],
+        "total": 1,
+        "like_count": 3,
+        "dislike_count": 1,
+        "page": 1,
+        "page_size": 50,
+        "has_more": False,
+    }
+
+
+def _build_tracking_list_endpoint(kind: str) -> Dict[str, Any]:
+    is_answer = kind == "answer_feedback"
+    group_label = _b("情况追踪", "Situation Tracking")
+    action = (
+        "open_api_list_answer_feedback" if is_answer else "open_api_list_search_feedback"
+    )
+    path = (
+        TRACKING_ANSWER_FEEDBACK_PATH if is_answer else TRACKING_SEARCH_FEEDBACK_PATH
+    )
+    zh_kind = "回答反馈" if is_answer else "搜索反馈"
+    en_kind = "Answer Feedback" if is_answer else "Search Feedback"
+    return _extended_endpoint(
+        action=action,
+        method="GET",
+        path=path,
+        group="tracking",
+        group_name=group_label,
+        title=_b(f"列出知识库{zh_kind}", f"List Knowledge Base {en_kind}"),
+        summary=_b(f"按空间与知识库分页查询{zh_kind}（情况追踪）。", f"List {en_kind.lower()} under a knowledge base by space and knowledge base (situation tracking)."),
+        description=_b(
+            f"返回指定知识库的情况追踪{zh_kind}列表，覆盖全部 kb_type；支持反馈类型"
+            + ("与来源筛选" if is_answer else "")
+            + "及分页。响应仅暴露脱敏字段，用户/会话/历史/MCP Key 标识以不可逆引用形式返回，不返回 tenant_id。",
+            f"Returns a paginated {en_kind.lower()} list under the knowledge base for all kb types with feedback type"
+            + (" and source filters" if is_answer else "")
+            + " plus paging. Responses expose desensitized fields only: user/session/history/MCP key identifiers are irreversible references and tenant_id is never returned.",
+        ),
+        service_scope="space_scoped",
+        kb_scope="knowledge_base",
+        auth_summary=_TRACKING_AUTH_SUMMARY,
+        auth_checks=_TRACKING_AUTH_CHECKS,
+        parameters=_tracking_list_params(kind),
+        request_body=None,
+        success_status="200",
+        success_description=_b(f"{zh_kind}列表查询成功。", f"{en_kind} list retrieved."),
+        success_schema=_tracking_list_schema(kind),
+        success_example=_tracking_list_example(kind),
+        errors=_TRACKING_ERRORS,
+        notes=[
+            _b("普通 Key 需要目标知识库节点上的 knowledge.tracking 权限；未授予返回 403 SCOPE_DENIED；超管 Key 按最高档直通但仍校验空间与知识库归属。", "Normal keys need knowledge.tracking on the target knowledge base node and receive 403 SCOPE_DENIED without it; super admin keys pass directly but still validate space and knowledge base ownership."),
+            _b("统计字段（like_count / dislike_count）按知识库全量口径返回，不随列表筛选变化，与现役情况追踪页面一致。", "like_count / dislike_count use the knowledge-base-wide stats and do not change with list filters, matching the existing tracking page."),
+            _b("反馈内容按公开字段投影并脱敏：不返回 tenant_id、原始 user_id/session_id/history_id/request_id/mcp_key_id；超管 Key 读调用进入全量审计。", "Feedback content is projected to public fields and desensitized: tenant_id and raw user_id/session_id/history_id/request_id/mcp_key_id are never returned; super admin reads are fully audited."),
+        ],
+        request_example={"method": "GET", "path": with_prefix("/spaces/space_demo/knowledge-bases/kb_demo/tracking/" + ("answer-feedback" if is_answer else "search-feedback")), "query": {"page": 1, "page_size": 50}, "headers": {"Authorization": "Bearer yxa_..."}},
+    )
+
+
+def _build_tracking_stats_endpoint(kind: str) -> Dict[str, Any]:
+    is_answer = kind == "answer_feedback"
+    zh_kind = "回答反馈" if is_answer else "搜索反馈"
+    en_kind = "Answer Feedback" if is_answer else "Search Feedback"
+    action = (
+        "open_api_get_answer_feedback_stats" if is_answer else "open_api_get_search_feedback_stats"
+    )
+    path = TRACKING_ANSWER_FEEDBACK_STATS_PATH if is_answer else TRACKING_SEARCH_FEEDBACK_STATS_PATH
+    return _extended_endpoint(
+        action=action,
+        method="GET",
+        path=path,
+        group="tracking",
+        group_name=_b("情况追踪", "Situation Tracking"),
+        title=_b(f"读取{zh_kind}统计", f"Get {en_kind} Stats"),
+        summary=_b(f"读取知识库{zh_kind}统计（情况追踪）。", f"Read {en_kind.lower()} statistics for a knowledge base (situation tracking)."),
+        description=_b(
+            f"返回知识库{zh_kind}总数、点赞数与点踩数，并附带点赞占比 satisfaction_rate（无记录时为 null）。",
+            f"Returns total, like and dislike counts for the knowledge base {en_kind.lower()} with a satisfaction_rate ratio (null when empty).",
+        ),
+        service_scope="space_scoped",
+        kb_scope="knowledge_base",
+        auth_summary=_TRACKING_AUTH_SUMMARY,
+        auth_checks=_TRACKING_AUTH_CHECKS,
+        parameters=[
+            _param("space_id", "path", required=True, description=_b("领域空间 ID。", "Domain space ID."), example="space_demo"),
+            _p_kb(),
+        ],
+        request_body=None,
+        success_status="200",
+        success_description=_b(f"{zh_kind}统计查询成功。", f"{en_kind} statistics retrieved."),
+        success_schema=_tracking_stats_schema(kind),
+        success_example={"object": "tracking_stats", "schema_version": "1.0", "space_id": "space_demo", "knowledge_base_id": "kb_demo", "kb_type": "lightrag", "kind": kind, "total": 4, "like_count": 3, "dislike_count": 1, "satisfaction_rate": 0.75},
+        errors=_TRACKING_ERRORS,
+        notes=[
+            _b("普通 Key 需要 knowledge.tracking 权限；未授予返回 403；超管 Key 直通但保留租户/空间/知识库实时校验。", "Normal keys need knowledge.tracking and receive 403 without it; super admin keys pass directly while keeping tenant/space/knowledge base checks."),
+            _b("统计口径与现役情况追踪页面一致：全量聚合，不随来源筛选变化。", "Statistics match the existing tracking page: full aggregation, not affected by source filters."),
+        ],
+        request_example={"method": "GET", "path": with_prefix("/spaces/space_demo/knowledge-bases/kb_demo/tracking/" + ("answer-feedback" if is_answer else "search-feedback") + "/stats"), "headers": {"Authorization": "Bearer yxa_..."}},
+    )
+
+
+def _build_tracking_toggle_endpoint(kind: str) -> Dict[str, Any]:
+    is_answer = kind == "answer_feedback"
+    zh_kind = "回答反馈" if is_answer else "搜索反馈"
+    en_kind = "Answer Feedback" if is_answer else "Search Feedback"
+    action = (
+        "open_api_toggle_answer_feedback_adopted" if is_answer else "open_api_toggle_search_feedback_adopted"
+    )
+    path = TRACKING_ANSWER_FEEDBACK_ADOPT_PATH if is_answer else TRACKING_SEARCH_FEEDBACK_ADOPT_PATH
+    return _extended_endpoint(
+        action=action,
+        method="POST",
+        path=path,
+        group="tracking",
+        group_name=_b("情况追踪", "Situation Tracking"),
+        title=_b(f"切换{zh_kind}采纳状态", f"Toggle {en_kind} Adopted"),
+        summary=_b(f"切换{zh_kind}记录的采纳标记（情况追踪）。", f"Toggle the adopted flag of a {en_kind.lower()} record (situation tracking)."),
+        description=_b(
+            f"对属于目标知识库的{zh_kind}记录执行采纳状态切换；请求体可为空。记录不存在或不属于该知识库返回 404。写操作进入审计。",
+            f"Toggles the adopted state of a {en_kind.lower()} record owned by the target knowledge base; the request body may be empty. Missing records or records outside the knowledge base return 404. Write operations are audited.",
+        ),
+        service_scope="space_scoped",
+        kb_scope="knowledge_base",
+        auth_summary=_TRACKING_AUTH_SUMMARY,
+        auth_checks=_TRACKING_AUTH_CHECKS,
+        parameters=[
+            _param("space_id", "path", required=True, description=_b("领域空间 ID。", "Domain space ID."), example="space_demo"),
+            _p_kb(),
+            _p_feedback_id(),
+        ],
+        request_body=None,
+        success_status="200",
+        success_description=_b(f"{zh_kind}采纳状态已切换。", f"{en_kind} adopted state toggled."),
+        success_schema=_tracking_item_schema(kind),
+        success_example={"object": "tracking_feedback", "schema_version": "1.0", "space_id": "space_demo", "knowledge_base_id": "kb_demo", "kb_type": "lightrag", "kind": kind, "item": {"id": "3f2a7c1e-8b4d-4c2a-9f10-1a2b3c4d5e6f", "adopted": True}, "adopted": True},
+        errors=_TRACKING_ERRORS,
+        notes=[
+            _b("普通 Key 需要 knowledge.tracking 权限；未授予返回 403；超管 Key 直通但保留租户/空间/知识库归属与密级校验。", "Normal keys need knowledge.tracking and receive 403 without it; super admin keys pass directly while keeping tenant/space/knowledge base ownership and clearance checks."),
+            _b("仅作用于目标知识库归属的反馈记录，跨知识库 feedback_id 返回 404 且不泄露存在性。", "Only feedback owned by the target knowledge base is affected; cross-knowledge-base feedback_id returns 404 without leaking existence."),
+            _b("写操作记入审计；超管 Key 调用同时进入全量审计。", "Write operations are audited; super admin calls are also fully audited."),
+        ],
+        request_example={"method": "POST", "path": with_prefix("/spaces/space_demo/knowledge-bases/kb_demo/tracking/" + ("answer-feedback" if is_answer else "search-feedback") + "/3f2a7c1e-8b4d-4c2a-9f10-1a2b3c4d5e6f/toggle-adopt"), "headers": {"Authorization": "Bearer yxa_..."}},
+    )
+
+
+def _build_tracking_delete_endpoint(kind: str) -> Dict[str, Any]:
+    is_answer = kind == "answer_feedback"
+    zh_kind = "回答反馈" if is_answer else "搜索反馈"
+    en_kind = "Answer Feedback" if is_answer else "Search Feedback"
+    action = (
+        "open_api_delete_answer_feedback" if is_answer else "open_api_delete_search_feedback"
+    )
+    path = TRACKING_ANSWER_FEEDBACK_DETAIL_PATH if is_answer else TRACKING_SEARCH_FEEDBACK_DETAIL_PATH
+    label = "软删除" if is_answer else "删除"
+    en_label = "soft-delete" if is_answer else "delete"
+    return _extended_endpoint(
+        action=action,
+        method="DELETE",
+        path=path,
+        group="tracking",
+        group_name=_b("情况追踪", "Situation Tracking"),
+        title=_b(f"{label}{zh_kind}", f"{'Soft-Delete' if is_answer else 'Delete'} {en_kind}"),
+        summary=_b(f"{label}目标知识库的{zh_kind}记录（情况追踪）。", f"{en_label.capitalize()} a {en_kind.lower()} record of the target knowledge base (situation tracking)."),
+        description=_b(
+            f"删除属于目标知识库的{zh_kind}记录"
+            + ("（软删除，与现役删除行为一致）" if is_answer else "（物理删除，与现役取消反馈行为一致）")
+            + "；请求体可为空。记录不存在或不属于该知识库返回 404。写操作进入审计。",
+            f"{en_label.capitalize()} a {en_kind.lower()} record owned by the target knowledge base"
+            + (" (soft delete, matching current delete behavior)" if is_answer else " (hard delete, matching current cancel-feedback behavior)")
+            + "; the request body may be empty. Missing records or records outside the knowledge base return 404. Write operations are audited.",
+        ),
+        service_scope="space_scoped",
+        kb_scope="knowledge_base",
+        auth_summary=_TRACKING_AUTH_SUMMARY,
+        auth_checks=_TRACKING_AUTH_CHECKS,
+        parameters=[
+            _param("space_id", "path", required=True, description=_b("领域空间 ID。", "Domain space ID."), example="space_demo"),
+            _p_kb(),
+            _p_feedback_id(),
+        ],
+        request_body=None,
+        success_status="200",
+        success_description=_b(f"{zh_kind}记录已删除。", f"{en_kind} record deleted."),
+        success_schema=_tracking_delete_schema(kind),
+        success_example={"object": "tracking_feedback_delete", "schema_version": "1.0", "space_id": "space_demo", "knowledge_base_id": "kb_demo", "kb_type": "lightrag", "kind": kind, "feedback_id": "3f2a7c1e-8b4d-4c2a-9f10-1a2b3c4d5e6f", "deleted": True},
+        errors=_TRACKING_ERRORS,
+        notes=[
+            _b("普通 Key 需要 knowledge.tracking 权限；未授予返回 403；超管 Key 直通但保留租户/空间/知识库归属与密级校验。", "Normal keys need knowledge.tracking and receive 403 without it; super admin keys pass directly while keeping tenant/space/knowledge base ownership and clearance checks."),
+            _b("仅作用于目标知识库归属的反馈记录，跨知识库 feedback_id 返回 404 且不泄露存在性。", "Only feedback owned by the target knowledge base is affected; cross-knowledge-base feedback_id returns 404 without leaking existence."),
+            _b("写操作记入审计；超管 Key 调用同时进入全量审计。", "Write operations are audited; super admin calls are also fully audited."),
+        ],
+        request_example={"method": "DELETE", "path": with_prefix("/spaces/space_demo/knowledge-bases/kb_demo/tracking/" + ("answer-feedback" if is_answer else "search-feedback") + "/3f2a7c1e-8b4d-4c2a-9f10-1a2b3c4d5e6f"), "headers": {"Authorization": "Bearer yxa_..."}},
+    )
+
+
+def _build_list_search_feedback_endpoint() -> Dict[str, Any]:
+    return _build_tracking_list_endpoint("search_feedback")
+
+
+def _build_get_search_feedback_stats_endpoint() -> Dict[str, Any]:
+    return _build_tracking_stats_endpoint("search_feedback")
+
+
+def _build_toggle_search_feedback_adopted_endpoint() -> Dict[str, Any]:
+    return _build_tracking_toggle_endpoint("search_feedback")
+
+
+def _build_delete_search_feedback_endpoint() -> Dict[str, Any]:
+    return _build_tracking_delete_endpoint("search_feedback")
+
+
+def _build_list_answer_feedback_endpoint() -> Dict[str, Any]:
+    return _build_tracking_list_endpoint("answer_feedback")
+
+
+def _build_get_answer_feedback_stats_endpoint() -> Dict[str, Any]:
+    return _build_tracking_stats_endpoint("answer_feedback")
+
+
+def _build_toggle_answer_feedback_adopted_endpoint() -> Dict[str, Any]:
+    return _build_tracking_toggle_endpoint("answer_feedback")
+
+
+def _build_delete_answer_feedback_endpoint() -> Dict[str, Any]:
+    return _build_tracking_delete_endpoint("answer_feedback")
 
 
 def _build_archive_document_endpoint() -> Dict[str, Any]:
@@ -1522,14 +2615,14 @@ def _build_archive_document_endpoint() -> Dict[str, Any]:
         ),
         "permission_code": RUNTIME_ACTION_PERMISSIONS["open_api_archive_document"],
         "resource_authorization": {
-            "service_scope": "call",
-            "kb_scope": "granted",
+            "service_scope": "service_member",
+            "kb_scope": "knowledge_base_node",
             "summary": _b(
-                "要求服务 call 授权、知识库授权以及知识库节点上的 document.delete 权限；服务与知识库须同 Key 所属空间且实时可用。",
-                "Requires service call grant, knowledge base grant and the document.delete permission on the knowledge base node; the service and knowledge base must share the key space and be currently available.",
+                "要求 Key 持有该服务节点成员资格与目标知识库节点上的 document.delete 权限，且目标知识库当前绑定该服务；服务与知识库须同 Key 所属空间且实时可用。",
+                "Requires membership of the service node, document.delete on the target knowledge base node and a live binding between the service and target knowledge base; both must share the key's space and be currently available.",
             ),
             "checks": [
-                _b("无服务或知识库授权返回 404；权限不足返回 403 SCOPE_DENIED。", "Missing service or knowledge base grants return 404; insufficient permission returns 403 SCOPE_DENIED."),
+                _b("服务不在 Key 资源快照内或目标知识库不在服务实时绑定内返回 404；知识库节点缺少权限返回 403 SCOPE_DENIED。", "A service outside the key's resource snapshot or a target knowledge base outside the service's live bindings returns 404; missing permission on the knowledge base node returns 403 SCOPE_DENIED."),
                 _b("服务或空间停用返回 503；超密级知识库返回 403。", "Disabled services or spaces return 503; over-clearance knowledge bases return 403."),
             ],
         },
@@ -1601,14 +2694,14 @@ def _build_restore_document_endpoint() -> Dict[str, Any]:
         ),
         "permission_code": RUNTIME_ACTION_PERMISSIONS["open_api_restore_document"],
         "resource_authorization": {
-            "service_scope": "call",
-            "kb_scope": "granted",
+            "service_scope": "service_member",
+            "kb_scope": "knowledge_base_node",
             "summary": _b(
-                "要求服务 call 授权、知识库授权以及知识库节点上的 document.restore 权限；目标文档必须实时归属声明知识库且与 Key 同空间。",
-                "Requires service call grant, knowledge base grant and the document.restore permission on the knowledge base node; the target document must belong to the declared knowledge base and share the key space.",
+                "要求 Key 持有该服务节点成员资格与目标知识库节点上的 document.restore 权限，且目标知识库当前绑定该服务；目标文档必须实时归属声明知识库且与 Key 同空间。",
+                "Requires membership of the service node, document.restore on the target knowledge base node and a live binding between the service and target knowledge base; the target document must belong to the declared knowledge base and share the key's space.",
             ),
             "checks": [
-                _b("无服务或知识库授权、文档不存在或跨空间返回 404；权限不足返回 403 SCOPE_DENIED。", "Missing grants, unknown documents or cross-space targets return 404; insufficient permission returns 403 SCOPE_DENIED."),
+                _b("服务不在 Key 资源快照内、目标知识库不在服务实时绑定内、文档不存在或跨空间返回 404；知识库节点缺少权限返回 403 SCOPE_DENIED。", "A service outside the key's resource snapshot, a target knowledge base outside the service's live bindings, an unknown document or a cross-space target returns 404; missing permission on the knowledge base node returns 403 SCOPE_DENIED."),
                 _b("非归档状态返回 409；恢复失败会保留原归档状态与保留豁免标记。", "Non-archived documents return 409; failed restores keep the original archived state and retention exemption."),
             ],
         },
@@ -1701,6 +2794,188 @@ def _obj_schema(properties: Dict[str, Any], required: Optional[List[str]] = None
     return node
 
 
+_DATA_ASSET_ITEM_SCHEMA = _obj_schema(
+    {
+        "object": _str_schema("固定为 data_asset。", "Always data_asset.", const="data_asset"),
+        "schema_version": _str_schema("资源结构版本号。", "Resource schema version."),
+        "id": _str_schema("资产稳定标识。", "Stable asset identifier."),
+        "kind": _str_schema("资产类型。", "Asset kind.", enum=["data_source", "table", "column", "metric", "lineage"]),
+        "display_name": _str_schema("资产展示名。", "Human-readable asset name."),
+        "status": _str_schema("资产状态。", "Asset status."),
+        "summary": {"type": "object", "description": _b("按 kind 区分的摘要。", "Kind-specific summary.")},
+        "space_id": _str_schema("空间 ID。", "Space ID."),
+        "knowledge_base_id": _str_schema("知识库 ID。", "Knowledge base ID."),
+        "kb_type": _str_schema("知识库类型。", "Knowledge base type."),
+        "location": {"type": "object", "description": _b("资产定位信息。", "Asset location.")},
+        "links": {"type": "object", "description": _b("资产详情与子资源链接。", "Detail and subresource links.")},
+    },
+    required=["object", "schema_version", "id", "kind", "display_name", "status", "space_id", "knowledge_base_id", "kb_type", "location", "links"],
+)
+_DATA_ASSET_LIST_SCHEMA = _obj_schema(
+    {
+        "object": _str_schema("固定为 data_asset_list。", "Always data_asset_list.", const="data_asset_list"),
+        "schema_version": _str_schema("列表结构版本号。", "List schema version."),
+        "space_id": _str_schema("空间 ID。", "Space ID."),
+        "items": {"type": "array", "items": _DATA_ASSET_ITEM_SCHEMA},
+        "next_cursor": _str_schema("下一页游标；无更多数据时为 null。", "Next-page cursor; null when exhausted.", nullable=True),
+        "total": {"type": "integer", "description": _b("符合过滤条件的资产总数。", "Total assets matching the filter.")},
+    },
+    required=["object", "schema_version", "space_id", "items", "next_cursor", "total"],
+)
+
+_DATA_ASSET_DETAIL_SCHEMA = _obj_schema(
+    {
+        "object": _str_schema("固定为 data_asset。", "Always data_asset.", const="data_asset"),
+        "schema_version": _str_schema("资源结构版本号。", "Resource schema version."),
+        "id": _str_schema("资产稳定标识。", "Stable asset identifier."),
+        "kind": _str_schema("资产类型。", "Asset kind.", enum=["data_source", "table", "column", "metric", "lineage"]),
+        "display_name": _str_schema("资产展示名。", "Human-readable asset name."),
+        "status": _str_schema("资产状态。", "Asset status."),
+        "summary": {"type": "object"},
+        "space_id": _str_schema("空间 ID。", "Space ID."),
+        "knowledge_base_id": _str_schema("知识库 ID。", "Knowledge base ID."),
+        "kb_type": _str_schema("知识库类型。", "Knowledge base type."),
+        "location": {"type": "object"},
+        "links": {"type": "object"},
+        "payload": {"type": "object", "description": _b("按 kind 的类型化公共字段，不含凭据、连接串、密钥或内部存储键。", "Kind-specific public payload without credentials, connection strings, secrets or internal storage keys.")},
+    },
+    required=["object", "schema_version", "id", "kind", "display_name", "status", "space_id", "knowledge_base_id", "kb_type", "location", "links", "payload"],
+)
+
+
+_COMPILE_ASSET_KINDS = (
+    "compiled_schema",
+    "ontology_types",
+    "ontology_graph",
+    "review_rules",
+    "wiki_index",
+    "wiki_graph",
+    "wiki_page",
+)
+
+_LIST_COMPILE_ASSETS_ITEM_SCHEMA = _obj_schema(
+    {
+        "object": _str_schema("固定为 compile_asset。", "Always compile_asset.", const="compile_asset"),
+        "schema_version": _str_schema("资源结构版本号。", "Resource schema version."),
+        "id": _str_schema("资产稳定标识，重编译后保持不变（wiki_page 由页面路径哈希派生）。", "Stable asset identifier that survives recompilation (wiki_page is derived from the page path hash)."),
+        "kind": _str_schema("资产类型。", "Asset kind.", enum=list(_COMPILE_ASSET_KINDS)),
+        "display_name": _str_schema("资产展示名。", "Human-readable asset name."),
+        "status": _str_schema("资产状态：available 或 degraded。", "Asset status: available or degraded.", enum=["available", "degraded"]),
+        "summary": {"type": "object", "description": _b("按 kind 区分的摘要（schema 版本/计数、图谱计数、wiki 计数或页面元数据、规则校验摘要）。", "Kind-specific summary (schema/version counts, graph counts, wiki counts or page metadata, rule validation summary).")},
+        "kb_type": _str_schema("知识库类型：lightrag / openkb / jonex_wiki / jonex_logic。", "Knowledge base type: lightrag / openkb / jonex_wiki / jonex_logic."),
+        "location": _obj_schema(
+            {
+                "space_id": _str_schema("空间 ID。", "Space ID."),
+                "knowledge_base_id": _str_schema("知识库 ID。", "Knowledge base ID."),
+                "asset_id": _str_schema("资产 ID。", "Asset ID."),
+            },
+            required=["space_id", "knowledge_base_id", "asset_id"],
+        ),
+        "links": _obj_schema(
+            {"self": _str_schema("资产详情路径。", "Compile asset detail path.")},
+            required=["self"],
+        ),
+    },
+    required=["object", "schema_version", "id", "kind", "display_name", "status", "kb_type", "location", "links"],
+)
+
+_LIST_COMPILE_ASSETS_RESPONSE_SCHEMA = _obj_schema(
+    {
+        "object": _str_schema("固定为 compile_asset_list。", "Always compile_asset_list.", const="compile_asset_list"),
+        "schema_version": _str_schema("列表结构版本号。", "List schema version."),
+        "space_id": _str_schema("空间 ID。", "Space ID."),
+        "knowledge_base_id": _str_schema("知识库 ID。", "Knowledge base ID."),
+        "kb_type": _str_schema("知识库类型。", "Knowledge base type."),
+        "items": {"type": "array", "items": _LIST_COMPILE_ASSETS_ITEM_SCHEMA},
+        "next_cursor": _str_schema("下一页游标；无更多数据时为 null。", "Next-page cursor; null when exhausted.", nullable=True),
+        "total": {"type": "integer", "description": _b("符合过滤条件的资产总数。", "Total assets matching the filter.")},
+    },
+    required=["object", "schema_version", "space_id", "knowledge_base_id", "kb_type", "items", "next_cursor", "total"],
+)
+
+_LIST_COMPILE_ASSETS_RESPONSE_EXAMPLE = {
+    "object": "compile_asset_list",
+    "schema_version": "1.0",
+    "space_id": "space_demo",
+    "knowledge_base_id": "kb_demo",
+    "kb_type": "lightrag",
+    "items": [
+        {
+            "object": "compile_asset",
+            "schema_version": "1.0",
+            "id": "compiled_schema",
+            "kind": "compiled_schema",
+            "display_name": "Compiled Schema",
+            "status": "available",
+            "summary": {"freshness": "seeded", "schema_version": 1, "counts": {"entity_types": 2, "relation_types": 1, "constraints": 0}},
+            "kb_type": "lightrag",
+            "location": {"space_id": "space_demo", "knowledge_base_id": "kb_demo", "asset_id": "compiled_schema"},
+            "links": {"self": "/open/v1/spaces/space_demo/knowledge-bases/kb_demo/compile-assets/compiled_schema"},
+        }
+    ],
+    "next_cursor": None,
+    "total": 1,
+}
+
+
+_COMPILE_ASSET_DETAIL_SCHEMA = _obj_schema(
+    {
+        "object": _str_schema("固定为 compile_asset。", "Always compile_asset.", const="compile_asset"),
+        "schema_version": _str_schema("资源结构版本号。", "Resource schema version."),
+        "id": _str_schema("资产 ID。", "Asset ID."),
+        "kind": _str_schema("资产类型。", "Asset kind.", enum=list(_COMPILE_ASSET_KINDS)),
+        "display_name": _str_schema("资产展示名。", "Human-readable asset name."),
+        "status": _str_schema("资产状态：available 或 degraded。", "Asset status: available or degraded.", enum=["available", "degraded"]),
+        "summary": {"type": "object", "description": _b("资产摘要。", "Asset summary.")},
+        "kb_type": _str_schema("知识库类型。", "Knowledge base type."),
+        "location": _obj_schema(
+            {
+                "space_id": _str_schema("空间 ID。", "Space ID."),
+                "knowledge_base_id": _str_schema("知识库 ID。", "Knowledge base ID."),
+                "asset_id": _str_schema("资产 ID。", "Asset ID."),
+            },
+            required=["space_id", "knowledge_base_id", "asset_id"],
+        ),
+        "links": _obj_schema(
+            {"self": _str_schema("资产详情路径。", "Compile asset detail path.")},
+            required=["self"],
+        ),
+        "payload": {
+            "type": "object",
+            "description": _b(
+                "按 kind 判别的类型化载荷：compiled_schema（schema/元信息，可用 section 分页）、ontology_types、ontology_graph（nodes/edges/limit）、"
+                "review_rules（规则分页）、wiki_index（计数）、wiki_graph（nodes/edges）、wiki_page（page 元数据 + content 切片）。",
+                "Typed payload discriminated by kind: compiled_schema (schema/metadata with section paging), ontology_types, ontology_graph (nodes/edges/limit), "
+                "review_rules (paged rules), wiki_index (counts), wiki_graph (nodes/edges), wiki_page (page metadata + content slice).",
+            ),
+        },
+    },
+    required=["object", "schema_version", "id", "kind", "display_name", "status", "summary", "kb_type", "location", "links", "payload"],
+)
+
+_COMPILE_ASSET_DETAIL_EXAMPLE = {
+    "object": "compile_asset",
+    "schema_version": "1.0",
+    "id": "compiled_schema",
+    "kind": "compiled_schema",
+    "display_name": "Compiled Schema",
+    "status": "available",
+    "summary": {"freshness": "seeded", "schema_version": 1, "counts": {"entity_types": 1, "relation_types": 0, "constraints": 0}},
+    "kb_type": "lightrag",
+    "location": {"space_id": "space_demo", "knowledge_base_id": "kb_demo", "asset_id": "compiled_schema"},
+    "links": {"self": "/open/v1/spaces/space_demo/knowledge-bases/kb_demo/compile-assets/compiled_schema"},
+    "payload": {
+        "kind": "compiled_schema",
+        "section": "all",
+        "freshness": "seeded",
+        "schema_version": 1,
+        "counts": {"entity_types": 1, "relation_types": 0, "constraints": 0},
+        "schema": {"entity_types": [{"name": "Asset"}], "relation_types": [], "constraints": []},
+    },
+}
+
+
+
 def _p_service() -> Dict[str, Any]:
     return _param("service_id", "path", required=True, description=_b("领域服务 ID。", "Domain service ID."), example="svc_demo")
 
@@ -1753,6 +3028,7 @@ def _extended_endpoint(
     notes: List[Dict[str, str]],
     request_example: Dict[str, Any],
     success_headers: Optional[Dict[str, Any]] = None,
+    key_scope: Optional[str] = None,
 ) -> Dict[str, Any]:
     responses = [
         _response(
@@ -1764,7 +3040,8 @@ def _extended_endpoint(
         ),
     ]
     responses.extend(_error_response(status, retry_after=(status == "429")) for status in errors)
-    return {
+    spec = RUNTIME_ACTION_SPECS.get(action)
+    endpoint: Dict[str, Any] = {
         "action": action,
         "method": method,
         "path": path,
@@ -1786,6 +3063,13 @@ def _extended_endpoint(
         "notes": notes,
         "examples": {"request": request_example, "response": success_example},
     }
+    if spec is not None and spec.operation_permission_codes:
+        endpoint["operation_permission_codes"] = dict(
+            spec.operation_permission_codes
+        )
+    if key_scope is not None:
+        endpoint["key_scope"] = key_scope
+    return endpoint
 
 
 _DOCUMENT_SUCCESS_SCHEMA = _obj_schema(
@@ -1811,11 +3095,11 @@ _DOCUMENT_EXAMPLE = {
 }
 
 _KB_ARGS_NOTE = _b(
-    "必须提供 knowledge_base_id；服务与知识库须同 Key 所属空间且实时可用。",
-    "knowledge_base_id is required; the service and knowledge base must share the key's space and be currently available.",
+    "必须提供 knowledge_base_id；服务须为 Key 资源成员，目标知识库须当前绑定该服务、与 Key 所属空间一致且实时可用。",
+    "knowledge_base_id is required; the service must be a member of the key's resource snapshot and the target knowledge base must currently be bound to the service, share the key's space and be available.",
 )
 _KB_AUTH_CHECKS = [
-    _b("无服务或知识库授权返回 404；权限不足返回 403 SCOPE_DENIED。", "Missing service or knowledge base grants return 404; insufficient permission returns 403 SCOPE_DENIED."),
+    _b("服务不在 Key 资源快照内或目标知识库不在服务实时绑定内返回 404；知识库节点缺少所需权限返回 403 SCOPE_DENIED。", "A service outside the key's resource snapshot or a target knowledge base outside the service's live bindings returns 404; missing required permission on the knowledge base node returns 403 SCOPE_DENIED."),
     _b("服务或空间停用返回 503；超密级知识库返回 403。", "Disabled services or spaces return 503; over-clearance knowledge bases return 403."),
 ]
 
@@ -1827,8 +3111,8 @@ def _build_get_document_endpoint() -> Dict[str, Any]:
         title=_b("查询文档详情", "Get Document"),
         summary=_b("读取单个文档的元数据与当前状态。", "Read metadata and current status of a single document."),
         description=_b("返回指定知识库下文档的公开元数据；不返回存储路径、对象键或内部直链。", "Returns public metadata of a document under the knowledge base; storage paths, object keys and internal direct links are omitted."),
-        service_scope="call", kb_scope="granted",
-        auth_summary=_b("要求服务 call 授权、知识库授权以及知识库节点上的 knowledge.resource_read 权限。", "Requires service call grant, knowledge base grant and the knowledge.resource_read permission on the knowledge base node."),
+        service_scope="service_member", kb_scope="knowledge_base_node",
+        auth_summary=_b("要求 Key 持有该服务节点成员资格、目标知识库节点上的 knowledge.resource_read 权限且目标知识库当前绑定该服务。", "Requires membership of the service node, knowledge.resource_read on the target knowledge base node and a live binding between the service and target knowledge base."),
         auth_checks=_KB_AUTH_CHECKS,
         parameters=[_p_service(), _p_kb(), _p_doc()],
         request_body=None, success_status="200",
@@ -1850,8 +3134,8 @@ def _build_parse_document_endpoint() -> Dict[str, Any]:
         title=_b("重新解析文档", "Reparse Document"),
         summary=_b("触发文档重新解析并返回更新后的文档摘要。", "Trigger document reparse and return the updated document summary."),
         description=_b("对指定知识库下的文档触发重新解析；默认比较源文件与解析配置指纹跳过未变化的重解析，force=true 可强制重跑。", "Trigger a reparse for a document under the knowledge base; unchanged sources and parse configuration are skipped by default, while force=true forces a rerun."),
-        service_scope="call", kb_scope="granted",
-        auth_summary=_b("要求服务 call 授权、知识库授权以及知识库节点上的 knowledge.parse 权限。", "Requires service call grant, knowledge base grant and the knowledge.parse permission on the knowledge base node."),
+        service_scope="service_member", kb_scope="knowledge_base_node",
+        auth_summary=_b("要求 Key 持有该服务节点成员资格、目标知识库节点上的 knowledge.parse 权限且目标知识库当前绑定该服务。", "Requires membership of the service node, knowledge.parse on the target knowledge base node and a live binding between the service and target knowledge base."),
         auth_checks=_KB_AUTH_CHECKS,
         parameters=[_p_service(), _p_kb(), _p_doc()],
         request_body={
@@ -1878,8 +3162,8 @@ def _build_get_document_result_endpoint() -> Dict[str, Any]:
         title=_b("读取文档解析成果", "Get Document Parse Result"),
         summary=_b("读取文档已完成解析的结构化成果。", "Read completed structured parse results of a document."),
         description=_b("返回指定知识库下文档的解析成果；内部存储路径与直链字段会被剔除。", "Returns parse results for a document under the knowledge base; internal storage paths and direct links are removed."),
-        service_scope="call", kb_scope="granted",
-        auth_summary=_b("要求服务 call 授权、知识库授权以及知识库节点上的 knowledge.result_read 权限。", "Requires service call grant, knowledge base grant and the knowledge.result_read permission on the knowledge base node."),
+        service_scope="service_member", kb_scope="knowledge_base_node",
+        auth_summary=_b("要求 Key 持有该服务节点成员资格、目标知识库节点上的 knowledge.result_read 权限且目标知识库当前绑定该服务。", "Requires membership of the service node, knowledge.result_read on the target knowledge base node and a live binding between the service and target knowledge base."),
         auth_checks=_KB_AUTH_CHECKS,
         parameters=[_p_service(), _p_kb(), _p_doc()],
         request_body=None, success_status="200",
@@ -1937,13 +3221,19 @@ def _build_manage_knowledge_base_endpoint() -> Dict[str, Any]:
         action="open_api_manage_knowledge_base", method="POST", path=MANAGE_KNOWLEDGE_BASE_PATH,
         group="knowledge_bases", group_name=_b("知识库目录", "Knowledge Bases"),
         title=_b("管理知识库", "Manage Knowledge Base"),
-        summary=_b("在 Key 所属空间创建知识库，或编辑已授权知识库的名称与描述。", "Create a knowledge base in the key's space or edit name/description of an authorized knowledge base."),
-        description=_b("operation=create 时在 Key 所属空间创建知识库（不会自动授权新库）；operation=update 仅允许修改已授权知识库的 name 与 description，禁止删除及修改空间/状态等字段。", "operation=create creates a knowledge base in the key's space without automatically authorizing it; operation=update only edits name and description of an authorized knowledge base and forbids deletion or changes to space/status fields."),
-        service_scope="any", kb_scope="none",
-        auth_summary=_b("要求 Key 全局权限包含 knowledge.kb_manage；创建范围固定为 Key 所属空间，编辑还要求知识库节点上的 knowledge.kb_manage 权限。", "Requires knowledge.kb_manage in the key's global permissions; creation is confined to the key's space and editing additionally requires knowledge.kb_manage on the knowledge base node."),
+        summary=_b("在 Key 所属空间创建知识库，或编辑资源快照中知识库的名称与描述。", "Create a knowledge base in the key's space or edit name/description of a knowledge base in the key's resource snapshot."),
+        description=_b(
+            "operation=create 要求空间级权限 knowledge.kb_create，在 Key 所属空间创建知识库（不会自动授权新库）；operation=update 要求全局与知识库节点上的 knowledge.kb_manage 权限，仅允许修改已授权知识库（含未关联任何服务的知识库）的 name 与 description，禁止删除及修改空间/状态等字段。",
+            "operation=create requires the space-level knowledge.kb_create permission and creates a knowledge base in the key's space without automatically authorizing it; operation=update requires knowledge.kb_manage globally and on the knowledge base node, editing only name and description of an authorized knowledge base (including one linked to no service) and forbidding deletion or changes to space/status fields.",
+        ),
+        service_scope="key_space", kb_scope="knowledge_base_node",
+        auth_summary=_b(
+            "operation=create 要求 Key 全局（空间级）权限 knowledge.kb_create，创建范围固定为 Key 所属空间；operation=update 要求全局权限 knowledge.kb_manage 且目标知识库节点上的 knowledge.kb_manage 权限（未关联任何服务的知识库也可编辑）。",
+            "operation=create requires the key's global (space-level) knowledge.kb_create permission and confines creation to the key's space; operation=update requires global knowledge.kb_manage plus knowledge.kb_manage on the target knowledge base node (knowledge bases not linked to any service may also be edited).",
+        ),
         auth_checks=[
             _b("space_id 与 Key 所属空间不一致返回 404；空间停用返回 503。", "A space_id outside the key's space returns 404; disabled spaces return 503."),
-            _b("operation=delete 或越界字段修改被拒绝（403）。", "operation=delete or out-of-scope field updates are rejected with 403."),
+            _b("operation=delete 或越界字段修改被拒绝（403）；缺少空间级或知识库节点权限返回 403 SCOPE_DENIED。", "operation=delete or out-of-scope field updates are rejected with 403; missing the space-level or knowledge base node permission returns 403 SCOPE_DENIED."),
         ],
         parameters=[],
         request_body={
@@ -1975,6 +3265,7 @@ def _build_manage_knowledge_base_endpoint() -> Dict[str, Any]:
         errors=["400", "401", "403", "404", "409", "429", "503", "504"],
         notes=[
             _b("创建的知识库不会自动授予任何服务关联或 Key 授权，需另行配置后才能调用。", "A created knowledge base does not automatically gain service bindings or key grants; configure them before use."),
+            _b("未关联任何服务的知识库短期仅支持知识库自身操作（如更新名称与描述）；文档、解析、本体与数据源操作需经已绑定领域服务通道。", "In the short term, a knowledge base linked to no service supports only knowledge base operations (such as updating name and description); document, parse, ontology and data source operations require a bound domain service channel."),
             _b("不允许通过开放 API 删除知识库。", "Deleting knowledge bases through the Open API is not allowed."),
         ],
         request_example={"method": "POST", "path": with_prefix("/knowledge-bases"), "headers": {"Authorization": "Bearer yxa_..."}, "body": {"operation": "create", "name": "Demo KB"}},
@@ -1983,9 +3274,9 @@ def _build_manage_knowledge_base_endpoint() -> Dict[str, Any]:
 
 def _kb_anchor_auth(perm: str, scope_desc_zh: str, scope_desc_en: str) -> tuple[str, str, Dict[str, str]]:
     return (
-        "call",
-        "granted",
-        _b(f"要求服务 call 授权、知识库授权以及知识库节点上的 {perm} 权限；{scope_desc_zh}", f"Requires service call grant, knowledge base grant and {perm} on the knowledge base node; {scope_desc_en}"),
+        "service_member",
+        "knowledge_base_node",
+        _b(f"要求 Key 持有该服务节点成员资格、目标知识库节点上的 {perm} 权限且目标知识库当前绑定该服务；{scope_desc_zh}", f"Requires membership of the service node, {perm} on the target knowledge base node and a live binding between the service and target knowledge base; {scope_desc_en}"),
     )
 
 
@@ -2152,7 +3443,7 @@ def _build_manage_ontology_instance_endpoint() -> Dict[str, Any]:
 
 
 def _build_ontology_reasoning_endpoint() -> Dict[str, Any]:
-    service_scope, kb_scope, auth_summary = _kb_anchor_auth("ontology.reasoning", "仅对已保存规则试跑，不接受任意 rule_ast。", "Only saved rules are previewed; arbitrary rule_ast is not accepted.")
+    service_scope, kb_scope, auth_summary = _kb_anchor_auth("ontology.reasoning", "仅对已保存规则试跑，传入自定义规则字段（如 rule_ast）将被拒绝（400）。", "Only saved rules are previewed; custom rule fields such as rule_ast are rejected with 400.")
     return _extended_endpoint(
         action="open_api_ontology_reasoning", method="POST", path=ONTOLOGY_REASONING_PATH,
         group="ontology", group_name=_b("本体管理", "Ontology"),
@@ -2188,7 +3479,7 @@ def _build_ontology_reasoning_endpoint() -> Dict[str, Any]:
         errors=["400", "401", "403", "404", "429", "503", "504"],
         notes=[
             _KB_ARGS_NOTE,
-            _b("请求体中的 rule_ast 字段会被忽略，只允许试跑已保存规则。", "Any rule_ast field in the request body is ignored; only saved rules may be previewed."),
+            _b("请求体不接受自定义规则字段（rule_ast、rule、rule_mode、structured_rule、dsl、text）；出现任一字段即返回 400，只允许通过 rule_keys 试跑已保存规则。", "Custom rule fields (rule_ast, rule, rule_mode, structured_rule, dsl, text) are not accepted; any of them returns 400. Only saved rules may be previewed via rule_keys."),
             _b("试跑有 3 秒超时保护与结果数量上限。", "Preview is bounded by a 3-second timeout and a result limit."),
         ],
         request_example={"method": "POST", "path": with_prefix("/services/svc_demo/knowledge-bases/kb_demo/ontology/reasoning"), "headers": {"Authorization": "Bearer yxa_..."}, "body": {"rule_keys": ["rule_demo"], "anchor_entity": "Transformer"}},
@@ -2361,12 +3652,12 @@ def _build_get_service_endpoint() -> Dict[str, Any]:
         action="open_api_get_service", method="GET", path=SERVICE_DETAIL_PATH,
         group="services", group_name=_b("领域服务", "Domain Services"),
         title=_b("查询领域服务详情", "Get Domain Service"),
-        summary=_b("读取已授权领域服务的详情。", "Read details of a granted domain service."),
+        summary=_b("读取 Key 资源快照中领域服务的详情。", "Read details of a domain service in the key's resource snapshot."),
         description=_b("返回服务基本信息及其关联的知识库 ID 列表；服务须可用且与 Key 同空间。", "Returns basic service information and associated knowledge base IDs; the service must be available and share the key's space."),
-        service_scope="call", kb_scope="none",
-        auth_summary=_b("要求服务授权（view/call 均可）以及服务节点上的 service.read 权限。", "Requires a service grant (view or call) and service.read on the service node."),
+        service_scope="service_member", kb_scope="none",
+        auth_summary=_b("要求 Key 持有该服务节点成员资格且服务节点具备 service.read 权限。", "Requires membership of the service node with service.read on that node."),
         auth_checks=[
-            _b("无服务授权或服务不存在返回 404；权限不足返回 403 SCOPE_DENIED。", "Missing grants or services return 404; insufficient permission returns 403 SCOPE_DENIED."),
+            _b("服务不在 Key 资源快照内或服务不存在返回 404；服务节点缺少 service.read 返回 403 SCOPE_DENIED。", "A service outside the key's resource snapshot or a missing service returns 404; missing service.read on the service node returns 403 SCOPE_DENIED."),
             _b("服务或空间停用返回 503。", "Disabled services or spaces return 503."),
         ],
         parameters=[_p_service()],
@@ -2397,11 +3688,12 @@ def _build_manage_service_endpoint() -> Dict[str, Any]:
         group="services", group_name=_b("领域服务", "Domain Services"),
         title=_b("管理领域服务", "Manage Domain Service"),
         summary=_b("在 Key 所属空间创建、更新或删除领域服务。", "Create, update or delete a domain service in the key's space."),
-        description=_b("operation=create 在 Key 所属空间创建服务，可关联本空间内知识库；update/delete 需目标服务已授权并在同一空间。", "operation=create creates a service in the key's space optionally linked to knowledge bases in that space; update/delete require an authorized target service in the same space."),
-        service_scope="call", kb_scope="none",
-        auth_summary=_b("要求 Key 全局权限包含 service.manage；针对已有服务的操作还要求服务节点上的 service.manage 权限。", "Requires service.manage in the key's global permissions; operations on existing services additionally require service.manage on the service node."),
+        description=_b("operation=create 要求空间级权限 service.create，在 Key 所属空间创建服务，可关联本空间内知识库；update/delete 要求 Key 持有目标服务节点成员资格并在同一空间，还需服务节点上的 service.manage 权限。", "operation=create requires the space-level service.create permission and creates a service in the key's space optionally linked to knowledge bases in that space; update/delete require membership of the target service node in the same space plus service.manage on that node."),
+        service_scope="key_space", kb_scope="none",
+        auth_summary=_b("operation=create 要求 Key 全局（空间级）权限 service.create；update/delete 要求全局权限 service.manage、目标服务节点成员资格以及服务节点上的 service.manage 权限。", "operation=create requires the key's global (space-level) service.create permission; update/delete require global service.manage, membership of the target service node and service.manage on that node."),
         auth_checks=[
-            _b("space_id 与 Key 空间不一致返回 404；服务或空间停用返回 503。", "A space_id outside the key's space returns 404; disabled services or spaces return 503."),
+            _b("space_id 与 Key 空间不一致返回 404；服务不在 Key 资源快照内返回 404；服务或空间停用返回 503。", "A space_id outside the key's space returns 404; a service outside the key's resource snapshot returns 404; disabled services or spaces return 503."),
+            _b("缺少空间级创建权限或服务节点管理权限返回 403 SCOPE_DENIED。", "Missing the space-level create permission or service node management permission returns 403 SCOPE_DENIED."),
             _b("关联的知识库必须属于 Key 所属空间。", "Linked knowledge bases must belong to the key's space."),
         ],
         parameters=[],
@@ -2440,15 +3732,18 @@ def _build_manage_service_endpoint() -> Dict[str, Any]:
 
 
 def _build_ask_data_endpoint() -> Dict[str, Any]:
-    service_scope, kb_scope, auth_summary = _kb_anchor_auth("knowledge.ask_data", "按知识库结构化数据执行自然语言问数。", "Runs natural-language data questions against the knowledge base's structured data.")
     return _extended_endpoint(
         action="open_api_ask_data", method="POST", path=ASK_DATA_PATH,
         group="search", group_name=_b("检索与问答", "Search & QA"),
         title=_b("知识库数据问答", "Ask Knowledge Base Data"),
         summary=_b("对知识库结构化数据源执行自然语言问数。", "Ask a natural-language question over structured data sources of a knowledge base."),
-        description=_b("调用 NL2SQL 链路生成并执行数据查询；knowledge_base_id 与 question 在请求体中必填，可选 data_source_id 限定数据源，entity_name、hints 与 offset 辅助实体、查询提示与分页。", "Uses the NL2SQL pipeline to generate and run data queries; knowledge_base_id and question are required in the request body, while optional data_source_id, entity_name, hints and offset guide the target, query hints and pagination."),
-        service_scope=service_scope, kb_scope=kb_scope, auth_summary=auth_summary,
-        auth_checks=_KB_AUTH_CHECKS,
+        description=_b("调用 NL2SQL 链路生成并执行数据查询（由服务节点 knowledge.ask_data 开关覆盖，目标知识库必须当前绑定该服务）；knowledge_base_id 与 question 在请求体中必填，可选 data_source_id 限定数据源，entity_name、hints 与 offset 辅助实体、查询提示与分页。", "Uses the NL2SQL pipeline to generate and run data queries (covered by the service node's knowledge.ask_data switch; the target knowledge base must be bound to the service); knowledge_base_id and question are required in the request body, while optional data_source_id, entity_name, hints and offset guide the target, query hints and pagination."),
+        service_scope="service_member", kb_scope="service_bindings",
+        auth_summary=_b("要求 Key 持有该服务节点成员资格且服务节点具备 knowledge.ask_data 权限；目标知识库必须当前绑定该服务且与 Key 同空间，密级需允许。", "Requires membership of the service node with knowledge.ask_data on that node; the target knowledge base must currently be bound to the service, share the key's space and pass clearance."),
+        auth_checks=[
+            _b("服务不在 Key 资源快照内或目标知识库不在服务实时绑定内返回 404；服务节点缺少 knowledge.ask_data 返回 403 SCOPE_DENIED。", "A service outside the key's resource snapshot or a target knowledge base outside the service's live bindings returns 404; missing knowledge.ask_data on the service node returns 403 SCOPE_DENIED."),
+            _b("服务或空间停用返回 503；超密级知识库返回 403。", "Disabled services or spaces return 503; over-clearance knowledge bases return 403."),
+        ],
         parameters=[_p_service()],
         request_body={
             "content_types": ["application/json"],
@@ -2715,6 +4010,26 @@ def _build_task_execute_endpoint() -> Dict[str, Any]:
 
 
 _EXTENDED_ENDPOINT_BUILDERS = (
+    _build_list_documents_endpoint,
+    _build_list_compile_assets_endpoint,
+    _build_get_compile_asset_endpoint,
+    _build_list_data_assets_endpoint,
+    _build_get_data_asset_endpoint,
+    _build_get_data_asset_columns_endpoint,
+    _build_get_data_asset_lineage_endpoint,
+    _build_get_data_asset_profile_endpoint,
+    _build_manage_data_asset_endpoint,
+    _build_publish_data_asset_endpoint,
+    _build_archive_data_asset_endpoint,
+    _build_delete_data_asset_endpoint,
+    _build_list_search_feedback_endpoint,
+    _build_get_search_feedback_stats_endpoint,
+    _build_toggle_search_feedback_adopted_endpoint,
+    _build_delete_search_feedback_endpoint,
+    _build_list_answer_feedback_endpoint,
+    _build_get_answer_feedback_stats_endpoint,
+    _build_toggle_answer_feedback_adopted_endpoint,
+    _build_delete_answer_feedback_endpoint,
     _build_get_document_endpoint,
     _build_parse_document_endpoint,
     _build_get_document_result_endpoint,
@@ -2820,14 +4135,14 @@ def _build_issue_intent_endpoint() -> Dict[str, Any]:
             "Self-issue a one-time IntentToken for a target action, used via the X-Intent-Token header.",
         ),
         description=_b(
-            "仅可为 7 个强制动作签发：以目标动作执行时网关转发后的完整 data 作为 payload 计算绑定哈希；令牌一次性消费，默认 300 秒有效。权限按目标动作对应的接口权限码动态校验，不新增权限项；资源、空间与密级校验仍由目标动作执行时完成。",
-            "Tokens can only be issued for the 7 intent-required actions. The hash binds the full data forwarded by the gateway to the target action; tokens are consumed once and default to 300 seconds. Permissions are checked dynamically against the target action's interface permission code without adding a new permission item; resource, space and clearance checks still run in the target action.",
+            "仅可为 7 个强制动作签发：以目标动作执行时网关转发后的完整 data 作为 payload 计算绑定哈希；令牌一次性消费，默认 300 秒有效。权限按目标动作对应的接口权限码动态校验（operation=create 分别按 knowledge.kb_create / service.create 校验），不新增权限项；资源、空间与密级校验仍由目标动作执行时完成。",
+            "Tokens can only be issued for the 7 intent-required actions. The hash binds the full data forwarded by the gateway to the target action; tokens are consumed once and default to 300 seconds. Permissions are checked dynamically against the target action's interface permission code (operation=create uses knowledge.kb_create / service.create respectively) without adding a new permission item; resource, space and clearance checks still run in the target action.",
         ),
         service_scope="target_action",
         kb_scope="target_action",
         auth_summary=_b(
-            "不要求固定资源授权：按请求 action 对应的目标动作权限码动态校验（遵守 OPEN_API_PERMISSION_ENFORCE）。Key 所属空间必须可用；目标资源、空间与密级授权在目标动作执行时校验。",
-            "No fixed resource grant is required: permission is checked dynamically against the permission code of the requested target action (respecting OPEN_API_PERMISSION_ENFORCE). The key space must be active; target resource, space and clearance authorization are checked when the target action executes.",
+            "不要求固定资源授权：按请求 action 对应的目标动作权限码（含 operation 覆盖：创建知识库走 knowledge.kb_create、创建领域服务走 service.create）动态校验（遵守 OPEN_API_PERMISSION_ENFORCE）。Key 所属空间必须可用；目标资源、空间与密级授权在目标动作执行时校验。",
+            "No fixed resource grant is required: permission is checked dynamically against the target action's permission code including operation overrides (knowledge.kb_create for knowledge base creation and service.create for domain service creation; respecting OPEN_API_PERMISSION_ENFORCE). The key space must be active; target resource, space and clearance authorization are checked when the target action executes.",
         ),
         auth_checks=[
             _b(
@@ -2875,8 +4190,8 @@ def _build_issue_intent_endpoint() -> Dict[str, Any]:
                 "Tokens are consumed once (Redis GET+DEL); replays return 403 INTENT_INVALID. The default TTL is 300 seconds via OPEN_API_INTENT_TTL_SECONDS (missing / blank / invalid / <=0 falls back to 300).",
             ),
             _b(
-                "权限按目标动作权限码动态校验，不新增权限项；资源、空间与密级校验仍由目标动作执行时完成。",
-                "Permissions are checked dynamically against the target action permission code without adding a new permission item; resource, space and clearance checks still run when the target action executes.",
+                "权限按目标动作权限码动态校验，不新增权限项；payload.operation=create 时知识库管理动作要求 knowledge.kb_create、领域服务管理动作要求 service.create。资源、空间与密级校验仍由目标动作执行时完成。",
+                "Permissions are checked dynamically against the target action permission code without adding a new permission item; when payload.operation=create, knowledge base management requires knowledge.kb_create and domain service management requires service.create. Resource, space and clearance checks still run when the target action executes.",
             ),
             _b(
                 "审计只记录 jti 与目标动作，绝不记录 payload 内容或令牌原文。",

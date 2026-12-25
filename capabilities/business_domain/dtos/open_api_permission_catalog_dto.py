@@ -1,6 +1,6 @@
 """开放 API 接口权限目录响应 DTO。
 
-目录结构与 ``jonex_core.common.open_api_permissions`` 的 6 类 23 项一一对应：
+目录结构与 ``jonex_core.common.open_api_permissions`` 的 6 类 26 项一一对应：
 每个分类与权限项都同时携带当前语言展示名 ``name`` 与双语映射 ``names``，
 前端可直接渲染并按需切换语言。
 """
@@ -15,7 +15,7 @@ except ImportError:  # pragma: no cover - pydantic v2 兼容
 
 
 class OpenApiPermissionCatalogItem(BaseModel):
-    """单个接口权限项（23 项之一）。"""
+    """单个接口权限项（26 项之一）。"""
 
     code: str
     #: 当前 locale 的展示名。
@@ -28,7 +28,7 @@ class OpenApiPermissionCatalogItem(BaseModel):
     #: 关联的运行时动作列表（无关联时为空列表）。
     #: 保留字段，等价于 ``runtime_actions``，供旧前端兼容读取。
     actions: List[str] = Field(default_factory=list)
-    #: 是否可被授权：23 项均可授权。
+    #: 是否可被授权：按权限目录实现状态计算。
     selectable: bool = True
     #: 允许作用的资源范围，按 ``RESOURCE_SCOPE_ORDER`` 顺序输出。
     resource_scopes: List[str] = Field(default_factory=list)

@@ -8,6 +8,7 @@ import zhLocales from '@/locales/zh.json';
 import enLocales from '@/locales/en.json';
 import { getOpenApiCatalog } from '@/api/openApiCatalog';
 import { getOpenApiPermissionCatalog } from '@/api/openApiPermissions';
+import { listKnowledgeBases } from '@/api/spaces';
 import { getOpenApiKey, type OpenApiKeyItem } from '@/api/openApiKeys';
 import OpenApiKeyDetail from '../detail';
 
@@ -17,6 +18,10 @@ vi.mock('@/api/openApiCatalog', () => ({
 
 vi.mock('@/api/openApiPermissions', () => ({
   getOpenApiPermissionCatalog: vi.fn(),
+}));
+
+vi.mock('@/api/spaces', () => ({
+  listKnowledgeBases: vi.fn(),
 }));
 
 vi.mock('@/api/openApiKeys', async () => {
@@ -37,6 +42,7 @@ vi.mock('@jonex/shared-lib', async () => {
 
 const mockedGet = vi.mocked(getOpenApiCatalog);
 const mockedPermissionCatalog = vi.mocked(getOpenApiPermissionCatalog);
+const mockedListKnowledgeBases = vi.mocked(listKnowledgeBases);
 const mockedGetKey = vi.mocked(getOpenApiKey);
 
 // 显式传 lng，避免测试环境读取 localStorage
@@ -56,20 +62,19 @@ const record: OpenApiKeyItem = {
   space_id: 'space_1',
   permissions: ['knowledge.resource_read', 'document.write'],
   permissions_initialized: true,
-  permission_model: 'legacy',
   resource_permissions: [
     {
       resource_type: 'service',
       service_id: 'svc_1',
       knowledge_base_id: null,
-      permissions: ['knowledge.resource_read'],
+      permissions: ['knowledge.resource_read', 'knowledge.search_qa'],
       custom: false,
     },
     {
       resource_type: 'service',
       service_id: 'svc_missing',
       knowledge_base_id: null,
-      permissions: ['knowledge.resource_read'],
+      permissions: ['knowledge.resource_read', 'knowledge.search_qa'],
       custom: false,
     },
     {
@@ -79,21 +84,6 @@ const record: OpenApiKeyItem = {
       permissions: ['document.write'],
       custom: true,
     },
-    {
-      resource_type: 'service_kb',
-      service_id: 'svc_1',
-      knowledge_base_id: 'kb_1',
-      permissions: ['knowledge.search_qa'],
-      custom: false,
-    },
-  ],
-  service_permissions: [
-    { service_id: 'svc_1', permission_level: 'call' },
-    { service_id: 'svc_missing', permission_level: 'view' },
-  ],
-  kb_grants: [
-    { service_id: 'svc_1', knowledge_base_id: 'kb_1', can_write: 0 },
-    { service_id: 'svc_1', knowledge_base_id: 'kb_1', can_write: 1 },
   ],
   status: 'active',
   review_status: 'normal',
@@ -128,6 +118,10 @@ beforeEach(() => {
     })),
   });
   mockedGet.mockReset();
+  mockedListKnowledgeBases.mockReset();
+  mockedListKnowledgeBases.mockResolvedValue([
+    { id: 'kb_1', name: '制度库', space_id: 'space_1' },
+  ]);
   mockedGetKey.mockReset();
   mockedGetKey.mockResolvedValue(record);
   mockedPermissionCatalog.mockReset();
@@ -417,16 +411,7 @@ describe('OpenApiKeyDetail', () => {
           permissions: ['document.write'],
           custom: true,
         },
-        {
-          resource_type: 'service_kb',
-          service_id: 'svc_1',
-          knowledge_base_id: 'kb_1',
-          permissions: ['knowledge.resource_read'],
-          custom: false,
-        },
       ],
-      service_permissions: [{ service_id: 'svc_1', permission_level: 'call' }],
-      kb_grants: [{ service_id: 'svc_1', knowledge_base_id: 'kb_1', can_write: 0 }],
     });
 
     mockedPermissionCatalog.mockResolvedValue({
@@ -449,7 +434,7 @@ describe('OpenApiKeyDetail', () => {
               order: 1,
               actions: [],
               selectable: true,
-              resource_scopes: ['space', 'service', 'knowledge_base', 'service_kb'],
+              resource_scopes: ['service', 'knowledge_base'],
               risk_level: 'normal',
               implemented: true,
               grantable: true,
@@ -486,9 +471,70 @@ describe('OpenApiKeyDetail', () => {
     ) as HTMLButtonElement;
     fireEvent.click(serviceChevron);
     expect(await screen.findByText('制度库')).toBeTruthy();
-    // 领域服务、组合权限、知识库权限的继承态文本均隐藏
+    // 领域服务、知识库权限的继承态文本均隐藏
     expect(screen.queryByText('继承')).toBeNull();
     // 自定义知识库权限仍展示
     expect(screen.getByText('自定义')).toBeTruthy();
+  });
+
+  it('详情页展示未关联知识库分组，保留已授权的未关联知识库节点', async () => {
+    mockedGet.mockResolvedValue({
+      space_id: 'space_1',
+      base_url: null,
+      spaces: [{ id: 'space_1', name: '研发空间' }],
+      total: 1,
+      items: [
+        {
+          id: 'svc_1',
+          name: '检索服务',
+          space_id: 'space_1',
+          space_name: '研发空间',
+          enabled: 1,
+          service_status: 'active',
+          selectable: true,
+          kbs: [{ id: 'kb_1', name: '制度库' }],
+          access: null,
+        },
+      ],
+    });
+    mockedListKnowledgeBases.mockResolvedValue([
+      { id: 'kb_1', name: '制度库', space_id: 'space_1' },
+      { id: 'kb_unbound', name: '未关联库', space_id: 'space_1' },
+    ]);
+    mockedGetKey.mockResolvedValue({
+      ...record,
+      permissions: ['knowledge.resource_read', 'document.write'],
+      resource_permissions: [
+        {
+          resource_type: 'service',
+          service_id: 'svc_1',
+          knowledge_base_id: null,
+          permissions: ['knowledge.resource_read'],
+          custom: false,
+        },
+        {
+          resource_type: 'knowledge_base',
+          service_id: null,
+          knowledge_base_id: 'kb_unbound',
+          permissions: ['document.write'],
+          custom: true,
+        },
+      ],
+    });
+
+    const { container } = renderPage();
+    expect(await screen.findByText('检索服务')).toBeTruthy();
+    const unboundGroupRow = await waitFor(() => {
+      const row = container.querySelector('.open-api-key-editor-unbound-row') as HTMLElement | null;
+      expect(row).toBeTruthy();
+      return row!;
+    });
+    expect(unboundGroupRow.textContent).toContain('未关联知识库');
+    const unboundChevron = unboundGroupRow.querySelector(
+      '.open-api-key-editor-chevron',
+    ) as HTMLButtonElement;
+    fireEvent.click(unboundChevron);
+    expect(await screen.findAllByText('未关联库')).not.toHaveLength(0);
+    expect(screen.getByText('1 个领域服务 / 1 个知识库')).toBeTruthy();
   });
 });

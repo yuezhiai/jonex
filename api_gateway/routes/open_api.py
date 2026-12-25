@@ -46,6 +46,26 @@ from jonex_core.common.open_api_contract import (
     DOCUMENT_RESULT_PATH,
     GET_OPERATION_PATH,
     INTENTS_PATH,
+    LIST_DOCUMENTS_PATH,
+    COMPILE_ASSETS_PATH,
+    COMPILE_ASSET_DETAIL_PATH,
+    DATA_ASSETS_PATH,
+    DATA_ASSET_DETAIL_PATH,
+    DATA_ASSET_COLUMNS_PATH,
+    DATA_ASSET_LINEAGE_PATH,
+    DATA_ASSET_PROFILE_PATH,
+    DATA_ASSET_MANAGE_PATH,
+    DATA_ASSET_DELETE_PATH,
+    DATA_ASSET_PUBLISH_PATH,
+    DATA_ASSET_ARCHIVE_PATH,
+    TRACKING_SEARCH_FEEDBACK_PATH,
+    TRACKING_SEARCH_FEEDBACK_STATS_PATH,
+    TRACKING_SEARCH_FEEDBACK_ADOPT_PATH,
+    TRACKING_SEARCH_FEEDBACK_DETAIL_PATH,
+    TRACKING_ANSWER_FEEDBACK_PATH,
+    TRACKING_ANSWER_FEEDBACK_STATS_PATH,
+    TRACKING_ANSWER_FEEDBACK_ADOPT_PATH,
+    TRACKING_ANSWER_FEEDBACK_DETAIL_PATH,
     LIST_KNOWLEDGE_BASES_PATH,
     MANAGE_DATA_SOURCE_PATH,
     MANAGE_KNOWLEDGE_BASE_PATH,
@@ -215,7 +235,22 @@ def _sidecar_timeout(action: str) -> float:
     """Sidecar 调用超时（秒）：查询类默认 60，其余 300；非法值回落对应默认。"""
     default = (
         60.0
-        if action in ("open_api_get_operation", "open_api_list_knowledge_bases")
+        if action in (
+            "open_api_get_operation",
+            "open_api_list_knowledge_bases",
+            "open_api_list_documents",
+            "open_api_list_compile_assets",
+            "open_api_get_compile_asset",
+            "open_api_list_data_assets",
+            "open_api_get_data_asset",
+            "open_api_get_data_asset_columns",
+            "open_api_get_data_asset_lineage",
+            "open_api_get_data_asset_profile",
+            "open_api_list_search_feedback",
+            "open_api_get_search_feedback_stats",
+            "open_api_list_answer_feedback",
+            "open_api_get_answer_feedback_stats",
+        )
         else 300.0
     )
     return env_float("OPEN_API_SIDECAR_TIMEOUT", default, min_value=0.1)
@@ -235,6 +270,10 @@ async def _invoke(request: Request, action: str, data: dict[str, Any]) -> dict[s
     authorization = request.headers.get("Authorization")
     if authorization:
         headers["Authorization"] = authorization
+    # 调用来源归因头（仅审计用，非授权依据）；白名单清洗由 Sidecar 统一执行。
+    integration_name = request.headers.get("X-Integration-Name")
+    if integration_name:
+        headers["X-Integration-Name"] = integration_name
     # 只透传 X-Lang：message 的本地化在能力侧完成。
     transmit_locale_header(headers)
 
@@ -289,7 +328,14 @@ async def _invoke(request: Request, action: str, data: dict[str, Any]) -> dict[s
         )
         # 限流等响应头要原样带给调用方，否则 429 没有 Retry-After。
         retry_after = response.headers.get("Retry-After")
-        raw_details = body.get("details") if isinstance(body, dict) else None
+        raw_details = None
+        if isinstance(body, dict):
+            # 能力信封字段为 details；Sidecar 全局异常处理器返回 StandardResponse
+            # 时字段名是 error_details。两种都要读取，否则越权/参数失败的 reason
+            # 会在网关侧静默丢失。
+            raw_details = body.get("details")
+            if raw_details is None:
+                raw_details = body.get("error_details")
         _raise_gateway_error(
             status,
             code,
@@ -318,6 +364,19 @@ def _json_error(request: Request, message: str) -> JSONResponse:
     )
 
 
+def _forward_explicit_space_id(data: dict[str, Any], source: Any) -> None:
+    """旧式服务端点：仅透传调用方显式传入的 space_id，供能力层做空间冲突校验。
+
+    未传时不注入，保持按 ``service_id`` 解析空间的既有行为。``source`` 可以是
+    JSON body / form / query params，只要支持 ``.get`` 即可。
+    """
+    if source is None:
+        return
+    space_id = source.get("space_id")
+    if space_id is not None:
+        data["space_id"] = space_id
+
+
 # ---------------------------------------------------------------------------
 # 端点
 # ---------------------------------------------------------------------------
@@ -344,17 +403,28 @@ async def open_api_search(request: Request, service_id: str):
                 ),
             )
 
+        # 开放 API 不提供流式检索；请求体出现 stream 字段即明确拒绝，
+        # 不静默忽略（避免调用方误认为流式已生效）。
+        if "stream" in body:
+            raise _OpenApiError(
+                400,
+                "INVALID_ARGUMENT",
+                translate(
+                    "err.open_api.stream_not_supported",
+                    fallback="开放 API 不支持流式返回，请移除 stream 参数",
+                ),
+                details={"field": "stream", "reason": "stream_not_supported"},
+            )
+
         data: dict[str, Any] = {
             "service_id": service_id,
             "query": body.get("query"),
             "top_k": body.get("top_k", 10),
             "with_answer": body.get("with_answer", False),
-            # 能力层拿不到请求 Host：由网关把公开基址带下去，供出口投影把
-            # 平台图片短链换成绝对地址（能力侧 env 可覆盖）。
-            "public_base_url": str(request.base_url).rstrip("/"),
         }
         if body.get("knowledge_base_ids") is not None:
             data["knowledge_base_ids"] = body.get("knowledge_base_ids")
+        _forward_explicit_space_id(data, body)
         result = await _invoke(request, "open_api_search", data)
         return JSONResponse(status_code=200, content=result)
     except _OpenApiError as exc:
@@ -451,6 +521,7 @@ async def _submit_staged_document(
     ):
         if body.get(key) is not None:
             data[key] = body.get(key)
+    _forward_explicit_space_id(data, body)
     idempotency_key = request.headers.get("Idempotency-Key")
     if idempotency_key:
         data["idempotency_key"] = idempotency_key
@@ -495,6 +566,7 @@ async def open_api_request_upload(request: Request, service_id: str):
         for key in ("knowledge_base_id", "file_name", "file_size", "mime_type"):
             if body.get(key) is not None:
                 data[key] = body.get(key)
+        _forward_explicit_space_id(data, body)
 
         result = await _invoke(request, "open_api_request_upload", data)
         if not result.get("upload_url"):
@@ -602,6 +674,7 @@ async def open_api_submit_document(request: Request, service_id: str):
             "content_sha256": staged["content_sha256"],
             "file_size": staged["file_size"],
         }
+        _forward_explicit_space_id(data, form)
         idempotency_key = request.headers.get("Idempotency-Key")
         if idempotency_key:
             data["idempotency_key"] = idempotency_key
@@ -648,6 +721,7 @@ async def open_api_list_knowledge_bases(request: Request, service_id: str):
             data["page_size"] = query.get("page_size")
         if query.get("cursor"):
             data["cursor"] = query.get("cursor")
+        _forward_explicit_space_id(data, query)
         result = await _invoke(request, "open_api_list_knowledge_bases", data)
         return JSONResponse(status_code=200, content=result)
     except _OpenApiError as exc:
@@ -702,6 +776,7 @@ async def open_api_archive_document(
         }
         if body.get("knowledge_base_id") is not None:
             data["knowledge_base_id"] = body.get("knowledge_base_id")
+        _forward_explicit_space_id(data, body)
         _inject_intent_token(data, request, body.get("intent_token"))
         result = await _invoke(request, "open_api_archive_document", data)
         return JSONResponse(status_code=200, content=result)
@@ -730,6 +805,7 @@ async def open_api_restore_document(
         }
         if body.get("knowledge_base_id") is not None:
             data["knowledge_base_id"] = body.get("knowledge_base_id")
+        _forward_explicit_space_id(data, body)
         idempotency_key = request.headers.get("Idempotency-Key")
         if idempotency_key:
             data["idempotency_key"] = idempotency_key
@@ -778,9 +854,19 @@ def _make_route_handler(action: str, method: str, path: str):
                     data.setdefault(key, value)
                 _inject_intent_token(data, request)
             else:
-                body = await _read_json_object(request)
-                if body is None:
-                    return _json_object_error(request)
+                body_optional = method == "DELETE" or action in (
+                    "open_api_toggle_search_feedback_adopted",
+                    "open_api_toggle_answer_feedback_adopted",
+                    "open_api_publish_data_asset",
+                    "open_api_archive_data_asset",
+                )
+                raw_body = await request.body() if body_optional else b""
+                if body_optional and not raw_body.strip():
+                    body = {}
+                else:
+                    body = await _read_json_object(request)
+                    if body is None:
+                        return _json_object_error(request)
                 data.update(body)
                 # 路径参数是资源的权威定位，不允许 body 覆盖。
                 for name in path_params:
@@ -812,6 +898,26 @@ def _make_route_handler(action: str, method: str, path: str):
 
 
 _EXTENDED_ROUTES: tuple[tuple[str, str, str], ...] = (
+    ("open_api_list_documents", "GET", LIST_DOCUMENTS_PATH),
+    ("open_api_list_compile_assets", "GET", COMPILE_ASSETS_PATH),
+    ("open_api_get_compile_asset", "GET", COMPILE_ASSET_DETAIL_PATH),
+    ("open_api_list_data_assets", "GET", DATA_ASSETS_PATH),
+    ("open_api_get_data_asset", "GET", DATA_ASSET_DETAIL_PATH),
+    ("open_api_get_data_asset_columns", "GET", DATA_ASSET_COLUMNS_PATH),
+    ("open_api_get_data_asset_lineage", "GET", DATA_ASSET_LINEAGE_PATH),
+    ("open_api_get_data_asset_profile", "GET", DATA_ASSET_PROFILE_PATH),
+    ("open_api_manage_data_asset", "POST", DATA_ASSET_MANAGE_PATH),
+    ("open_api_delete_data_asset", "DELETE", DATA_ASSET_DELETE_PATH),
+    ("open_api_publish_data_asset", "POST", DATA_ASSET_PUBLISH_PATH),
+    ("open_api_archive_data_asset", "POST", DATA_ASSET_ARCHIVE_PATH),
+    ("open_api_list_search_feedback", "GET", TRACKING_SEARCH_FEEDBACK_PATH),
+    ("open_api_get_search_feedback_stats", "GET", TRACKING_SEARCH_FEEDBACK_STATS_PATH),
+    ("open_api_toggle_search_feedback_adopted", "POST", TRACKING_SEARCH_FEEDBACK_ADOPT_PATH),
+    ("open_api_delete_search_feedback", "DELETE", TRACKING_SEARCH_FEEDBACK_DETAIL_PATH),
+    ("open_api_list_answer_feedback", "GET", TRACKING_ANSWER_FEEDBACK_PATH),
+    ("open_api_get_answer_feedback_stats", "GET", TRACKING_ANSWER_FEEDBACK_STATS_PATH),
+    ("open_api_toggle_answer_feedback_adopted", "POST", TRACKING_ANSWER_FEEDBACK_ADOPT_PATH),
+    ("open_api_delete_answer_feedback", "DELETE", TRACKING_ANSWER_FEEDBACK_DETAIL_PATH),
     ("open_api_get_document", "GET", DOCUMENT_DETAIL_PATH),
     ("open_api_parse_document", "POST", PARSE_DOCUMENT_PATH),
     ("open_api_get_document_result", "GET", DOCUMENT_RESULT_PATH),

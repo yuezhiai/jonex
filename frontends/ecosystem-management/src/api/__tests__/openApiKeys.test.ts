@@ -9,14 +9,21 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../request', () => ({ default: mocks }));
 
 import {
+  createTenantSuperAdminKey,
   getAuthorizedKeySummary,
   getOpenApiKey,
+  getTenantSuperAdminKey,
   isValidOpenApiKeyId,
+  requestStepUp,
   recreateOpenApiKey,
+  resetTenantSuperAdminKey,
   reviewOpenApiKey,
   revokeOpenApiKey,
+  revokeTenantSuperAdminKey,
   toggleOpenApiKey,
+  toggleTenantSuperAdminKey,
   updateOpenApiKey,
+  updateTenantSuperAdminKey,
 } from '../openApiKeys';
 
 beforeEach(() => {
@@ -67,5 +74,43 @@ describe('isValidOpenApiKeyId', () => {
     expect(isValidOpenApiKeyId('0123456789abcdef0123456789abcde')).toBe(false);
     expect(isValidOpenApiKeyId('0123456789abcdef0123456789abcdef\n')).toBe(false);
     expect(isValidOpenApiKeyId('../0123456789abcdef0123456789abcdef')).toBe(false);
+  });
+});
+
+describe('租户超管 API Key API', () => {
+  it('固定走 tenant-super 路由，不拼接用户输入', async () => {
+    await getTenantSuperAdminKey();
+    await createTenantSuperAdminKey(
+      { name: 'k', expires_at: null, confirm_never_expire: true },
+      'step-token',
+    );
+    await updateTenantSuperAdminKey({ name: 'k2' }, 'step-token');
+    await resetTenantSuperAdminKey(true, 'step-token');
+    await toggleTenantSuperAdminKey(false, 'step-token');
+    await revokeTenantSuperAdminKey('step-token');
+
+    expect(mocks.get).toHaveBeenCalledWith('/platform/open-api-keys/tenant-super');
+    const stepUpConfig = { headers: { 'X-Step-Up-Token': 'step-token' } };
+    expect(mocks.post.mock.calls).toEqual([
+      [
+        '/platform/open-api-keys/tenant-super',
+        { name: 'k', expires_at: null, confirm_never_expire: true },
+        stepUpConfig,
+      ],
+      ['/platform/open-api-keys/tenant-super/reset', { immediate: true }, stepUpConfig],
+      ['/platform/open-api-keys/tenant-super/toggle', { enabled: false }, stepUpConfig],
+      ['/platform/open-api-keys/tenant-super/revoke', {}, stepUpConfig],
+    ]);
+    expect(mocks.put).toHaveBeenCalledWith(
+      '/platform/open-api-keys/tenant-super',
+      { name: 'k2' },
+      stepUpConfig,
+    );
+  });
+
+  it('重新认证走 /auth/step-up 并返回短期凭证', async () => {
+    mocks.post.mockResolvedValueOnce({ step_up_token: 'short-token', expires_in: 300 });
+    await expect(requestStepUp('secret-pass')).resolves.toBe('short-token');
+    expect(mocks.post).toHaveBeenCalledWith('/auth/step-up', { password: 'secret-pass' });
   });
 });

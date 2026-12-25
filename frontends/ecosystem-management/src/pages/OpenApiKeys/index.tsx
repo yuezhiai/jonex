@@ -42,6 +42,7 @@ import {
 import OpenApiKeyReviewDrawer from './OpenApiKeyReviewDrawer';
 import OpenApiKeySuccessModal from './OpenApiKeySuccessModal';
 import QuickCreateModal from './QuickCreateModal';
+import TenantSuperKeyPanel from './TenantSuperKeyPanel';
 import type { OpenApiKeyBasicDraft } from './types';
 import { findQuotaBlock } from './quotaGuard';
 import './index.css';
@@ -58,9 +59,21 @@ type OpenApiKeyFilters = {
   status?: string;
 };
 
-/** 知识库授权按库去重计数：同一库可挂在多个服务下，行数不等于库数 */
+/** 服务授权按服务去重计数：统计 service 资源节点 */
+const countDistinctServices = (key: OpenApiKeyItem) =>
+  new Set(
+    (key.resource_permissions ?? [])
+      .map((item) => item.service_id)
+      .filter((id): id is string => !!id),
+  ).size;
+
+/** 知识库授权按库去重计数：统计 knowledge_base 资源节点（含未关联知识库） */
 const countDistinctKbs = (key: OpenApiKeyItem) =>
-  new Set(key.kb_grants.map((grant) => grant.knowledge_base_id)).size;
+  new Set(
+    (key.resource_permissions ?? [])
+      .map((item) => item.knowledge_base_id)
+      .filter((id): id is string => !!id),
+  ).size;
 
 export default function OpenApiKeys() {
   const { t } = useTranslation();
@@ -70,6 +83,9 @@ export default function OpenApiKeys() {
   const canView = permissions.includes('openapi:key:view');
   const canManage = permissions.includes('openapi:key:manage');
   const canGrant = permissions.includes('openapi:key:grant');
+  /** 超管 Key 仅本租户精确 tenant:admin 可见（不含 platform:admin） */
+  const isExactTenantAdmin =
+    permissions.includes('tenant:admin') && !permissions.includes('platform:admin');
 
   /** 当前领域空间：唯一来源是 Shell 顶部全局空间（列表随空间隔离） */
   const [spaceId, setSpaceId] = useState<string | null>(() => readPersistedSpaceId());
@@ -387,7 +403,7 @@ export default function OpenApiKeys() {
       width: 170,
       ellipsis: true,
       render: (_: unknown, record) =>
-        `${t('openApiKeys.scopeServices', { count: record.service_permissions.length })} / ${t(
+        `${t('openApiKeys.scopeServices', { count: countDistinctServices(record) })} / ${t(
           'openApiKeys.scopeKbs',
           { count: countDistinctKbs(record) },
         )}`,
@@ -444,7 +460,7 @@ export default function OpenApiKeys() {
     },
   ];
 
-  if (!canView) {
+  if (!canView && !isExactTenantAdmin) {
     return (
       <>
         <PageHeader title={t('openApiKeys.pageTitle')} />
@@ -459,7 +475,10 @@ export default function OpenApiKeys() {
     <>
       <PageHeader title={t('openApiKeys.pageTitle')} />
       <PageContent>
-        {error ? (
+        <TenantSuperKeyPanel visible={isExactTenantAdmin} />
+        {!canView ? (
+          <Result status="403" title={t('openApiKeys.forbidden')} />
+        ) : error ? (
           <Result
             status="error"
             title={t('openApiKeys.loadFailed')}

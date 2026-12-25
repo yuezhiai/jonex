@@ -14,17 +14,24 @@ from typing import Any, Optional
 
 from jonex_core.common.exceptions import PermissionDeniedError
 from jonex_core.common.i18n import translate
+from jonex_core.common.open_api_contract import SUPER_KEY_PERMISSION_MODEL
 from jonex_core.common.open_api_permissions import (
     PERMISSIONS_BY_CODE,
     RUNTIME_COMPAT_PERMISSION_CODES,
     permission_for_runtime_action,
+)
+from jonex_core.common.open_api_space_scope import (
+    KEY_KIND_NORMAL,
+    KEY_KIND_TENANT_SUPER_ADMIN,
+    context_key_kind,
 )
 
 CONTEXT_SOURCE = "open_api"
 
 _MODEL_LEGACY = "legacy"
 _MODEL_RESOURCE = "resource"
-_RESOURCE_TYPES = frozenset({"service", "knowledge_base", "service_kb"})
+_MODEL_SUPER = SUPER_KEY_PERMISSION_MODEL
+_RESOURCE_TYPES = frozenset({"service", "knowledge_base"})
 
 _PERMISSION_ENFORCE_ENV = "OPEN_API_PERMISSION_ENFORCE"
 _PERMISSION_ENFORCE_FALSE = frozenset({"0", "false", "no", "off"})
@@ -55,7 +62,7 @@ def permission_model(grants: dict[str, Any]) -> str:
     if "permission_model" not in grants:
         return _MODEL_LEGACY
     raw = grants.get("permission_model")
-    if raw == _MODEL_LEGACY or raw == _MODEL_RESOURCE:
+    if raw in (_MODEL_LEGACY, _MODEL_RESOURCE, _MODEL_SUPER):
         return raw
     return "invalid"
 
@@ -63,8 +70,12 @@ def permission_model(grants: dict[str, Any]) -> str:
 def resource_snapshot_problem(grants: dict[str, Any]) -> Optional[str]:
     """校验 resource 模型 ``resource_permissions`` 的结构，返回问题码或 None。"""
     raw = grants.get("resource_permissions")
-    if not isinstance(raw, list) or not raw:
+    if not isinstance(raw, list):
         return "resource_permissions_invalid"
+    # 空快照合法：仅持有全局空间级权限（创建知识库/领域服务、任务等）的 Key
+    # 没有资源节点；资源类动作仍由服务成员 / 知识库节点校验 fail-closed 拒绝。
+    if not raw:
+        return None
     seen: set[str] = set()
     for item in raw:
         if not isinstance(item, dict):
@@ -83,14 +94,7 @@ def resource_snapshot_problem(grants: dict[str, Any]) -> Optional[str]:
                 return "resource_snapshot_invalid"
             key = f"knowledge_base:{kb_id}"
         else:
-            if (
-                not isinstance(sid, str)
-                or not sid.strip()
-                or not isinstance(kb_id, str)
-                or not kb_id.strip()
-            ):
-                return "resource_snapshot_invalid"
-            key = f"service_kb:{sid}::{kb_id}"
+            return "resource_snapshot_invalid"
         if key in seen:
             return "resource_snapshot_invalid"
         seen.add(key)
@@ -151,10 +155,12 @@ def require_permission_code(
     )
 
 
-def require_action_permission(grants: dict[str, Any], action: str) -> None:
+def require_action_permission(
+    grants: dict[str, Any], action: str, *, operation: Optional[str] = None
+) -> None:
     """运行时接口权限闸门：权限先于资源 / 空间判定。"""
     try:
-        required = permission_for_runtime_action(action)
+        required = permission_for_runtime_action(action, operation=operation)
     except KeyError:
         raise PermissionDeniedError(
             message=_err("err.open_api.scope_denied", "该开放 API Key 无权执行此操作"),
@@ -181,7 +187,16 @@ def require_open_api_context(request: Any) -> dict[str, Any]:
         raise PermissionDeniedError(
             message=_err("err.open_api.context_missing", "缺少开放 API 调用上下文")
         )
+    kind = context_key_kind(context)
     key_space_id = context.get("open_api_key_space_id")
+    if kind == KEY_KIND_TENANT_SUPER_ADMIN:
+        # 超管 Key 不绑定空间：space_id 必须为 null/空，实际空间由请求路径/服务确定。
+        if key_space_id not in (None, ""):
+            raise PermissionDeniedError(
+                message=_err("err.open_api.context_missing", "缺少开放 API 调用上下文"),
+                details={"reason": "super_key_space_bound"},
+            )
+        return context
     if not isinstance(key_space_id, str) or not key_space_id.strip():
         raise PermissionDeniedError(
             message=_err("err.open_api.context_missing", "缺少开放 API 调用上下文")
@@ -191,6 +206,8 @@ def require_open_api_context(request: Any) -> dict[str, Any]:
 
 __all__ = [
     "CONTEXT_SOURCE",
+    "KEY_KIND_NORMAL",
+    "KEY_KIND_TENANT_SUPER_ADMIN",
     "effective_permissions",
     "permission_enforcement_enabled",
     "permission_model",

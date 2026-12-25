@@ -12,19 +12,19 @@ from typing import Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from capabilities.platform.dtos.open_api_catalog_dto import (
+from capabilities.business_domain.dtos.open_api_catalog_dto import (
     OpenApiCatalogItem,
     OpenApiCatalogKb,
     OpenApiCatalogResponse,
     OpenApiCatalogSpace,
 )
-from capabilities.platform.repository.open_api_catalog_repository import (
+from capabilities.business_domain.repository.open_api_catalog_repository import (
     OpenApiCatalogRepository,
 )
-from capabilities.platform.services.open_api_catalog_access import (
+from capabilities.business_domain.services.open_api_catalog_access import (
     build_open_api_access_info,
 )
-from capabilities.platform.services.open_api_scope import load_operator_scope
+from capabilities.business_domain.services.open_api_scope import load_operator_scope
 from jonex_core.common.exceptions import (
     InvalidParameterError,
     ResourceNotFoundError,
@@ -46,16 +46,12 @@ class OpenApiCatalogService:
         tenant_id: str,
         operator_user_id: Optional[int],
         space_id: str,
-        request_base_url: Optional[str] = None,
     ) -> OpenApiCatalogResponse:
         """返回指定空间下可被开放 API Key 授权的领域服务与可授权空间。
 
         ``operator_user_id`` 为 ``None`` 表示租户管理员（不受空间限制）。
         非管理员必须是该空间的 ``space_manager``；否则统一 404，不泄露
         空间或服务是否存在。
-
-        ``request_base_url`` 为网关透传的当前请求公开基址（请求头
-        ``X-Open-Api-Public-Base-Url``），仅作为配置缺失时的最低优先级回落。
         """
         tenant_id = require_tenant(tenant_id)
         space_id = (space_id or "").strip()
@@ -70,7 +66,7 @@ class OpenApiCatalogService:
         spaces_rows = await self.repo.list_spaces(
             tenant_id, space_ids=writable
         )
-        base_url = resolve_open_api_base_url(request_base_url)
+        base_url = resolve_open_api_base_url()
         rows = await self.repo.list_services(tenant_id, space_id=space_id)
         items = [self._to_item(row, base_url=base_url) for row in rows]
         return OpenApiCatalogResponse(

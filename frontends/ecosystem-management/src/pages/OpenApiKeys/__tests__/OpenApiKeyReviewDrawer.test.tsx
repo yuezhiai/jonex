@@ -7,6 +7,7 @@ import zhLocales from '@/locales/zh.json';
 import enLocales from '@/locales/en.json';
 import { getOpenApiCatalog } from '@/api/openApiCatalog';
 import { getOpenApiPermissionCatalog } from '@/api/openApiPermissions';
+import { listKnowledgeBases } from '@/api/spaces';
 import { reviewOpenApiKey, type OpenApiKeyItem } from '@/api/openApiKeys';
 import OpenApiKeyReviewDrawer from '../OpenApiKeyReviewDrawer';
 
@@ -18,6 +19,10 @@ vi.mock('@/api/openApiPermissions', () => ({
   getOpenApiPermissionCatalog: vi.fn(),
 }));
 
+vi.mock('@/api/spaces', () => ({
+  listKnowledgeBases: vi.fn(),
+}));
+
 vi.mock('@/api/openApiKeys', async () => {
   const actual = await vi.importActual<typeof import('@/api/openApiKeys')>('@/api/openApiKeys');
   return { ...actual, reviewOpenApiKey: vi.fn() };
@@ -25,6 +30,7 @@ vi.mock('@/api/openApiKeys', async () => {
 
 const mockedCatalog = vi.mocked(getOpenApiCatalog);
 const mockedPermissionCatalog = vi.mocked(getOpenApiPermissionCatalog);
+const mockedListKnowledgeBases = vi.mocked(listKnowledgeBases);
 const mockedReview = vi.mocked(reviewOpenApiKey);
 
 const i18n = createI18nInstance({
@@ -43,13 +49,12 @@ const record: OpenApiKeyItem = {
   space_id: 'space_1',
   permissions: ['knowledge.resource_read', 'document.write', 'knowledge.search_qa'],
   permissions_initialized: true,
-  permission_model: 'resource',
   resource_permissions: [
     {
       resource_type: 'service',
       service_id: 'svc_1',
       knowledge_base_id: null,
-      permissions: ['knowledge.resource_read'],
+      permissions: ['knowledge.resource_read', 'knowledge.search_qa'],
       custom: false,
     },
     {
@@ -59,16 +64,7 @@ const record: OpenApiKeyItem = {
       permissions: ['document.write'],
       custom: true,
     },
-    {
-      resource_type: 'service_kb',
-      service_id: 'svc_1',
-      knowledge_base_id: 'kb_1',
-      permissions: ['knowledge.search_qa'],
-      custom: false,
-    },
   ],
-  service_permissions: [{ service_id: 'svc_1', permission_level: 'call' }],
-  kb_grants: [{ service_id: 'svc_1', knowledge_base_id: 'kb_1', can_write: 1 }],
   status: 'active',
   review_status: 'needs_review',
   client_request_id: null,
@@ -187,7 +183,7 @@ beforeEach(() => {
             order: 1,
             actions: [],
             selectable: true,
-            resource_scopes: ['service_kb'],
+            resource_scopes: ['service'],
             risk_level: 'normal',
             implemented: true,
             grantable: true,
@@ -197,6 +193,10 @@ beforeEach(() => {
       },
     ],
   });
+  mockedListKnowledgeBases.mockReset();
+  mockedListKnowledgeBases.mockResolvedValue([
+    { id: 'kb_1', name: '制度库', space_id: 'space_1' },
+  ]);
   mockedReview.mockResolvedValue({ ...record, review_status: 'normal' });
 });
 
@@ -245,12 +245,13 @@ async function openKbNodePermissionModal(container: HTMLElement, label: string) 
 describe('OpenApiKeyReviewDrawer resource model', () => {
   it('保留授权只提交 decision=keep', async () => {
     renderDrawer();
+    expect(document.body.querySelector('.open-api-key-editor-panel')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: /提交复核/ }));
     await waitFor(() => expect(mockedReview).toHaveBeenCalledTimes(1));
     expect(mockedReview.mock.calls[0][1]).toEqual({ decision: 'keep' });
   });
 
-  it('资源模型收窄提交 resource_permissions 完整快照，不携带旧授权字段', async () => {
+  it('收窄提交 resource_permissions 完整快照，不携带旧授权字段', async () => {
     const { onSaved } = renderDrawer();
     fireEvent.click(screen.getByText('收窄授权'));
     expect(await screen.findByText('检索服务')).toBeTruthy();
@@ -263,7 +264,7 @@ describe('OpenApiKeyReviewDrawer resource model', () => {
         resource_type: 'service',
         service_id: 'svc_1',
         knowledge_base_id: null,
-        permissions: ['knowledge.resource_read'],
+        permissions: ['knowledge.resource_read', 'knowledge.search_qa'],
         custom: false,
       },
       {
@@ -273,17 +274,40 @@ describe('OpenApiKeyReviewDrawer resource model', () => {
         permissions: ['document.write'],
         custom: true,
       },
-      {
-        resource_type: 'service_kb',
-        service_id: 'svc_1',
-        knowledge_base_id: 'kb_1',
-        permissions: ['knowledge.search_qa'],
-        custom: false,
-      },
     ]);
-    expect(payload.service_permissions).toBeUndefined();
-    expect(payload.kb_grants).toBeUndefined();
+    expect(payload.permissions).toBeUndefined();
+    expect(payload).not.toHaveProperty('service_permissions');
+    expect(payload).not.toHaveProperty('kb_grants');
     await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1));
+  });
+
+  it('收窄时修改接口权限会同时提交必要 permissions', async () => {
+    renderDrawer();
+    fireEvent.click(screen.getByText('收窄授权'));
+    expect(await screen.findByText('检索服务')).toBeTruthy();
+    const panels = document.body.querySelectorAll('.open-api-key-editor-panel');
+    const permissionPanel = panels[1] as HTMLElement;
+    const categoryChevron = permissionPanel.querySelector(
+      '.open-api-key-editor-row .open-api-key-editor-chevron',
+    ) as HTMLButtonElement;
+    await waitFor(() => expect(categoryChevron.disabled).toBe(false));
+    fireEvent.click(categoryChevron);
+    const writeCheckbox = await waitFor(() => {
+      const label = Array.from(
+        permissionPanel.querySelectorAll('.open-api-key-editor-item label'),
+      ).find((item) => item.textContent?.includes('写入文档'));
+      expect(label).toBeTruthy();
+      return label!.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    });
+    fireEvent.click(writeCheckbox);
+
+    fireEvent.click(screen.getByRole('button', { name: /提交复核/ }));
+    await waitFor(() => expect(mockedReview).toHaveBeenCalledTimes(1));
+    const payload = mockedReview.mock.calls[0][1];
+    expect(payload.decision).toBe('narrow');
+    expect(payload.permissions).toEqual(['knowledge.resource_read', 'knowledge.search_qa']);
+    expect(payload).not.toHaveProperty('service_permissions');
+    expect(payload).not.toHaveProperty('kb_grants');
   });
 
   it('复核收窄节点仅展示权限胶囊，不展示灰色权限名与原始权限码', async () => {
@@ -299,7 +323,8 @@ describe('OpenApiKeyReviewDrawer resource model', () => {
     );
     expect(resourcePanel.querySelector('.open-api-key-editor-permission-text')).toBeNull();
     const serviceRow = resourcePanel.querySelector('.open-api-key-editor-row') as HTMLElement;
-    expect(serviceRow.textContent).toContain('继承 · 1 项');
+    expect(serviceRow.textContent).toContain('2 项');
+    expect(serviceRow.textContent).not.toContain('继承');
 
     const chevron = resourcePanel.querySelector(
       '.open-api-key-editor-chevron',
@@ -314,7 +339,7 @@ describe('OpenApiKeyReviewDrawer resource model', () => {
         '.open-api-key-editor-kb-row .open-api-key-node-permission-capsule',
       ),
     ).map((item) => item.textContent ?? '');
-    expect(kbCapsules).toEqual(expect.arrayContaining(['继承 · 1 项', '自定义 · 1 项']));
+    expect(kbCapsules).toEqual(['自定义 · 1 项']);
     expect(resourcePanel.textContent).not.toContain('写入文档');
     expect(resourcePanel.textContent).not.toContain('问答检索');
     expect(resourcePanel.textContent).not.toContain('读取资源');
@@ -366,7 +391,7 @@ describe('OpenApiKeyReviewDrawer resource model', () => {
         resource_type: 'service',
         service_id: 'svc_1',
         knowledge_base_id: null,
-        permissions: ['knowledge.resource_read'],
+        permissions: ['knowledge.resource_read', 'knowledge.search_qa'],
         custom: false,
       },
       {
@@ -375,13 +400,6 @@ describe('OpenApiKeyReviewDrawer resource model', () => {
         knowledge_base_id: 'kb_1',
         permissions: ['document.write'],
         custom: true,
-      },
-      {
-        resource_type: 'service_kb',
-        service_id: 'svc_1',
-        knowledge_base_id: 'kb_1',
-        permissions: ['knowledge.search_qa'],
-        custom: false,
       },
     ]);
   });
@@ -419,7 +437,7 @@ describe('OpenApiKeyReviewDrawer resource model', () => {
         resource_type: 'service',
         service_id: 'svc_1',
         knowledge_base_id: null,
-        permissions: ['knowledge.resource_read'],
+        permissions: ['knowledge.resource_read', 'knowledge.search_qa'],
         custom: false,
       },
       {
@@ -427,13 +445,6 @@ describe('OpenApiKeyReviewDrawer resource model', () => {
         service_id: null,
         knowledge_base_id: 'kb_1',
         permissions: ['knowledge.resource_read', 'document.write'],
-        custom: false,
-      },
-      {
-        resource_type: 'service_kb',
-        service_id: 'svc_1',
-        knowledge_base_id: 'kb_1',
-        permissions: ['knowledge.search_qa'],
         custom: false,
       },
     ]);
@@ -455,5 +466,58 @@ describe('OpenApiKeyReviewDrawer resource model', () => {
     ).toBeGreaterThan(0);
     expect(onSaved).not.toHaveBeenCalled();
     expect(screen.getByRole('button', { name: /提交复核/ })).toBeTruthy();
+  });
+
+  it('复核收窄展示未关联知识库分组，可取消其授权且不提供检索问答权限', async () => {
+    const recordWithUnbound: OpenApiKeyItem = {
+      ...record,
+      permissions: ['knowledge.resource_read', 'document.write', 'knowledge.search_qa'],
+      resource_permissions: [
+        ...(record.resource_permissions ?? []),
+        {
+          resource_type: 'knowledge_base',
+          service_id: null,
+          knowledge_base_id: 'kb_unbound',
+          permissions: ['document.write'],
+          custom: true,
+        },
+      ],
+    };
+    mockedListKnowledgeBases.mockResolvedValue([
+      { id: 'kb_1', name: '制度库', space_id: 'space_1' },
+      { id: 'kb_unbound', name: '未关联库', space_id: 'space_1' },
+    ]);
+    const { container } = renderDrawer(vi.fn(), recordWithUnbound);
+    fireEvent.click(screen.getByText('收窄授权'));
+    expect(await screen.findByText('检索服务')).toBeTruthy();
+    const resourcePanel = getResourcePanel(container);
+    const unboundGroup = await waitFor(() => {
+      const row = resourcePanel.querySelector('.open-api-key-editor-unbound-row') as HTMLElement | null;
+      expect(row).toBeTruthy();
+      return row!;
+    });
+    expect(unboundGroup.textContent).toContain('未关联知识库');
+    const unboundChevron = unboundGroup.querySelector(
+      '.open-api-key-editor-chevron',
+    ) as HTMLButtonElement;
+    fireEvent.click(unboundChevron);
+    const unboundRow = await waitFor(() => {
+      const row = Array.from(
+        resourcePanel.querySelectorAll('.open-api-key-editor-kb-row'),
+      ).find((item) => item.textContent?.includes('未关联库')) as HTMLElement | undefined;
+      expect(row).toBeTruthy();
+      return row!;
+    });
+    const checkbox = unboundRow.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    expect(checkbox.checked).toBe(true);
+    fireEvent.click(checkbox);
+    fireEvent.click(screen.getByRole('button', { name: /提交复核/ }));
+    await waitFor(() => expect(mockedReview).toHaveBeenCalledTimes(1));
+    const payload = mockedReview.mock.calls[0][1];
+    expect(
+      payload.resource_permissions?.some(
+        (item) => item.knowledge_base_id === 'kb_unbound',
+      ),
+    ).toBe(false);
   });
 });

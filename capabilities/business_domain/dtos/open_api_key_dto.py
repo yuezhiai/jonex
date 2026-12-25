@@ -15,8 +15,7 @@ try:
 except ImportError:
     from pydantic import BaseModel, Field, root_validator, validator
 
-VALID_PERMISSION_LEVELS = {"call", "view"}
-VALID_RESOURCE_TYPES = frozenset({"service", "knowledge_base", "service_kb"})
+VALID_RESOURCE_TYPES = frozenset({"service", "knowledge_base"})
 
 #: 授权来源（只进审计，不落库、不返回、不进幂等指纹）。
 #: ``full_readonly`` / ``full_with_write_confirm`` 与旧 ``full`` / ``manual`` 并存。
@@ -66,65 +65,6 @@ def _normalize_name_field(value: Optional[str]) -> Optional[str]:
     return normalize_key_name(value) or ""
 
 
-def _validate_unique(items: list, key_fields: tuple[str, ...], label: str) -> list:
-    """维度内去重；授权条数上限由服务层按环境变量校验（见 open_api_key_service）。"""
-    seen: set = set()
-    for item in items:
-        key = tuple(getattr(item, f) for f in key_fields)
-        if key in seen:
-            raise ValueError(f"{label} 重复: {key}")
-        seen.add(key)
-    return items
-
-
-class ServiceGrantItem(BaseModel):
-    """单条服务授权。
-
-    ``permission_level``：``call`` 可检索/可写入（按知识库授权收敛）；
-    ``view`` 只能列知识库、查自己提交的任务，不能检索。
-    """
-
-    service_id: str = Field(..., max_length=64)
-    permission_level: str = Field(default="call")
-
-    @validator("service_id")
-    def _strip_service_id(cls, v):
-        if not v or not v.strip():
-            raise ValueError("service_id 不能为空")
-        return v.strip()
-
-    @validator("permission_level")
-    def _check_level(cls, v):
-        if v not in VALID_PERMISSION_LEVELS:
-            raise ValueError(
-                f"无效权限级别: {v}，仅支持 {', '.join(sorted(VALID_PERMISSION_LEVELS))}"
-            )
-        return v
-
-
-class KbGrantItem(BaseModel):
-    """单条知识库授权（服务 × 知识库 × 可写）。
-
-    知识库必须属于同一服务关联的知识库；``can_write`` 为 1 表示允许写入文档。
-    """
-
-    service_id: str = Field(..., max_length=64)
-    knowledge_base_id: str = Field(..., max_length=64)
-    can_write: int = Field(default=0, ge=0, le=1)
-
-    @validator("service_id")
-    def _strip_service_id(cls, v):
-        if not v or not v.strip():
-            raise ValueError("service_id 不能为空")
-        return v.strip()
-
-    @validator("knowledge_base_id")
-    def _strip_kb_id(cls, v):
-        if not v or not v.strip():
-            raise ValueError("knowledge_base_id 不能为空")
-        return v.strip()
-
-
 class ResourcePermissionItem(BaseModel):
     """单条每资源权限（resource 模型授权快照的权威项）。"""
 
@@ -142,7 +82,7 @@ class ResourcePermissionItem(BaseModel):
         normalized = (v or "").strip()
         if normalized not in VALID_RESOURCE_TYPES:
             raise ValueError(
-                "resource_type 仅支持 service / knowledge_base / service_kb"
+                "resource_type 仅支持 service / knowledge_base"
             )
         return normalized
 
@@ -172,11 +112,6 @@ class ResourcePermissionItem(BaseModel):
                 raise ValueError(
                     "knowledge_base 节点必须且只能提供 knowledge_base_id"
                 )
-        elif resource_type == "service_kb":
-            if not service_id or not kb_id:
-                raise ValueError(
-                    "service_kb 节点必须同时提供 service_id 与 knowledge_base_id"
-                )
         return values
 
     class Config:
@@ -193,17 +128,13 @@ class OpenApiKeyCreateRequest(BaseModel):
     name: str = Field(default="")
     note: Optional[str] = Field(default=None, max_length=512)
     space_id: str = Field(..., max_length=64)
-    service_permissions: list[ServiceGrantItem] = Field(default=[])
-    kb_grants: list[KbGrantItem] = Field(default=[])
-    #: 接口权限码列表：None=兼容集合（新 Key 兼容旧前端）、[]=显式空（fail-closed）、
+    #: 接口权限码列表：None=兼容集合、[]=显式空（fail-closed）、
     #: 非空=全量替换。权限码校验与条数上限在服务层结合环境变量执行。
     permissions: Optional[list[str]] = Field(default=None)
     expires_at: Optional[datetime] = None
     client_request_id: str = Field(..., max_length=64)
-    #: 每资源权限完整快照（resource 模型唯一请求权威）；未传走 legacy 兼容路径。
-    resource_permissions: Optional[list[ResourcePermissionItem]] = Field(
-        default=None
-    )
+    #: 每资源权限完整快照（必填，resource 模型唯一请求权威）。
+    resource_permissions: list[ResourcePermissionItem] = Field(...)
     #: 本次授权来源：``manual`` 逐项手选 / ``full`` 按空间全量展开。
     #: 只进审计，不落库、不返回、不参与幂等指纹（展开后两者落库结果完全一致）。
     grant_source: Optional[Literal[
@@ -229,18 +160,8 @@ class OpenApiKeyCreateRequest(BaseModel):
     def _normalize_name(cls, v):
         return _normalize_name_field(v)
 
-    @validator("service_permissions")
-    def _dedupe_services(cls, v):
-        return _validate_unique(v, ("service_id",), "service_permissions")
-
-    @validator("kb_grants")
-    def _dedupe_kb_grants(cls, v):
-        return _validate_unique(v, ("service_id", "knowledge_base_id"), "kb_grants")
-
     @validator("resource_permissions")
     def _dedupe_resources(cls, v):
-        if v is None:
-            return v
         seen: set = set()
         for item in v:
             key = (item.resource_type, item.service_id, item.knowledge_base_id)
@@ -256,15 +177,13 @@ class OpenApiKeyCreateRequest(BaseModel):
 class OpenApiKeyUpdateRequest(BaseModel):
     """编辑开放 API Key（所有字段可选，未传保持原值）。
 
-    ``service_permissions`` / ``kb_grants`` / ``permissions`` 显式传入时**全量替换**
-    该维度授权；传空列表表示清空。``permissions`` 未传或为 null 时保持现状。
+    ``permissions`` / ``resource_permissions`` 显式传入时**全量替换**该维度授权；
+    传空列表表示清空。``permissions`` 未传或为 null 时保持现状。
     ``expires_at`` 显式传 null 表示永不过期。
     """
 
     name: Optional[str] = Field(default=None)
     note: Optional[str] = Field(default=None, max_length=512)
-    service_permissions: Optional[list[ServiceGrantItem]] = Field(default=None)
-    kb_grants: Optional[list[KbGrantItem]] = Field(default=None)
     #: None=保持现状、[]=清空、非空=全量替换。
     permissions: Optional[list[str]] = Field(default=None)
     expires_at: Optional[datetime] = None
@@ -283,18 +202,6 @@ class OpenApiKeyUpdateRequest(BaseModel):
     @validator("name")
     def _normalize_name(cls, v):
         return _normalize_name_field(v)
-
-    @validator("service_permissions")
-    def _dedupe_services(cls, v):
-        return v if v is None else _validate_unique(v, ("service_id",), "service_permissions")
-
-    @validator("kb_grants")
-    def _dedupe_kb_grants(cls, v):
-        return (
-            v
-            if v is None
-            else _validate_unique(v, ("service_id", "knowledge_base_id"), "kb_grants")
-        )
 
     @validator("resource_permissions")
     def _dedupe_resources(cls, v):
@@ -316,13 +223,11 @@ class OpenApiKeyReviewRequest(BaseModel):
     """复核待复核（``needs_review``）的 Key。
 
     ``decision``：``keep`` 保留全部授权（仅改回 ``normal``），不接受权限载荷；
-    ``narrow`` 收窄授权，需提交至少一个授权维度（服务 / 知识库 / 权限），
-    重新走保存校验；提交的 ``permissions`` 必须是当前权限集合的子集。
+    ``narrow`` 收窄授权，需提交至少一个授权维度（``permissions`` 或
+    ``resource_permissions``），重新走保存校验；提交内容必须是当前授权的子集。
     """
 
     decision: str = Field(..., max_length=16)
-    service_permissions: Optional[list[ServiceGrantItem]] = Field(default=None)
-    kb_grants: Optional[list[KbGrantItem]] = Field(default=None)
     #: ``narrow`` 可提交权限子集；``keep`` 不接受权限载荷。
     permissions: Optional[list[str]] = Field(default=None)
     #: ``narrow`` 可提交每资源权限子集（只减不增）；``keep`` 不接受。
@@ -336,18 +241,6 @@ class OpenApiKeyReviewRequest(BaseModel):
         if normalized not in {"keep", "narrow"}:
             raise ValueError("decision 仅支持 keep / narrow")
         return normalized
-
-    @validator("service_permissions")
-    def _dedupe_services(cls, v):
-        return v if v is None else _validate_unique(v, ("service_id",), "service_permissions")
-
-    @validator("kb_grants")
-    def _dedupe_kb_grants(cls, v):
-        return (
-            v
-            if v is None
-            else _validate_unique(v, ("service_id", "knowledge_base_id"), "kb_grants")
-        )
 
     @validator("resource_permissions")
     def _dedupe_resources(cls, v):
@@ -384,13 +277,12 @@ class OpenApiKeyResponse(BaseModel):
     note: Optional[str] = None
     key_prefix: str = ""
     space_id: Optional[str] = None
-    service_permissions: list[dict] = Field(default=[])
-    kb_grants: list[dict] = Field(default=[])
     #: 有效接口权限集合（按目录顺序稳定排序）。
     permissions: list[str] = Field(default=[])
     #: 权限是否已初始化；False 表示历史未初始化行（有效集合按运行时兼容集合解析）。
     permissions_initialized: bool = False
-    #: 资源授权模型（只读）：legacy=旧三字段语义，resource=每资源权限快照。
+    #: 存储模型诊断标记（只读，前端不按它分支）：legacy=历史存储，
+    #: resource=每资源权限快照。
     permission_model: str = "legacy"
     #: 每资源有效权限视图（legacy Key 读时展开；resource Key 为落库快照）。
     resource_permissions: list[dict] = Field(default=[])

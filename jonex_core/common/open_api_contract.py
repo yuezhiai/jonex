@@ -38,6 +38,69 @@ GET_OPERATION_PATH = "/operations/{operation_id}"
 #: 列知识库（GET）。
 LIST_KNOWLEDGE_BASES_PATH = "/services/{service_id}/knowledge-bases"
 
+#: 文档列表（GET，空间作用域新能力面）：按空间 + 知识库列出文档，不要求服务绑定。
+LIST_DOCUMENTS_PATH = "/spaces/{space_id}/knowledge-bases/{knowledge_base_id}/documents"
+
+#: 编译资产列表（GET，空间作用域）：按空间 + 知识库列出编译产物摘要。
+COMPILE_ASSETS_PATH = "/spaces/{space_id}/knowledge-bases/{knowledge_base_id}/compile-assets"
+
+#: 编译资产详情（GET，空间作用域）：{asset_id} 为稳定资产标识。
+COMPILE_ASSET_DETAIL_PATH = COMPILE_ASSETS_PATH + "/{asset_id}"
+
+#: 数据资产列表（GET，空间作用域，仅租户级超管 Key）。
+DATA_ASSETS_PATH = "/spaces/{space_id}/data-assets"
+
+#: 数据资产详情（GET，空间作用域，仅租户级超管 Key）。
+DATA_ASSET_DETAIL_PATH = DATA_ASSETS_PATH + "/{asset_id}"
+
+#: 数据资产列子资源（GET，仅租户级超管 Key）。
+DATA_ASSET_COLUMNS_PATH = DATA_ASSET_DETAIL_PATH + "/columns"
+
+#: 数据资产血缘子资源（GET，仅租户级超管 Key）。
+DATA_ASSET_LINEAGE_PATH = DATA_ASSET_DETAIL_PATH + "/lineage"
+
+#: 数据资产画像/统计子资源（GET，仅超管 Key）。
+DATA_ASSET_PROFILE_PATH = DATA_ASSET_DETAIL_PATH + "/profile"
+
+#: 数据资产管理（POST，仅超管 Key）：覆盖层设置展示名/描述。
+DATA_ASSET_MANAGE_PATH = DATA_ASSETS_PATH + "/manage"
+
+#: 数据资产删除（DELETE，仅超管 Key）：覆盖层软删除视图。
+DATA_ASSET_DELETE_PATH = DATA_ASSET_DETAIL_PATH + "/delete"
+
+#: 数据资产发布（POST，仅超管 Key）：覆盖层状态置为 published。
+DATA_ASSET_PUBLISH_PATH = DATA_ASSET_DETAIL_PATH + "/publish"
+
+#: 数据资产归档（POST，仅超管 Key）：覆盖层状态置为 archived。
+DATA_ASSET_ARCHIVE_PATH = DATA_ASSET_DETAIL_PATH + "/archive"
+
+#: 情况追踪基础路径（空间 + 知识库作用域，普通 Key / 超管 Key 共用）。
+TRACKING_PATH = "/spaces/{space_id}/knowledge-bases/{knowledge_base_id}/tracking"
+
+#: 搜索反馈列表（GET）。
+TRACKING_SEARCH_FEEDBACK_PATH = TRACKING_PATH + "/search-feedback"
+
+#: 搜索反馈统计（GET）。
+TRACKING_SEARCH_FEEDBACK_STATS_PATH = TRACKING_SEARCH_FEEDBACK_PATH + "/stats"
+
+#: 搜索反馈采纳切换（POST）。
+TRACKING_SEARCH_FEEDBACK_ADOPT_PATH = TRACKING_SEARCH_FEEDBACK_PATH + "/{feedback_id}/toggle-adopt"
+
+#: 搜索反馈删除（DELETE）。
+TRACKING_SEARCH_FEEDBACK_DETAIL_PATH = TRACKING_SEARCH_FEEDBACK_PATH + "/{feedback_id}"
+
+#: 回答反馈列表（GET）。
+TRACKING_ANSWER_FEEDBACK_PATH = TRACKING_PATH + "/answer-feedback"
+
+#: 回答反馈统计（GET）。
+TRACKING_ANSWER_FEEDBACK_STATS_PATH = TRACKING_ANSWER_FEEDBACK_PATH + "/stats"
+
+#: 回答反馈采纳切换（POST）。
+TRACKING_ANSWER_FEEDBACK_ADOPT_PATH = TRACKING_ANSWER_FEEDBACK_PATH + "/{feedback_id}/toggle-adopt"
+
+#: 回答反馈删除（DELETE）。
+TRACKING_ANSWER_FEEDBACK_DETAIL_PATH = TRACKING_ANSWER_FEEDBACK_PATH + "/{feedback_id}"
+
 #: 归档文档（POST，JSON：``knowledge_base_id``）。对外语义是归档而非物理删除。
 ARCHIVE_DOCUMENT_PATH = "/services/{service_id}/documents/{document_id}/archive"
 
@@ -111,6 +174,26 @@ ALL_PATHS: tuple[str, ...] = (
     LIST_KNOWLEDGE_BASES_PATH,
     ARCHIVE_DOCUMENT_PATH,
     RESTORE_DOCUMENT_PATH,
+    LIST_DOCUMENTS_PATH,
+    COMPILE_ASSETS_PATH,
+    COMPILE_ASSET_DETAIL_PATH,
+    DATA_ASSETS_PATH,
+    DATA_ASSET_DETAIL_PATH,
+    DATA_ASSET_COLUMNS_PATH,
+    DATA_ASSET_LINEAGE_PATH,
+    DATA_ASSET_PROFILE_PATH,
+    DATA_ASSET_MANAGE_PATH,
+    DATA_ASSET_PUBLISH_PATH,
+    DATA_ASSET_ARCHIVE_PATH,
+    DATA_ASSET_DELETE_PATH,
+    TRACKING_SEARCH_FEEDBACK_PATH,
+    TRACKING_SEARCH_FEEDBACK_STATS_PATH,
+    TRACKING_SEARCH_FEEDBACK_ADOPT_PATH,
+    TRACKING_SEARCH_FEEDBACK_DETAIL_PATH,
+    TRACKING_ANSWER_FEEDBACK_PATH,
+    TRACKING_ANSWER_FEEDBACK_STATS_PATH,
+    TRACKING_ANSWER_FEEDBACK_ADOPT_PATH,
+    TRACKING_ANSWER_FEEDBACK_DETAIL_PATH,
     DOCUMENT_DETAIL_PATH,
     PARSE_DOCUMENT_PATH,
     DOCUMENT_RESULT_PATH,
@@ -152,6 +235,10 @@ class RuntimeActionSpec:
     async_operation: bool = False
     #: 运行时确认语义：``none``（无）/ ``confirm`` / ``intent``（一次性 IntentToken）。
     confirmation: str = "none"
+    #: 同一动作按请求 ``operation`` 分支的权限码覆盖表（如 create 走空间级
+    #: 创建权限，update/delete 走 manage 权限）。``operation`` 未命中时回落
+    #: ``permission_code``（fail-closed 到更保守的默认权限）。
+    operation_permission_codes: tuple[tuple[str, str], ...] = ()
 
 
 #: 知识库能力 ID（现有开放运行时动作的承接能力）。
@@ -204,6 +291,146 @@ RUNTIME_ACTION_SPECS: Mapping[str, RuntimeActionSpec] = MappingProxyType({
         path=LIST_KNOWLEDGE_BASES_PATH,
         required_fields=("service_id",),
     ),
+    "open_api_list_documents": RuntimeActionSpec(
+        "open_api_list_documents",
+        KNOWLEDGE_BASE_CAPABILITY_ID,
+        "knowledge.resource_read",
+        path=LIST_DOCUMENTS_PATH,
+        required_fields=("space_id", "knowledge_base_id"),
+    ),
+    "open_api_list_compile_assets": RuntimeActionSpec(
+        "open_api_list_compile_assets",
+        KNOWLEDGE_BASE_CAPABILITY_ID,
+        "knowledge.result_read",
+        path=COMPILE_ASSETS_PATH,
+        required_fields=("space_id", "knowledge_base_id"),
+    ),
+    "open_api_get_compile_asset": RuntimeActionSpec(
+        "open_api_get_compile_asset",
+        KNOWLEDGE_BASE_CAPABILITY_ID,
+        "knowledge.result_read",
+        path=COMPILE_ASSET_DETAIL_PATH,
+        required_fields=("space_id", "knowledge_base_id", "asset_id"),
+    ),
+    "open_api_list_data_assets": RuntimeActionSpec(
+        "open_api_list_data_assets",
+        KNOWLEDGE_BASE_CAPABILITY_ID,
+        "data_source.read",
+        path=DATA_ASSETS_PATH,
+        required_fields=("space_id",),
+    ),
+    "open_api_get_data_asset": RuntimeActionSpec(
+        "open_api_get_data_asset",
+        KNOWLEDGE_BASE_CAPABILITY_ID,
+        "data_source.read",
+        path=DATA_ASSET_DETAIL_PATH,
+        required_fields=("space_id", "asset_id"),
+    ),
+    "open_api_get_data_asset_columns": RuntimeActionSpec(
+        "open_api_get_data_asset_columns",
+        KNOWLEDGE_BASE_CAPABILITY_ID,
+        "data_source.read",
+        path=DATA_ASSET_COLUMNS_PATH,
+        required_fields=("space_id", "asset_id"),
+    ),
+    "open_api_get_data_asset_lineage": RuntimeActionSpec(
+        "open_api_get_data_asset_lineage",
+        KNOWLEDGE_BASE_CAPABILITY_ID,
+        "data_source.read",
+        path=DATA_ASSET_LINEAGE_PATH,
+        required_fields=("space_id", "asset_id"),
+    ),
+    "open_api_get_data_asset_profile": RuntimeActionSpec(
+        "open_api_get_data_asset_profile",
+        KNOWLEDGE_BASE_CAPABILITY_ID,
+        "data_source.read",
+        path=DATA_ASSET_PROFILE_PATH,
+        required_fields=("space_id", "asset_id"),
+    ),
+    "open_api_manage_data_asset": RuntimeActionSpec(
+        "open_api_manage_data_asset",
+        KNOWLEDGE_BASE_CAPABILITY_ID,
+        "data_source.manage",
+        path=DATA_ASSET_MANAGE_PATH,
+        required_fields=("space_id", "asset_id"),
+    ),
+    "open_api_publish_data_asset": RuntimeActionSpec(
+        "open_api_publish_data_asset",
+        KNOWLEDGE_BASE_CAPABILITY_ID,
+        "data_source.manage",
+        path=DATA_ASSET_PUBLISH_PATH,
+        required_fields=("space_id", "asset_id"),
+    ),
+    "open_api_archive_data_asset": RuntimeActionSpec(
+        "open_api_archive_data_asset",
+        KNOWLEDGE_BASE_CAPABILITY_ID,
+        "data_source.manage",
+        path=DATA_ASSET_ARCHIVE_PATH,
+        required_fields=("space_id", "asset_id"),
+    ),
+    "open_api_delete_data_asset": RuntimeActionSpec(
+        "open_api_delete_data_asset",
+        KNOWLEDGE_BASE_CAPABILITY_ID,
+        "data_source.manage",
+        path=DATA_ASSET_DELETE_PATH,
+        required_fields=("space_id", "asset_id"),
+    ),
+    "open_api_list_search_feedback": RuntimeActionSpec(
+        "open_api_list_search_feedback",
+        KNOWLEDGE_BASE_CAPABILITY_ID,
+        "knowledge.tracking",
+        path=TRACKING_SEARCH_FEEDBACK_PATH,
+        required_fields=("space_id", "knowledge_base_id"),
+    ),
+    "open_api_get_search_feedback_stats": RuntimeActionSpec(
+        "open_api_get_search_feedback_stats",
+        KNOWLEDGE_BASE_CAPABILITY_ID,
+        "knowledge.tracking",
+        path=TRACKING_SEARCH_FEEDBACK_STATS_PATH,
+        required_fields=("space_id", "knowledge_base_id"),
+    ),
+    "open_api_toggle_search_feedback_adopted": RuntimeActionSpec(
+        "open_api_toggle_search_feedback_adopted",
+        KNOWLEDGE_BASE_CAPABILITY_ID,
+        "knowledge.tracking",
+        path=TRACKING_SEARCH_FEEDBACK_ADOPT_PATH,
+        required_fields=("space_id", "knowledge_base_id", "feedback_id"),
+    ),
+    "open_api_delete_search_feedback": RuntimeActionSpec(
+        "open_api_delete_search_feedback",
+        KNOWLEDGE_BASE_CAPABILITY_ID,
+        "knowledge.tracking",
+        path=TRACKING_SEARCH_FEEDBACK_DETAIL_PATH,
+        required_fields=("space_id", "knowledge_base_id", "feedback_id"),
+    ),
+    "open_api_list_answer_feedback": RuntimeActionSpec(
+        "open_api_list_answer_feedback",
+        KNOWLEDGE_BASE_CAPABILITY_ID,
+        "knowledge.tracking",
+        path=TRACKING_ANSWER_FEEDBACK_PATH,
+        required_fields=("space_id", "knowledge_base_id"),
+    ),
+    "open_api_get_answer_feedback_stats": RuntimeActionSpec(
+        "open_api_get_answer_feedback_stats",
+        KNOWLEDGE_BASE_CAPABILITY_ID,
+        "knowledge.tracking",
+        path=TRACKING_ANSWER_FEEDBACK_STATS_PATH,
+        required_fields=("space_id", "knowledge_base_id"),
+    ),
+    "open_api_toggle_answer_feedback_adopted": RuntimeActionSpec(
+        "open_api_toggle_answer_feedback_adopted",
+        KNOWLEDGE_BASE_CAPABILITY_ID,
+        "knowledge.tracking",
+        path=TRACKING_ANSWER_FEEDBACK_ADOPT_PATH,
+        required_fields=("space_id", "knowledge_base_id", "feedback_id"),
+    ),
+    "open_api_delete_answer_feedback": RuntimeActionSpec(
+        "open_api_delete_answer_feedback",
+        KNOWLEDGE_BASE_CAPABILITY_ID,
+        "knowledge.tracking",
+        path=TRACKING_ANSWER_FEEDBACK_DETAIL_PATH,
+        required_fields=("space_id", "knowledge_base_id", "feedback_id"),
+    ),
     "open_api_archive_document": RuntimeActionSpec(
         "open_api_archive_document",
         KNOWLEDGE_BASE_CAPABILITY_ID,
@@ -248,6 +475,7 @@ RUNTIME_ACTION_SPECS: Mapping[str, RuntimeActionSpec] = MappingProxyType({
         "knowledge.kb_manage",
         path=MANAGE_KNOWLEDGE_BASE_PATH,
         required_fields=("operation",),
+        operation_permission_codes=(("create", "knowledge.kb_create"),),
     ),
     "open_api_read_ontology": RuntimeActionSpec(
         "open_api_read_ontology",
@@ -323,6 +551,7 @@ RUNTIME_ACTION_SPECS: Mapping[str, RuntimeActionSpec] = MappingProxyType({
         path=MANAGE_SERVICE_PATH,
         required_fields=("operation",),
         confirmation="intent",
+        operation_permission_codes=(("create", "service.create"),),
     ),
     "open_api_ask_data": RuntimeActionSpec(
         "open_api_ask_data",
@@ -385,6 +614,112 @@ REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     action: spec.required_fields for action, spec in RUNTIME_ACTION_SPECS.items()
 }
 
+#: 租户超管 API Key 的静态动作白名单（D-超管白名单）：逐动作登记，缺省拒绝。
+#: 只包含对外已开放的运行时业务动作；Key 管理、用户/角色/租户/菜单/审计/监控/
+#: 配置、平台管理面、删库与未开放能力一律不在本集合内（见禁止清单）。
+SUPER_KEY_ALLOWED_ACTIONS: frozenset[str] = frozenset(
+    {
+        "open_api_search",
+        "open_api_submit_document",
+        "open_api_request_upload",
+        "open_api_get_operation",
+        "open_api_list_knowledge_bases",
+        "open_api_list_documents",
+        "open_api_list_compile_assets",
+        "open_api_get_compile_asset",
+        "open_api_list_data_assets",
+        "open_api_get_data_asset",
+        "open_api_get_data_asset_columns",
+        "open_api_get_data_asset_lineage",
+        "open_api_get_data_asset_profile",
+        "open_api_manage_data_asset",
+        "open_api_publish_data_asset",
+        "open_api_archive_data_asset",
+        "open_api_delete_data_asset",
+        "open_api_list_search_feedback",
+        "open_api_get_search_feedback_stats",
+        "open_api_toggle_search_feedback_adopted",
+        "open_api_delete_search_feedback",
+        "open_api_list_answer_feedback",
+        "open_api_get_answer_feedback_stats",
+        "open_api_toggle_answer_feedback_adopted",
+        "open_api_delete_answer_feedback",
+        "open_api_archive_document",
+        "open_api_restore_document",
+        "open_api_get_document",
+        "open_api_parse_document",
+        "open_api_get_document_result",
+        "open_api_manage_knowledge_base",
+        "open_api_read_ontology",
+        "open_api_manage_ontology_model",
+        "open_api_manage_ontology_instance",
+        "open_api_ontology_reasoning",
+        "open_api_execute_ontology_action",
+        "open_api_list_data_sources",
+        "open_api_manage_data_source",
+        "open_api_sync_data_source",
+        "open_api_get_service",
+        "open_api_manage_service",
+        "open_api_ask_data",
+        "open_api_compile_knowledge",
+        "open_api_task_read",
+        "open_api_task_execute",
+        "open_api_issue_intent",
+    }
+)
+
+#: 超管 Key 显式禁止清单（与白名单共同守卫；任何交集都是配置漂移，测试直接红）。
+#: 覆盖 Key 自身管理、RBAC/租户/菜单/审计/监控/配置、平台管理面与破坏性动作。
+SUPER_KEY_FORBIDDEN_ACTIONS: frozenset[str] = frozenset(
+    {
+        "create_open_api_key",
+        "list_open_api_keys",
+        "get_open_api_key",
+        "update_open_api_key",
+        "toggle_open_api_key",
+        "revoke_open_api_key",
+        "recreate_open_api_key",
+        "review_open_api_key",
+        "get_open_api_key_quota",
+        "get_open_api_authorized_key_summary",
+        "get_tenant_super_admin_key",
+        "create_tenant_super_admin_key",
+        "update_tenant_super_admin_key",
+        "reset_tenant_super_admin_key",
+        "toggle_tenant_super_admin_key",
+        "revoke_tenant_super_admin_key",
+        "create_user",
+        "update_user",
+        "delete_user",
+        "assign_roles",
+        "set_permissions",
+        "create_role",
+        "delete_role",
+        "delete_tenant",
+        "delete_knowledge_base",
+        "drop_database",
+    }
+)
+
+#: 仅租户级超管 API Key 可调用的动作（普通 Key 在 Sidecar 与能力层双重拒绝）。
+#: 数据资产仅超管 Key 专属；普通 Key 调任意数据资产动作返回稳定 403 且不泄露资源信息。
+SUPER_KEY_ONLY_ACTIONS: frozenset[str] = frozenset(
+    {
+        "open_api_list_data_assets",
+        "open_api_get_data_asset",
+        "open_api_get_data_asset_columns",
+        "open_api_get_data_asset_lineage",
+        "open_api_get_data_asset_profile",
+        "open_api_manage_data_asset",
+        "open_api_publish_data_asset",
+        "open_api_archive_data_asset",
+        "open_api_delete_data_asset",
+    }
+)
+
+#: 超管 Key 自省 grants 的权限模型标识（Sidecar / 运行时按此识别）。
+SUPER_KEY_PERMISSION_MODEL = "super_admin"
+
 #: 仅由知识库能力承接的开放运行时动作子集。
 #: 能力层的必填跳过 / 空间豁免 / 运行时集合只认本集合，避免其它能力的开放动作
 #: 误命中 KB 的通用豁免。
@@ -406,7 +741,25 @@ __all__ = [
     "ASK_DATA_PATH",
     "AUTH_HEADER_TEMPLATE",
     "COMPILE_KNOWLEDGE_PATH",
+    "COMPILE_ASSET_DETAIL_PATH",
+    "COMPILE_ASSETS_PATH",
     "AUTH_SCHEME",
+    "DATA_ASSETS_PATH",
+    "DATA_ASSET_COLUMNS_PATH",
+    "DATA_ASSET_DETAIL_PATH",
+    "DATA_ASSET_LINEAGE_PATH",
+    "DATA_ASSET_PROFILE_PATH",
+    "DATA_ASSET_MANAGE_PATH",
+    "DATA_ASSET_DELETE_PATH",
+    "TRACKING_PATH",
+    "TRACKING_ANSWER_FEEDBACK_PATH",
+    "TRACKING_ANSWER_FEEDBACK_STATS_PATH",
+    "TRACKING_ANSWER_FEEDBACK_ADOPT_PATH",
+    "TRACKING_ANSWER_FEEDBACK_DETAIL_PATH",
+    "TRACKING_SEARCH_FEEDBACK_PATH",
+    "TRACKING_SEARCH_FEEDBACK_STATS_PATH",
+    "TRACKING_SEARCH_FEEDBACK_ADOPT_PATH",
+    "TRACKING_SEARCH_FEEDBACK_DETAIL_PATH",
     "DATA_SOURCES_PATH",
     "DATA_SOURCE_SYNC_PATH",
     "DOCUMENT_DETAIL_PATH",
@@ -415,6 +768,7 @@ __all__ = [
     "INTENTS_PATH",
     "KB_RUNTIME_ACTIONS",
     "KNOWLEDGE_BASE_CAPABILITY_ID",
+    "LIST_DOCUMENTS_PATH",
     "LIST_KNOWLEDGE_BASES_PATH",
     "MANAGE_DATA_SOURCE_PATH",
     "MANAGE_KNOWLEDGE_BASE_PATH",
@@ -435,6 +789,10 @@ __all__ = [
     "SEARCH_PATH",
     "SERVICE_DETAIL_PATH",
     "SUBMIT_DOCUMENT_PATH",
+    "SUPER_KEY_ALLOWED_ACTIONS",
+    "SUPER_KEY_FORBIDDEN_ACTIONS",
+    "SUPER_KEY_ONLY_ACTIONS",
+    "SUPER_KEY_PERMISSION_MODEL",
     "TASK_CENTER_CAPABILITY_ID",
     "TASK_EXECUTE_PATH",
     "TASK_READ_PATH",

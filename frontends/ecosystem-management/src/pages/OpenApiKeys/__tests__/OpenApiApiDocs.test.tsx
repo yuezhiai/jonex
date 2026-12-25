@@ -84,6 +84,52 @@ const docs: OpenApiDocsResponse = {
   ],
 };
 
+const SERVICE_ACCESS = {
+  endpoint: '/open/v1/services/svc_1/search',
+  method: 'POST',
+  auth: 'bearer',
+  auth_header: 'Authorization: Bearer yxa_...',
+  endpoints: [
+    {
+      key: 'open_api_search',
+      title: '检索',
+      method: 'POST',
+      path: '/open/v1/services/svc_1/search',
+    },
+    {
+      key: 'open_api_query',
+      title: '查询',
+      method: 'POST',
+      path: '/open/v1/services/svc_1/query',
+    },
+  ],
+};
+
+function makeCatalogResponse(
+  baseUrl: string | null,
+  accessBaseUrl: string | null = null,
+) {
+  return {
+    space_id: 'space_1',
+    base_url: baseUrl,
+    spaces: [{ id: 'space_1', name: '研发空间' }],
+    total: 1,
+    items: [
+      {
+        id: 'svc_1',
+        name: '检索服务',
+        space_id: 'space_1',
+        space_name: '研发空间',
+        enabled: 1,
+        service_status: 'active',
+        selectable: true,
+        kbs: [],
+        access: { ...SERVICE_ACCESS, base_url: accessBaseUrl },
+      },
+    ],
+  };
+}
+
 const storage = new Map<string, string>();
 
 beforeAll(async () => {
@@ -187,5 +233,146 @@ describe('OpenApiApiDocs', () => {
     mockedDocs.mockRejectedValue(Object.assign(new Error('Forbidden'), { status: 403 }));
     renderPage();
     expect(await screen.findByText('当前账号缺少查看开放 API 文档的权限')).toBeTruthy();
+  });
+
+  it('按 operation 覆盖的权限码展示为独立标签', async () => {
+    mockedDocs.mockResolvedValue({
+      ...docs,
+      endpoints: [
+        {
+          ...docs.endpoints[0],
+          action: 'open_api_manage_knowledge_base',
+          title: '管理知识库',
+          group_name: '知识库目录',
+          permission_code: 'knowledge.kb_manage',
+          operation_permission_codes: { create: 'knowledge.kb_create' },
+        },
+      ],
+    });
+    mockedPermissions.mockResolvedValue({
+      total: 2,
+      locale: 'zh-CN',
+      categories: [
+        {
+          code: 'knowledge_resource',
+          name: '知识资源',
+          names: {},
+          order: 1,
+          count: 2,
+          items: [
+            {
+              code: 'knowledge.kb_manage',
+              name: '知识库管理',
+              names: {},
+              name_key: '',
+              category_code: 'knowledge_resource',
+              order: 1,
+              actions: [],
+              selectable: true,
+              resource_scopes: ['knowledge_base'],
+              risk_level: 'high',
+              confirmation_flags: ['high_risk', 'write'],
+              implemented: true,
+              grantable: true,
+              runtime_actions: [],
+            },
+            {
+              code: 'knowledge.kb_create',
+              name: '创建知识库',
+              names: {},
+              name_key: '',
+              category_code: 'knowledge_resource',
+              order: 2,
+              actions: [],
+              selectable: true,
+              resource_scopes: ['space'],
+              risk_level: 'high',
+              confirmation_flags: ['high_risk', 'write'],
+              implemented: true,
+              grantable: true,
+              runtime_actions: [],
+            },
+          ],
+        },
+      ],
+    });
+    renderPage();
+
+    const title = await screen.findByText('管理知识库');
+    fireEvent.click(title);
+    expect(await screen.findByText('create → 创建知识库')).toBeTruthy();
+  });
+
+  it('docs.base_url 为 null 时展示未配置说明（展示相对路径）', async () => {
+    renderPage();
+    expect(
+      await screen.findByText(
+        '文档版本 1.0 · 更新于 2026-12-01 · 对外基址 未配置（展示相对路径）',
+      ),
+    ).toBeTruthy();
+  });
+
+  it('服务端点区 base_url 为 null 时展示相对路径，不拼页面 origin', async () => {
+    mockedCatalog.mockResolvedValue(makeCatalogResponse(null));
+    renderPage();
+
+    const serviceName = await screen.findByText('检索服务');
+    const serviceSection = serviceName.closest('section') as HTMLElement;
+    expect(serviceSection).toBeTruthy();
+    expect(serviceSection.textContent).toContain('/open/v1/services/svc_1/search');
+    expect(serviceSection.textContent).not.toMatch(/https?:\/\//);
+    expect(serviceSection.textContent).not.toContain(window.location.origin);
+
+    fireEvent.click(serviceName);
+    const queryPath = await screen.findByText('/open/v1/services/svc_1/query');
+    expect(queryPath).toBeTruthy();
+    expect(queryPath.textContent).not.toMatch(/https?:\/\//);
+    expect(queryPath.textContent).not.toContain(window.location.origin);
+    expect(document.querySelectorAll('.open-api-docs-service-endpoint-path')).toHaveLength(2);
+  });
+
+  it('服务端点区配置 base_url 时展示完整地址并规范尾斜杠', async () => {
+    mockedCatalog.mockResolvedValue(makeCatalogResponse('https://api.example.com///'));
+    renderPage();
+
+    const serviceName = await screen.findByText('检索服务');
+    const serviceSection = serviceName.closest('section') as HTMLElement;
+    expect(serviceSection).toBeTruthy();
+    expect(
+      serviceSection.textContent,
+    ).toContain('https://api.example.com/open/v1/services/svc_1/search');
+    expect(serviceSection.textContent).not.toContain('https://api.example.com//');
+
+    fireEvent.click(serviceName);
+    expect(
+      await screen.findByText('https://api.example.com/open/v1/services/svc_1/query'),
+    ).toBeTruthy();
+    const paths = Array.from(
+      document.querySelectorAll('.open-api-docs-service-endpoint-path'),
+    ).map((node) => node.textContent);
+    expect(paths).toEqual([
+      'https://api.example.com/open/v1/services/svc_1/search',
+      'https://api.example.com/open/v1/services/svc_1/query',
+    ]);
+  });
+
+  it('服务级 base_url 优先于目录级 base_url 并规范尾斜杠', async () => {
+    mockedCatalog.mockResolvedValue(
+      makeCatalogResponse('https://catalog.example.com/', 'https://svc.example.com//'),
+    );
+    renderPage();
+
+    const serviceName = await screen.findByText('检索服务');
+    const serviceSection = serviceName.closest('section') as HTMLElement;
+    expect(serviceSection).toBeTruthy();
+    expect(
+      serviceSection.textContent,
+    ).toContain('https://svc.example.com/open/v1/services/svc_1/search');
+    expect(serviceSection.textContent).not.toContain('catalog.example.com');
+
+    fireEvent.click(serviceName);
+    expect(
+      await screen.findByText('https://svc.example.com/open/v1/services/svc_1/query'),
+    ).toBeTruthy();
   });
 });

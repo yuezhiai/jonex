@@ -19,7 +19,7 @@ from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from capabilities.platform.models.open_api_key import (
+from capabilities.business_domain.models.open_api_key import (
     OpenApiKbGrant,
     OpenApiKey,
     OpenApiKeyPermission,
@@ -27,7 +27,7 @@ from capabilities.platform.models.open_api_key import (
     OpenApiResourcePermission,
     OpenApiServiceGrant,
 )
-from capabilities.platform.repository.base import BaseRepository
+from jonex_core.common.repository import BaseRepository
 from jonex_core.common.exceptions import InvalidParameterError
 from jonex_core.common.tenant import require_tenant
 

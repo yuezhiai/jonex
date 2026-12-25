@@ -2,18 +2,17 @@
 
 把 ``open_api_access_parts.build_access_payload`` 产出的纯字段装配成开放 API
 自有 DTO（``OpenApiAccessInfo`` / ``OpenApiEndpointInfo``），不依赖 MCP DTO。
+公开基址由调用方统一解析后传入，本适配器不再二次解析。
 """
 from __future__ import annotations
 
 from typing import Optional
 
-from capabilities.platform.dtos.open_api_catalog_dto import (
+from capabilities.business_domain.dtos.open_api_catalog_dto import (
     OpenApiAccessInfo,
     OpenApiEndpointInfo,
 )
-from capabilities.platform.services.open_api_access_parts import (
-    build_access_payload,
-)
+from jonex_core.common.open_api_access_parts import build_access_payload
 
 
 def build_open_api_access_info(

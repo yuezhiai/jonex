@@ -10,6 +10,7 @@ import {
   collectAddedRiskPermissions,
   resourceDraftSummary,
   serializeResourcePermissions,
+  unboundKbIdsOfServices,
 } from './resourcePermissions';
 import { buildPermissionNameMap, grantablePermissionCodes } from './permissionUtils';
 import { genClientRequestId } from './clientRequestId';
@@ -59,7 +60,7 @@ export default function QuickCreateModal({
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [clientRequestId, setClientRequestId] = useState(genClientRequestId);
 
-  const catalog = useOpenApiCatalog(open ? spaceId : null, locale);
+  const catalog = useOpenApiCatalog(open ? spaceId : null, locale, { includeAllKbs: true });
   const permissionCatalog = useOpenApiPermissionCatalog(open, locale);
   const existingKeys = useExistingOpenApiKeys(open ? spaceId : null, open);
 
@@ -89,9 +90,19 @@ export default function QuickCreateModal({
     () => catalog.services.filter((service) => service.selectable),
     [catalog.services],
   );
+  const unboundKbIds = useMemo(
+    () => unboundKbIdsOfServices(catalog.services, catalog.knowledgeBases),
+    [catalog.services, catalog.knowledgeBases],
+  );
   const fullDraft = useMemo(
-    () => buildFullGrantDraft(selectableServices, allPermissions, permissionMetaMap),
-    [selectableServices, allPermissions, permissionMetaMap],
+    () =>
+      buildFullGrantDraft(
+        selectableServices,
+        allPermissions,
+        permissionMetaMap,
+        unboundKbIds,
+      ),
+    [selectableServices, allPermissions, permissionMetaMap, unboundKbIds],
   );
   const summary = useMemo(() => resourceDraftSummary(fullDraft), [fullDraft]);
   const serialized = useMemo(
@@ -99,8 +110,8 @@ export default function QuickCreateModal({
     [fullDraft, permissionMetaMap],
   );
   const risk = useMemo(
-    () => collectAddedRiskPermissions(fullDraft, null, permissionMetaMap),
-    [fullDraft, permissionMetaMap],
+    () => collectAddedRiskPermissions(fullDraft, null, permissionMetaMap, allPermissions),
+    [allPermissions, fullDraft, permissionMetaMap],
   );
 
   const catalogLoading = catalog.loading || permissionCatalog.loading;
@@ -108,8 +119,7 @@ export default function QuickCreateModal({
   const catalogsReady = !catalogLoading && !catalogFailed && !catalog.incomplete;
   const hasUsableDefaults =
     allPermissions.length > 0 &&
-    selectableServices.length > 0 &&
-    serialized.length > 0 &&
+    (selectableServices.length > 0 || unboundKbIds.length > 0 || serialized.length === 0) &&
     serialized.every((node) => node.permissions.length > 0);
   const needsAck = risk.highRisk.length > 0 || risk.write.length > 0;
   const canSubmit =
@@ -202,7 +212,7 @@ export default function QuickCreateModal({
 
   const emptyDefaultsMessage = !allPermissions.length
     ? t('openApiKeys.quickCreate.noPermissions')
-    : !selectableServices.length
+    : selectableServices.length === 0 && unboundKbIds.length === 0
       ? t('openApiKeys.quickCreate.noResources')
       : t('openApiKeys.quickCreate.invalidDefaults');
 

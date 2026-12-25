@@ -7,6 +7,7 @@ import zhLocales from '@/locales/zh.json';
 import enLocales from '@/locales/en.json';
 import { getOpenApiCatalog } from '@/api/openApiCatalog';
 import { getOpenApiPermissionCatalog } from '@/api/openApiPermissions';
+import { listKnowledgeBases } from '@/api/spaces';
 import {
   createOpenApiKey,
   getOpenApiKeyQuota,
@@ -23,6 +24,10 @@ vi.mock('@/api/openApiPermissions', () => ({
   getOpenApiPermissionCatalog: vi.fn(),
 }));
 
+vi.mock('@/api/spaces', () => ({
+  listKnowledgeBases: vi.fn(),
+}));
+
 vi.mock('@/api/openApiKeys', async () => {
   const actual = await vi.importActual<typeof import('@/api/openApiKeys')>('@/api/openApiKeys');
   return {
@@ -35,6 +40,7 @@ vi.mock('@/api/openApiKeys', async () => {
 
 const mockedCatalog = vi.mocked(getOpenApiCatalog);
 const mockedPermissionCatalog = vi.mocked(getOpenApiPermissionCatalog);
+const mockedListKnowledgeBases = vi.mocked(listKnowledgeBases);
 const mockedCreate = vi.mocked(createOpenApiKey);
 const mockedList = vi.mocked(listOpenApiKeys);
 const mockedQuota = vi.mocked(getOpenApiKeyQuota);
@@ -83,10 +89,7 @@ const createdResult: OpenApiKeyCreateResult = {
   space_id: 'space_1',
   permissions: [],
   permissions_initialized: true,
-  permission_model: 'resource',
   resource_permissions: [],
-  service_permissions: [],
-  kb_grants: [],
   status: 'active',
   review_status: 'normal',
   client_request_id: 'req',
@@ -186,7 +189,7 @@ beforeEach(() => {
             'knowledge.search_qa',
             '知识检索与问答',
             1,
-            ['service_kb'],
+            ['service'],
             'normal',
           ),
           permission(
@@ -201,6 +204,10 @@ beforeEach(() => {
       },
     ],
   });
+  mockedListKnowledgeBases.mockReset();
+  mockedListKnowledgeBases.mockResolvedValue([
+    { id: 'kb_1', name: '制度库', space_id: 'space_1' },
+  ]);
   mockedQuota.mockResolvedValue({
     tenant: { limit: 0, used: 0, remaining: -1 },
     space: null,
@@ -277,7 +284,7 @@ describe('QuickCreateModal', () => {
         resource_type: 'service',
         service_id: 'svc_1',
         knowledge_base_id: null,
-        permissions: ['knowledge.resource_read'],
+        permissions: ['knowledge.resource_read', 'knowledge.search_qa'],
         custom: false,
       },
       {
@@ -287,19 +294,12 @@ describe('QuickCreateModal', () => {
         permissions: ['knowledge.resource_read', 'document.write'],
         custom: false,
       },
-      {
-        resource_type: 'service_kb',
-        service_id: 'svc_1',
-        knowledge_base_id: 'kb_1',
-        permissions: ['knowledge.search_qa'],
-        custom: false,
-      },
     ]);
     expect(payload.grant_source).toBe('full_with_write_confirm');
     expect(payload.confirm_high_risk).toBe(true);
     expect(payload.confirm_write).toBe(true);
-    expect(payload.service_permissions).toBeUndefined();
-    expect(payload.kb_grants).toBeUndefined();
+    expect(payload).not.toHaveProperty('service_permissions');
+    expect(payload).not.toHaveProperty('kb_grants');
     expect(onCreated).toHaveBeenCalledWith(createdResult);
   });
 
@@ -362,5 +362,37 @@ describe('QuickCreateModal', () => {
     fireEvent.click(submitBtn);
     expect(await screen.findByText('当前空间已存在同名 Key')).toBeTruthy();
     expect(mockedCreate).not.toHaveBeenCalled();
+  });
+
+  it('默认全量授权纳入未关联知识库，仅授予知识库自身适用权限', async () => {
+    mockedListKnowledgeBases.mockResolvedValue([
+      { id: 'kb_1', name: '制度库', space_id: 'space_1' },
+      { id: 'kb_unbound', name: '未关联库', space_id: 'space_1' },
+    ]);
+    renderModal();
+    expect(await screen.findByText('默认授权范围')).toBeTruthy();
+    expect(
+      screen.getByText('资源授权：1 个领域服务 / 2 个知识库（当前空间全部可用资源）'),
+    ).toBeTruthy();
+    fireEvent.change(screen.getByPlaceholderText('请输入 Key 名称'), {
+      target: { value: '含未关联库 Key' },
+    });
+    fireEvent.click(screen.getByText('我已知晓上述授权范围与风险，确认继续'));
+    const submitBtn = screen.getByRole('button', { name: /快速创建/ }) as HTMLButtonElement;
+    await waitFor(() => expect(submitBtn.disabled).toBe(false));
+    fireEvent.click(submitBtn);
+    await waitFor(() => expect(mockedCreate).toHaveBeenCalledTimes(1));
+    const payload = mockedCreate.mock.calls[0][0];
+    const unboundNode = payload.resource_permissions?.find(
+      (item) => item.knowledge_base_id === 'kb_unbound',
+    );
+    expect(unboundNode).toEqual({
+      resource_type: 'knowledge_base',
+      service_id: null,
+      knowledge_base_id: 'kb_unbound',
+      permissions: ['knowledge.resource_read', 'document.write'],
+      custom: false,
+    });
+    expect(unboundNode?.permissions).not.toContain('knowledge.search_qa');
   });
 });

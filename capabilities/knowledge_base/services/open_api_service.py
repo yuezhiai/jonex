@@ -45,6 +45,14 @@ from jonex_core.common.exceptions import (
 )
 from jonex_core.common.document_archive import ARCHIVE_ORIGIN_OPEN_API
 from jonex_core.common.i18n import translate
+from jonex_core.common.open_api_base_url import resolve_open_api_base_url
+from jonex_core.common.open_api_contract import SUPER_KEY_PERMISSION_MODEL
+from jonex_core.common.open_api_space_scope import (
+    is_super_admin_context,
+    resolve_space_id_for_context,
+    validate_resource_id,
+    validate_space_id,
+)
 from jonex_core.common.open_api_errors import map_internal_code
 from jonex_core.common.open_api_intent import require_intent_token
 from jonex_core.common.open_api_operation import (
@@ -71,7 +79,7 @@ from jonex_core.common.object_storage import (
 from jonex_core.common.tenant import require_tenant
 from jonex_core.security import classification_access as policy
 
-from ..models import DocStatus, KnowledgeInfo, ServiceKnowledgeBase
+from ..models import DocStatus, DomainService, KnowledgeInfo, ServiceKnowledgeBase
 from ..repository.document_repository import KnowledgeDocumentRepository
 from ..repository.open_api_operation_repository import (
     OpenApiOperation,
@@ -174,7 +182,17 @@ def _public_error_message(code: str) -> str:
 
 
 def _is_internal_fallback_answer(answer: str) -> bool:
-    return any(marker in answer for marker in _INTERNAL_ANSWER_MARKERS)
+    """是否内部无答案兜底文案（``[no-context]`` 或 OpenKB 固定兜底前缀）。
+
+    统一复用 ``search_service.is_openkb_effective_answer`` 判据，避免开放 API
+    与检索服务两处口径漂移；同时对 ``[no-context]`` 保留任意位置匹配，确保
+    内部标记绝不外泄。延迟导入避免模块加载期依赖检索服务。
+    """
+    if any(marker in answer for marker in _INTERNAL_ANSWER_MARKERS):
+        return True
+    from .search_service import is_openkb_effective_answer
+
+    return not is_openkb_effective_answer(answer)
 
 
 # ---------------------------------------------------------------------------
@@ -237,10 +255,6 @@ def _resource_permission_map(grants: dict[str, Any]) -> dict[str, set[str]]:
             key = f"service:{item['service_id']}"
         elif rtype == "knowledge_base" and item.get("knowledge_base_id"):
             key = f"knowledge_base:{item['knowledge_base_id']}"
-        elif rtype == "service_kb" and item.get("service_id") and item.get(
-            "knowledge_base_id"
-        ):
-            key = f"service_kb:{item['service_id']}::{item['knowledge_base_id']}"
         else:
             continue
         mapping.setdefault(key, set()).update(codes)
@@ -261,6 +275,8 @@ def _resource_require(
     action: str,
 ) -> None:
     """resource 模型下按资源判定权限码；缺失统一 403（fail-closed）。"""
+    if _is_super_admin(grants):
+        return
     if permission_code not in _resource_codes(grants, resource_key):
         raise PermissionDeniedError(
             message=_err("err.open_api.scope_denied", "该开放 API Key 无权执行此操作"),
@@ -273,34 +289,53 @@ def _resource_require(
         )
 
 
-def _resource_kb_ids_with_permission(
-    grants: dict[str, Any], service_id: str, permission_code: Optional[str] = None
-) -> list[str]:
-    """resource 模型下某服务关联的 KB 列表（可按组合权限码过滤）。"""
-    prefix = f"service_kb:{service_id}::"
-    result: list[str] = []
-    for key, codes in _resource_permission_map(grants).items():
-        if not key.startswith(prefix):
-            continue
-        if permission_code is not None and permission_code not in codes:
-            continue
-        kb_id = key[len(prefix):]
-        if kb_id:
-            result.append(kb_id)
-    return sorted(set(result))
+def _resource_service_has_permission(
+    grants: dict[str, Any], service_id: str, permission_code: str
+) -> bool:
+    """resource 模型下服务节点是否持有指定权限。"""
+    if _is_super_admin(grants):
+        return True
+    return permission_code in _resource_codes(grants, f"service:{service_id}")
+
+
+def _resource_any_kb_has_permission(
+    grants: dict[str, Any], permission_code: str
+) -> bool:
+    """resource 模型下是否任一知识库节点持有指定权限（存量无目标操作兜底）。"""
+    if _is_super_admin(grants):
+        return True
+    return any(
+        permission_code in codes
+        for key, codes in _resource_permission_map(grants).items()
+        if key.startswith("knowledge_base:")
+    )
 
 
 def _resource_service_has_write(grants: dict[str, Any], service_id: str) -> bool:
-    """resource 模型下某服务经服务×知识库组合是否持有任一可写知识库。"""
-    permission_map = _resource_permission_map(grants)
-    prefix = f"service_kb:{service_id}::"
-    for key in permission_map:
-        if not key.startswith(prefix):
-            continue
-        kb_id = key[len(prefix):]
-        if "document.write" in permission_map.get(f"knowledge_base:{kb_id}", set()):
-            return True
-    return False
+    """resource 模型下服务成员是否同时存在可写知识库节点（存量操作兜底）。"""
+    if _is_super_admin(grants):
+        return True
+    if not _resource_service_member(grants, service_id):
+        return False
+    return _resource_any_kb_has_permission(grants, "document.write")
+
+
+def _resource_service_member(grants: dict[str, Any], service_id: str) -> bool:
+    """resource 模型下服务是否为 Key 的资源成员（仅 ``service`` 节点）。"""
+    return f"service:{service_id}" in _resource_permission_map(grants)
+
+
+def _require_resource_service_member(
+    grants: dict[str, Any], service_id: str, *, action: str
+) -> None:
+    """resource 模型服务成员闸门：非成员统一 404（不泄露服务存在性）。"""
+    if _is_super_admin(grants):
+        return
+    if not _resource_service_member(grants, service_id):
+        raise ResourceNotFoundError(
+            message=_err("err.open_api.service_not_found", "领域服务不存在"),
+            details={"reason": "resource_service_not_member", "action": action},
+        )
 
 
 def _granted_kb_ids(
@@ -309,10 +344,10 @@ def _granted_kb_ids(
     *,
     permission_code: Optional[str] = None,
 ) -> list[str]:
-    if _is_resource_model(grants):
-        return _resource_kb_ids_with_permission(
-            grants, service_id, permission_code
-        )
+    """legacy 模型按服务取知识库授权集合；resource 模型由服务节点 + 实时绑定
+    决定可覆盖知识库，不再从资源快照枚举组合键，因此返回空列表（调用方分支处理）。"""
+    if _uses_live_grants(grants):
+        return []
     by_service = grants.get("knowledge_bases")
     if not isinstance(by_service, dict):
         return []
@@ -320,10 +355,25 @@ def _granted_kb_ids(
     return list(mapping) if isinstance(mapping, dict) else []
 
 
+def _legacy_kb_authorized_any_service(
+    grants: dict[str, Any], kb_id: str
+) -> bool:
+    """legacy 授权模型下知识库是否被任一服务授权引用（新能力面不绑定服务）。"""
+    by_service = grants.get("knowledge_bases")
+    if not isinstance(by_service, dict):
+        return False
+    for mapping in by_service.values():
+        if isinstance(mapping, dict) and isinstance(mapping.get(kb_id), dict):
+            return True
+    return False
+
+
 def _require_service_grant(
     grants: dict[str, Any], service_id: str, *, level: str = "call"
 ) -> None:
     """服务授权：没授 → 404（不泄露存在性）；授了但档位不足 → 403。"""
+    if _is_super_admin(grants):
+        return
     granted = _service_level(grants, service_id)
     if granted is None:
         raise ResourceNotFoundError(
@@ -338,6 +388,8 @@ def _require_service_grant(
 def _require_kb_grant(
     grants: dict[str, Any], service_id: str, kb_id: str, *, write: bool = False
 ) -> dict[str, Any]:
+    if _is_super_admin(grants):
+        return {"can_write": True}
     grant = _kb_grant(grants, service_id, kb_id)
     if grant is None:
         raise ResourceNotFoundError(
@@ -365,6 +417,8 @@ def _authorize_grants(
     固定为「先服务、后 KB」，与对外错误码（404 不泄露存在性、403 档位不足）
     保持一致。
     """
+    if _is_super_admin(grants):
+        return
     _require_service_grant(grants, service_id, level=level)
     if kb_id is not None:
         _require_kb_grant(grants, service_id, kb_id, write=write)
@@ -438,6 +492,61 @@ def _assert_key_space_matches(
         )
 
 
+def _is_super_admin(grants: dict[str, Any]) -> bool:
+    """超管 Key 授权摘要（permission_model=super_admin）。"""
+    return _permission_model(grants) == SUPER_KEY_PERMISSION_MODEL
+
+
+def _uses_live_grants(grants: dict[str, Any]) -> bool:
+    """resource 模型或超管 Key 均按「服务实时绑定知识库」解析授权范围。"""
+    return _is_resource_model(grants) or _is_super_admin(grants)
+
+
+async def _key_space_for_request(
+    tenant_id: str,
+    context: dict[str, Any],
+    *,
+    service_id: Optional[str] = None,
+    requested_space_id: Optional[str] = None,
+    service_space_id: Optional[str] = None,
+) -> str:
+    """解析本次请求生效空间 ID（普通 Key 绑定空间 / 超管 Key 显式或由服务确定）。"""
+    if is_super_admin_context(context):
+        if requested_space_id:
+            requested = validate_space_id(requested_space_id)
+            if service_space_id and service_space_id != requested:
+                raise ResourceNotFoundError(
+                    message=_err("err.open_api.resource_not_found", "资源不存在")
+                )
+            return requested
+        if service_space_id:
+            return validate_space_id(service_space_id)
+        if service_id:
+            resolved = await _service_space_id(tenant_id, service_id)
+            if not resolved:
+                raise ResourceNotFoundError(
+                    message=_err("err.open_api.service_not_found", "领域服务不存在")
+                )
+            return validate_space_id(resolved)
+        raise InvalidParameterError(
+            message=_err("err.open_api.context_missing", "缺少空间标识 space_id"),
+            details={"field": "space_id", "reason": "space_required"},
+        )
+    key_space_id = context.get("open_api_key_space_id")
+    if not isinstance(key_space_id, str) or not key_space_id.strip():
+        raise PermissionDeniedError(
+            message=_err("err.open_api.context_missing", "缺少开放 API 调用上下文")
+        )
+    key_space_id = key_space_id.strip()
+    if requested_space_id and requested_space_id != key_space_id:
+        raise ResourceNotFoundError(
+            message=_err("err.open_api.resource_not_found", "资源不存在")
+        )
+    if service_space_id is not None:
+        _assert_key_space_matches(service_space_id, key_space_id)
+    return key_space_id
+
+
 async def _service_kb_ids(
     tenant_id: str, service_id: str, key_space_id: str
 ) -> set[str]:
@@ -462,6 +571,76 @@ async def _service_kb_ids(
     return {row[0] for row in rows}
 
 
+async def _kb_live_service_ids(
+    tenant_id: str, kb_id: str, key_space_id: str
+) -> set[str]:
+    """知识库当前实时绑定且可用的领域服务（按租户 + 空间收敛）。"""
+    async with get_db_session() as session:
+        rows = (
+            await session.execute(
+                select(ServiceKnowledgeBase.service_id)
+                .join(
+                    DomainService,
+                    (DomainService.id == ServiceKnowledgeBase.service_id)
+                    & (DomainService.tenant_id == tenant_id)
+                    & (DomainService.space_id == key_space_id)
+                    & (DomainService.is_deleted == 0)
+                    & (DomainService.enabled == 1)
+                    & (DomainService.status == "active"),
+                )
+                .where(
+                    ServiceKnowledgeBase.kb_id == kb_id,
+                    ServiceKnowledgeBase.tenant_id == tenant_id,
+                    ServiceKnowledgeBase.is_deleted == 0,
+                )
+            )
+        ).all()
+    return {str(row[0]) for row in rows if row[0]}
+
+
+def _granted_service_ids(grants: dict[str, Any]) -> set[str]:
+    """当前 Key 授权的领域服务 ID 集合（resource 取 service 节点，legacy 取 services）。"""
+    if _uses_live_grants(grants):
+        return {
+            key.split(":", 1)[1]
+            for key in _resource_permission_map(grants)
+            if key.startswith("service:") and key.split(":", 1)[1]
+        }
+    services = grants.get("services")
+    if not isinstance(services, dict):
+        return set()
+    return {str(service_id) for service_id in services if service_id}
+
+
+async def _require_kb_live_service_binding(
+    tenant_id: str,
+    kb_id: str,
+    key_space_id: str,
+    grants: dict[str, Any],
+) -> None:
+    """普通 Key 的 KB-only 能力面：KB 必须实时绑定可用领域服务且与 Key 授权收敛。
+
+    至少存在一个启用中的服务绑定；resource 模型若配置了服务节点授权，则必须有
+    交集（KB 直接授权节点不要求服务节点，但 KB 自身不能脱离所有服务）。
+    """
+    if _is_super_admin(grants):
+        return
+    bound = await _kb_live_service_ids(tenant_id, kb_id, key_space_id)
+    if not bound:
+        raise ResourceNotFoundError(
+            message=_err("err.open_api.kb_not_found", "知识库不存在")
+        )
+    granted = _granted_service_ids(grants)
+    if not granted and not _uses_live_grants(grants):
+        kb_map = grants.get("knowledge_bases")
+        if isinstance(kb_map, dict):
+            granted = {str(service_id) for service_id in kb_map if service_id}
+    if granted and not bound.intersection(granted):
+        raise ResourceNotFoundError(
+            message=_err("err.open_api.kb_not_found", "知识库不存在")
+        )
+
+
 async def _load_kbs(
     tenant_id: str, kb_ids: Iterable[str], key_space_id: str
 ) -> dict[str, KnowledgeInfo]:
@@ -482,13 +661,19 @@ async def _load_kbs(
     return {row.id: row for row in rows}
 
 
-async def _machine_rank(tenant_id: str) -> int:
-    """机器身份可读最高等级 = 租户默认（最低启用）等级，fail closed。"""
+async def _machine_rank(tenant_id: str, *, super_admin: bool = False) -> Optional[int]:
+    """机器身份可读最高等级。
+
+    普通 Key = 租户默认（最低启用）等级，fail closed；超管 Key 等同租户管理员，
+    返回 ``None`` 表示不限密级。
+    """
     async with get_db_session() as session:
         rank = await policy.get_user_max_rank(
-            session, tenant_id, None, is_tenant_admin=False,
+            session, tenant_id, None, is_tenant_admin=super_admin,
         )
-    return int(rank or 0)
+    if rank is None:
+        return None
+    return int(rank)
 
 
 async def _kb_ranks(tenant_id: str, kb_ids: list[str]) -> dict[str, int]:
@@ -499,9 +684,11 @@ async def _kb_ranks(tenant_id: str, kb_ids: list[str]) -> dict[str, int]:
 
 
 def _partition_by_clearance(
-    kb_ids: list[str], ranks: dict[str, int], machine_rank: int
+    kb_ids: list[str], ranks: dict[str, int], machine_rank: Optional[int]
 ) -> tuple[list[str], list[str]]:
-    """返回 ``(allowed, over_ranked)``；rank 0（未分级）恒放行。"""
+    """返回 ``(allowed, over_ranked)``；rank 0（未分级）恒放行，``None`` 表示不限。"""
+    if machine_rank is None:
+        return list(kb_ids), []
     allowed: list[str] = []
     over: list[str] = []
     for kb_id in kb_ids:
@@ -595,15 +782,20 @@ async def _require_kb_ontology_features(
 
 
 async def _filter_clearance(
-    tenant_id: str, kb_ids: list[str], *, explicit_request: bool
+    tenant_id: str,
+    kb_ids: list[str],
+    *,
+    explicit_request: bool,
+    super_admin: bool = False,
 ) -> list[str]:
     """机器身份密级过滤。
 
     ``explicit_request=True``：显式请求了超密级 KB → 403（真实拒绝）；
     ``False``：默认范围里的超密级 KB 静默剔除。差异由参数显式表达，调用方
-    不能靠「传空列表」隐式切换语义。
+    不能靠「传空列表」隐式切换语义。``super_admin=True`` 时按租户管理员最高档
+    处理（不限密级）。
     """
-    machine_rank = await _machine_rank(tenant_id)
+    machine_rank = await _machine_rank(tenant_id, super_admin=super_admin)
     ranks = await _kb_ranks(tenant_id, kb_ids)
     allowed, over = _partition_by_clearance(kb_ids, ranks, machine_rank)
     if explicit_request and over:
@@ -677,24 +869,6 @@ _PROGRESS = {
     OP_FAILED: 100,
     OP_CANCELLED: 100,
 }
-
-
-def _resolve_public_base_url(value: Any) -> Optional[str]:
-    """确定平台短链的对外基址。
-
-    优先级：能力侧显式配置 > 网关传入的请求基址。只接受 http(s) 绝对地址；
-    都拿不到时返回 ``None``，投影层保留平台相对短链（不构成原文直链泄露）。
-    """
-    candidates = (
-        os.getenv("OPEN_API_PUBLIC_BASE_URL"),
-        os.getenv("GATEWAY_PUBLIC_BASE_URL"),
-        value,
-    )
-    for candidate in candidates:
-        base = str(candidate or "").strip().rstrip("/")
-        if base.startswith(("http://", "https://")):
-            return base
-    return None
 
 
 def _items_from_references(
@@ -915,7 +1089,6 @@ class OpenApiService:
         context = _require_context(request)
         grants = _grants(context)
         _require_action_permission(grants, "open_api_search")
-        key_space_id = str(context["open_api_key_space_id"])
         service_id = str(data.get("service_id") or "").strip()
         query = str(data.get("query") or "").strip()
         if not service_id or not query:
@@ -926,8 +1099,35 @@ class OpenApiService:
             raise InvalidParameterError(
                 message=_err("err.open_api.query_too_long", "query 超过 2000 字符")
             )
+        key_space_id = await _key_space_for_request(
+            tenant_id, context, service_id=service_id,
+            requested_space_id=data.get("space_id"),
+        )
+        # 开放 API 不提供流式检索；请求体出现 stream 字段即明确拒绝，
+        # 不静默忽略（避免调用方误认为流式已生效）。
+        if "stream" in data:
+            raise InvalidParameterError(
+                message=_err(
+                    "err.open_api.stream_not_supported",
+                    "开放 API 不支持流式返回，请移除 stream 参数",
+                ),
+                details={"field": "stream", "reason": "stream_not_supported"},
+            )
 
-        _authorize_grants(grants, service_id, level="call")
+        if _uses_live_grants(grants):
+            # 两层模型：检索问答按领域服务节点统一开关；服务开启后覆盖该服务
+            # 当前绑定且仍在 Key 空间内的全部知识库（再由密级过滤）。
+            _require_resource_service_member(
+                grants, service_id, action="open_api_search"
+            )
+            _resource_require(
+                grants,
+                f"service:{service_id}",
+                "knowledge.search_qa",
+                action="open_api_search",
+            )
+        else:
+            _authorize_grants(grants, service_id, level="call")
         service_space_id = await _assert_service_available(tenant_id, service_id)
         _assert_key_space_matches(service_space_id, key_space_id)
 
@@ -954,7 +1154,7 @@ class OpenApiService:
             successes=successes,
             top_k=top_k,
             with_answer=with_answer,
-            public_base_url=_resolve_public_base_url(data.get("public_base_url")),
+            public_base_url=resolve_open_api_base_url(),
             degraded=degraded,
         )
 
@@ -972,11 +1172,12 @@ class OpenApiService:
         ``explicit_request`` 上分叉：显式请求任何一层不通过都直接报错，
         默认范围则静默剔除。
         """
-        granted = _granted_kb_ids(
-            grants,
-            service_id,
-            permission_code="knowledge.search_qa",
-        )
+        if _uses_live_grants(grants):
+            granted = sorted(
+                await _service_kb_ids(tenant_id, service_id, key_space_id)
+            )
+        else:
+            granted = _granted_kb_ids(grants, service_id)
         explicit = data.get("knowledge_base_ids")
         if explicit is not None and not isinstance(explicit, list):
             raise InvalidParameterError(
@@ -1004,7 +1205,10 @@ class OpenApiService:
             # 没有可检索的库就不必再查密级（与原实现「先判空再取 rank」一致）。
             return []
         return await _filter_clearance(
-            tenant_id, kb_ids, explicit_request=explicit_request,
+            tenant_id,
+            kb_ids,
+            explicit_request=explicit_request,
+            super_admin=_is_super_admin(grants),
         )
 
     async def _search_kb(
@@ -1018,7 +1222,7 @@ class OpenApiService:
     ) -> Optional[dict[str, Any]]:
         """单库检索：只吞瞬时失败，真实拒绝（权限/密级/可用性等 4xx）上抛。"""
         try:
-            return await search.search(
+            result = await search.search(
                 tenant_id,
                 "open_api",
                 {
@@ -1037,6 +1241,18 @@ class OpenApiService:
                 kb_id, service_id, exc,
             )
             return None
+
+        # jonex_wiki 引擎故障会被 search_jonex_wiki 收敛为正常 dict；
+        # 用 SearchService 的语义判断识别，避免把失败计为成功。
+        from .search_service import jonex_wiki_engine_failed_kb_ids
+
+        if kb_id in jonex_wiki_engine_failed_kb_ids(result):
+            logger.warning(
+                "开放 API 检索：KB %s jonex_wiki 引擎不可用（service=%s），按失败计入",
+                kb_id, service_id,
+            )
+            return None
+        return result
 
     async def _fan_out_search(
         self,
@@ -1098,8 +1314,9 @@ class OpenApiService:
             # 稳定原因码：只说明「部分库失败」，不回显内部异常文本。
             payload["degraded_reason"] = _DEGRADED_REASON_PARTIAL
         if with_answer:
-            # 检索服务无命中时会返回内部兜底串（含 ``[no-context]`` 标记），
-            # 不能原样透给外部调用方；过滤后无答案就是空串。
+            # 检索服务无命中时会返回内部兜底串（``[no-context]`` 或 OpenKB
+            # 中文兜底文案），不能原样透给外部调用方；统一复用
+            # ``is_openkb_effective_answer`` 判据，过滤后无答案就是空串。
             answers = [
                 str(answer)
                 for answer in (r.get("answer") for r in successes)
@@ -1127,7 +1344,6 @@ class OpenApiService:
         grants = _grants(context)
         _require_action_permission(grants, action)
         key_id = str(context["open_api_key_id"])
-        key_space_id = str(context["open_api_key_space_id"])
         service_id = str(data.get("service_id") or "").strip()
         kb_id = str(data.get("knowledge_base_id") or "").strip()
         file_name = _validate_file_name(data.get("file_name"))
@@ -1138,16 +1354,24 @@ class OpenApiService:
                     "缺少 service_id、knowledge_base_id 或 file_name",
                 )
             )
-
-        _authorize_grants(
-            grants, service_id, level="call", kb_id=kb_id, write=True,
+        key_space_id = await _key_space_for_request(
+            tenant_id, context, service_id=service_id,
+            requested_space_id=data.get("space_id"),
         )
-        if _is_resource_model(grants):
+
+        if _uses_live_grants(grants):
+            _require_resource_service_member(
+                grants, service_id, action=action
+            )
             _resource_require(
                 grants,
                 f"knowledge_base:{kb_id}",
                 "document.write",
                 action=action,
+            )
+        else:
+            _authorize_grants(
+                grants, service_id, level="call", kb_id=kb_id, write=True,
             )
         service_space_id = await _assert_service_available(tenant_id, service_id)
         _assert_key_space_matches(service_space_id, key_space_id)
@@ -1163,7 +1387,12 @@ class OpenApiService:
                 message=_err("err.open_api.kb_not_found", "知识库不存在")
             )
         # 显式请求的 KB 超密级 → 403（不是默认范围的静默剔除）。
-        await _filter_clearance(tenant_id, [kb_id], explicit_request=True)
+        await _filter_clearance(
+            tenant_id,
+            [kb_id],
+            explicit_request=True,
+            super_admin=_is_super_admin(grants),
+        )
         return tenant_id, key_id, service_id, kb_id, file_name
 
     async def request_upload(
@@ -1239,7 +1468,10 @@ class OpenApiService:
         required_permission = LEGACY_REQUIRED_PERMISSION
         target_type = "knowledge_base"
         target_id = kb_id
-        key_space_id = str(_require_context(request)["open_api_key_space_id"])
+        key_space_id = await _key_space_for_request(
+            tenant_id, _require_context(request), service_id=service_id,
+            requested_space_id=data.get("space_id"),
+        )
         req_hash = _request_hash(
             action=action,
             target_type=target_type,
@@ -1441,7 +1673,6 @@ class OpenApiService:
         context = _require_context(request)
         grants = _grants(context)
         key_id = str(context["open_api_key_id"])
-        key_space_id = str(context["open_api_key_space_id"])
         operation_id = str(data.get("operation_id") or "").strip()
         if not operation_id:
             raise InvalidParameterError(
@@ -1459,6 +1690,11 @@ class OpenApiService:
             raise ResourceNotFoundError(
                 message=_err("err.open_api.operation_not_found", "任务不存在")
             )
+        key_space_id = await _key_space_for_request(
+            tenant_id, context,
+            service_id=getattr(op, "service_id", None),
+            requested_space_id=getattr(op, "space_id", None),
+        )
         now = datetime.now(timezone.utc)
         expires = op.expires_at
         if expires is not None:
@@ -1538,17 +1774,22 @@ class OpenApiService:
         if op_space_id:
             _assert_key_space_matches(op_space_id, key_space_id)
 
+        resource_model = _is_resource_model(grants)
+        full_grant = _is_super_admin(grants)
         target_type = getattr(op, "target_type", None)
         target_id = getattr(op, "target_id", None)
         if not target_type:
             if service_id:
-                if _service_level(grants, service_id) is None:
-                    raise ResourceNotFoundError(
-                        message=_err("err.open_api.operation_not_found", "任务不存在")
-                    )
-                if _is_resource_model(grants) and not _resource_service_has_write(
-                    grants, service_id
-                ):
+                if full_grant:
+                    pass
+                elif resource_model:
+                    if not _resource_service_member(grants, service_id) or not (
+                        _resource_service_has_write(grants, service_id)
+                    ):
+                        raise ResourceNotFoundError(
+                            message=_err("err.open_api.operation_not_found", "任务不存在")
+                        )
+                elif _service_level(grants, service_id) is None:
                     raise ResourceNotFoundError(
                         message=_err("err.open_api.operation_not_found", "任务不存在")
                     )
@@ -1558,7 +1799,14 @@ class OpenApiService:
             return
 
         if service_id:
-            if _service_level(grants, service_id) is None:
+            if full_grant:
+                pass
+            elif resource_model:
+                if not _resource_service_member(grants, service_id):
+                    raise ResourceNotFoundError(
+                        message=_err("err.open_api.operation_not_found", "任务不存在")
+                    )
+            elif _service_level(grants, service_id) is None:
                 raise ResourceNotFoundError(
                     message=_err("err.open_api.operation_not_found", "任务不存在")
                 )
@@ -1571,14 +1819,14 @@ class OpenApiService:
                 raise ResourceNotFoundError(
                     message=_err("err.open_api.kb_not_found", "知识库不存在")
                 )
-            if service_id:
+            if service_id and not full_grant and not resource_model:
                 _require_kb_grant(
                     grants,
                     service_id,
                     target_id,
                     write=required_permission == LEGACY_REQUIRED_PERMISSION,
                 )
-            if _is_resource_model(grants):
+            if resource_model and not full_grant:
                 _resource_require(
                     grants,
                     f"knowledge_base:{target_id}",
@@ -1610,14 +1858,14 @@ class OpenApiService:
                     message=_err("err.open_api.document_not_found", "知识文档不存在")
                 )
             kb_id = doc.knowledge_base_id
-            if service_id:
+            if service_id and not full_grant and not resource_model:
                 _require_kb_grant(
                     grants,
                     service_id,
                     kb_id,
                     write=required_permission == LEGACY_REQUIRED_PERMISSION,
                 )
-            if _is_resource_model(grants):
+            if resource_model and not full_grant:
                 _resource_require(
                     grants,
                     f"knowledge_base:{kb_id}",
@@ -1647,9 +1895,9 @@ class OpenApiService:
                 raise ResourceNotFoundError(
                     message=_err("err.open_api.resource_not_found", "资源不存在")
                 )
-            if service_id:
+            if service_id and not full_grant and not resource_model:
                 _require_kb_grant(grants, service_id, kb_id)
-            if _is_resource_model(grants):
+            if resource_model and not full_grant:
                 _resource_require(
                     grants,
                     f"knowledge_base:{kb_id}",
@@ -1671,14 +1919,19 @@ class OpenApiService:
                 raise ResourceNotFoundError(
                     message=_err("err.open_api.service_not_found", "领域服务不存在")
                 )
-            _require_service_grant(grants, target_id, level="view")
-            if _is_resource_model(grants):
+            if resource_model:
+                if not _resource_service_member(grants, target_id):
+                    raise ResourceNotFoundError(
+                        message=_err("err.open_api.service_not_found", "领域服务不存在")
+                    )
                 _resource_require(
                     grants,
                     f"service:{target_id}",
                     required_permission,
                     action=action,
                 )
+            else:
+                _require_service_grant(grants, target_id, level="view")
             _assert_key_space_matches(
                 await _service_space_id(tenant_id, target_id), key_space_id
             )
@@ -1721,20 +1974,23 @@ class OpenApiService:
         action: str,
         permission: str,
         write: bool = False,
+        resource_anchor: str = "knowledge_base",
     ) -> tuple[str, str, str, str, str, dict[str, Any]]:
-        """知识库锚定动作共用的授权与实时资源校验。
+        """知识库/服务锚定动作共用的授权与实时资源校验。
 
         返回 ``(tenant_id, key_id, service_id, kb_id, key_space_id, grants)``。
-        统一链路：动作权限 → 服务/KB 授权 → 资源锚点权限 → 服务可用/空间一致/
-        实时绑定/密级。``write=True`` 在 legacy 模型下追加 KB 授权
-        ``can_write=True`` 校验；resource 模型由资源快照权限判定写入。
+        统一链路：动作权限 →（resource 模型）服务成员 + 锚点节点权限 /
+        （legacy 模型）服务与 KB 授权 → 服务可用/空间一致/实时绑定/密级。
+
+        ``resource_anchor="service"`` 用于智能问数：权限落在领域服务节点，
+        目标知识库仍须属于该服务实时绑定。``write=True`` 仅影响 legacy 模型
+        KB 授权 ``can_write`` 校验。
         """
         tenant_id = require_tenant(request.tenant_id)
         context = _require_context(request)
         grants = _grants(context)
         _require_action_permission(grants, action)
         key_id = str(context["open_api_key_id"])
-        key_space_id = str(context["open_api_key_space_id"])
         service_id = str(data.get("service_id") or "").strip()
         kb_id = str(data.get("knowledge_base_id") or "").strip()
         if not service_id or not kb_id:
@@ -1744,20 +2000,31 @@ class OpenApiService:
                     "缺少 service_id 或 knowledge_base_id",
                 )
             )
+        key_space_id = await _key_space_for_request(
+            tenant_id, context, service_id=service_id,
+            requested_space_id=data.get("space_id"),
+        )
 
-        if write and not _is_resource_model(grants):
+        if _uses_live_grants(grants):
+            _require_resource_service_member(grants, service_id, action=action)
+            anchor = "service" if resource_anchor == "service" else "knowledge_base"
+            resource_key = (
+                f"service:{service_id}"
+                if anchor == "service"
+                else f"knowledge_base:{kb_id}"
+            )
+            _resource_require(
+                grants,
+                resource_key,
+                permission,
+                action=action,
+            )
+        elif write:
             _authorize_grants(
                 grants, service_id, level="call", kb_id=kb_id, write=True,
             )
         else:
             _authorize_grants(grants, service_id, level="call", kb_id=kb_id)
-        if _is_resource_model(grants):
-            _resource_require(
-                grants,
-                f"knowledge_base:{kb_id}",
-                permission,
-                action=action,
-            )
         service_space_id = await _assert_service_available(tenant_id, service_id)
         _assert_key_space_matches(service_space_id, key_space_id)
 
@@ -1770,8 +2037,84 @@ class OpenApiService:
             raise ResourceNotFoundError(
                 message=_err("err.open_api.kb_not_found", "知识库不存在")
             )
-        await _filter_clearance(tenant_id, [kb_id], explicit_request=True)
+        await _filter_clearance(
+            tenant_id,
+            [kb_id],
+            explicit_request=True,
+            super_admin=_is_super_admin(grants),
+        )
         return tenant_id, key_id, service_id, kb_id, key_space_id, grants
+
+    async def _require_kb_only_action_scope(
+        self,
+        request: CapabilityRequest,
+        data: dict[str, Any],
+        *,
+        action: str,
+        permission: str,
+    ) -> tuple[str, str, str, str, dict[str, Any]]:
+        """空间作用域新能力面（不要求服务绑定）共用的授权与资源校验。
+
+        返回 ``(tenant_id, key_id, space_id, kb_id, grants)``。
+        路径 ``space_id`` 必填并先过格式白名单；普通 Key 必须与绑定空间一致，
+        超管 Key 可访问本租户任意可用空间；知识库须实时属于该空间且通过密级。
+        """
+        tenant_id = require_tenant(request.tenant_id)
+        context = _require_context(request)
+        grants = _grants(context)
+        _require_action_permission(grants, action)
+        raw_space = data.get("space_id")
+        if not isinstance(raw_space, str) or not raw_space.strip():
+            raise InvalidParameterError(
+                message=_err("err.open_api.context_missing", "缺少空间标识 space_id"),
+                details={"field": "space_id", "reason": "space_required"},
+            )
+        requested_space = validate_space_id(raw_space.strip())
+        kb_id = validate_resource_id(
+            data.get("knowledge_base_id"), field="knowledge_base_id"
+        )
+        key_space_id = resolve_space_id_for_context(context, requested_space)
+
+        from .space_permission_service import require_space_active
+
+        try:
+            await require_space_active(tenant_id, key_space_id)
+        except PermissionDeniedError:
+            raise ServiceUnavailableError(
+                message=_err("err.open_api.space_disabled", "领域空间已停用")
+            )
+
+        if _uses_live_grants(grants):
+            if not _is_super_admin(grants):
+                codes = _resource_codes(grants, f"knowledge_base:{kb_id}")
+                if not codes:
+                    raise ResourceNotFoundError(
+                        message=_err("err.open_api.kb_not_found", "知识库不存在")
+                    )
+                _resource_require(
+                    grants, f"knowledge_base:{kb_id}", permission, action=action
+                )
+        elif not _legacy_kb_authorized_any_service(grants, kb_id):
+            raise ResourceNotFoundError(
+                message=_err("err.open_api.kb_not_found", "知识库不存在")
+            )
+
+        kbs = await _load_kbs(tenant_id, [kb_id], key_space_id)
+        if kb_id not in kbs:
+            raise ResourceNotFoundError(
+                message=_err("err.open_api.kb_not_found", "知识库不存在")
+            )
+        await _require_kb_live_service_binding(
+            tenant_id, kb_id, key_space_id, grants
+        )
+        await _filter_clearance(
+            tenant_id,
+            [kb_id],
+            explicit_request=True,
+            super_admin=_is_super_admin(grants),
+        )
+        key_id = str(context["open_api_key_id"])
+        return tenant_id, key_id, key_space_id, kb_id, grants
 
     async def _require_document_action_scope(
         self,
@@ -1809,6 +2152,7 @@ class OpenApiService:
         *,
         action: str,
         permission: str,
+        operation: Optional[str] = None,
     ) -> tuple[str, str, str, dict[str, Any]]:
         """Key 空间锚定动作（KB/服务空间级管理）共用的授权与空间校验。
 
@@ -1818,14 +2162,12 @@ class OpenApiService:
         tenant_id = require_tenant(request.tenant_id)
         context = _require_context(request)
         grants = _grants(context)
-        _require_action_permission(grants, action)
+        _require_action_permission(grants, action, operation=operation)
         key_id = str(context["open_api_key_id"])
-        key_space_id = str(context["open_api_key_space_id"])
         requested_space = str(data.get("space_id") or "").strip()
-        if requested_space and requested_space != key_space_id:
-            raise ResourceNotFoundError(
-                message=_err("err.open_api.resource_not_found", "资源不存在")
-            )
+        key_space_id = await _key_space_for_request(
+            tenant_id, context, requested_space_id=requested_space or None,
+        )
         from .space_permission_service import require_space_active
 
         try:
@@ -1901,7 +2243,10 @@ class OpenApiService:
         await self._load_owned_document(tenant_id, document_id, kb_id)
         await require_intent_token(request, data, action="open_api_restore_document")
         idempotency_key = _validate_idempotency_key(data.get("idempotency_key"))
-        key_space_id = str(_require_context(request)["open_api_key_space_id"])
+        key_space_id = await _key_space_for_request(
+            tenant_id, _require_context(request), service_id=service_id,
+            requested_space_id=data.get("space_id"),
+        )
         action = "open_api_restore_document"
         required_permission = "document.restore"
         target_type = "document"
@@ -2323,35 +2668,50 @@ class OpenApiService:
         context = _require_context(request)
         grants = _grants(context)
         _require_action_permission(grants, "open_api_list_knowledge_bases")
-        key_space_id = str(context["open_api_key_space_id"])
         service_id = str(data.get("service_id") or "").strip()
         if not service_id:
             raise InvalidParameterError(
                 message=_err("err.open_api.service_required", "缺少 service_id")
             )
+        key_space_id = await _key_space_for_request(
+            tenant_id, context, service_id=service_id,
+            requested_space_id=data.get("space_id"),
+        )
 
         # 列表只要求「有这个服务的授权」，view 档也允许。
-        _authorize_grants(grants, service_id, level="view")
-        if _is_resource_model(grants):
+        if _uses_live_grants(grants):
+            _require_resource_service_member(
+                grants, service_id, action="open_api_list_knowledge_bases"
+            )
             _resource_require(
                 grants,
                 f"service:{service_id}",
                 "knowledge.resource_read",
                 action="open_api_list_knowledge_bases",
             )
+        else:
+            _authorize_grants(grants, service_id, level="view")
         service_space_id = await _assert_service_available(tenant_id, service_id)
         _assert_key_space_matches(service_space_id, key_space_id)
 
-        granted = await _live_kbs(
-            tenant_id, service_id, key_space_id,
-            _granted_kb_ids(grants, service_id),
-            explicit_request=False,
-        )
+        if _uses_live_grants(grants):
+            granted = sorted(
+                await _service_kb_ids(tenant_id, service_id, key_space_id)
+            )
+        else:
+            granted = await _live_kbs(
+                tenant_id, service_id, key_space_id,
+                _granted_kb_ids(grants, service_id),
+                explicit_request=False,
+            )
         kbs = await _load_kbs(tenant_id, granted, key_space_id)
         ordered = [kbs[k] for k in sorted(kbs) if k in kbs]
 
         allowed = await _filter_clearance(
-            tenant_id, [row.id for row in ordered], explicit_request=False,
+            tenant_id,
+            [row.id for row in ordered],
+            explicit_request=False,
+            super_admin=_is_super_admin(grants),
         )
         allowed_set = set(allowed)
         ordered = [row for row in ordered if row.id in allowed_set]
@@ -2373,6 +2733,147 @@ class OpenApiService:
             "next_cursor": _cursor_encode(page[-1].id) if has_more and page else None,
             "total": len(ordered),
         }
+
+    async def list_documents(
+        self, request: CapabilityRequest, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        from . import open_api_extended as extended  # noqa: PLC0415
+
+        return await extended.list_documents(self, request, data)
+
+    async def list_compile_assets(
+        self, request: CapabilityRequest, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        from . import open_api_compile_assets as compile_assets  # noqa: PLC0415
+
+        return await compile_assets.list_compile_assets(self, request, data)
+
+    async def get_compile_asset(
+        self, request: CapabilityRequest, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        from . import open_api_compile_assets as compile_assets  # noqa: PLC0415
+
+        return await compile_assets.get_compile_asset(self, request, data)
+
+    async def list_data_assets(
+        self, request: CapabilityRequest, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        from . import open_api_data_assets as data_assets  # noqa: PLC0415
+
+        return await data_assets.list_data_assets(self, request, data)
+
+    async def get_data_asset(
+        self, request: CapabilityRequest, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        from . import open_api_data_assets as data_assets  # noqa: PLC0415
+
+        return await data_assets.get_data_asset(self, request, data)
+
+    async def get_data_asset_columns(
+        self, request: CapabilityRequest, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        from . import open_api_data_assets as data_assets  # noqa: PLC0415
+
+        return await data_assets.get_data_asset_columns(self, request, data)
+
+    async def get_data_asset_lineage(
+        self, request: CapabilityRequest, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        from . import open_api_data_assets as data_assets  # noqa: PLC0415
+
+        return await data_assets.get_data_asset_lineage(self, request, data)
+
+    async def get_data_asset_profile(
+        self, request: CapabilityRequest, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        from . import open_api_data_assets as data_assets  # noqa: PLC0415
+
+        return await data_assets.get_data_asset_profile(self, request, data)
+
+    async def manage_data_asset(
+        self, request: CapabilityRequest, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        from . import open_api_data_assets as data_assets  # noqa: PLC0415
+
+        return await data_assets.manage_data_asset(self, request, data)
+
+    async def publish_data_asset(
+        self, request: CapabilityRequest, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        from . import open_api_data_assets as data_assets  # noqa: PLC0415
+
+        return await data_assets.publish_data_asset(self, request, data)
+
+    async def archive_data_asset(
+        self, request: CapabilityRequest, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        from . import open_api_data_assets as data_assets  # noqa: PLC0415
+
+        return await data_assets.archive_data_asset(self, request, data)
+
+    async def delete_data_asset(
+        self, request: CapabilityRequest, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        from . import open_api_data_assets as data_assets  # noqa: PLC0415
+
+        return await data_assets.delete_data_asset(self, request, data)
+
+
+    async def list_search_feedback(
+        self, request: CapabilityRequest, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        from . import open_api_tracking as tracking  # noqa: PLC0415
+
+        return await tracking.list_search_feedback(self, request, data)
+
+    async def get_search_feedback_stats(
+        self, request: CapabilityRequest, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        from . import open_api_tracking as tracking  # noqa: PLC0415
+
+        return await tracking.get_search_feedback_stats(self, request, data)
+
+    async def toggle_search_feedback_adopted(
+        self, request: CapabilityRequest, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        from . import open_api_tracking as tracking  # noqa: PLC0415
+
+        return await tracking.toggle_search_feedback_adopted(self, request, data)
+
+    async def delete_search_feedback(
+        self, request: CapabilityRequest, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        from . import open_api_tracking as tracking  # noqa: PLC0415
+
+        return await tracking.delete_search_feedback(self, request, data)
+
+    async def list_answer_feedback(
+        self, request: CapabilityRequest, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        from . import open_api_tracking as tracking  # noqa: PLC0415
+
+        return await tracking.list_answer_feedback(self, request, data)
+
+    async def get_answer_feedback_stats(
+        self, request: CapabilityRequest, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        from . import open_api_tracking as tracking  # noqa: PLC0415
+
+        return await tracking.get_answer_feedback_stats(self, request, data)
+
+    async def toggle_answer_feedback_adopted(
+        self, request: CapabilityRequest, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        from . import open_api_tracking as tracking  # noqa: PLC0415
+
+        return await tracking.toggle_answer_feedback_adopted(self, request, data)
+
+    async def delete_answer_feedback(
+        self, request: CapabilityRequest, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        from . import open_api_tracking as tracking  # noqa: PLC0415
+
+        return await tracking.delete_answer_feedback(self, request, data)
 
     async def get_document(
         self, request: CapabilityRequest, data: dict[str, Any]

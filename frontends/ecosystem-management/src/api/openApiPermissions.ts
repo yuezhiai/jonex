@@ -14,7 +14,7 @@ export interface OpenApiPermissionItem {
   actions: string[];
   /** 兼容字段，恒为 true；判断可授予请用 implemented / grantable */
   selectable: boolean;
-  /** 权限适用资源范围：service / knowledge_base / service_kb / space / data_source / ontology / task */
+  /** 权限适用资源范围：service / knowledge_base / space / data_source / ontology / task */
   resource_scopes: string[];
   /** 风险等级：用于风险提示与确认弹窗 */
   risk_level: 'normal' | 'high';
@@ -43,7 +43,7 @@ export interface OpenApiPermissionCatalogResponse {
   categories: OpenApiPermissionCategory[];
 }
 
-/** 获取 6 类 23 项接口权限目录（含本地化展示名与关联动作） */
+/** 获取接口权限目录（含本地化展示名、适用资源范围与确认标记） */
 export async function getOpenApiPermissionCatalog(): Promise<OpenApiPermissionCatalogResponse> {
   return apiClient.get<OpenApiPermissionCatalogResponse>(
     '/platform/open-api-permissions/catalog',

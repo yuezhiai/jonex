@@ -290,6 +290,14 @@ export default function OpenApiApiDocs() {
               ? permissionNameMap.get(endpoint.permission_code) ?? endpoint.permission_code
               : '-'}
           </Tag>
+          {Object.entries(endpoint.operation_permission_codes ?? {}).map(([operation, code]) => (
+            <Tag key={`${operation}:${code}`} color="blue">
+              {t('openApiKeys.apiDocs.operationPermissionTag', {
+                operation,
+                permission: permissionNameMap.get(code) ?? code,
+              })}
+            </Tag>
+          ))}
           {auth?.summary && (
             <span className="open-api-docs-requirement-text">
               {t('openApiKeys.apiDocs.requirementLabel')}：{plainText(auth.summary)}

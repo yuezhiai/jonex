@@ -12,7 +12,7 @@ from __future__ import annotations
 import copy
 from typing import Any, Dict, Optional
 
-from capabilities.platform.dtos.open_api_docs_dto import OpenApiDocsResponse
+from capabilities.business_domain.dtos.open_api_docs_dto import OpenApiDocsResponse
 from jonex_core.common.i18n import get_current_locale
 from jonex_core.common.open_api_base_url import resolve_open_api_base_url
 from jonex_core.common.open_api_contract import PREFIX, with_prefix
@@ -43,13 +43,8 @@ class OpenApiDocsService:
         self,
         *,
         locale: Optional[str] = None,
-        request_base_url: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """返回当前语言下的完整接入文档（JSON 可序列化）。
-
-        ``request_base_url`` 为网关透传的当前请求公开基址（请求头
-        ``X-Open-Api-Public-Base-Url``），仅作配置缺失时的最低优先级回落。
-        """
+        """返回当前语言下的完整接入文档（JSON 可序列化）。"""
         resolved_locale = resolve_doc_locale(locale)
 
         auth = localize_doc(DOC_AUTH, resolved_locale)
@@ -69,7 +64,7 @@ class OpenApiDocsService:
             version=DOC_VERSION,
             updated_at=DOC_UPDATED_AT,
             locale=resolved_locale,
-            base_url=resolve_open_api_base_url(request_base_url),
+            base_url=resolve_open_api_base_url(),
             prefix=PREFIX,
             auth=auth,
             response_format=response_format,

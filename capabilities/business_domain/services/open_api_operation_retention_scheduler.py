@@ -1,6 +1,6 @@
 """开放 API operation 过期凭据物理清理调度器（闹钟）。
 
-``platform.open_api_operations`` 统一保留 30 天（``expires_at`` 在创建时写入）。
+``ecosystem_management.open_api_operations`` 统一保留 30 天（``expires_at`` 在创建时写入）。
 本模块按固定间隔调用 ``OpenApiOperationRepository.delete_expired(now)`` 物理删除
 过期行，避免只靠查询侧 404 兜底导致表无限增长。
 

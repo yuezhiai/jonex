@@ -13,10 +13,7 @@ import {
   updateOpenApiKey,
   type OpenApiKeyCreateInput,
   type OpenApiKeyItem,
-  type OpenApiPermissionModel,
   type OpenApiResourcePermissionInput,
-  type OpenApiServiceGrant,
-  type OpenApiKbGrant,
 } from '@/api/openApiKeys';
 import { calcExpiry } from '@/components/KeyEditorDrawer/expiry';
 import OpenApiKeySuccessModal from '../OpenApiKeySuccessModal';
@@ -30,29 +27,18 @@ import {
   grantablePermissionCodes,
   samePermissionSet,
 } from '../permissionUtils';
-import {
-  fromGrants,
-  parseGrantKey,
-  sanitizeGrant,
-  toKbGrants,
-  toServiceGrants,
-  type KbScopeMode,
-  type OpenApiGrantValue,
-  type OpenApiKeyBasicDraft,
-} from '../types';
+import type { OpenApiKeyBasicDraft } from '../types';
 import {
   buildFullGrantDraft,
   buildPermissionMetaMap,
-  collectAddedRiskFromCodes,
   collectAddedRiskPermissions,
-  confirmationCodesForFlag,
   draftFromKey,
   parseResourceNodeKey,
   resourceDraftSummary,
   sameResourceDraft,
   serializeResourcePermissions,
-  sortPermissionCodes,
   syncInheritedNodes,
+  unboundKbIdsOfServices,
   type OpenApiResourceDraft,
 } from '../resourcePermissions';
 import {
@@ -61,17 +47,9 @@ import {
   translateOpenApiError,
 } from '../openApiError';
 import BasicInfoCard, { type EditorBasicValues } from './BasicInfoCard';
-import OpenApiGrantFields from '../OpenApiGrantFields';
 import PermissionPanel from './PermissionPanel';
 import ResourcePanel from './ResourcePanel';
 import './editor.css';
-
-const EMPTY_GRANT: OpenApiGrantValue = {
-  selectedServices: {},
-  allowedKeys: [],
-  writeEnabled: false,
-  writeKeys: [],
-};
 
 const EMPTY_RESOURCE_DRAFT: OpenApiResourceDraft = { nodes: {} };
 
@@ -81,12 +59,9 @@ const SHOW_EDITOR_DOC_LINK = false;
 
 interface PendingSubmit {
   values: EditorBasicValues;
-  mode: 'legacy' | 'resource';
   isEdit: boolean;
-  servicePermissions?: OpenApiServiceGrant[];
-  kbGrants?: OpenApiKbGrant[];
   resourcePermissions?: OpenApiResourcePermissionInput[];
-  /** resource 模式是否提交 permissions / resource_permissions */
+  /** 是否提交 permissions / resource_permissions */
   includePermissions: boolean;
   includeResourcePermissions: boolean;
   permissions: string[];
@@ -117,11 +92,8 @@ export default function OpenApiKeyEditor() {
   const [form] = Form.useForm<EditorBasicValues>();
   const [createSpaceId] = useState(() => readPersistedSpaceId());
   const [record, setRecord] = useState<OpenApiKeyItem | null>(null);
-  const [model, setModel] = useState<OpenApiPermissionModel>('resource');
   const [loading, setLoading] = useState(isEdit);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [grant, setGrant] = useState<OpenApiGrantValue>(EMPTY_GRANT);
-  const [kbScopeMode, setKbScopeMode] = useState<KbScopeMode>('specified');
   const [resourceGrant, setResourceGrant] =
     useState<OpenApiResourceDraft>(EMPTY_RESOURCE_DRAFT);
   const [resourceBaseline, setResourceBaseline] =
@@ -143,7 +115,7 @@ export default function OpenApiKeyEditor() {
   }>({ open: false, plaintext: null, idempotent: false });
 
   const spaceId = isEdit ? (record?.space_id ?? null) : createSpaceId;
-  const catalog = useOpenApiCatalog(spaceId, locale);
+  const catalog = useOpenApiCatalog(spaceId, locale, { includeAllKbs: true });
   const permissionCatalog = useOpenApiPermissionCatalog(true, locale);
   const existingKeys = useExistingOpenApiKeys(spaceId);
   const permissionNameMap = useMemo(
@@ -154,14 +126,13 @@ export default function OpenApiKeyEditor() {
     () => buildPermissionMetaMap(permissionCatalog.categories),
     [permissionCatalog.categories],
   );
-  const isResourceModel = !isEdit || model === 'resource';
 
   useEffect(() => {
-    if (!isResourceModel || permissionMetaMap.size === 0) return;
+    if (permissionMetaMap.size === 0) return;
     setResourceGrant((prev) =>
       syncInheritedNodes(prev, permissionCodes, permissionMetaMap),
     );
-  }, [isResourceModel, permissionCodes, permissionMetaMap]);
+  }, [permissionCodes, permissionMetaMap]);
 
   useEffect(() => {
     if (!keyId) {
@@ -179,10 +150,8 @@ export default function OpenApiKeyEditor() {
         expiry_type: expiryType,
         expiry_custom: expiryCustom,
       });
-      setModel('resource');
       setPermissionCodes([]);
       setPermissionBaseline([]);
-      setGrant(EMPTY_GRANT);
       setResourceGrant(EMPTY_RESOURCE_DRAFT);
       setResourceBaseline(null);
       return;
@@ -200,23 +169,13 @@ export default function OpenApiKeyEditor() {
       .then((data) => {
         if (cancelled) return;
         setRecord(data);
-        const nextModel: OpenApiPermissionModel =
-          data.permission_model === 'legacy' ? 'legacy' : 'resource';
-        setModel(nextModel);
-        setGrant(fromGrants(data.service_permissions ?? [], data.kb_grants ?? []));
-        setKbScopeMode('specified');
         setGrantSource('manual');
         const savedPermissions = Array.isArray(data.permissions) ? data.permissions : [];
         setPermissionCodes(savedPermissions);
         setPermissionBaseline(savedPermissions);
-        if (nextModel === 'resource') {
-          const initial = draftFromKey(data, savedPermissions, new Map());
-          setResourceGrant(initial);
-          setResourceBaseline(initial);
-        } else {
-          setResourceGrant(EMPTY_RESOURCE_DRAFT);
-          setResourceBaseline(null);
-        }
+        const initial = draftFromKey(data, savedPermissions, new Map());
+        setResourceGrant(initial);
+        setResourceBaseline(initial);
         form.setFieldsValue({
           name: data.name,
           note: data.note ?? '',
@@ -241,22 +200,8 @@ export default function OpenApiKeyEditor() {
     () => resourceDraftSummary(resourceGrant),
     [resourceGrant],
   );
-  const serviceCount = isResourceModel
-    ? resourceSummary.services
-    : Object.keys(grant.selectedServices).length;
-  const kbCount = useMemo(
-    () =>
-      isResourceModel
-        ? resourceSummary.kbs
-        : new Set(grant.allowedKeys.map((key) => parseGrantKey(key).kbId)).size,
-    [grant.allowedKeys, isResourceModel, resourceSummary.kbs],
-  );
-
-  const handleGrantChange = (next: OpenApiGrantValue) => {
-    setGrant(next);
-    setGrantSource('manual');
-    setSubmitError(null);
-  };
+  const serviceCount = resourceSummary.services;
+  const kbCount = resourceSummary.kbs;
 
   const handleResourceGrantChange = (
     next: OpenApiResourceDraft,
@@ -275,7 +220,8 @@ export default function OpenApiKeyEditor() {
       return;
     }
     const selectableServices = catalog.services.filter((service) => service.selectable);
-    if (selectableServices.length === 0) {
+    const unboundKbIds = unboundKbIdsOfServices(catalog.services, catalog.knowledgeBases);
+    if (selectableServices.length === 0 && unboundKbIds.length === 0) {
       message.error(t('openApiKeys.resource.empty'));
       return;
     }
@@ -283,6 +229,7 @@ export default function OpenApiKeyEditor() {
       selectableServices,
       allPermissions,
       permissionMetaMap,
+      unboundKbIds,
     );
     if (Object.keys(fullDraft.nodes).length === 0) {
       message.error(t('openApiKeys.resource.empty'));
@@ -292,6 +239,7 @@ export default function OpenApiKeyEditor() {
       fullDraft,
       isEdit ? record : null,
       permissionMetaMap,
+      allPermissions,
     );
     setPermissionCodes(allPermissions);
     setResourceGrant(fullDraft);
@@ -314,60 +262,17 @@ export default function OpenApiKeyEditor() {
       ...(confirmFlags.write ? { confirm_write: true } : {}),
     };
     try {
-      if (payload.mode === 'resource') {
-        if (payload.isEdit && record) {
-          const authChanged = payload.includeResourcePermissions;
-          await updateOpenApiKey(record.id, {
-            name: (payload.values.name ?? '').trim() || undefined,
-            note: (payload.values.note ?? '').trim() || null,
-            expires_at: expiresAt,
-            grant_source: grantSource,
-            ...(payload.includePermissions ? { permissions: payload.permissions } : {}),
-            ...(authChanged
-              ? { resource_permissions: payload.resourcePermissions ?? [] }
-              : {}),
-            ...confirmFields,
-          });
-        } else {
-          if (!createSpaceId) {
-            message.error(t('openApiKeys.noSpaceSelected'));
-            return false;
-          }
-          const block = await findQuotaBlock(createSpaceId);
-          if (block) {
-            message.warning(
-              block.scope === 'tenant'
-                ? t('openApiKeys.quotaTenantReached', { used: block.used, limit: block.limit })
-                : t('openApiKeys.quotaSpaceReached', { used: block.used, limit: block.limit }),
-            );
-            return false;
-          }
-          const result = await createOpenApiKey({
-            name: (payload.values.name ?? '').trim(),
-            note: (payload.values.note ?? '').trim() || null,
-            space_id: createSpaceId,
-            expires_at: expiresAt,
-            client_request_id: clientRequestId,
-            grant_source: grantSource,
-            permissions: payload.permissions,
-            resource_permissions: payload.resourcePermissions ?? [],
-            ...confirmFields,
-          });
-          setSuccess({ open: true, plaintext: result.plaintext, idempotent: result.idempotent });
-        }
-        return true;
-      }
-
       if (payload.isEdit && record) {
-        const permissionsChanged = payload.includePermissions;
+        const authChanged = payload.includeResourcePermissions;
         await updateOpenApiKey(record.id, {
           name: (payload.values.name ?? '').trim() || undefined,
           note: (payload.values.note ?? '').trim() || null,
           expires_at: expiresAt,
-          service_permissions: payload.servicePermissions ?? [],
-          kb_grants: payload.kbGrants ?? [],
           grant_source: grantSource,
-          ...(permissionsChanged ? { permissions: payload.permissions } : {}),
+          ...(payload.includePermissions ? { permissions: payload.permissions } : {}),
+          ...(authChanged
+            ? { resource_permissions: payload.resourcePermissions ?? [] }
+            : {}),
           ...confirmFields,
         });
       } else {
@@ -388,12 +293,11 @@ export default function OpenApiKeyEditor() {
           name: (payload.values.name ?? '').trim(),
           note: (payload.values.note ?? '').trim() || null,
           space_id: createSpaceId,
-          service_permissions: payload.servicePermissions ?? [],
-          kb_grants: payload.kbGrants ?? [],
           expires_at: expiresAt,
           client_request_id: clientRequestId,
           grant_source: grantSource,
           permissions: payload.permissions,
+          resource_permissions: payload.resourcePermissions ?? [],
           ...confirmFields,
         });
         setSuccess({ open: true, plaintext: result.plaintext, idempotent: result.idempotent });
@@ -447,6 +351,7 @@ export default function OpenApiKeyEditor() {
       resourceGrant,
       isEdit ? record : null,
       permissionMetaMap,
+      permissionList,
     );
     const currentServiceIds = new Set<string>();
     const currentKbIds = new Set<string>();
@@ -472,7 +377,6 @@ export default function OpenApiKeyEditor() {
     }
     return {
       values,
-      mode: 'resource',
       isEdit,
       resourcePermissions: serialized,
       includePermissions,
@@ -500,94 +404,15 @@ export default function OpenApiKeyEditor() {
     }
     setSubmitError(null);
 
-    if (isResourceModel) {
-      if (Object.keys(resourceGrant.nodes).length === 0) {
-        message.error(t('openApiKeys.grant.atLeastOne'));
-        return;
-      }
-      if (permissionCatalog.loading || permissionCatalog.error) {
-        message.error(t('openApiKeys.permissions.loadFailed'));
-        return;
-      }
-      setPending(buildResourcePending(values, permissionCodes));
-      return;
-    }
-
-    const cleanGrant = sanitizeGrant(grant);
-    const servicePermissions = toServiceGrants(cleanGrant.selectedServices);
-    const kbGrants = toKbGrants(cleanGrant);
-    if (servicePermissions.length === 0 && kbGrants.length === 0) {
+    if (Object.keys(resourceGrant.nodes).length === 0 && permissionCodes.length === 0) {
       message.error(t('openApiKeys.grant.atLeastOne'));
       return;
     }
-    if (cleanGrant.writeEnabled && cleanGrant.writeKeys.length === 0) {
-      message.error(t('openApiKeys.grant.writeRequired'));
+    if (permissionCatalog.loading || permissionCatalog.error) {
+      message.error(t('openApiKeys.permissions.loadFailed'));
       return;
     }
-    let added: { services: number; kbs: number } | null = null;
-    if (isEdit && record) {
-      const originalServices = new Set(
-        (record.service_permissions ?? []).map((item) => item.service_id),
-      );
-      const originalKbIds = new Set(
-        (record.kb_grants ?? []).map((item) => item.knowledge_base_id),
-      );
-      const addedServices = servicePermissions.filter(
-        (item) => !originalServices.has(item.service_id),
-      ).length;
-      const addedKbs = new Set(
-        kbGrants
-          .map((item) => item.knowledge_base_id)
-          .filter((kbId) => !originalKbIds.has(kbId)),
-      ).size;
-      added = { services: addedServices, kbs: addedKbs };
-    }
-    const legacyRisk = collectAddedRiskFromCodes(
-      permissionCodes,
-      isEdit ? permissionBaseline : [],
-      permissionMetaMap,
-    );
-    const legacyHighRisk = new Set(legacyRisk.highRisk);
-    const legacyWrite = new Set(legacyRisk.write);
-    if (permissionCodes.includes('document.write')) {
-      const previousWriteKeys = new Set(
-        (record?.kb_grants ?? [])
-          .filter((item) => item.can_write === 1)
-          .map((item) => `${item.service_id}::${item.knowledge_base_id}`),
-      );
-      const addedWriteGrant = kbGrants.some(
-        (item) =>
-          item.can_write === 1 &&
-          !previousWriteKeys.has(`${item.service_id}::${item.knowledge_base_id}`),
-      );
-      if (addedWriteGrant) {
-        if (confirmationCodesForFlag('document.write', 'high_risk', permissionMetaMap)) {
-          legacyHighRisk.add('document.write');
-        }
-        if (confirmationCodesForFlag('document.write', 'write', permissionMetaMap)) {
-          legacyWrite.add('document.write');
-        }
-      }
-    }
-    setPending({
-      values,
-      mode: 'legacy',
-      isEdit,
-      servicePermissions,
-      kbGrants,
-      includePermissions: !samePermissionSet(permissionCodes, permissionBaseline),
-      includeResourcePermissions: false,
-      permissions: permissionCodes,
-      counts: {
-        services: servicePermissions.length,
-        kbs: new Set(kbGrants.map((item) => item.knowledge_base_id)).size,
-      },
-      added,
-      risk: {
-        highRisk: sortPermissionCodes(Array.from(legacyHighRisk), permissionMetaMap),
-        write: sortPermissionCodes(Array.from(legacyWrite), permissionMetaMap),
-      },
-    });
+    setPending(buildResourcePending(values, permissionCodes));
   };
 
   const handleConfirmSubmit = async () => {
@@ -599,10 +424,7 @@ export default function OpenApiKeyEditor() {
     const ok = await executeSubmit(pending, flags);
     if (ok) {
       setPending(null);
-      if (pending.mode === 'legacy') {
-        message.success(t('openApiKeys.updateSuccess'));
-        navigate(LIST_PATH);
-      } else if (pending.isEdit) {
+      if (pending.isEdit) {
         message.success(t('openApiKeys.updateSuccess'));
         navigate(LIST_PATH);
       }
@@ -765,7 +587,7 @@ export default function OpenApiKeyEditor() {
                 }
               />
             </SectionCard>
-          ) : isResourceModel ? (
+          ) : (
             <ResourcePanel
               services={catalog.services}
               knowledgeBases={catalog.knowledgeBases}
@@ -782,18 +604,8 @@ export default function OpenApiKeyEditor() {
               permissionNames={permissionNameMap}
               permissionMeta={permissionMetaMap}
               showFullGrant={false}
+              hideInheritMode
               onFullGrant={handleFullGrant}
-            />
-          ) : (
-            <OpenApiGrantFields
-              services={catalog.services}
-              knowledgeBases={catalog.knowledgeBases}
-              value={grant}
-              onChange={handleGrantChange}
-              kbScopeMode={kbScopeMode}
-              onKbScopeModeChange={setKbScopeMode}
-              disabled={saving}
-              showKbSection={false}
             />
           )}
         </div>

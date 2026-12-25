@@ -7,8 +7,9 @@
 * 状态是**派生**的，不落库：``revoked > expired > disabled > active``。
 * 创建幂等：同 ``(tenant_id, client_request_id)`` 同载荷重放原结果（不再返回明文），
   不同载荷返回 409（``reason=duplicate_request``）。
-* 授权两个维度：服务授权（``call`` / ``view``）与知识库授权（服务 × 库 × 可写）。
-  显式提交时全量替换；取消服务授权会按服务维度清理其知识库授权。
+* 授权以全局接口权限（``permissions``）与每资源权限快照
+  （``resource_permissions``）为准；存量 legacy 行读取时展开为资源权限视图，
+  提交资源权限变更时升级为 resource 模型。兼容投影表仅供运行时与审计使用。
 * 审计失败不阻塞业务（与 MCP Key 同口径）。
 """
 
@@ -24,7 +25,7 @@ from sqlalchemy import text as sa_text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from capabilities.platform.dtos.open_api_key_dto import (
+from capabilities.business_domain.dtos.open_api_key_dto import (
     OpenApiKeyCreateRequest,
     OpenApiKeyCreateResponse,
     OpenApiKeyQuota,
@@ -32,20 +33,20 @@ from capabilities.platform.dtos.open_api_key_dto import (
     OpenApiKeyUpdateRequest,
     normalize_key_name,
 )
-from capabilities.platform.models.open_api_key import OpenApiKey
-from capabilities.platform.repository.open_api_key_repository import (
+from capabilities.business_domain.models.open_api_key import OpenApiKey
+from capabilities.business_domain.repository.open_api_key_repository import (
     OpenApiKbGrantRepository,
     OpenApiKeyRepository,
     OpenApiPermissionRepository,
     OpenApiResourcePermissionRepository,
     OpenApiServiceGrantRepository,
 )
-from capabilities.platform.repository.user_repository import UserRepository
-from capabilities.platform.services import open_api_resource_permissions as resource_auth
-from capabilities.platform.services.open_api_cache_invalidation import (
+from capabilities.business_domain.services import open_api_resource_permissions as resource_auth
+from capabilities.business_domain.services.open_api_cache_invalidation import (
     invalidate_open_api_key_cache,
 )
-from capabilities.platform.services.open_api_scope import load_operator_scope
+from capabilities.business_domain.services.open_api_scope import load_operator_scope
+from jonex_core.common.audit import emit_audit
 from jonex_core.common.crypto import generate_open_api_key, hash_mcp_key
 from jonex_core.common.env_config import env_int
 from jonex_core.common.exceptions import (
@@ -147,12 +148,12 @@ def _max_grants(env: str, default: int) -> int:
 
 
 def max_service_grants() -> int:
-    """服务授权（``service_permissions``）单 Key 条数上限。"""
+    """兼容投影服务授权展开条数上限（单 Key）。"""
     return _max_grants(MAX_SERVICE_GRANTS_ENV, DEFAULT_MAX_SERVICE_GRANTS)
 
 
 def max_kb_grants() -> int:
-    """知识库授权（``kb_grants``）单 Key 条数上限。"""
+    """兼容投影知识库授权展开条数上限（单 Key）。"""
     return _max_grants(MAX_KB_GRANTS_ENV, DEFAULT_MAX_KB_GRANTS)
 
 
@@ -238,7 +239,6 @@ class OpenApiKeyService:
         self.kb_grant_repo = OpenApiKbGrantRepository(session)
         self.permission_repo = OpenApiPermissionRepository(session)
         self.resource_repo = OpenApiResourcePermissionRepository(session)
-        self.user_repo = UserRepository(session)
         self.user_auth = get_user_auth()
 
     # ---------------- 操作者与校验 ----------------
@@ -446,6 +446,29 @@ class OpenApiKeyService:
                 details={"missing_kb_grants": missing},
             )
 
+    async def _validate_kbs_in_space(
+        self, tenant_id: str, space_id: str, kb_ids: Iterable[str]
+    ) -> None:
+        """校验知识库节点都属于指定空间且未软删（两层模型独立节点）。"""
+        ids = sorted(dict.fromkeys(str(kb) for kb in kb_ids if kb))
+        if not ids:
+            return
+        result = await self.session.execute(
+            sa_text(
+                "SELECT id FROM knowledge_base.knowledge_info "
+                "WHERE id = ANY(:ids) AND tenant_id = :tid "
+                "AND space_id = :sid AND is_deleted = 0"
+            ),
+            {"ids": ids, "tid": tenant_id, "sid": space_id},
+        )
+        found = {row[0] for row in result.fetchall()}
+        missing = sorted(set(ids) - found)
+        if missing:
+            raise InvalidParameterError(
+                message=f"以下 knowledge_base_id 不在指定空间内: {', '.join(missing)}",
+                details={"space_id": space_id, "missing_knowledge_base_ids": missing},
+            )
+
     @staticmethod
     def _assert_grant_cardinality(
         services: list[tuple[str, str]], kb_grants: list[_KbRow]
@@ -459,6 +482,48 @@ class OpenApiKeyService:
         checks = (
             ("service_grants", len(services), max_service_grants()),
             ("kb_grants", len(kb_grants), max_kb_grants()),
+        )
+        for dimension, actual, limit in checks:
+            if actual <= limit:
+                continue
+            if dimension == "service_grants":
+                key = "err.open_api.service_grant_limit_exceeded"
+                dimension_label = "服务授权"
+            else:
+                key = "err.open_api.kb_grant_limit_exceeded"
+                dimension_label = "知识库授权"
+            raise InvalidParameterError(
+                message=translate(
+                    key,
+                    params={"actual": actual, "limit": limit},
+                    fallback=(
+                        f"{dimension_label}条数超过上限：提交 {actual} 条，"
+                        f"最多 {limit} 条"
+                    ),
+                ),
+                details={
+                    "reason": "grant_limit_exceeded",
+                    "dimension": dimension,
+                    "limit": limit,
+                    "actual": actual,
+                },
+            )
+
+    @staticmethod
+    def _assert_snapshot_resource_cardinality(snapshot: list[dict]) -> None:
+        """两层资源快照条数上限：服务节点与知识库节点分别受各自上限约束。"""
+        service_count = len({
+            item.get("service_id") for item in snapshot
+            if item.get("resource_type") == "service" and item.get("service_id")
+        })
+        kb_count = len({
+            item.get("knowledge_base_id") for item in snapshot
+            if item.get("resource_type") == "knowledge_base"
+            and item.get("knowledge_base_id")
+        })
+        checks = (
+            ("service_grants", service_count, max_service_grants()),
+            ("kb_grants", kb_count, max_kb_grants()),
         )
         for dimension, actual, limit in checks:
             if actual <= limit:
@@ -541,6 +606,8 @@ class OpenApiKeyService:
         space_id: Optional[str],
         services: list[tuple[str, str]],
         kb_grants: list[_KbRow],
+        *,
+        extra_kb_ids: Iterable[str] = (),
     ) -> None:
         """保存前 fail-closed：操作者不得授出超出自身范围的权限。
 
@@ -580,8 +647,10 @@ class OpenApiKeyService:
 
         out_of_scope_kbs: list[str] = []
         if accessible is not None:
+            all_kb_ids = {kb for _sid, kb, _cw in kb_grants if kb}
+            all_kb_ids.update(str(kb) for kb in extra_kb_ids if kb)
             out_of_scope_kbs = sorted(
-                {kb for _sid, kb, _cw in kb_grants if kb not in accessible}
+                kb for kb in all_kb_ids if kb not in accessible
             )
 
         if out_of_scope_spaces or out_of_scope_services or out_of_scope_kbs:
@@ -674,10 +743,12 @@ class OpenApiKeyService:
 
     @staticmethod
     def _normalize_permissions(permissions: Iterable) -> list[str]:
-        """校验并归一化接口权限：合法码、去重、条数上限、按目录顺序稳定输出。
+        """校验并归一化接口权限：形状 → 去重 → 条数上限 → 未知/未实现 → 目录排序。
 
-        未知权限码整单拒绝；条数上限每次现读 ``OPEN_API_MAX_PERMISSIONS``，
-        超限整单拒绝、绝不截断。``permissions`` 为空列表是合法的「显式无权限」。
+        条数上限每次现读 ``OPEN_API_MAX_PERMISSIONS``，超限整单拒绝、绝不截断；
+        去重后超过上限时优先返回独立的 ``permission_limit_exceeded``（先于未知 /
+        未实现校验），避免用未知码填满数组绕到 ``unknown_permission``。
+        未知权限码整单拒绝；``permissions`` 为空列表是合法的「显式无权限」。
         """
         if isinstance(permissions, (str, bytes)) or not hasattr(
             permissions, "__iter__"
@@ -716,6 +787,29 @@ class OpenApiKeyService:
                 )
             codes.append(code)
         deduped = list(dict.fromkeys(codes))
+        # 条数上限先于未知 / 未实现校验：提交超过上限时无论内容是否合法都按
+        # 「超限」拒绝，否则恶意填充未知码会先命中 unknown_permission，让上限
+        # 语义和独立 reason 不可达。形状与空码校验仍先于上限（无法计数的输入
+        # 应报入参格式错误）。
+        limit = max_permissions()
+        if len(deduped) > limit:
+            raise InvalidParameterError(
+                message=translate(
+                    "err.open_api.permission_limit_exceeded",
+                    params={"actual": len(deduped), "limit": limit},
+                    fallback=(
+                        f"接口权限条数超过上限：提交 {len(deduped)} 条，"
+                        f"最多 {limit} 条"
+                    ),
+                ),
+                details={
+                    "field": "permissions",
+                    "reason": "permission_limit_exceeded",
+                    "dimension": "permissions",
+                    "limit": limit,
+                    "actual": len(deduped),
+                },
+            )
         unknown = sorted({code for code in deduped if code not in PERMISSION_CODES})
         if unknown:
             raise InvalidParameterError(
@@ -741,25 +835,6 @@ class OpenApiKeyService:
                     "field": "permissions",
                     "reason": "permission_not_implemented",
                     "permissions": unimplemented,
-                },
-            )
-        limit = max_permissions()
-        if len(deduped) > limit:
-            raise InvalidParameterError(
-                message=translate(
-                    "err.open_api.permission_limit_exceeded",
-                    params={"actual": len(deduped), "limit": limit},
-                    fallback=(
-                        f"接口权限条数超过上限：提交 {len(deduped)} 条，"
-                        f"最多 {limit} 条"
-                    ),
-                ),
-                details={
-                    "field": "permissions",
-                    "reason": "permission_limit_exceeded",
-                    "dimension": "permissions",
-                    "limit": limit,
-                    "actual": len(deduped),
                 },
             )
         return order_permission_codes(deduped)
@@ -827,7 +902,7 @@ class OpenApiKeyService:
             raise InvalidParameterError(
                 message=(
                     empty_message
-                    or "至少需要一个服务授权（service_permissions）或知识库授权（kb_grants）"
+                    or "至少需要一个资源授权（resource_permissions）"
                 ),
                 details=empty_details or {"space_id": space_id},
             )
@@ -856,7 +931,10 @@ class OpenApiKeyService:
         kb_grants: list[_KbRow],
         permissions: Optional[list[str]] = None,
     ) -> dict:
-        """响应与审计共用的授权快照（JSON 形状固定，勿改字段名）。"""
+        """审计内部兼容投影快照（JSON 形状固定，勿改字段名）。
+
+        仅用于审计连续性；管理面 DTO 不再接收或返回旧授权字段。
+        """
         payload = {
             "service_permissions": [
                 {"service_id": sid, "permission_level": pl} for sid, pl in services
@@ -887,28 +965,51 @@ class OpenApiKeyService:
         ``grant_change`` 审计。``resource_signature`` 为每资源权限规范签名，
         legacy 模型可传其展开快照签名（保持前后同构）。
         """
-        base = (
+        perm_tuple = tuple(sorted({str(code) for code in (permissions or [])}))
+        if resource_signature is not None:
+            # 有效授权以每资源快照为唯一权威：legacy 兼容投影在两层模型升级
+            # 前后形状会变化（kb_grants 投影清空），不能把投影差异误报成授权变更。
+            return (perm_tuple, resource_signature)
+        return (
             tuple(sorted({(str(sid), str(pl)) for sid, pl in services})),
             tuple(
                 sorted(
                     {(str(sid), str(kb), int(cw)) for sid, kb, cw in kb_grants}
                 )
             ),
-            tuple(sorted({str(code) for code in (permissions or [])})),
+            perm_tuple,
         )
-        if resource_signature is not None:
-            return base + (resource_signature,)
-        return base
 
     @staticmethod
     def _grant_scale(
-        services: list[tuple[str, str]], kb_grants: list[_KbRow]
+        services: list[tuple[str, str]],
+        kb_grants: list[_KbRow],
+        resource_snapshot: Optional[Iterable[dict]] = None,
     ) -> dict:
         """审计用的授权规模：去重服务数、去重知识库数、知识库授权明细行数。
 
-        全量授权与逐项手选落库后完全一致，后端只能靠这份计数 + ``grant_source``
-        还原「本次授权是从哪来的、展开多大」。
+        resource 模型两层快照按服务节点 / 知识库节点计数；legacy 模型沿用
+        兼容投影计数。全量授权与逐项手选落库后完全一致，后端只能靠这份计数
+        + ``grant_source`` 还原「本次授权是从哪来的、展开多大」。
         """
+        if resource_snapshot is not None:
+            entries = list(resource_snapshot)
+            service_count = len({
+                item.get("service_id")
+                for item in entries
+                if item.get("resource_type") == "service" and item.get("service_id")
+            })
+            kb_node_count = len({
+                item.get("knowledge_base_id")
+                for item in entries
+                if item.get("resource_type") == "knowledge_base"
+                and item.get("knowledge_base_id")
+            })
+            return {
+                "service_count": service_count,
+                "kb_count": kb_node_count,
+                "kb_grant_rows": kb_node_count,
+            }
         return {
             "service_count": len({sid for sid, _pl in services}),
             "kb_count": len({kb for _sid, kb, _cw in kb_grants}),
@@ -1136,7 +1237,6 @@ class OpenApiKeyService:
         resource_snapshot: Optional[list[dict]] = None,
     ) -> OpenApiKeyResponse:
         resolved_permissions = list(permissions or [])
-        grants = self._grants_payload(services, kb_grants)
         model = self._permission_model_of(key)
         if resource_snapshot is None:
             if model == resource_auth.MODEL_RESOURCE:
@@ -1156,8 +1256,6 @@ class OpenApiKeyService:
             note=key.note,
             key_prefix=key.key_prefix or "",
             space_id=key.space_id,
-            service_permissions=grants["service_permissions"],
-            kb_grants=grants["kb_grants"],
             permissions=resolved_permissions,
             permissions_initialized=bool(
                 getattr(key, "permissions_initialized", False)
@@ -1327,6 +1425,31 @@ class OpenApiKeyService:
         for service_id, rows in grouped.items():
             await self.kb_grant_repo.set_grants(key_id, service_id, rows)
 
+    async def _get_display_names_by_usernames(
+        self, tenant_id: str, usernames: Iterable[str]
+    ) -> dict[str, str]:
+        """``{username: 展示名}``（跨 schema 只读 ``platform.users``）。
+
+        展示名取 ``display_name``，为空回落 ``username``；只做展示用途，
+        一律带 ``tenant_id`` 且只返回未软删用户，不跨租户查询。
+        """
+        names = sorted({u for u in usernames if u})
+        if not names:
+            return {}
+        tenant_id = require_tenant(tenant_id)
+        result = await self.session.execute(
+            sa_text(
+                "SELECT username, display_name FROM platform.users "
+                "WHERE tenant_id = :tid AND username = ANY(:names) "
+                "AND is_deleted = 0"
+            ),
+            {"tid": tenant_id, "names": names},
+        )
+        return {
+            username: (display_name or username)
+            for username, display_name in result.fetchall()
+        }
+
     async def _record_audit(
         self,
         *,
@@ -1339,8 +1462,6 @@ class OpenApiKeyService:
         key_prefix: str | None = None,
     ) -> None:
         try:
-            from capabilities.platform.services.audit_log_service import AuditLogService
-
             if key_prefix is None:
                 try:
                     row = (
@@ -1354,17 +1475,21 @@ class OpenApiKeyService:
                     key_prefix = row[0] if row else None
                 except Exception:  # noqa: BLE001 - 前缀补全失败不阻塞审计
                     key_prefix = None
-            await AuditLogService(self.session).record(
-                tenant_id=tenant_id,
-                log_type="OPEN_API_KEY",
-                action=action,
-                resource="open_api_key",
-                resource_id=key_id,
-                username=operator,
-                ip=ip,
-                request_params=request_params,
-                key_id=key_id,
-                key_prefix=key_prefix,
+            await emit_audit(
+                {
+                    "tenant_id": tenant_id,
+                    "log_type": "OPEN_API_KEY",
+                    "action": action,
+                    "outcome": "SUCCESS",
+                    "service_name": "business_domain",
+                    "resource": "open_api_key",
+                    "resource_id": key_id,
+                    "username": operator,
+                    "ip": ip,
+                    "request_params": request_params,
+                    "key_id": key_id,
+                    "key_prefix": key_prefix,
+                },
                 sync=True,
             )
         except Exception:
@@ -1475,25 +1600,6 @@ class OpenApiKeyService:
                 },
             )
 
-    def _assert_no_mixed_grant_payload(self, req) -> None:
-        mixed = [
-            field
-            for field in ("service_permissions", "kb_grants")
-            if self._has_field(req, field)
-        ]
-        if mixed:
-            raise InvalidParameterError(
-                message=(
-                    "resource_permissions 不能与旧授权字段混传；"
-                    f"冲突字段: {', '.join(mixed)}"
-                ),
-                details={
-                    "field": "resource_permissions",
-                    "reason": "mixed_grant_payload",
-                    "conflicting_fields": mixed,
-                },
-            )
-
     def _normalize_resource_request(
         self,
         req,
@@ -1533,19 +1639,44 @@ class OpenApiKeyService:
         operator_user_id: Optional[int],
         empty_message: Optional[str] = None,
         empty_details: Optional[dict] = None,
+        global_permissions: Iterable[str] = (),
     ) -> tuple[list[tuple[str, str]], list[_KbRow]]:
-        """资源快照 → 成员校验 → 派生兼容投影 → 复用统一授权校验管线。"""
+        """两层资源快照校验：形状 → 条数 → 空间归属 → 操作者分配权。
+
+        服务节点与知识库节点各自独立校验归属；未关联服务的知识库允许保存
+        （管理操作按知识库自身权限运行，文档/解析/本体/数据源等运行时再按
+        实时服务-知识库绑定校验）。空间级权限（创建知识库/领域服务、任务等）
+        不落资源节点，因此全局权限非空时允许空资源快照；全局权限与资源快照
+        同时为空仍整单拒绝。返回 legacy 兼容投影（``kb_grants`` 为空）。
+        """
         resource_auth.validate_resource_members(snapshot)
+        if not snapshot and not set(global_permissions or ()):
+            raise InvalidParameterError(
+                message=empty_message or "至少需要一个资源授权（resource_permissions）",
+                details=empty_details or {"space_id": space_id},
+            )
+        if not snapshot:
+            return [], []
+        self._assert_snapshot_resource_cardinality(snapshot)
         services, kb_grants = resource_auth.project_to_legacy(snapshot)
-        return await self._normalize_and_validate_grants(
+        service_ids = [sid for sid, _level in services]
+        kb_ids = [
+            str(item["knowledge_base_id"])
+            for item in snapshot
+            if item.get("resource_type") == "knowledge_base"
+            and item.get("knowledge_base_id")
+        ]
+        await self._validate_services_in_space(tenant_id, space_id, service_ids)
+        await self._validate_kbs_in_space(tenant_id, space_id, kb_ids)
+        await self._assert_grant_authority(
             tenant_id,
+            operator_user_id,
             space_id,
             services,
             kb_grants,
-            operator_user_id=operator_user_id,
-            empty_message=empty_message,
-            empty_details=empty_details,
+            extra_kb_ids=kb_ids,
         )
+        return services, kb_grants
 
     @staticmethod
     def _resource_confirmation_audit(
@@ -1604,54 +1735,31 @@ class OpenApiKeyService:
         authorization_header: str | None = None,
         ip: str | None = None,
     ) -> dict:
-        """创建 Key：编排顺序为 校验 → 幂等预查 → 配额 → 签发 → 授权 → 审计。"""
+        """创建 Key：编排顺序为 校验 → 幂等预查 → 租户锁内重查/名称/配额/签发 → 授权 → 审计。"""
         tenant_id = require_tenant(tenant_id)
         operator = self._operator(authorization_header)
 
         await self._validate_space_id(tenant_id, req.space_id)
         self._assert_no_explicit_resource_null(req)
-        use_resource_model = (
-            self._has_field(req, "resource_permissions")
-            and req.resource_permissions is not None
-        )
         permissions = (
             list(RUNTIME_COMPAT_PERMISSION_CODES)
             if req.permissions is None
             else self._normalize_permissions(req.permissions)
         )
         operator_user_id = self._operator_user_id(authorization_header)
-        stored_snapshot: list[dict] = []
-        if use_resource_model:
-            self._assert_no_mixed_grant_payload(req)
-            stored_snapshot = self._normalize_resource_request(
-                req,
-                global_permissions=permissions,
-                existing_snapshot=(),
-            )
-            services, kb_grants = await self._validate_resource_snapshot_grants(
-                tenant_id,
-                req.space_id,
-                stored_snapshot,
-                operator_user_id=operator_user_id,
-            )
-            permission_model = resource_auth.MODEL_RESOURCE
-        else:
-            services, kb_grants = await self._normalize_and_validate_grants(
-                tenant_id,
-                req.space_id,
-                req.service_permissions,
-                req.kb_grants,
-                operator_user_id=operator_user_id,
-            )
-            permission_model = resource_auth.MODEL_LEGACY
-            resource_auth.assert_confirmation_required(
-                (),
-                resource_auth.expand_legacy_snapshot(
-                    services, kb_grants, permissions
-                ),
-                confirm_high_risk=bool(getattr(req, "confirm_high_risk", False)),
-                confirm_write=bool(getattr(req, "confirm_write", False)),
-            )
+        stored_snapshot = self._normalize_resource_request(
+            req,
+            global_permissions=permissions,
+            existing_snapshot=(),
+        )
+        services, kb_grants = await self._validate_resource_snapshot_grants(
+            tenant_id,
+            req.space_id,
+            stored_snapshot,
+            operator_user_id=operator_user_id,
+            global_permissions=permissions,
+        )
+        permission_model = resource_auth.MODEL_RESOURCE
 
         incoming = (
             self._fingerprint_of_request(
@@ -1668,6 +1776,7 @@ class OpenApiKeyService:
         incoming_hash = (
             self._fingerprint_hash(incoming) if incoming is not None else None
         )
+        # 幂等预查（锁外快路径）：重放不新建 Key，也不应触发后续状态校验。
         existing = await self.key_repo.get_by_client_request_id(
             tenant_id, req.client_request_id
         )
@@ -1676,26 +1785,39 @@ class OpenApiKeyService:
                 existing, tenant_id, incoming, incoming_hash
             )
 
-        # 可授权态校验放在幂等预查之后：重放命中直接返回原结果，不应因服务事后
+        # 创建关键区必须同租户串行，且三件事共用同一把租户级事务咨询锁：
+        #   ① 锁内重查 client_request_id（并发同键后到者重放原结果，而不是撞名）
+        #   ② 名称唯一校验（不同幂等键并发同名只能一个成功，其余 duplicate_name）
+        #   ③ 配额计数与插入（并发创建不能各自读到 limit-1 再各插一把）
+        # 锁随事务提交/回滚释放。即便配额为「不限量」也必须拿锁：幂等与名称
+        # 唯一性的串行化不依赖配额上限。
+        await self.key_repo.lock_tenant_quota(tenant_id)
+
+        existing = await self.key_repo.get_by_client_request_id(
+            tenant_id, req.client_request_id
+        )
+        if existing is not None:
+            return await self._replay_existing(
+                existing, tenant_id, incoming, incoming_hash
+            )
+
+        # 可授权态校验放在幂等重查之后：重放命中直接返回原结果，不应因服务事后
         # 停用而失败（重放不是一次新的授权写入）。新增提交则必须全部启用中。
         await self._validate_services_assignable(
             tenant_id, req.space_id, [sid for sid, _pl in services]
         )
 
-        # 名称已在 DTO 层归一化；空白表示自动命名。重名校验放在幂等预查之后。
+        # 名称已在 DTO 层归一化；空白表示自动命名。重名校验在锁内、幂等重查之后。
         supplied_name = req.name or None
         if supplied_name is not None:
             await self._assert_name_available(
                 tenant_id, req.space_id, supplied_name
             )
 
-        # 配额校验放在幂等预查之后：重放不新建 Key，不该被上限挡住。
+        # 配额计数与插入同在租户锁内；重放已在上方返回，不会因上限被挡住。
         tenant_limit = max_keys_per_tenant()
         space_limit = max_keys_per_space()
         if tenant_limit > 0 or space_limit > 0:
-            # 两级计数与插入必须在同一把租户级锁内，否则并发创建会各自读到
-            # limit-1 然后各插一把，上限被突破。同租户创建本就串行。
-            await self.key_repo.lock_tenant_quota(tenant_id)
             await self._assert_quota(tenant_id, req.space_id, "tenant", tenant_limit)
             await self._assert_quota(tenant_id, req.space_id, "space", space_limit)
 
@@ -1730,18 +1852,11 @@ class OpenApiKeyService:
 
         await self._persist_grants(key.id, services, kb_grants)
         await self._persist_permissions(key.id, permissions)
-        if use_resource_model:
-            await self._persist_resource_snapshot(key.id, stored_snapshot)
+        await self._persist_resource_snapshot(key.id, stored_snapshot)
         await invalidate_open_api_key_cache(getattr(key, "key_hash", None))
 
         logger.info("开放 API Key 已创建: id=%s, prefix=%s", key.id, key.key_prefix)
-        audit_snapshot = (
-            stored_snapshot
-            if use_resource_model
-            else resource_auth.expand_legacy_snapshot(
-                services, kb_grants, permissions
-            )
-        )
+        audit_snapshot = stored_snapshot
         await self._record_audit(
             tenant_id=tenant_id,
             action="openapi_key.create",
@@ -1753,7 +1868,9 @@ class OpenApiKeyService:
                 # 全量展开与逐项手选落库结果一致，来源只能由请求显式声明（默认 manual）
                 "grant_source": req.grant_source or "manual",
                 **self._grants_payload(services, kb_grants, permissions),
-                **self._grant_scale(services, kb_grants),
+                **self._grant_scale(
+                    services, kb_grants, resource_snapshot=stored_snapshot
+                ),
                 "permission_model": permission_model,
                 **self._resource_confirmation_audit(
                     audit_snapshot, req, permission_model=permission_model
@@ -1766,7 +1883,7 @@ class OpenApiKeyService:
             services,
             kb_grants,
             permissions,
-            resource_snapshot=stored_snapshot if use_resource_model else None,
+            resource_snapshot=stored_snapshot,
         )
         return OpenApiKeyCreateResponse(
             **response.dict(),
@@ -1936,7 +2053,7 @@ class OpenApiKeyService:
             [kb for _sid, kb, _cw in all_kb_rows],
         )
         # 创建人展示名：对当页 username 批量查一次，不做 N+1
-        names = await self.user_repo.get_display_names_by_usernames(
+        names = await self._get_display_names_by_usernames(
             tenant_id, [k.created_by for k in keys]
         )
         items = []
@@ -2011,7 +2128,7 @@ class OpenApiKeyService:
             if self._permission_model_of(key) == resource_auth.MODEL_RESOURCE
             else None
         )
-        names = await self.user_repo.get_display_names_by_usernames(
+        names = await self._get_display_names_by_usernames(
             tenant_id, [key.created_by]
         )
         return self._build_response(
@@ -2083,26 +2200,6 @@ class OpenApiKeyService:
             self._has_field(req, "resource_permissions")
             and req.resource_permissions is not None
         )
-        if resource_submitted:
-            self._assert_no_mixed_grant_payload(req)
-        service_kb_changed = bool(
-            {"service_permissions", "kb_grants"} & set(req.__fields_set__)
-        )
-        if (
-            current_model == resource_auth.MODEL_RESOURCE
-            and not resource_submitted
-            and service_kb_changed
-        ):
-            raise InvalidParameterError(
-                message=(
-                    "resource 模型 Key 只接受 resource_permissions 完整快照，"
-                    "不接受旧 service_permissions / kb_grants 字段"
-                ),
-                details={
-                    "field": "resource_permissions",
-                    "reason": "legacy_grants_not_allowed_for_resource_model",
-                },
-            )
         permissions_submitted = (
             "permissions" in req.__fields_set__ and req.permissions is not None
         )
@@ -2146,6 +2243,7 @@ class OpenApiKeyService:
                 operator_user_id=self._operator_user_id(authorization_header),
                 empty_message="更新后至少需要保留一个服务授权或知识库授权",
                 empty_details={"key_id": key_id},
+                global_permissions=permissions_after,
             )
             added_service_ids = {sid for sid, _pl in services_after} - {
                 sid for sid, _pl in services_before
@@ -2203,45 +2301,11 @@ class OpenApiKeyService:
                         operator_user_id=self._operator_user_id(authorization_header),
                         empty_message="更新后至少需要保留一个服务授权或知识库授权",
                         empty_details={"key_id": key_id},
+                        global_permissions=permissions_after,
                     )
                 )
                 persist_resource_snapshot = True
             model_after = resource_auth.MODEL_RESOURCE
-        elif service_kb_changed:
-            services_after = (
-                self._normalize_services(req.service_permissions)
-                if "service_permissions" in req.__fields_set__
-                else services_before
-            )
-            if "kb_grants" in req.__fields_set__:
-                kb_after = self._normalize_kb_grants(req.kb_grants)
-            else:
-                # 未提交知识库授权：保留现有，但随服务授权收缩而级联清理
-                granted_service_ids = {sid for sid, _pl in services_after}
-                kb_after = [
-                    row for row in kb_before if row[0] in granted_service_ids
-                ]
-
-            # space_id 已由 NOT NULL 约束保证存在（迁移见 update/20261126160000）；
-            # 不要加回 ``if key.space_id:``，那会让 NULL 行整段空间校验静默跳过。
-            services_after, kb_after = await self._normalize_and_validate_grants(
-                tenant_id,
-                key.space_id,
-                services_after,
-                kb_after,
-                operator_user_id=self._operator_user_id(authorization_header),
-                empty_message="更新后至少需要保留一个服务授权或知识库授权",
-                empty_details={"key_id": key_id},
-            )
-
-            # 只校验本次新增的服务：存量服务事后被停用不应阻塞改名 / 改有效期等
-            # 与授权无关的编辑（fail-closed 的边界是「新授出的权限」）。
-            added_service_ids = {sid for sid, _pl in services_after} - {
-                sid for sid, _pl in services_before
-            }
-            await self._validate_services_assignable(
-                tenant_id, key.space_id, added_service_ids
-            )
 
         if model_after == resource_auth.MODEL_LEGACY:
             snapshot_after = resource_auth.expand_legacy_snapshot(
@@ -2260,7 +2324,7 @@ class OpenApiKeyService:
         key.permission_model = model_after
         await self.session.flush()
 
-        grants_dirty = service_kb_changed or resource_submitted or (
+        grants_dirty = resource_submitted or (
             current_model == resource_auth.MODEL_RESOURCE and permissions_submitted
         )
         if grants_dirty:
@@ -2291,7 +2355,9 @@ class OpenApiKeyService:
             "before": before,
             "after": after,
             "grant_source": req.grant_source or "manual",
-            **self._grant_scale(services_after, kb_after),
+            **self._grant_scale(
+                services_after, kb_after, resource_snapshot=snapshot_after
+            ),
             "model_changed": current_model != model_after,
             **self._resource_confirmation_audit(
                 snapshot_after, req, permission_model=model_after
@@ -2459,17 +2525,28 @@ class OpenApiKeyService:
             if inherit_model == resource_auth.MODEL_RESOURCE
             else []
         )
-        services, kb_grants = await self._normalize_and_validate_grants(
-            tenant_id,
-            old_key.space_id,
-            services,
-            kb_grants,
-            operator_user_id=self._operator_user_id(authorization_header),
-            empty_message="重建时继承的授权已为空，请重新分配后再试",
-            empty_details={"key_id": key_id},
-            # 只继承存量授权：存量若已有同库 can_write 不一致，重建时不拦截
-            assert_kb_write_consistent=False,
-        )
+        if inherit_model == resource_auth.MODEL_RESOURCE:
+            services, kb_grants = await self._validate_resource_snapshot_grants(
+                tenant_id,
+                old_key.space_id,
+                inherit_snapshot,
+                operator_user_id=self._operator_user_id(authorization_header),
+                empty_message="重建时继承的授权已为空，请重新分配后再试",
+                empty_details={"key_id": key_id},
+                global_permissions=permissions,
+            )
+        else:
+            services, kb_grants = await self._normalize_and_validate_grants(
+                tenant_id,
+                old_key.space_id,
+                services,
+                kb_grants,
+                operator_user_id=self._operator_user_id(authorization_header),
+                empty_message="重建时继承的授权已为空，请重新分配后再试",
+                empty_details={"key_id": key_id},
+                # 只继承存量授权：存量若已有同库 can_write 不一致，重建时不拦截
+                assert_kb_write_consistent=False,
+            )
 
         new_expires_at = (
             expires_at
@@ -2542,7 +2619,17 @@ class OpenApiKeyService:
                 # 重建只继承存量：来源标 inherited，绝不冒充 full / manual
                 "grant_source": "inherited",
                 "inherited_service_count": len({sid for sid, _pl in services}),
-                "inherited_kb_count": len({kb for _sid, kb, _cw in kb_grants}),
+                "inherited_kb_count": len({
+                    item.get("knowledge_base_id")
+                    for item in (
+                        inherit_snapshot
+                        if inherit_model == resource_auth.MODEL_RESOURCE
+                        else []
+                    )
+                    if item.get("knowledge_base_id")
+                }) if inherit_model == resource_auth.MODEL_RESOURCE else len({
+                    kb for _sid, kb, _cw in kb_grants
+                }),
                 "inherited_permission_count": len(permissions),
                 "permissions": list(permissions),
                 "permission_model": inherit_model,
@@ -2615,8 +2702,6 @@ class OpenApiKeyService:
         self,
         key_id: str,
         *,
-        service_permissions,
-        kb_grants,
         permissions,
         resource_permissions=_UNSET,
     ) -> None:
@@ -2633,34 +2718,25 @@ class OpenApiKeyService:
                     "reason": "keep_permissions_not_allowed",
                 },
             )
-        for field, value in (
-            ("service_permissions", service_permissions),
-            ("kb_grants", kb_grants),
-            ("resource_permissions", resource_permissions),
-        ):
-            if value is not _UNSET:
-                raise InvalidParameterError(
-                    message=translate(
-                        "err.open_api.review_keep_grant_not_allowed",
-                        fallback="keep 保留全部授权，不接受 service_permissions / kb_grants / resource_permissions 载荷",
-                    ),
-                    details={
-                        "key_id": key_id,
-                        "field": field,
-                        "reason": "keep_grant_payload_not_allowed",
-                    },
-                )
+        if resource_permissions is not _UNSET:
+            raise InvalidParameterError(
+                message=translate(
+                    "err.open_api.review_keep_grant_not_allowed",
+                    fallback="keep 保留全部授权，不接受 resource_permissions 载荷",
+                ),
+                details={
+                    "key_id": key_id,
+                    "field": "resource_permissions",
+                    "reason": "keep_grant_payload_not_allowed",
+                },
+            )
 
     def _validate_review_narrow_payload(
         self,
         key_id: str,
-        services_before: list[tuple[str, str]],
-        kb_before: list[_KbRow],
         permissions_before: list[str],
         current_snapshot: list[dict],
         *,
-        service_permissions,
-        kb_grants,
         permissions,
         resource_permissions=_UNSET,
     ) -> dict:
@@ -2668,14 +2744,10 @@ class OpenApiKeyService:
 
         - 未提交任何维度：要求至少一个维度；
         - 显式 null：按非法载荷拒绝；
-        - 新增服务 / 服务档位提升：``service_not_subset``；
-        - 新增知识库授权 / ``can_write`` 提升：``kb_grant_not_subset``；
         - 权限集合必须为当前集合子集：``permission_not_subset``；
         - 每资源权限必须为当前快照子集：``resource_permission_not_subset``。
         """
         dimensions = {
-            "service_permissions": service_permissions,
-            "kb_grants": kb_grants,
             "permissions": permissions,
             "resource_permissions": resource_permissions,
         }
@@ -2686,9 +2758,7 @@ class OpenApiKeyService:
             raise InvalidParameterError(
                 message=translate(
                     "err.open_api.review_narrow_requires_dimension",
-                    fallback=(
-                        "收窄授权必须提交 service_permissions、kb_grants、permissions 或 resource_permissions"
-                    ),
+                    fallback="收窄授权必须提交 permissions 或 resource_permissions",
                 ),
                 details={"key_id": key_id},
             )
@@ -2697,66 +2767,6 @@ class OpenApiKeyService:
                 raise self._review_grant_field_null_error(key_id, field)
 
         payload: dict = {}
-        if "service_permissions" in submitted:
-            normalized_services = self._normalize_services(
-                submitted["service_permissions"]
-            )
-            before_levels = {sid: pl for sid, pl in services_before}
-            extra_services = sorted(
-                {sid for sid, _pl in normalized_services} - set(before_levels)
-            )
-            escalated_services = sorted(
-                {
-                    sid
-                    for sid, level in normalized_services
-                    if sid in before_levels
-                    and before_levels[sid] == "view"
-                    and level == "call"
-                }
-            )
-            if extra_services or escalated_services:
-                raise InvalidParameterError(
-                    message=translate(
-                        "err.open_api.review_service_not_subset",
-                        fallback="复核收窄的服务授权必须是当前集合的子集且不可提升档位",
-                    ),
-                    details={
-                        "key_id": key_id,
-                        "field": "service_permissions",
-                        "reason": "service_not_subset",
-                        "extra_service_ids": extra_services,
-                        "escalated_service_ids": escalated_services,
-                    },
-                )
-            payload["service_permissions"] = submitted["service_permissions"]
-
-        if "kb_grants" in submitted:
-            normalized_kbs = self._normalize_kb_grants(submitted["kb_grants"])
-            before_pairs = {(sid, kb): int(cw) for sid, kb, cw in kb_before}
-            extra_pairs: list[str] = []
-            escalated_pairs: list[str] = []
-            for sid, kb, can_write in normalized_kbs:
-                pair = (sid, kb)
-                if pair not in before_pairs:
-                    extra_pairs.append(f"{sid}::{kb}")
-                elif int(can_write) > before_pairs[pair]:
-                    escalated_pairs.append(f"{sid}::{kb}")
-            if extra_pairs or escalated_pairs:
-                raise InvalidParameterError(
-                    message=translate(
-                        "err.open_api.review_kb_not_subset",
-                        fallback="复核收窄的知识库授权必须是当前集合的子集且不可提升写权限",
-                    ),
-                    details={
-                        "key_id": key_id,
-                        "field": "kb_grants",
-                        "reason": "kb_grant_not_subset",
-                        "extra_kb_grants": sorted(extra_pairs),
-                        "escalated_kb_grants": sorted(escalated_pairs),
-                    },
-                )
-            payload["kb_grants"] = submitted["kb_grants"]
-
         if "permissions" in submitted:
             normalized_permissions = self._normalize_permissions(
                 submitted["permissions"]
@@ -2879,8 +2889,6 @@ class OpenApiKeyService:
         key_id: str,
         decision: str,
         *,
-        service_permissions=_UNSET,
-        kb_grants=_UNSET,
         permissions=_UNSET,
         resource_permissions=_UNSET,
         authorization_header: str | None = None,
@@ -2888,11 +2896,12 @@ class OpenApiKeyService:
     ) -> OpenApiKeyResponse:
         """复核待复核 Key：``keep`` 保留全部授权，``narrow`` 收窄后重走保存校验。
 
+        - 已撤销的 Key 是终态，``keep`` / ``narrow`` 一律 409 拒绝；
         - ``keep``：仅把 ``review_status`` 改回 ``normal``，不接受任何授权载荷
           （含显式 null）；
-        - ``narrow``：必须提交至少一个授权维度（服务 / 知识库 / 全局权限 / 每资源权限），复用
-          :meth:`update` 的完整校验（含分配权 fail-closed）；提交内容只减不增
-          （允许 ``call→view`` 降档），成功后改回 ``normal``。
+        - ``narrow``：必须提交至少一个授权维度（全局权限 / 每资源权限），复用
+          :meth:`update` 的完整校验（含分配权 fail-closed）；提交内容只减不增，
+          成功后改回 ``normal``。
         """
         tenant_id = require_tenant(tenant_id)
         operator = self._operator(authorization_header)
@@ -2904,6 +2913,16 @@ class OpenApiKeyService:
             raise InvalidParameterError(
                 message=f"无效的复核决定: {decision!r}，仅支持 keep / narrow",
                 details={"key_id": key_id},
+            )
+
+        # 撤销是终态：已撤销的 Key 不允许再复核通过（keep / narrow 均拒绝），
+        # 避免 revoked + needs_review 边缘态被「复核」改写回 normal。
+        if key.revoked_at is not None:
+            raise self._conflict(
+                "已撤销的 Key 不可复核",
+                "invalid_state_transition",
+                key_id=key_id,
+                review_status=key.review_status or REVIEW_NORMAL,
             )
 
         # 前置校验：只有待复核的 Key 才允许复核，避免对普通 Key 反复「复核」洗状态。
@@ -2928,20 +2947,14 @@ class OpenApiKeyService:
         if decision == "keep":
             self._validate_review_keep_payload(
                 key_id,
-                service_permissions=service_permissions,
-                kb_grants=kb_grants,
                 permissions=permissions,
                 resource_permissions=resource_permissions,
             )
         else:
             payload = self._validate_review_narrow_payload(
                 key_id,
-                services_before,
-                kb_before,
                 permissions_before,
                 current_snapshot,
-                service_permissions=service_permissions,
-                kb_grants=kb_grants,
                 permissions=permissions,
                 resource_permissions=resource_permissions,
             )

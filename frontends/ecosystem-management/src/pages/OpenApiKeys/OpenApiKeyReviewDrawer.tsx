@@ -3,7 +3,6 @@ import { useTranslation } from 'react-i18next';
 import { Alert, Button, Drawer, Radio, Spin, Typography, message } from 'antd';
 import { SafetyOutlined } from '@ant-design/icons';
 import { reviewOpenApiKey, type OpenApiKeyItem } from '@/api/openApiKeys';
-import OpenApiGrantFields from './OpenApiGrantFields';
 import PermissionPanel from './editor/PermissionPanel';
 import ResourcePanel from './editor/ResourcePanel';
 import useOpenApiCatalog, { type CatalogService } from './useOpenApiCatalog';
@@ -18,15 +17,6 @@ import {
   type OpenApiResourceDraft,
 } from './resourcePermissions';
 import { translateOpenApiError } from './openApiError';
-import {
-  fromGrants,
-  grantKey,
-  sanitizeGrant,
-  toKbGrants,
-  toServiceGrants,
-  type KbScopeMode,
-  type OpenApiGrantValue,
-} from './types';
 import './index.css';
 import './editor/editor.css';
 
@@ -36,13 +26,6 @@ interface OpenApiKeyReviewDrawerProps {
   onClose: () => void;
   onSaved: () => void;
 }
-
-const EMPTY_GRANT: OpenApiGrantValue = {
-  selectedServices: {},
-  allowedKeys: [],
-  writeEnabled: false,
-  writeKeys: [],
-};
 
 const EMPTY_RESOURCE_DRAFT: OpenApiResourceDraft = { nodes: {} };
 
@@ -56,16 +39,16 @@ export default function OpenApiKeyReviewDrawer({
   const { t, i18n } = useTranslation();
   const locale = i18n.resolvedLanguage || i18n.language;
   const [decision, setDecision] = useState<'keep' | 'narrow'>('keep');
-  const [grant, setGrant] = useState<OpenApiGrantValue>(EMPTY_GRANT);
   const [resourceGrant, setResourceGrant] =
     useState<OpenApiResourceDraft>(EMPTY_RESOURCE_DRAFT);
   const [resourceBaseline, setResourceBaseline] =
     useState<OpenApiResourceDraft | null>(null);
   const [narrowPermissions, setNarrowPermissions] = useState<string[]>([]);
-  const [kbScopeMode, setKbScopeMode] = useState<KbScopeMode>('specified');
   const [saving, setSaving] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
-  const catalog = useOpenApiCatalog(record?.space_id ?? null, locale);
+  const catalog = useOpenApiCatalog(record?.space_id ?? null, locale, {
+    includeAllKbs: true,
+  });
   const permissionCatalog = useOpenApiPermissionCatalog(open, locale);
   const permissionMetaMap = useMemo(
     () => buildPermissionMetaMap(permissionCatalog.categories),
@@ -75,44 +58,24 @@ export default function OpenApiKeyReviewDrawer({
     () => buildPermissionNameMap(permissionCatalog.categories),
     [permissionCatalog.categories],
   );
-  const isResourceModel = record?.permission_model === 'resource';
-
-  const snapshotPairs = useMemo(() => {
-    const pairs: Array<{ service_id: string; knowledge_base_id: string }> = [];
-    (record?.resource_permissions ?? []).forEach((item) => {
-      if (
-        item.resource_type === 'service_kb' &&
-        item.service_id &&
-        item.knowledge_base_id
-      ) {
-        pairs.push({
-          service_id: item.service_id,
-          knowledge_base_id: item.knowledge_base_id,
-        });
-      }
-    });
-    return pairs;
-  }, [record]);
 
   const originalServiceIds = useMemo(() => {
-    const ids = new Set((record?.service_permissions ?? []).map((item) => item.service_id));
+    const ids = new Set<string>();
     (record?.resource_permissions ?? []).forEach((item) => {
-      if (item.service_id) ids.add(item.service_id);
+      if (item.resource_type === 'service' && item.service_id) ids.add(item.service_id);
     });
     return ids;
   }, [record]);
 
   const originalKbKeys = useMemo(() => {
-    const keys = new Set(
-      (record?.kb_grants ?? []).map((item) =>
-        grantKey(item.service_id, item.knowledge_base_id),
-      ),
-    );
-    snapshotPairs.forEach((pair) =>
-      keys.add(grantKey(pair.service_id, pair.knowledge_base_id)),
-    );
+    const keys = new Set<string>();
+    (record?.resource_permissions ?? []).forEach((item) => {
+      if (item.resource_type === 'knowledge_base' && item.knowledge_base_id) {
+        keys.add(item.knowledge_base_id);
+      }
+    });
     return keys;
-  }, [record, snapshotPairs]);
+  }, [record]);
 
   // 收窄只能从当前授权范围里做减法：服务列表只保留原授权服务，缺失服务用占位保留可取消
   const reviewServices = useMemo<CatalogService[]>(() => {
@@ -121,74 +84,65 @@ export default function OpenApiKeyReviewDrawer({
     const catalogIds = new Set(fromCatalog.map((service) => service.id));
     const placeholders: CatalogService[] = Array.from(originalServiceIds)
       .filter((serviceId) => !catalogIds.has(serviceId))
-      .map((serviceId) => {
-        const grantedKbIds = Array.from(
-          new Set(
-            [...snapshotPairs, ...(record.kb_grants ?? [])]
-              .filter((item) => item.service_id === serviceId)
-              .map((item) => item.knowledge_base_id),
-          ),
-        );
-        return {
-          id: serviceId,
-          name: serviceId,
-          space_id: record.space_id ?? '',
-          space_name: catalog.spaceName,
-          service_status: 'inactive',
-          enabled: 0,
-          selectable: false,
-          kb_ids: grantedKbIds,
-          kb_pairs: grantedKbIds.map((kbId) => ({ id: kbId, name: kbId })),
-          access: null,
-          base_url: null,
-        };
-      });
+      .map((serviceId) => ({
+        id: serviceId,
+        name: serviceId,
+        space_id: record.space_id ?? '',
+        space_name: catalog.spaceName,
+        service_status: 'inactive',
+        enabled: 0,
+        selectable: false,
+        kb_ids: [],
+        kb_pairs: [],
+        access: null,
+        base_url: null,
+      }));
     return [...fromCatalog, ...placeholders];
-  }, [catalog.services, catalog.spaceName, originalServiceIds, record, snapshotPairs]);
+  }, [catalog.services, catalog.spaceName, originalServiceIds, record]);
 
+  // 复核只展示原授权知识库；未关联任何（原授权）服务的知识库归入未关联分组
   const reviewKnowledgeBases = useMemo(() => {
-    const map = new Map(catalog.knowledgeBases.map((kb) => [kb.id, kb.name]));
-    (record?.kb_grants ?? []).forEach((item) => {
-      if (!map.has(item.knowledge_base_id)) {
-        map.set(item.knowledge_base_id, item.knowledge_base_id);
-      }
+    const catalogNameMap = new Map(catalog.knowledgeBases.map((kb) => [kb.id, kb.name]));
+    const map = new Map<string, string>();
+    originalKbKeys.forEach((kbId) => {
+      map.set(kbId, catalogNameMap.get(kbId) ?? kbId);
     });
     Object.keys(resourceBaseline?.nodes ?? {}).forEach((key) => {
       const parsed = parseResourceNodeKey(key);
-      if (parsed.knowledgeBaseId && !map.has(parsed.knowledgeBaseId)) {
-        map.set(parsed.knowledgeBaseId, parsed.knowledgeBaseId);
+      if (
+        parsed.resourceType === 'knowledge_base' &&
+        parsed.knowledgeBaseId &&
+        !map.has(parsed.knowledgeBaseId)
+      ) {
+        map.set(
+          parsed.knowledgeBaseId,
+          catalogNameMap.get(parsed.knowledgeBaseId) ?? parsed.knowledgeBaseId,
+        );
       }
     });
     return Array.from(map.entries()).map(([id, name]) => ({ id, name }));
-  }, [catalog.knowledgeBases, record, resourceBaseline]);
+  }, [catalog.knowledgeBases, originalKbKeys, resourceBaseline]);
 
   useEffect(() => {
     if (!open || !record) return;
     setDecision('keep');
     setSubmitError(null);
-    setGrant(fromGrants(record.service_permissions ?? [], record.kb_grants ?? []));
     setNarrowPermissions(Array.isArray(record.permissions) ? record.permissions : []);
-    setKbScopeMode('specified');
-    if (record.permission_model === 'resource') {
-      const initial = draftFromKey(
-        record,
-        Array.isArray(record.permissions) ? record.permissions : [],
-        new Map(),
-      );
-      setResourceGrant(initial);
-      setResourceBaseline(initial);
-    } else {
-      setResourceGrant(EMPTY_RESOURCE_DRAFT);
-      setResourceBaseline(null);
-    }
+    const initial = draftFromKey(
+      record,
+      Array.isArray(record.permissions) ? record.permissions : [],
+      new Map(),
+    );
+    setResourceGrant(initial);
+    setResourceBaseline(initial);
   }, [open, record]);
 
   useEffect(() => {
-    if (!isResourceModel || permissionMetaMap.size === 0) return;
+    if (permissionMetaMap.size === 0) return;
     setResourceGrant((prev) =>
       syncReviewNodesWithGlobal(prev, narrowPermissions, permissionMetaMap),
     );
-  }, [isResourceModel, narrowPermissions, permissionMetaMap]);
+  }, [narrowPermissions, permissionMetaMap]);
 
   // 收窄只能从当前已有权限里取消，不能新增
   const currentPermissionSet = useMemo(
@@ -218,52 +172,8 @@ export default function OpenApiKeyReviewDrawer({
       permissionCatalog.loading ||
       !!permissionCatalog.error);
 
-  const submitLegacyNarrow = async (current: OpenApiKeyItem) => {
-    const cleanGrant = sanitizeGrant(grant);
-    // 视图已限制在原授权集合内；提交前再按原始授权收口一次，确保任何路径都不会扩权
-    const services = toServiceGrants(cleanGrant.selectedServices).filter((item) =>
-      originalServiceIds.has(item.service_id),
-    );
-    const kbs = toKbGrants(cleanGrant).filter((item) =>
-      originalKbKeys.has(grantKey(item.service_id, item.knowledge_base_id)),
-    );
-    if (services.length === 0 && kbs.length === 0) {
-      message.error(t('openApiKeys.grant.atLeastOne'));
-      return;
-    }
-    if (cleanGrant.writeEnabled && cleanGrant.writeKeys.length === 0) {
-      message.error(t('openApiKeys.grant.writeRequired'));
-      return;
-    }
-    const originalPermissions = Array.isArray(current.permissions) ? current.permissions : [];
-    const nextPermissions = narrowPermissions.filter((code) => currentPermissionSet.has(code));
-    const permissionsChanged = !samePermissionSet(nextPermissions, originalPermissions);
-    setSaving(true);
-    setSubmitError(null);
-    try {
-      await reviewOpenApiKey(current.id, {
-        decision: 'narrow',
-        service_permissions: services,
-        kb_grants: kbs,
-        ...(permissionsChanged ? { permissions: nextPermissions } : {}),
-      });
-      message.success(t('openApiKeys.reviewSuccess'));
-      onSaved();
-    } catch (err: unknown) {
-      const errorMessage = translateOpenApiError(
-        t,
-        err,
-        t('openApiKeys.operationFailed'),
-      );
-      setSubmitError(errorMessage);
-      message.error(errorMessage);
-    } finally {
-      setSaving(false);
-    }
-  };
-
   const submitResourceNarrow = async (current: OpenApiKeyItem) => {
-    if (Object.keys(resourceGrant.nodes).length === 0) {
+    if (Object.keys(resourceGrant.nodes).length === 0 && narrowPermissions.length === 0) {
       message.error(t('openApiKeys.grant.atLeastOne'));
       return;
     }
@@ -298,11 +208,7 @@ export default function OpenApiKeyReviewDrawer({
     if (!record) return;
     if (decision === 'narrow') {
       if (narrowBlocked) return;
-      if (isResourceModel) {
-        await submitResourceNarrow(record);
-      } else {
-        await submitLegacyNarrow(record);
-      }
+      await submitResourceNarrow(record);
       return;
     }
     setSaving(true);
@@ -424,44 +330,27 @@ export default function OpenApiKeyReviewDrawer({
                 }
               />
             )}
-            {isResourceModel ? (
-              <ResourcePanel
-                key={record.id}
-                services={reviewServices}
-                knowledgeBases={reviewKnowledgeBases}
-                value={resourceGrant}
-                onChange={(next) => {
-                  setResourceGrant(next);
-                  setSubmitError(null);
-                }}
-                disabled={
-                  saving ||
-                  permissionCatalog.loading ||
-                  !!permissionCatalog.error
-                }
-                defaultPermissions={narrowPermissions}
-                permissionNames={permissionNameMap}
-                permissionMeta={permissionMetaMap}
-                narrowMode
-                baselineDraft={resourceBaseline ?? undefined}
-              />
-            ) : (
-              <OpenApiGrantFields
-                key={record.id}
-                services={reviewServices}
-                knowledgeBases={reviewKnowledgeBases}
-                value={grant}
-                onChange={(next) => {
-                  setGrant(next);
-                  setSubmitError(null);
-                }}
-                kbScopeMode={kbScopeMode}
-                onKbScopeModeChange={setKbScopeMode}
-                disabled={saving}
-                showFullGrant={false}
-                maxKeys={Array.from(originalKbKeys)}
-              />
-            )}
+            <ResourcePanel
+              key={record.id}
+              services={reviewServices}
+              knowledgeBases={reviewKnowledgeBases}
+              value={resourceGrant}
+              onChange={(next) => {
+                setResourceGrant(next);
+                setSubmitError(null);
+              }}
+              disabled={
+                saving ||
+                permissionCatalog.loading ||
+                !!permissionCatalog.error
+              }
+              defaultPermissions={narrowPermissions}
+              permissionNames={permissionNameMap}
+              permissionMeta={permissionMetaMap}
+              narrowMode
+              hideInheritLabel
+              baselineDraft={resourceBaseline ?? undefined}
+            />
             <div style={{ marginTop: 16 }}>
               <PermissionPanel
                 categories={permittedCategories}

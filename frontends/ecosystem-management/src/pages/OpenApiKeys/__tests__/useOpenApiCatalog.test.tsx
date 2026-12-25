@@ -1,13 +1,19 @@
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getOpenApiCatalog } from '@/api/openApiCatalog';
+import { listKnowledgeBases } from '@/api/spaces';
 import useOpenApiCatalog from '../useOpenApiCatalog';
 
 vi.mock('@/api/openApiCatalog', () => ({
   getOpenApiCatalog: vi.fn(),
 }));
 
+vi.mock('@/api/spaces', () => ({
+  listKnowledgeBases: vi.fn(),
+}));
+
 const mockedGet = vi.mocked(getOpenApiCatalog);
+const mockedListKnowledgeBases = vi.mocked(listKnowledgeBases);
 
 const baseItem = {
   id: 'svc_1',
@@ -22,6 +28,12 @@ const baseItem = {
 
 const spaces = [{ id: 'space_1', name: '研发空间' }];
 
+const baseAccess = {
+  endpoint: '/open/v1/services/svc_1/search',
+  method: 'POST',
+  auth: 'bearer',
+};
+
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
@@ -29,6 +41,8 @@ afterEach(() => {
 
 beforeEach(() => {
   mockedGet.mockReset();
+  mockedListKnowledgeBases.mockReset();
+  mockedListKnowledgeBases.mockResolvedValue([]);
 });
 
 describe('useOpenApiCatalog', () => {
@@ -128,5 +142,147 @@ describe('useOpenApiCatalog', () => {
     expect(mockedGet).not.toHaveBeenCalled();
     expect(result.current.loading).toBe(false);
     expect(result.current.services).toEqual([]);
+  });
+
+  it('response.base_url 与 access.base_url 均为 null 时统一暴露 null', async () => {
+    mockedGet.mockResolvedValue({
+      space_id: 'space_1',
+      base_url: null,
+      spaces,
+      total: 1,
+      items: [
+        {
+          ...baseItem,
+          kbs: [],
+          access: { ...baseAccess, base_url: null },
+        },
+      ],
+    });
+
+    const { result } = renderHook(() => useOpenApiCatalog('space_1'));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    expect(result.current.error).toBeNull();
+    expect(result.current.baseUrl).toBeNull();
+    expect(result.current.services[0].base_url).toBeNull();
+  });
+
+  it('base_url 字段缺失时回落为 null', async () => {
+    mockedGet.mockResolvedValue({
+      space_id: 'space_1',
+      spaces,
+      total: 2,
+      items: [
+        { ...baseItem, kbs: [] },
+        {
+          ...baseItem,
+          id: 'svc_2',
+          name: '第二服务',
+          kbs: [],
+          access: baseAccess,
+        },
+      ],
+    } as never);
+
+    const { result } = renderHook(() => useOpenApiCatalog('space_1'));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    expect(result.current.error).toBeNull();
+    expect(result.current.baseUrl).toBeNull();
+    expect(result.current.services[0].access).toBeNull();
+    expect(result.current.services[0].base_url).toBeNull();
+    expect(result.current.services[1].base_url).toBeNull();
+  });
+
+  it('服务级 base_url 优先于目录级，服务级缺失时回落到目录级', async () => {
+    mockedGet.mockResolvedValue({
+      space_id: 'space_1',
+      base_url: 'https://catalog.example.com',
+      spaces,
+      total: 3,
+      items: [
+        {
+          ...baseItem,
+          kbs: [],
+          access: { ...baseAccess, base_url: 'https://svc.example.com' },
+        },
+        {
+          ...baseItem,
+          id: 'svc_2',
+          name: '第二服务',
+          kbs: [],
+          access: { ...baseAccess, base_url: null },
+        },
+        {
+          ...baseItem,
+          id: 'svc_3',
+          name: '第三服务',
+          kbs: [],
+        },
+      ],
+    });
+
+    const { result } = renderHook(() => useOpenApiCatalog('space_1'));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    expect(result.current.baseUrl).toBe('https://catalog.example.com');
+    expect(result.current.services.map((service) => service.base_url)).toEqual([
+      'https://svc.example.com',
+      'https://catalog.example.com',
+      'https://catalog.example.com',
+    ]);
+  });
+
+  it('includeAllKbs 时合并空间全部知识库并保留绑定库顺序，用于未关联知识库分组', async () => {
+    mockedGet.mockResolvedValue({
+      space_id: 'space_1',
+      spaces,
+      total: 1,
+      items: [
+        {
+          ...baseItem,
+          kbs: [{ id: 'kb_1', name: '制度库' }],
+        },
+      ],
+    });
+    mockedListKnowledgeBases.mockResolvedValue([
+      { id: 'kb_1', name: '制度库' },
+      { id: 'kb_unbound', name: '未关联库', space_id: 'space_1' },
+    ]);
+
+    const { result } = renderHook(() =>
+      useOpenApiCatalog('space_1', 'zh', { includeAllKbs: true }),
+    );
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    expect(mockedListKnowledgeBases).toHaveBeenCalledWith('space_1');
+    expect(result.current.error).toBeNull();
+    expect(result.current.knowledgeBases).toEqual([
+      { id: 'kb_1', name: '制度库' },
+      { id: 'kb_unbound', name: '未关联库' },
+    ]);
+  });
+
+  it('空间知识库清单拉取失败时保留目录内绑定知识库，不影响资源授权目录', async () => {
+    mockedGet.mockResolvedValue({
+      space_id: 'space_1',
+      spaces,
+      total: 1,
+      items: [
+        {
+          ...baseItem,
+          kbs: [{ id: 'kb_1', name: '制度库' }],
+        },
+      ],
+    });
+    mockedListKnowledgeBases.mockRejectedValue(new Error('知识库列表不可用'));
+
+    const { result } = renderHook(() =>
+      useOpenApiCatalog('space_1', 'zh', { includeAllKbs: true }),
+    );
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    expect(result.current.error).toBeNull();
+    expect(result.current.knowledgeBases).toEqual([{ id: 'kb_1', name: '制度库' }]);
   });
 });
