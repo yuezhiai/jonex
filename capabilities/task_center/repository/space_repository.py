@@ -32,6 +32,9 @@ from jonex_core.common.tenant import require_tenant
 
 logger = logging.getLogger(__name__)
 
+#: 领域空间可用状态（与 knowledge_base.spaces.status 口径一致）
+SPACE_STATUS_ACTIVE = "active"
+
 
 class SpaceRepository:
     """空间归属查询 —— 不继承 BaseRepository（跨 schema 只读查询不适合通用基类）。"""
@@ -62,6 +65,31 @@ class SpaceRepository:
             {"space_id": space_id, "tenant_id": tenant_id},
         )
         return row.first() is not None
+
+    async def get_space_status(self, tenant_id: str, space_id: str) -> str | None:
+        """当前租户下未删除空间的 ``status``；不存在或已软删返回 ``None``。
+
+        只读探针，不 import 知识库 ORM；调用方负责把 ``None`` 映射为 404、把
+        非 ``active`` 映射为空间不可用，避免在这里混淆「不存在」与「停用」。
+        """
+        if not tenant_id or not space_id:
+            return None
+        tenant_id = require_tenant(tenant_id)
+        result = await self.session.execute(
+            sa_text(
+                """
+                SELECT status
+                FROM knowledge_base.spaces
+                WHERE id = :space_id
+                  AND tenant_id = :tenant_id
+                  AND is_deleted = 0
+                LIMIT 1
+                """
+            ),
+            {"space_id": space_id, "tenant_id": tenant_id},
+        )
+        row = result.mappings().first()
+        return row["status"] if row else None
 
     async def user_space_roles(
         self, tenant_id: str, space_id: str, user_id: str
@@ -119,4 +147,4 @@ class SpaceRepository:
         return [row[0] for row in rows if row[0]]
 
 
-__all__ = ["SpaceRepository"]
+__all__ = ["SpaceRepository", "SPACE_STATUS_ACTIVE"]

@@ -18,6 +18,7 @@ import json
 import logging
 import os
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any, Optional
 from uuid import uuid4
 
@@ -52,6 +53,10 @@ from jonex_core.common.open_api_runtime import (
     require_open_api_context,
     require_permission_code,
 )
+from jonex_core.common.open_api_space_scope import (
+    is_super_admin_context,
+    validate_space_id,
+)
 from jonex_core.common.tenant import require_tenant
 from jonex_core.task_protocol.models import TASK_SOURCE_OPEN_API_EXECUTE
 
@@ -66,6 +71,10 @@ from ..repository.open_task_repository import (
     OpenTaskOperationRepository,
     OpenTaskTemplate,
     OpenTaskTemplateRepository,
+)
+from ..repository.space_repository import (
+    SPACE_STATUS_ACTIVE,
+    SpaceRepository,
 )
 from .space_guard import require_owned_space, require_space_manager
 
@@ -724,6 +733,8 @@ class OpenTaskService:
             updates["enabled"] = bool(data.get("enabled"))
         if not updates:
             return template.to_dict()
+        if updates.get("enabled") is True and not template.enabled:
+            await self._ensure_template_enable_unique(tenant_id, template)
         updates["version"] = int(template.version or 1) + 1
         updates["updated_by"] = user_id
         updated = await self.templates.update(template_id, tenant_id, **updates)
@@ -778,18 +789,72 @@ class OpenTaskService:
         input_constraints = data.get("input_constraints")
         if input_constraints is not None and not isinstance(input_constraints, dict):
             raise InvalidParameterError(message="input_constraints 必须是对象")
+        binding_enabled = bool(data.get("enabled", True))
+        if binding_enabled and template.enabled:
+            await self._ensure_unique_enabled_template_for_definition(
+                tenant_id, key_id, template, exclude_template_id=template_id
+            )
         binding = await self.bindings.create(
             key_id=key_id,
             template_id=template_id,
             tenant_id=tenant_id,
             space_id=template.space_id,
-            enabled=bool(data.get("enabled", True)),
+            enabled=binding_enabled,
             allowed_actions=actions,
             input_constraints=input_constraints,
             created_by=user_id,
             updated_by=user_id,
         )
         return binding.to_dict()
+
+    async def _ensure_unique_enabled_template_for_definition(
+        self,
+        tenant_id: str,
+        key_id: str,
+        template: OpenTaskTemplate,
+        *,
+        exclude_template_id: Optional[str] = None,
+    ) -> None:
+        """同一个 Key 下同 `definition_id + version_no` 只允许一个「启用模板 + 启用绑定」。
+
+        任务只记录 `open_api_key_id` 与定义/版本、不记录发起时模板 ID，`_template_for_task`
+        靠定义/版本反查模板；若同一 Key 有两个同定义版本的启用模板，任务的读取、控制与
+        步骤授权归属会随模板启停漂移（禁用其一仍会被另一个匹配）。这里在写入侧收口。
+        """
+        bindings = await self.bindings.list_by_key(tenant_id, key_id, enabled_only=True)
+        for binding in bindings:
+            if binding.template_id == exclude_template_id:
+                continue
+            other = await self.templates.get(binding.template_id, tenant_id)
+            if other is None or not other.enabled:
+                continue
+            if (
+                other.definition_id == template.definition_id
+                and int(other.definition_version_no)
+                == int(template.definition_version_no)
+            ):
+                raise ResourceConflictError(
+                    message=(
+                        "该 Key 已绑定同一定义版本的启用模板，"
+                        "同一 Key 同一任务定义版本只能启用一个模板"
+                    ),
+                    details={"conflicting_template_id": other.template_id},
+                )
+
+    async def _ensure_template_enable_unique(
+        self, tenant_id: str, template: OpenTaskTemplate
+    ) -> None:
+        """重新启用模板前，校验其每个启用绑定对应的 Key 没有同定义版本的启用模板。"""
+        bindings = await self.bindings.list_by_template(
+            tenant_id, template.template_id, enabled_only=True
+        )
+        for binding in bindings:
+            await self._ensure_unique_enabled_template_for_definition(
+                tenant_id,
+                binding.key_id,
+                template,
+                exclude_template_id=template.template_id,
+            )
 
     async def list_bindings(self, tenant_id: str, key_id: str) -> list[dict[str, Any]]:
         tenant_id = require_tenant(tenant_id)
@@ -863,11 +928,29 @@ class OpenTaskService:
             return False
 
     async def _template_for_task(
-        self, tenant_id: str, key_id: str, task: Any
+        self,
+        tenant_id: str,
+        key_id: str,
+        task: Any,
+        *,
+        super_admin: bool = False,
     ) -> Optional[OpenTaskTemplate]:
         definition_id = getattr(task, "definition_id", None)
         version_no = getattr(task, "definition_version_no", None)
         if not definition_id or version_no is None:
+            return None
+        if super_admin:
+            space_id = str(getattr(task, "space_id", "") or "")
+            if not space_id:
+                return None
+            for template in await self.templates.list_by_space(
+                tenant_id, space_id, enabled_only=True
+            ):
+                if (
+                    template.definition_id == definition_id
+                    and int(template.definition_version_no) == int(version_no)
+                ):
+                    return template
             return None
         bindings = await self.bindings.list_by_key(tenant_id, key_id, enabled_only=True)
         for binding in bindings:
@@ -888,7 +971,9 @@ class OpenTaskService:
         key_space_id: str,
         template_id: str,
         action: str,
-    ) -> tuple[OpenTaskTemplate, OpenTaskBinding]:
+        *,
+        super_admin: bool = False,
+    ) -> tuple[OpenTaskTemplate, Any]:
         template = await self.templates.get(template_id, tenant_id)
         if (
             template is None
@@ -896,6 +981,15 @@ class OpenTaskService:
             or not template.enabled
         ):
             raise ResourceNotFoundError(message="开放任务模板不存在")
+        if super_admin:
+            # 租户超管 Key 在本租户空间内视同拥有所有启用模板的绑定动作。
+            binding = SimpleNamespace(
+                enabled=True,
+                space_id=key_space_id,
+                allowed_actions=["read", "execute", "stop", "retry"],
+                input_constraints=None,
+            )
+            return template, binding
         binding = await self.bindings.get(key_id, template_id)
         if (
             binding is None
@@ -905,6 +999,49 @@ class OpenTaskService:
         ):
             raise ResourceNotFoundError(message="开放任务模板不存在")
         return template, binding
+
+    # ------------------------------------------------------------------
+    # 空间解析与可用性（开放任务所有入口共用）
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _resolve_open_task_space(
+        context: dict[str, Any], data: dict[str, Any]
+    ) -> str:
+        """解析本次开放任务请求的生效空间（只做格式与 Key 绑定归属，不查库）。"""
+        requested_space = str(data.get("space_id") or "").strip()
+        if is_super_admin_context(context):
+            if not requested_space:
+                raise InvalidParameterError(message="缺少必填参数: space_id")
+            return validate_space_id(requested_space)
+        key_space_id = str(context["open_api_key_space_id"])
+        if not requested_space or requested_space != key_space_id:
+            raise ResourceNotFoundError(message="请求的资源不存在")
+        return key_space_id
+
+    async def _require_active_open_task_space(
+        self,
+        tenant_id: str,
+        context: dict[str, Any],
+        data: dict[str, Any],
+    ) -> str:
+        """解析空间并校验存在且处于 active；空间停用时对外 503。"""
+        space_id = self._resolve_open_task_space(context, data)
+        try:
+            status = await SpaceRepository(self.session).get_space_status(
+                tenant_id, space_id
+            )
+        except SQLAlchemyError as exc:
+            logger.warning("开放任务空间状态校验失败: %s", type(exc).__name__)
+            raise ServiceUnavailableError(
+                message=_err("err.open_api.upstream_unavailable", "服务暂时不可用")
+            ) from exc
+        if status is None:
+            raise ResourceNotFoundError(message="请求的资源不存在")
+        if status != SPACE_STATUS_ACTIVE:
+            raise ServiceUnavailableError(
+                message=_err("err.open_api.space_disabled", "领域空间已停用")
+            )
+        return space_id
 
     # ------------------------------------------------------------------
     # 开放读取
@@ -923,20 +1060,31 @@ class OpenTaskService:
         grants = context.get("open_api_grants") or {}
         require_action_permission(grants, "open_api_task_read")
         key_id = str(context["open_api_key_id"])
-        key_space_id = str(context["open_api_key_space_id"])
-        requested_space = str(data.get("space_id") or "").strip()
-        if not requested_space or requested_space != key_space_id:
-            raise ResourceNotFoundError(message="请求的资源不存在")
+        key_space_id = await self._require_active_open_task_space(
+            tenant_id, context, data
+        )
 
+        super_admin = is_super_admin_context(context)
         bound_templates: list[OpenTaskTemplate] = []
-        bindings = await self.bindings.list_by_key(tenant_id, key_id, enabled_only=True)
-        for binding in bindings:
-            if "read" not in (binding.allowed_actions or []):
-                continue
-            template = await self.templates.get(binding.template_id, tenant_id)
-            if template is None or not template.enabled or template.space_id != key_space_id:
-                continue
-            bound_templates.append(template)
+        if super_admin:
+            bound_templates = await self.templates.list_by_space(
+                tenant_id, key_space_id, enabled_only=True
+            )
+        else:
+            bindings = await self.bindings.list_by_key(
+                tenant_id, key_id, enabled_only=True
+            )
+            for binding in bindings:
+                if "read" not in (binding.allowed_actions or []):
+                    continue
+                template = await self.templates.get(binding.template_id, tenant_id)
+                if (
+                    template is None
+                    or not template.enabled
+                    or template.space_id != key_space_id
+                ):
+                    continue
+                bound_templates.append(template)
         by_template = {template.template_id: template for template in bound_templates}
 
         template_filter = data.get("template_id")
@@ -956,7 +1104,14 @@ class OpenTaskService:
         )
         items: list[dict[str, Any]] = []
         for row in rows:
-            template = await self._template_for_task(tenant_id, key_id, _RowTask(row))
+            if super_admin:
+                template = await self._template_for_task(
+                    tenant_id, key_id, _RowTask(row), super_admin=True
+                )
+            else:
+                template = await self._template_for_task(
+                    tenant_id, key_id, _RowTask(row)
+                )
             visible = (
                 template is not None
                 and template.template_id in by_template
@@ -1122,15 +1277,15 @@ class OpenTaskService:
         grants = context.get("open_api_grants") or {}
         require_action_permission(grants, "open_api_task_execute")
         key_id = str(context["open_api_key_id"])
-        key_space_id = str(context["open_api_key_space_id"])
-        requested_space = str(data.get("space_id") or "").strip()
-        if not requested_space or requested_space != key_space_id:
-            raise ResourceNotFoundError(message="请求的资源不存在")
+        key_space_id = await self._require_active_open_task_space(
+            tenant_id, context, data
+        )
         action = str(data.get("action") or "").strip().lower()
         if action not in {"execute", "stop", "retry"}:
             raise InvalidParameterError(message="action 必须是 execute / stop / retry")
         await require_intent_token(request, data, action="open_api_task_execute")
         idempotency_key = _validate_idempotency_key(data.get("idempotency_key"))
+        super_admin = is_super_admin_context(context)
 
         if action == "execute":
             return await self._execute_template_action(
@@ -1141,6 +1296,7 @@ class OpenTaskService:
                 data,
                 task_service=task_service,
                 idempotency_key=idempotency_key,
+                super_admin=super_admin,
             )
         return await self._control_owned_task(
             tenant_id,
@@ -1151,6 +1307,7 @@ class OpenTaskService:
             data,
             task_service=task_service,
             idempotency_key=idempotency_key,
+            super_admin=super_admin,
         )
 
     async def _execute_template_action(
@@ -1163,16 +1320,28 @@ class OpenTaskService:
         *,
         task_service: Any,
         idempotency_key: Optional[str] = None,
+        super_admin: bool = False,
     ) -> dict[str, Any]:
         template_id = str(data.get("template_id") or "").strip()
         if not template_id:
             raise InvalidParameterError(message="template_id 不能为空")
-        template, binding = await self._require_bound_template(
-            tenant_id, key_id, key_space_id, template_id, "execute"
-        )
-        key = await self.keys.get_active(tenant_id, key_id)
-        if key is None or key.get("space_id") != key_space_id:
-            raise PermissionDeniedError(message="开放 API Key 不可用")
+        if super_admin:
+            template, binding = await self._require_bound_template(
+                tenant_id,
+                key_id,
+                key_space_id,
+                template_id,
+                "execute",
+                super_admin=True,
+            )
+        else:
+            template, binding = await self._require_bound_template(
+                tenant_id, key_id, key_space_id, template_id, "execute"
+            )
+        if not super_admin:
+            key = await self.keys.get_active(tenant_id, key_id)
+            if key is None or key.get("space_id") != key_space_id:
+                raise PermissionDeniedError(message="开放 API Key 不可用")
         for code in manifest_permissions(template.resource_manifest or {}):
             require_permission_code(grants, code, action=TASK_EXECUTE_RUNTIME_ACTION)
         await self._validate_manifest_resources(
@@ -1269,22 +1438,31 @@ class OpenTaskService:
         *,
         task_service: Any,
         idempotency_key: Optional[str] = None,
+        super_admin: bool = False,
     ) -> dict[str, Any]:
         task_id = str(data.get("task_id") or "").strip()
         if not task_id:
             raise InvalidParameterError(message="task_id 不能为空")
         task = await self._load_owned_task(tenant_id, key_id, key_space_id, task_id)
-        template = await self._template_for_task(tenant_id, key_id, _RowTask(task))
+        if super_admin:
+            template = await self._template_for_task(
+                tenant_id, key_id, _RowTask(task), super_admin=True
+            )
+        else:
+            template = await self._template_for_task(
+                tenant_id, key_id, _RowTask(task)
+            )
         if template is None:
             raise ResourceNotFoundError(message="任务不存在")
-        binding = await self.bindings.get(key_id, template.template_id)
-        if (
-            binding is None
-            or not binding.enabled
-            or binding.space_id != key_space_id
-            or action not in (binding.allowed_actions or [])
-        ):
-            raise ResourceNotFoundError(message="任务不存在")
+        if not super_admin:
+            binding = await self.bindings.get(key_id, template.template_id)
+            if (
+                binding is None
+                or not binding.enabled
+                or binding.space_id != key_space_id
+                or action not in (binding.allowed_actions or [])
+            ):
+                raise ResourceNotFoundError(message="任务不存在")
         await self._authorize_task_resource_anchors(
             tenant_id,
             key_space_id,
@@ -1714,27 +1892,31 @@ class OpenTaskService:
         key_id = getattr(task, "open_api_key_id", None)
         if not key_id:
             return None
+        super_admin = await self.keys.is_super_admin(tenant_id, key_id)
         template = await self._template_for_task(
             tenant_id,
             key_id,
             _RowTask(
                 {
+                    "space_id": getattr(task, "space_id", None),
                     "definition_id": getattr(task, "definition_id", None),
                     "definition_version_no": getattr(task, "definition_version_no", None),
                 }
             ),
+            super_admin=super_admin,
         )
         if template is None or not template.enabled:
             raise PermissionDeniedError(
                 message=_err("err.open_api.scope_denied", "该开放 API Key 无权执行此操作"),
                 details={"reason": "TASK_TEMPLATE_UNBOUND"},
             )
-        binding = await self.bindings.get(key_id, template.template_id)
-        if binding is None or not binding.enabled or binding.space_id != task.space_id:
-            raise PermissionDeniedError(
-                message=_err("err.open_api.scope_denied", "该开放 API Key 无权执行此操作"),
-                details={"reason": "TASK_BINDING_DISABLED"},
-            )
+        if not super_admin:
+            binding = await self.bindings.get(key_id, template.template_id)
+            if binding is None or not binding.enabled or binding.space_id != task.space_id:
+                raise PermissionDeniedError(
+                    message=_err("err.open_api.scope_denied", "该开放 API Key 无权执行此操作"),
+                    details={"reason": "TASK_BINDING_DISABLED"},
+                )
         manifest = normalize_manifest(template.resource_manifest or {})
         step_inputs = getattr(subtask, "inputs", None) or getattr(task, "inputs", None) or {}
         target_ids, matched_resources = self._validate_step_against_manifest(
