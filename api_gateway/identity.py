@@ -69,6 +69,22 @@ def extract_username(request: Request) -> Optional[str]:
     return None if payload is None else (payload.get("username") or None)
 
 
+def extract_token_issued_at(request: Request) -> Optional[float]:
+    """访问令牌签发时间（``iat``，epoch 秒）；用于高危管理动作的步进认证判定。"""
+    payload = _decode(request)
+    if payload is None:
+        return None
+    raw = payload.get("iat")
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    if isinstance(raw, str):
+        try:
+            return float(raw)
+        except ValueError:
+            return None
+    return None
+
+
 def extract_impersonation(request: Request) -> tuple[bool, list[str], Optional[str]]:
     """模拟态上下文 `(impersonated, perms, original_tenant_id)`。
 
@@ -117,6 +133,7 @@ def identity_fields(request: Request) -> dict[str, Any]:
 
 __all__ = [
     "extract_impersonation",
+    "extract_token_issued_at",
     "extract_user_id",
     "extract_username",
     "identity_fields",

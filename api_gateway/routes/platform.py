@@ -5,13 +5,18 @@ import json
 from urllib.parse import quote
 
 import httpx
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Body, Depends, Query, Request
 
 from jonex_core.common.config import get_config
-from jonex_core.common import transmit_locale_header
-from jonex_core.common.open_api_base_url import OPEN_API_PUBLIC_BASE_URL_HEADER
-from api_gateway.deps import raise_from_capability_result
+from jonex_core.common import (
+    passthrough_upstream_response,
+    is_json_response_content_type,
+    success_response,
+    transmit_locale_header,
+)
+from api_gateway.deps import raise_from_capability_result, require_auth_header
 from api_gateway.client_ip import get_client_ip
+from api_gateway.routes.business_domain import _call_bd_capability
 
 router = APIRouter()
 
@@ -19,7 +24,7 @@ router = APIRouter()
 def _encode_proxy_path(path: str) -> str:
     """逐段 URL 编码上游路径，避免路径参数中的 ``?``/``#``/``%`` 改变下游端点。
 
-    路径模板由路由自身拼接（如 ``open-api-keys/{key_id}``），这里只做编码，
+    路径模板由路由自身拼接（如 ``tenants/{tenant_id}``），这里只做编码，
     不改变正常字符（字母、数字、``-``、``_``、``.``）；真正的格式校验由平台
     路由的 fullmatch 兜底。
     """
@@ -46,8 +51,6 @@ async def _proxy_platform(request: Request, path: str):
         "X-API-Key": config.GATEWAY_API_KEY,
         "X-Request-ID": getattr(request.state, "request_id", ""),
         "X-Forwarded-For": get_client_ip(request),
-        # 请求推导基址作为开放 API 对外基址的最低优先级回落（不信任客户端同名头）。
-        OPEN_API_PUBLIC_BASE_URL_HEADER: str(request.base_url).rstrip("/"),
     }
     auth_header = request.headers.get("Authorization")
     if auth_header:
@@ -57,6 +60,10 @@ async def _proxy_platform(request: Request, path: str):
     tenant_header = request.headers.get("X-Tenant-ID")
     if tenant_header:
         headers["X-Tenant-ID"] = tenant_header
+    # 调用来源归因头（仅审计用，非授权依据）；白名单清洗由 Sidecar 统一执行。
+    integration_name = request.headers.get("X-Integration-Name")
+    if integration_name:
+        headers["X-Integration-Name"] = integration_name
 
     transmit_locale_header(headers)
 
@@ -72,6 +79,10 @@ async def _proxy_platform(request: Request, path: str):
             else:
                 resp = await client.request(request.method, target, json=body, headers=headers)
             resp.raise_for_status()
+            content_type = resp.headers.get("content-type", "")
+            if not is_json_response_content_type(content_type):
+                # 导出等非 JSON 响应（CSV/JSONL）原样透传，避免 resp.json() 解析失败。
+                return passthrough_upstream_response(resp)
             return resp.json()
         except httpx.HTTPStatusError as e:
             try:
@@ -391,6 +402,11 @@ async def list_audit_logs(
     page_size: int = Query(20, ge=1, le=100, description="每页条数"),
     user_id: int = Query(None, description="用户 ID 过滤"),
     action: str = Query(None, description="操作类型过滤"),
+    action_group: str = Query(
+        None,
+        max_length=64,
+        description="动作大类过滤（open_api/mcp/auth_account/platform_management/knowledge_base/task_center/other）",
+    ),
 ):
     """获取平台审计日志分页列表"""
     return await _proxy_platform(request, "audit-logs")
@@ -402,10 +418,22 @@ async def list_audit_actions(request: Request):
     return await _proxy_platform(request, "audit-logs/actions")
 
 
+@router.get("/audit-logs/action-groups", summary="获取审计动作大类列表")
+async def list_audit_action_groups(request: Request):
+    """获取审计动作大类静态白名单及其中英文名称"""
+    return await _proxy_platform(request, "audit-logs/action-groups")
+
+
 @router.get("/audit-logs/resource-types", summary="获取资源类型列表")
 async def list_audit_resource_types(request: Request):
     """获取当前租户审计日志中已使用的资源类型及其中英文标签"""
     return await _proxy_platform(request, "audit-logs/resource-types")
+
+
+@router.get("/audit-logs/export", summary="导出审计日志（CSV/JSONL）")
+async def export_audit_logs(request: Request):
+    """导出当前租户审计日志文件（含冷存储），query 参数原样透传。"""
+    return await _proxy_platform(request, "audit-logs/export")
 
 
 @router.get("/audit-logs/{log_id}", summary="获取审计日志详情")
@@ -501,91 +529,301 @@ async def update_mcp_key(key_id: str, request: Request):
 
 
 # ==================== 开放 API Key 管理 ====================
+#
+# 以下开放 API 管理面（Key 管理 + 目录 / 文档 / 权限目录）已迁出 platform 能力，
+# 改经 Sidecar `/invoke` 调用 `business.business_domain.v1`（business-domain 容器）。对外 URL 与
+# 请求/响应形态保持不变；key_id 只放进 invoke 的 data 字段，由新能力 action 层
+# 做 fullmatch 格式校验与业务判定。
 
-@router.post("/open-api-keys", summary="创建开放 API Key")
-async def create_open_api_key(request: Request):
+@router.post("/open-api-keys", summary="创建开放 API Key", dependencies=[Depends(require_auth_header)])
+async def create_open_api_key(request: Request, payload: dict = Body(...)):
     """创建开放 API Key，明文仅返回一次"""
-    return await _proxy_platform(request, "open-api-keys")
+    result = await _call_bd_capability(
+        request, "create_open_api_key", payload,
+    )
+    return success_response(data=result)
 
 
-@router.get("/open-api-keys", summary="获取开放 API Key 列表")
-async def list_open_api_keys(request: Request):
+@router.get("/open-api-keys", summary="获取开放 API Key 列表", dependencies=[Depends(require_auth_header)])
+async def list_open_api_keys(
+    request: Request,
+    space_id: str | None = Query(
+        None, description="按当前领域空间收敛；只能缩小调用方可见空间，不能扩大"
+    ),
+):
     """获取租户下所有开放 API Key（含已撤销）"""
-    return await _proxy_platform(request, "open-api-keys")
+    result = await _call_bd_capability(
+        request, "list_open_api_keys", {"space_id": space_id},
+    )
+    return success_response(data=result)
+
+
+# ⚠ 租户超管 API Key 路由必须注册在 /open-api-keys/{key_id} 之前，
+# 否则 ``tenant-super`` 会被当成 key_id 解析。
+@router.get(
+    "/open-api-keys/tenant-super",
+    summary="获取租户超管 API Key",
+    dependencies=[Depends(require_auth_header)],
+)
+async def get_tenant_super_admin_key(request: Request):
+    """获取当前租户的租户级超管 API Key（每租户至多一张，所有空间共用）。"""
+    result = await _call_bd_capability(
+        request, "get_tenant_super_admin_key", {},
+    )
+    return success_response(data=result)
+
+
+@router.post(
+    "/open-api-keys/tenant-super",
+    summary="创建租户超管 API Key",
+    dependencies=[Depends(require_auth_header)],
+)
+async def create_tenant_super_admin_key(
+    request: Request, payload: dict = Body(default_factory=dict)
+):
+    """创建租户级超管 API Key；明文 secret 仅本次响应返回一次。"""
+    result = await _call_bd_capability(
+        request, "create_tenant_super_admin_key", payload,
+        include_auth_time=True,
+    )
+    return success_response(data=result, status_code=201)
+
+
+@router.put(
+    "/open-api-keys/tenant-super",
+    summary="编辑租户超管 API Key",
+    dependencies=[Depends(require_auth_header)],
+)
+async def update_tenant_super_admin_key(
+    request: Request, payload: dict = Body(default_factory=dict)
+):
+    """编辑名称、备注、有效期与永不过期治理字段（不改变 secret）。"""
+    result = await _call_bd_capability(
+        request, "update_tenant_super_admin_key", payload,
+        include_auth_time=True,
+    )
+    return success_response(data=result)
+
+
+@router.post(
+    "/open-api-keys/tenant-super/reset",
+    summary="重置租户超管 API Key secret",
+    dependencies=[Depends(require_auth_header)],
+)
+async def reset_tenant_super_admin_key(
+    request: Request, payload: dict = Body(default_factory=dict)
+):
+    """重置 secret；默认旧 secret 进入宽限期，immediate=true 立即作废。"""
+    result = await _call_bd_capability(
+        request, "reset_tenant_super_admin_key", payload,
+        include_auth_time=True,
+    )
+    return success_response(data=result)
+
+
+@router.post(
+    "/open-api-keys/tenant-super/toggle",
+    summary="停用/启用租户超管 API Key",
+    dependencies=[Depends(require_auth_header)],
+)
+async def toggle_tenant_super_admin_key(
+    request: Request, payload: dict = Body(...)
+):
+    """停用或启用租户超管 API Key。"""
+    result = await _call_bd_capability(
+        request, "toggle_tenant_super_admin_key", payload,
+        include_auth_time=True,
+    )
+    return success_response(data=result)
+
+
+@router.post(
+    "/open-api-keys/tenant-super/revoke",
+    summary="撤销租户超管 API Key",
+    dependencies=[Depends(require_auth_header)],
+)
+async def revoke_tenant_super_admin_key(
+    request: Request, payload: dict = Body(default_factory=dict)
+):
+    """撤销租户超管 API Key（不可逆，幂等）。"""
+    result = await _call_bd_capability(
+        request, "revoke_tenant_super_admin_key", payload,
+        include_auth_time=True,
+    )
+    return success_response(data=result)
 
 
 # ⚠ 必须注册在 /open-api-keys/{key_id} 之前，否则 Starlette 会把 quota 当成 key_id。
-@router.get("/open-api-keys/quota", summary="获取开放 API Key 配额")
-async def get_open_api_key_quota(request: Request):
+@router.get(
+    "/open-api-keys/quota",
+    summary="获取开放 API Key 配额",
+    dependencies=[Depends(require_auth_header)],
+)
+async def get_open_api_key_quota(
+    request: Request,
+    space_id: str | None = Query(
+        None, description="领域空间 ID；传入时同时返回该空间的配额"
+    ),
+):
     """获取租户 / 空间两级 Key 配额使用情况"""
-    return await _proxy_platform(request, "open-api-keys/quota")
+    result = await _call_bd_capability(
+        request, "get_open_api_key_quota", {"space_id": space_id},
+    )
+    return success_response(data=result)
 
 
 # ⚠ 必须注册在 /open-api-keys/{key_id} 之前，否则会被当成 key_id 解析。
 @router.get(
     "/open-api-keys/authorized-key-summary",
     summary="获取开放 API 服务已授权 Key 数量",
+    dependencies=[Depends(require_auth_header)],
 )
-async def get_open_api_authorized_key_summary(request: Request):
+async def get_open_api_authorized_key_summary(
+    request: Request,
+    space_id: str = Query(..., min_length=1, max_length=64, description="领域空间 ID"),
+    service_id: str = Query(..., min_length=1, max_length=64, description="领域服务 ID"),
+):
     """统计领域服务当前可用的开放 API Key 授权数量（仅开放 API Key）"""
-    return await _proxy_platform(request, "open-api-keys/authorized-key-summary")
+    result = await _call_bd_capability(
+        request,
+        "get_open_api_authorized_key_summary",
+        {"space_id": space_id, "service_id": service_id},
+    )
+    return success_response(data=result)
 
 
-@router.get("/open-api-keys/{key_id}", summary="获取开放 API Key 详情")
+@router.get(
+    "/open-api-keys/{key_id}",
+    summary="获取开放 API Key 详情",
+    dependencies=[Depends(require_auth_header)],
+)
 async def get_open_api_key(key_id: str, request: Request):
     """获取指定开放 API Key 的元数据与授权"""
-    return await _proxy_platform(request, f"open-api-keys/{key_id}")
+    result = await _call_bd_capability(
+        request, "get_open_api_key", {"key_id": key_id},
+    )
+    return success_response(data=result)
 
 
-@router.put("/open-api-keys/{key_id}", summary="编辑开放 API Key")
-async def update_open_api_key(key_id: str, request: Request):
+@router.put(
+    "/open-api-keys/{key_id}",
+    summary="编辑开放 API Key",
+    dependencies=[Depends(require_auth_header)],
+)
+async def update_open_api_key(
+    key_id: str, request: Request, payload: dict = Body(...)
+):
     """编辑开放 API Key 元数据与授权（不重置 Key）"""
-    return await _proxy_platform(request, f"open-api-keys/{key_id}")
+    result = await _call_bd_capability(
+        request, "update_open_api_key", {**payload, "key_id": key_id},
+    )
+    return success_response(data=result)
 
 
-@router.post("/open-api-keys/{key_id}/toggle", summary="停用/启用开放 API Key")
+@router.post(
+    "/open-api-keys/{key_id}/toggle",
+    summary="停用/启用开放 API Key",
+    dependencies=[Depends(require_auth_header)],
+)
 async def toggle_open_api_key(key_id: str, request: Request):
     """停用/启用开放 API Key（可逆）"""
-    return await _proxy_platform(request, f"open-api-keys/{key_id}/toggle")
+    result = await _call_bd_capability(
+        request, "toggle_open_api_key", {"key_id": key_id},
+    )
+    return success_response(data=result)
 
 
-@router.post("/open-api-keys/{key_id}/revoke", summary="撤销开放 API Key")
+@router.post(
+    "/open-api-keys/{key_id}/revoke",
+    summary="撤销开放 API Key",
+    dependencies=[Depends(require_auth_header)],
+)
 async def revoke_open_api_key(key_id: str, request: Request):
     """撤销开放 API Key（终态）"""
-    return await _proxy_platform(request, f"open-api-keys/{key_id}/revoke")
+    result = await _call_bd_capability(
+        request, "revoke_open_api_key", {"key_id": key_id},
+    )
+    return success_response(data=result)
 
 
-@router.post("/open-api-keys/{key_id}/recreate", summary="重新创建开放 API Key")
-async def recreate_open_api_key(key_id: str, request: Request):
+@router.post(
+    "/open-api-keys/{key_id}/recreate",
+    summary="重新创建开放 API Key",
+    dependencies=[Depends(require_auth_header)],
+)
+async def recreate_open_api_key(
+    key_id: str, request: Request, payload: dict | None = Body(None)
+):
     """重新创建开放 API Key（仅过期态可用，旧 Key 立即失效）"""
-    return await _proxy_platform(request, f"open-api-keys/{key_id}/recreate")
+    result = await _call_bd_capability(
+        request,
+        "recreate_open_api_key",
+        {**(payload or {}), "key_id": key_id},
+    )
+    return success_response(data=result)
 
 
-@router.post("/open-api-keys/{key_id}/review", summary="复核开放 API Key")
-async def review_open_api_key(key_id: str, request: Request):
+@router.post(
+    "/open-api-keys/{key_id}/review",
+    summary="复核开放 API Key",
+    dependencies=[Depends(require_auth_header)],
+)
+async def review_open_api_key(
+    key_id: str, request: Request, payload: dict = Body(...)
+):
     """复核待复核 Key：保留或收窄授权"""
-    return await _proxy_platform(request, f"open-api-keys/{key_id}/review")
+    result = await _call_bd_capability(
+        request, "review_open_api_key", {**payload, "key_id": key_id},
+    )
+    return success_response(data=result)
+
+
+# ==================== 开放 API 目录 / 文档 / 权限目录 ====================
+
+
+@router.get(
+    "/open-api-catalog",
+    summary="获取开放 API 服务目录",
+    dependencies=[Depends(require_auth_header)],
+)
+async def get_open_api_catalog(
+    request: Request,
+    space_id: str = Query(..., min_length=1, max_length=64, description="领域空间 ID"),
+):
+    """按领域空间返回开放 API Key 可授权的服务与知识库配对"""
+    result = await _call_bd_capability(
+        request, "get_open_api_catalog", {"space_id": space_id},
+    )
+    return success_response(data=result)
+
+
+@router.get(
+    "/open-api-docs",
+    summary="获取开放 API 接入文档",
+    dependencies=[Depends(require_auth_header)],
+)
+async def get_open_api_docs(request: Request):
+    """获取开放 API 接入文档（版本、端点、认证、响应格式、错误码表）"""
+    result = await _call_bd_capability(
+        request, "get_open_api_docs", {},
+    )
+    return success_response(data=result)
+
+
+@router.get(
+    "/open-api-permissions/catalog",
+    summary="获取开放 API 接口权限目录",
+    dependencies=[Depends(require_auth_header)],
+)
+async def get_open_api_permission_catalog(request: Request):
+    """获取开放 API 接口权限目录（6 类 25 项）"""
+    result = await _call_bd_capability(
+        request, "get_open_api_permissions_catalog", {},
+    )
+    return success_response(data=result)
 
 
 # ==================== MCP 服务目录 ====================
-
-
-@router.get("/open-api-catalog", summary="获取开放 API 服务目录")
-async def get_open_api_catalog(request: Request):
-    """按领域空间返回开放 API Key 可授权的服务与知识库配对"""
-    return await _proxy_platform(request, "open-api-catalog")
-
-
-@router.get("/open-api-docs", summary="获取开放 API 接入文档")
-async def get_open_api_docs(request: Request):
-    """获取开放 API 接入文档（版本、端点、认证、响应格式、错误码表）"""
-    return await _proxy_platform(request, "open-api-docs")
-
-
-@router.get("/open-api-permissions/catalog", summary="获取开放 API 接口权限目录")
-async def get_open_api_permission_catalog(request: Request):
-    """获取开放 API 接口权限目录（6 类 23 项）"""
-    return await _proxy_platform(request, "open-api-permissions/catalog")
 
 
 @router.get("/mcp-services", summary="获取 MCP 服务列表")

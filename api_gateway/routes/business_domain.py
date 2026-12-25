@@ -34,6 +34,7 @@ from api_gateway.client_ip import get_client_ip
 # 用别名导入是为了不动下面 20 多处既有的 `_extract_*` 调用点 —— 换名字只是噪音。
 from api_gateway.identity import (
     extract_impersonation as _extract_impersonation,
+    extract_token_issued_at as _extract_token_issued_at,
     extract_user_id as _extract_user_id,
     extract_username as _extract_username,
 )
@@ -42,7 +43,9 @@ logger = get_logger("api_business_domain")
 
 ecosystem_router = APIRouter(prefix="/api/v1/ecosystem", dependencies=[Depends(require_auth_header)])
 
-async def _call_bd_capability(request: Request, action: str, payload: dict):
+async def _call_bd_capability(
+    request: Request, action: str, payload: dict, *, include_auth_time: bool = False
+):
     import asyncio
     import random
 
@@ -70,6 +73,16 @@ async def _call_bd_capability(request: Request, action: str, payload: dict):
         sidecar_payload["perms"] = _perms
         if _original_tenant_id:
             sidecar_payload["original_tenant_id"] = _original_tenant_id
+    if include_auth_time:
+        issued_at = _extract_token_issued_at(request)
+        context = dict(sidecar_payload.get("context") or {})
+        if issued_at is not None:
+            context["auth_issued_at"] = issued_at
+        step_up_token = request.headers.get("X-Step-Up-Token")
+        if step_up_token:
+            context["step_up_token"] = step_up_token.strip()
+        if context:
+            sidecar_payload["context"] = context
 
     headers = {
         "X-API-Key": config.GATEWAY_API_KEY,

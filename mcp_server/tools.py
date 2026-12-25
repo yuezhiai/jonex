@@ -238,6 +238,44 @@ def _resp_biz_code(resp) -> int | None:
 _INVOKE_PATH = "/internal/kb/invoke"
 # Wiki 检索链路走的解析/编译更重，单独放宽超时；其余 action 用客户端默认值。
 _WIKI_SEARCH_ACTIONS = frozenset({"search_jonex_wiki", "search_mix", "deep_query"})
+# 会返回 jonex_wiki 逐 KB query_outcomes 的检索 action。
+_JONEX_WIKI_ENGINE_FAILURE_ACTIONS = frozenset({"search_jonex_wiki", "search_mix"})
+
+
+def _all_jonex_wiki_engine_failed(payload: Any) -> bool:
+    """已请求的 KB 是否全部因 jonex_wiki 引擎故障而失败。
+
+    能力层会把引擎异常收敛成正常 dict（``query_outcomes[].stop_reason``
+    写 ``engine_error``）；对只查 jonex_wiki 的服务，直接交给 AI 调用方会被
+    当成「检索成功但没答案」。这里只认显式 ``engine_error``，``empty_kb``
+    与正常无答案仍算成功；部分 KB 失败也继续透传，由响应里的 degraded /
+    query_outcomes 表达。
+    """
+    if not isinstance(payload, dict):
+        return False
+    outcomes = payload.get("query_outcomes")
+    if not isinstance(outcomes, list) or not outcomes:
+        return False
+    failed_kb_ids: set[str] = set()
+    all_outcomes_failed = True
+    for outcome in outcomes:
+        if (
+            not isinstance(outcome, dict)
+            or outcome.get("stop_reason") != "engine_error"
+        ):
+            all_outcomes_failed = False
+            continue
+        kb_id = outcome.get("kb_id")
+        if isinstance(kb_id, str) and kb_id:
+            failed_kb_ids.add(kb_id)
+        else:
+            all_outcomes_failed = False
+    if not failed_kb_ids:
+        return False
+    requested = payload.get("knowledge_base_ids")
+    if isinstance(requested, list) and requested:
+        return set(requested) <= failed_kb_ids
+    return all_outcomes_failed
 
 
 async def _post_invoke(client, body: dict, action: str, tenant_id: str) -> Any:
@@ -393,6 +431,17 @@ def _postprocess_invoke_payload(
     degraded_as_error: bool,
 ) -> Any:
     """第三段：响应后处理——degraded 翻译为失败 + 本体浏览置信度收口。"""
+    if (
+        action in _JONEX_WIKI_ENGINE_FAILURE_ACTIONS
+        and _all_jonex_wiki_engine_failed(payload)
+    ):
+        logger.error(
+            "Gateway jonex_wiki engine failure: action=%s tenant_id=%s",
+            action,
+            tenant_id,
+        )
+        raise McpToolError(code=_ERROR_INTERNAL, message="知识库服务暂不可用")
+
     # 降级信号对 AI 调用方有毒：空列表 + total=0 会被读成「库里没有数据」。
     # 启用了 degraded_as_error 的工具必须把它翻译回失败，对外行为与
     # Neo4j 异常直接返回 5xx 时一致。

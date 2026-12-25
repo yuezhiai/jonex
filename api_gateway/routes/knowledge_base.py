@@ -724,6 +724,9 @@ class ModelUpdateStartRequest(BaseModel):
 
 class ModelUpdateApplyRequest(BaseModel):
     knowledge_base_id: str = Field(..., min_length=1, max_length=128)
+    confirm_removed: bool = Field(default=False, description="确认草稿中的删除项")
+    confirm_modified: bool = Field(default=False, description="确认草稿中的修改项")
+    approved_changes: Optional[list[str]] = Field(default=None, description="逐项确认的 diff key 列表；提供时按勾选合并")
 
 
 @router.post("/documents/{document_id}/model-update", summary="发起模型更新（异步）")
@@ -864,7 +867,14 @@ async def apply_model_update(
     result = await _call_kb_capability(
         request,
         "apply_model_update",
-        {"knowledge_base_id": body.knowledge_base_id, "job_id": job_id},
+        {
+            "knowledge_base_id": body.knowledge_base_id,
+            "job_id": job_id,
+            "confirm_removed": body.confirm_removed,
+            "confirm_modified": body.confirm_modified,
+            **({"approved_changes": body.approved_changes}
+               if body.approved_changes is not None else {}),
+        },
     )
     return success_response(data=result)
 
@@ -2338,13 +2348,28 @@ async def get_wiki_source_change(
     return success_response(data=result)
 
 
+class WikiCellEditRequest(BaseModel):
+    op: str = Field(..., regex=r"^(add|replace|delete)$")
+    table_id: str = Field(..., min_length=1, max_length=256)
+    row: int = Field(..., ge=1, le=1048576)
+    column: int = Field(..., ge=1, le=16384)
+    expected: str = Field(..., max_length=32768)
+    value: str = Field("", max_length=32768)
+
+    class Config:
+        extra = "forbid"
+
+
 class WikiAuthoredArticleRequest(BaseModel):
+    operations: Optional[list[WikiCellEditRequest]] = Field(None, max_items=500)
     path: str = Field(..., min_length=1, max_length=512)
     title: str = Field(..., min_length=1, max_length=256)
     markdown: str = Field(..., max_length=512 * 1024)
     base_revision: str = Field(..., regex=r"^[a-f0-9]{64}$")
     expected_revision: int = Field(..., ge=0)
-    resolved_conflicts: list[str] = Field(default_factory=list, max_items=50)
+    resolved_conflicts: list[str] = Field(default_factory=list, max_items=200)
+    resolutions: dict[str,str] = Field(default_factory=dict)
+    intent: str = Field("correct",regex="^(correct|editorial|rule)$")
 
 
 class WikiAuthoredOutlineRequest(BaseModel):
@@ -2354,6 +2379,7 @@ class WikiAuthoredOutlineRequest(BaseModel):
 
 
 class WikiAuthoredPublishRequest(BaseModel):
+    only_selected: bool = False
     request_id: str = Field(..., regex=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
     base_revision: str = Field(..., regex=r"^[a-f0-9]{64}$")
     revisions: dict[str, int]
@@ -2363,6 +2389,65 @@ class WikiAuthoredPublishRequest(BaseModel):
 class WikiAuthoredRestoreRequest(BaseModel):
     base_revision: str = Field(..., regex=r"^[a-f0-9]{64}$")
     target_revision: str = Field(..., regex=r"^[a-f0-9]{64}$")
+
+
+class WikiGuideRequest(BaseModel):
+    operation: str = Field(..., regex="^(preview|list|save|delete)$")
+    kind: str = Field("review", regex="^(review|question)$")
+    prompt: str = Field("", max_length=1000)
+    guide_id: str = Field("", max_length=32)
+    base_revision: str = Field("", max_length=64)
+    path: str = Field("", max_length=512)
+    selection: str = Field("", max_length=1200)
+    draft: str | None = Field(None, max_length=524288)
+    issue_id: str = Field("", max_length=160)
+    digest: str = Field("", max_length=128)
+    state: str = Field("open", regex="^(open|deferred)$")
+
+    class Config:
+        extra = "forbid"
+
+
+@router.post("/wiki/authored-edit/guide", summary="按编辑要求核对已发布内容、试问草稿或管理个人核对提示")
+async def guide_wiki_review(request: Request, payload: WikiGuideRequest,
+                            knowledge_base_id: str = Query(..., max_length=128)):
+    result = await _call_kb_capability(request, "guide_wiki_review",
+        {"knowledge_base_id": knowledge_base_id, **_schema_payload(payload)}, retry_transport=False)
+    return success_response(data=result)
+
+
+class WikiDecisionRequest(BaseModel):
+    base_revision: str = Field(...,regex=r"^[a-f0-9]{64}$")
+    request_id: str = Field(...,regex=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+    decision: dict[str,Any]
+
+    class Config:
+        extra = "forbid"
+
+
+@router.get("/wiki/authored-edit/conflicts",summary="读取待核对项目及生效记录")
+async def get_wiki_conflicts(request: Request,knowledge_base_id: str=Query(...,max_length=128),
+        state: str=Query("open",regex="^(open|deferred|active|article|history)$"),
+        offset: int=Query(0,ge=0),limit: int=Query(30,ge=1,le=100)):
+    result=await _call_kb_capability(request,"get_wiki_conflicts",
+        dict(knowledge_base_id=knowledge_base_id,state=state,offset=offset,limit=limit))
+    return success_response(data=result)
+
+
+@router.post("/wiki/authored-edit/conflicts/preview",summary="预览事实核对影响")
+async def preview_wiki_decision(request: Request,payload: WikiDecisionRequest,
+                                knowledge_base_id: str=Query(...,max_length=128)):
+    result=await _call_kb_capability(request,"preview_wiki_decision",
+        {"knowledge_base_id":knowledge_base_id,**_schema_payload(payload)},retry_transport=False)
+    return success_response(data=result)
+
+
+@router.post("/wiki/authored-edit/conflicts/decide",summary="发布单项核对结果")
+async def publish_wiki_decision(request: Request,payload: WikiDecisionRequest,
+                                knowledge_base_id: str=Query(...,max_length=128)):
+    result=await _call_kb_capability(request,"publish_wiki_decision",
+        {"knowledge_base_id":knowledge_base_id,**_schema_payload(payload)},retry_transport=False)
+    return success_response(data=result)
 
 
 @router.get("/wiki/authored-edit/workspace", summary="读取 Wiki 编辑工作区")
@@ -2502,6 +2587,8 @@ async def get_wiki_outline(
         description="文档 ID：非空则返回该文档的页面子集与目录投影（文档详情页的 Wiki 界面）",
     ),
     bundle_sha: Optional[str] = Query(None, regex=r"^[a-f0-9]{64}$"),
+    view: Optional[str] = Query(None, max_length=16,
+                                description='视图：reader=只回阅读器需要的 article/table 页与精简字段'),
 ):
     """返回目录（未生成时 outline=null）与扁平页面清单（阅读页/搜索/链接校验共用）。"""
     payload: dict[str, Any] = {"knowledge_base_id": knowledge_base_id}
@@ -2509,6 +2596,8 @@ async def get_wiki_outline(
         payload["bundle_sha"] = bundle_sha
     if document_id:
         payload["document_id"] = document_id
+    if view:
+        payload["view"] = view
     result = await _call_kb_capability(request, "get_wiki_outline", payload)
     return success_response(data=result)
 
@@ -2722,6 +2811,11 @@ async def save_llm_wiki_schema(
         request, "save_llm_wiki_schema", payload,
     )
     return success_response(data=result)
+
+
+@router.post("/llm-wiki/schema/preview", summary="预览 Wiki 内容编排，不保存或生成")
+async def preview_wiki_composition(request: Request, payload: dict[str, Any] = Body(...)):
+    return success_response(data=await _call_kb_capability(request, "preview_wiki_composition", payload))
 
 
 @router.post("/llm-wiki/schema/apply", summary="同步 LLM-Wiki Schema 到 OpenKB 引擎")
@@ -3447,14 +3541,72 @@ async def set_ontology_alignment_status(
 async def export_ontology_compiled_schema_yaml(
     request: Request,
     knowledge_base_id: str = Query(..., description="知识库 ID"),
+    profile: str | None = Query(default="release", description="交换包 profile（缺省 release = V3）"),
 ):
     """将当前知识库的 compiled schema 导出为 YAML 文本。
 
-    返回 JSON: { filename, yaml_text, warnings }。
-    yaml_text 是完整的 YAML 字符串，可直接保存为 .yaml 文件。
+    返回 JSON: { filename, yaml_text, warnings, ...V3 回执字段 }；
+    缺省 ``profile=release`` 返回 V3 交换包；legacy 仅保留给内部兼容路径。
     """
+    payload = {"knowledge_base_id": knowledge_base_id}
+    if profile:
+        payload["profile"] = profile
     result = await _call_kb_capability(
-        request, "export_compiled_schema_yaml", {"knowledge_base_id": knowledge_base_id},
+        request, "export_compiled_schema_yaml", payload,
+    )
+    return success_response(data=result)
+
+
+@router.get("/ontology/compiled-schema/history", summary="查看 compiled schema 保存历史")
+async def list_compiled_schema_history(
+    request: Request,
+    knowledge_base_id: str = Query(..., min_length=1, max_length=128),
+    data_source_id: str | None = Query(default=None),
+    limit: int = Query(default=20, ge=1, le=50),
+):
+    payload = {"knowledge_base_id": knowledge_base_id, "limit": limit}
+    if data_source_id:
+        payload["data_source_id"] = data_source_id
+    result = await _call_kb_capability(
+        request, "list_compiled_schema_snapshots", payload,
+    )
+    return success_response(data=result)
+
+
+@router.get("/ontology/compiled-schema/history/{snapshot_id}", summary="查看 compiled schema 历史快照详情")
+async def get_compiled_schema_history_snapshot(
+    request: Request,
+    snapshot_id: str,
+    knowledge_base_id: str = Query(..., min_length=1, max_length=128),
+):
+    result = await _call_kb_capability(
+        request, "get_compiled_schema_snapshot",
+        {"knowledge_base_id": knowledge_base_id, "snapshot_id": snapshot_id},
+    )
+    return success_response(data=result)
+
+
+@router.post("/ontology/compiled-schema/history/{snapshot_id}/restore", summary="回滚 compiled schema 到历史快照")
+async def restore_compiled_schema_history_snapshot(
+    request: Request,
+    snapshot_id: str,
+    payload: dict = Body(...),
+):
+    result = await _call_kb_capability(
+        request, "restore_compiled_schema_snapshot",
+        {**payload, "snapshot_id": snapshot_id},
+    )
+    return success_response(data=result)
+
+
+@router.post("/ontology/compiled-schema/identity-migrate", summary="为 compiled schema 生成并持久化稳定身份 id")  # [jonex]
+async def migrate_ontology_compiled_schema_identity(
+    request: Request,
+    payload: dict = Body(...),
+):
+    """显式身份迁移：为缺少稳定 id 的存量条目生成 id（支持 dry_run 预览）。"""
+    result = await _call_kb_capability(
+        request, "migrate_compiled_schema_identity", payload,
     )
     return success_response(data=result)
 
@@ -4572,6 +4724,7 @@ async def evolution_seed_corpus(request: Request, payload: dict = Body(...)):
 async def get_abstract_schema(
     request: Request,
     knowledge_base_id: str = Query(..., min_length=1, max_length=128, description="知识库 ID"),
+    publish_view: bool = Query(default=False, description="OB 发布对账视图（结构化关闭时返回 compiled TBox）"),
 ):
     """读该知识库的抽象 schema。
 
@@ -4589,8 +4742,22 @@ async def get_abstract_schema(
     但库里的对齐**不会**被改动（决策 7：标脏 + 提示，不自动改）。
     """
     result = await _call_kb_capability(
-        request, "get_abstract_schema", {"knowledge_base_id": knowledge_base_id},
+        request, "get_abstract_schema", {
+            "knowledge_base_id": knowledge_base_id,
+            **({"publish_view": True} if publish_view else {}),
+        },
     )
+    return success_response(data=result)
+
+
+@router.post("/ontology/abstract-schema/merge", summary="模块级合并抽象 schema")
+async def merge_abstract_schema(request: Request, payload: dict = Body(...)):
+    """模块级合并（dry_run 预检 / 提交需 expected_schema_version 乐观锁）。
+
+    请求体：{knowledge_base_id, module_id, schema, status, dry_run,
+    expected_schema_version, adopt_module}。
+    """
+    result = await _call_kb_capability(request, "merge_abstract_schema", payload)
     return success_response(data=result)
 
 
@@ -4978,10 +5145,15 @@ async def delete_ontology_axiom(
     request: Request,
     axiom_key: str,
     knowledge_base_id: str = Query(..., min_length=1, max_length=128, description="知识库 ID"),
+    force: bool = Query(False, description="强制删除（忽略规则校验新增 Violation）"),
 ):
     result = await _call_kb_capability(
         request, "delete_ontology_axiom",
-        {"knowledge_base_id": knowledge_base_id, "axiom_key": axiom_key},
+        {
+            "knowledge_base_id": knowledge_base_id,
+            "axiom_key": axiom_key,
+            "force": force,
+        },
     )
     return success_response(data=result)
 
@@ -5472,9 +5644,21 @@ async def set_reasoning_rule_enabled(
 ):
     body = dict(payload or {})
     body["rule_key"] = rule_key
-    # 旧 enabled 布尔映射为新 status 两态（显式 status 优先）
+    # 旧 enabled 布尔映射为新 status 两态（显式 status 优先）；字符串按布尔语义解析。
     if "status" not in body and "enabled" in body:
-        body["status"] = "active" if body.get("enabled") else "inactive"
+        raw_enabled = body.get("enabled")
+        if isinstance(raw_enabled, bool):
+            enabled_flag = raw_enabled
+        elif isinstance(raw_enabled, str) and raw_enabled.strip().lower() in {
+            "true", "1", "yes", "on", "false", "0", "no", "off",
+        }:
+            enabled_flag = raw_enabled.strip().lower() in {"true", "1", "yes", "on"}
+        else:
+            raise InvalidParameterError(
+                message="enabled 必须是布尔值",
+                details={"field": "enabled"},
+            )
+        body["status"] = "active" if enabled_flag else "inactive"
     result = await _call_kb_capability(request, "set_reasoning_rule_status", body)
     return success_response(data=result)
 

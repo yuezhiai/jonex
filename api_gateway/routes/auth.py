@@ -129,6 +129,12 @@ async def refresh(request: Request):
     return await _proxy_auth(request, "refresh")
 
 
+@router.post("/step-up")
+async def step_up(request: Request):
+    """代理到 Sidecar POST /auth/step-up（高危管理操作重新认证）"""
+    return await _proxy_auth(request, "step-up")
+
+
 @router.post("/login-ticket")
 async def login_ticket(request: Request):
     """代理到 Sidecar POST /auth/login-ticket"""
