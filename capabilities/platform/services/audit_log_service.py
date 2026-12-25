@@ -11,6 +11,8 @@ from typing import Any, Dict, List, Optional, Sequence
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from jonex_core.common.audit_resource_enricher import ResourceNameEnricher
+from jonex_core.common.exceptions import InvalidParameterError
+from jonex_core.common.i18n import translate
 from jonex_core.common.logger import get_logger
 from jonex_core.common.tenant import require_tenant
 
@@ -19,9 +21,15 @@ from capabilities.platform.dtos.misc import (
     AuditLogListResponse,
     AuditLogResponse,
 )
+from capabilities.platform.models.audit_action_groups import (
+    GROUP_CODES,
+    list_action_groups as list_action_group_defs,
+)
 from capabilities.platform.models.audit_enums import AuditAction, LogLevel, LogType, Outcome, ResourceType
+from jonex_core.common.audit_enums import is_high_risk_audit_action
 from capabilities.platform.repository.audit_log_repository import AuditLogRepository
 from capabilities.platform.services.audit_log_sink import get_audit_log_sink
+from capabilities.platform.services.high_risk_alert import deliver_high_risk_alert
 
 logger = get_logger(__name__)
 
@@ -38,6 +46,22 @@ SENSITIVE_PATTERN = re.compile(
 )
 
 MAX_BODY_BYTES = 8 * 1024  # 8KB 截断
+
+
+def _validate_action_group(action_group: Optional[str]) -> Optional[str]:
+    """校验动作大类筛选值：非法/空串一律 fail-closed，不回落为全部操作。"""
+    if action_group is None:
+        return None
+    if action_group not in GROUP_CODES:
+        raise InvalidParameterError(
+            message=translate(
+                "err.audit.invalid_action_group",
+                params={"group": str(action_group)[:64]},
+                fallback="不支持的操作大类",
+            ),
+            details={"field": "action_group", "reason": "invalid_group"},
+        )
+    return action_group
 
 
 def _sanitize_params(params: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -76,6 +100,8 @@ def _derive_log_level(entry: dict) -> str:
     outcome = entry.get("outcome", Outcome.SUCCESS)
     if outcome == Outcome.FAILED or outcome == Outcome.FAILED.value:
         return LogLevel.ERROR.value
+    if is_high_risk_audit_action(entry.get("action")):
+        return LogLevel.WARN.value
     return LogLevel.INFO.value
 
 
@@ -129,7 +155,8 @@ def _build_audit_dict(
         "error_message": error_message,
         "error_stack": error_stack,
         "trace_id": trace_id,
-        "log_level": log_level or _derive_log_level({"outcome": outcome}),
+        "log_level": log_level
+        or _derive_log_level({"action": action, "outcome": outcome}),
         "key_id": key_id,
         "key_prefix": key_prefix,
     }
@@ -186,12 +213,15 @@ class AuditLogService:
         key_id: Optional[str] = None,
         key_prefix: Optional[str] = None,
         sync: bool = False,
+        strict: bool = False,
     ):
         """记录租户审计事件
 
         Args:
             tenant_id: 租户 ID（必须为合法租户）
             sync: 是否同步直写（强审计事件应使用 True）
+            strict: 同步写入失败时是否向上抛出（``emit_audit_strict`` 使用，
+                fail-closed 由调用方回滚业务事务）
         """
         require_tenant(tenant_id)
         entry = _build_audit_dict(
@@ -219,9 +249,10 @@ class AuditLogService:
             key_prefix=key_prefix,
         )
         if sync:
-            await self._write_sync(entry)
+            await self._write_sync(entry, strict=strict)
         else:
             self.sink.put(entry)
+        deliver_high_risk_alert(entry)
 
     async def record_system(
         self,
@@ -285,15 +316,19 @@ class AuditLogService:
             key_prefix=key_prefix,
         )
         if sync:
-            await self._write_sync(entry)
+            await self._write_sync(entry, strict=False)
         else:
             self.sink.put(entry)
+        deliver_high_risk_alert(entry)
 
-    async def ingest_batch(self, entries: List[Dict[str, Any]]):
+    async def ingest_batch(self, entries: List[Dict[str, Any]], *, strict: bool = False):
         """批量投递（供 ingest 接口调用）
 
         ingest / remote 转发路径不经过 record()，需在此统一脱敏、截断并补默认值。
         无合法租户的条目转为系统事件（log_type=SYSTEM）落库，而非直接丢弃。
+
+        ``strict=True`` 时逐条同步写库，任一写入失败即抛出，供
+        ``emit_audit_strict`` 的远程调用方实现 fail-closed；默认仍走异步入队。
         """
         for entry in entries:
             entry = dict(entry)
@@ -321,12 +356,20 @@ class AuditLogService:
                 entry["log_level"] = (
                     LogLevel.ERROR.value
                     if entry.get("outcome") == Outcome.FAILED.value
-                    else LogLevel.INFO.value
+                    else (
+                        LogLevel.WARN.value
+                        if is_high_risk_audit_action(entry.get("action"))
+                        else LogLevel.INFO.value
+                    )
                 )
-            self.sink.put(entry)
+            if strict:
+                await self._write_sync(entry, strict=True)
+            else:
+                self.sink.put(entry)
+            deliver_high_risk_alert(entry)
 
-    async def _write_sync(self, entry: dict):
-        """同步直写数据库"""
+    async def _write_sync(self, entry: dict, *, strict: bool = False):
+        """同步直写数据库；``strict=True`` 时写失败向上抛出。"""
         if self.session is None:
             raise RuntimeError("同步直写需要 AsyncSession")
         try:
@@ -335,6 +378,8 @@ class AuditLogService:
             await self.session.flush()
         except Exception:
             logger.exception("审计日志同步直写失败")
+            if strict:
+                raise
 
     # ===== 查询 =====
 
@@ -358,6 +403,7 @@ class AuditLogService:
         tenant_id: str,
         log_type: Optional[str] = None,
         action: Optional[str] = None,
+        action_group: Optional[str] = None,
         outcome: Optional[str] = None,
         service_name: Optional[str] = None,
         user_id: Optional[int] = None,
@@ -373,6 +419,7 @@ class AuditLogService:
     ) -> AuditLogListResponse:
         """分页查询租户审计日志"""
         require_tenant(tenant_id)
+        action_group = _validate_action_group(action_group)
         offset = (page - 1) * page_size
         st = self._to_naive_datetime(start_time) if start_time else None
         et = self._to_naive_datetime(end_time) if end_time else None
@@ -381,6 +428,7 @@ class AuditLogService:
             tenant_id=tenant_id,
             log_type=log_type,
             action=action,
+            action_group=action_group,
             outcome=outcome,
             service_name=service_name,
             user_id=user_id,
@@ -398,6 +446,7 @@ class AuditLogService:
             tenant_id=tenant_id,
             log_type=log_type,
             action=action,
+            action_group=action_group,
             outcome=outcome,
             service_name=service_name,
             user_id=user_id,
@@ -415,6 +464,7 @@ class AuditLogService:
             log.resource_label = self._build_resource_label(
                 item.action, item.resource
             )
+            log.is_high_risk = is_high_risk_audit_action(item.action)
             items_with_label.append(log)
 
         # 资源名称富化
@@ -433,7 +483,9 @@ class AuditLogService:
         log = await self.repo.get_by_id_with_detail(log_id)
         if not log or log.tenant_id != tenant_id:
             return None
-        return AuditLogDetailResponse.from_orm(log)
+        detail = AuditLogDetailResponse.from_orm(log)
+        detail.is_high_risk = is_high_risk_audit_action(log.action)
+        return detail
 
     async def query_system_events(
         self,
@@ -469,6 +521,7 @@ class AuditLogService:
             log.resource_label = self._build_resource_label(
                 item.action, item.resource
             )
+            log.is_high_risk = is_high_risk_audit_action(item.action)
             items_with_label.append(log)
 
         # 资源名称富化
@@ -482,6 +535,74 @@ class AuditLogService:
         )
 
     # ===== 清理 =====
+
+    async def archive_and_cleanup(
+        self,
+        retention_days: int = 90,
+        cold_retention_days: int = 365,
+    ) -> tuple[int, int]:
+        """热表到期记录归档到冷表，并清理超过冷保留期的数据。
+
+        返回 ``(archived, purged)``。热/冷保留期 <=0 分别表示不归档/不清理。
+        """
+        if self.repo is None:
+            raise RuntimeError("archive_and_cleanup 需要 AsyncSession")
+        archived = await self.repo.archive_expired(retention_days)
+        purged = await self.repo.delete_cold_expired(cold_retention_days)
+        return archived, purged
+
+    async def export_rows(
+        self,
+        tenant_id: str,
+        *,
+        include_cold: bool = True,
+        limit: int = 10000,
+        log_type: Optional[str] = None,
+        action: Optional[str] = None,
+        action_group: Optional[str] = None,
+        outcome: Optional[str] = None,
+        service_name: Optional[str] = None,
+        user_id: Optional[int] = None,
+        keyword: Optional[str] = None,
+        resource: Optional[str] = None,
+        resource_id: Optional[str] = None,
+        key_id: Optional[str] = None,
+        key_prefix: Optional[str] = None,
+        start_time: Optional[str] = None,
+        end_time: Optional[str] = None,
+    ) -> list[AuditLogResponse]:
+        """按筛选条件导出租户审计日志（含冷存储），按时间倒序最多 limit 条。"""
+        require_tenant(tenant_id)
+        action_group = _validate_action_group(action_group)
+        if self.repo is None:
+            raise RuntimeError("export_rows 需要 AsyncSession")
+        st = self._to_naive_datetime(start_time) if start_time else None
+        et = self._to_naive_datetime(end_time) if end_time else None
+        rows = await self.repo.list_for_export(
+            tenant_id=tenant_id,
+            include_cold=include_cold,
+            limit=limit,
+            log_type=log_type,
+            action=action,
+            action_group=action_group,
+            outcome=outcome,
+            service_name=service_name,
+            user_id=user_id,
+            keyword=keyword,
+            resource=resource,
+            resource_id=resource_id,
+            key_id=key_id,
+            key_prefix=key_prefix,
+            start_time=st,
+            end_time=et,
+        )
+        items = []
+        for row in rows:
+            log = AuditLogResponse.from_orm(row)
+            log.resource_label = self._build_resource_label(row.action, row.resource)
+            log.is_high_risk = is_high_risk_audit_action(row.action)
+            items.append(log)
+        return items
 
     async def cleanup_expired(self, retention_days: int = 90) -> int:
         """删除超过保留天数的过期审计日志，返回删除条数。
@@ -509,6 +630,10 @@ class AuditLogService:
             {"action": action, **AuditAction.get_labels(action)}
             for action in actions
         ]
+
+    async def list_action_groups(self) -> list[dict[str, str]]:
+        """返回审计动作大类静态定义（供前端操作筛选下拉使用）。"""
+        return list_action_group_defs()
 
     async def list_resource_types(self, tenant_id: str) -> list[dict[str, str]]:
         """获取当前租户所有已使用的资源类型及其中英文标签。

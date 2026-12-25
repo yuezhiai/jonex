@@ -121,12 +121,14 @@ class AuditRetentionScheduler:
                 if not first_run:
                     await asyncio.sleep(self._interval)
                 first_run = False
-                deleted, retention_days = await self.run_once()
-                if deleted > 0:
+                archived, purged, hot_days, cold_days = await self.run_once()
+                if archived > 0 or purged > 0:
                     logger.info(
-                        "[AuditRetention] 本轮删除 %d 条过期审计日志", deleted
+                        "[AuditRetention] 本轮归档 %d 条、清理冷存 %d 条",
+                        archived,
+                        purged,
                     )
-                    self._emit_purge_audit(deleted, retention_days)
+                    self._emit_purge_audit(archived, purged, hot_days, cold_days)
             except asyncio.CancelledError:
                 raise
             except Exception:  # 一轮失败不该让循环死掉，下一轮接着来
@@ -136,22 +138,27 @@ class AuditRetentionScheduler:
 
     # ── 一轮 ──────────────────────────────────────────────
 
-    async def run_once(self) -> Tuple[int, int]:
-        """跑一轮清理，返回 ``(删除条数, 保留天数)``。单测直接调，不必等定时器。
+    async def run_once(self) -> Tuple[int, int, int, int]:
+        """跑一轮归档与清理，返回 ``(归档条数, 冷存清理条数, 热保留天数, 冷保留天数)``。
 
-        ``retention_days`` 只在这里读一次：清理与随后的系统审计共用同一个值，
-        避免配置在中途变化导致「删了 90 天、审计写了 30 天」。
+        热表超过 ``AUDIT_RETENTION_DAYS`` 的记录先迁入 ``audit_logs_cold``，
+        冷表超过 ``AUDIT_COLD_RETENTION_DAYS`` 的记录再物理删除。配置在本轮
+        只读一次，归档/清理与随后的系统审计共用同一组值。
 
         ⚠️ 无分布式互斥，假定单副本（见模块 docstring）。
         """
-        days = int(get_config().AUDIT_RETENTION_DAYS)
+        config = get_config()
+        hot_days = int(config.AUDIT_RETENTION_DAYS)
+        cold_days = int(getattr(config, "AUDIT_COLD_RETENTION_DAYS", 365))
         async with self._session_factory() as session:
             service = self._service_factory(session)
-            deleted = await service.cleanup_expired(days)
-        return deleted, days
+            archived, purged = await service.archive_and_cleanup(hot_days, cold_days)
+        return archived, purged, hot_days, cold_days
 
     @staticmethod
-    def _emit_purge_audit(deleted: int, retention_days: int) -> None:
+    def _emit_purge_audit(
+        archived: int, purged: int, hot_days: int, cold_days: int
+    ) -> None:
         """写一条系统审计（无租户，``record_system``）。调度失败不影响清理。"""
         schedule_emit(
             {
@@ -162,8 +169,10 @@ class AuditRetentionScheduler:
                 "outcome": "SUCCESS",
                 "service_name": "platform",
                 "request_params": {
-                    "deleted": deleted,
-                    "retention_days": retention_days,
+                    "archived": archived,
+                    "purged": purged,
+                    "retention_days": hot_days,
+                    "cold_retention_days": cold_days,
                 },
             }
         )

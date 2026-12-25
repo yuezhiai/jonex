@@ -20,6 +20,14 @@ from capabilities.platform.services.admin_role_guard import (
     assert_can_assign_roles,
     find_admin_role_ids,
 )
+from capabilities.platform.services.tenant_admin_audit import (
+    TENANT_ADMIN_GRANT_ACTION,
+    TENANT_ADMIN_REVOKE_ACTION,
+    record_tenant_admin_change,
+)
+from capabilities.platform.services.open_api_key_internal_client import (
+    mark_open_api_keys_for_review,
+)
 from jonex_core.security.user_auth import get_user_auth
 from capabilities.platform.dtos.platform import (
     UserCreateRequest,
@@ -51,23 +59,21 @@ class UserService:
     ) -> None:
         """用户停用 / 软删 / 角色变更后，把其创建的开放 API Key 标记待复核。
 
-        失败不阻塞主流程（与审计同口径）：Key 复核是治理动作，不能因为标记
-        失败就回滚停用或角色变更。逐请求重算授权不在此处做，见
+        开放 API Key 已迁到业务领域能力（business.business_domain.v1），经其内部端点联动；失败不阻塞主流程
+        （与审计同口径）：Key 复核是治理动作，不能因为标记失败就回滚停用或
+        角色变更。逐请求重算授权不在此处做，见业务领域能力
         ``OpenApiKeyService.mark_operator_keys_needs_review``。
         """
         if not username:
             return
         try:
-            from capabilities.platform.services.open_api_key_service import (
-                OpenApiKeyService,
-            )
-
-            await OpenApiKeyService(self.session).mark_operator_keys_needs_review(
-                tenant_id, username
-            )
-        except Exception:
-            logger.exception(
-                "开放 API Key 待复核标记失败: username=%s", username
+            await mark_open_api_keys_for_review(tenant_id, username)
+        except Exception as exc:  # noqa: BLE001 - 标记失败不阻塞用户主流程
+            logger.warning(
+                "开放 API Key 待复核标记失败（不阻塞用户操作）: username=%s, error=%s",
+                username,
+                exc,
+                exc_info=True,
             )
 
     async def create(self, tenant_id: str, req: UserCreateRequest) -> UserResponse:
@@ -347,6 +353,8 @@ class UserService:
         user_id: int,
         role_ids: list[int],
         operator_permissions: set[str] | None = None,
+        operator_profile: dict | None = None,
+        trigger: str = "user_roles_update",
     ) -> None:
         tenant_id = require_tenant(tenant_id)
         user = await self.repo.get_by_id(user_id, tenant_id)
@@ -356,6 +364,7 @@ class UserService:
         )  # 原消息: 用户不存在: {user_id}
 
         normalized_role_ids = list(dict.fromkeys(role_ids))
+        before_role_ids = list(await self.user_role_repo.get_role_ids(tenant_id, user_id))
         for role_id in normalized_role_ids:
             role = await self.role_repo.get_by_id(role_id, tenant_id)
             if not role or role.is_deleted:
@@ -374,6 +383,13 @@ class UserService:
                 self.session, tenant_id, normalized_role_ids, operator_permissions
             )
 
+        before_admin_role_ids = await find_admin_role_ids(
+            self.session, tenant_id, before_role_ids
+        )
+        after_admin_role_ids = await find_admin_role_ids(
+            self.session, tenant_id, normalized_role_ids
+        )
+
         await self.user_role_repo.set_roles(tenant_id, user_id, normalized_role_ids)
         logger.info(f"设置用户角色: user_id={user_id}, roles={normalized_role_ids}")
 
@@ -383,6 +399,28 @@ class UserService:
         # 角色变更可能收窄该用户可分配的空间 / 知识库范围：其历史 Key 的授权
         # 不再有「授出时合规」的保证，统一标记待复核（管理员确认保留或收窄）。
         await self._mark_open_api_keys_for_review(tenant_id, user.username)
+
+        before_admin = bool(before_admin_role_ids)
+        after_admin = bool(after_admin_role_ids)
+        if before_admin != after_admin:
+            await record_tenant_admin_change(
+                self.session,
+                tenant_id,
+                action=(
+                    TENANT_ADMIN_GRANT_ACTION if after_admin else TENANT_ADMIN_REVOKE_ACTION
+                ),
+                resource="user",
+                resource_id=user_id,
+                operator=operator_profile,
+                details={
+                    "trigger": trigger,
+                    "target_user_id": user_id,
+                    "target_username": user.username,
+                    "role_ids": normalized_role_ids,
+                    "before_admin_role_ids": before_admin_role_ids,
+                    "after_admin_role_ids": after_admin_role_ids,
+                },
+            )
 
     async def list_all_users(self) -> list:
         """跨租户查询所有用户（管理员视角）。返回 UserResponse 列表。"""

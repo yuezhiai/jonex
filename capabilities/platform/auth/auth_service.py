@@ -700,6 +700,24 @@ class AuthService:
             ),
         )
 
+    async def verify_step_up_password(
+        self,
+        tenant_id: str,
+        user_id: int,
+        password: str,
+    ) -> None:
+        """校验当前用户密码（步进认证专用）；失败统一按凭据错误拒绝。"""
+        tenant_id = require_tenant(tenant_id)
+        user = await self.user_repo.get_by_id(user_id, tenant_id)
+        if (
+            not user
+            or int(getattr(user, "status", 0) or 0) != 1
+            or not self.user_auth.verify_password(
+                password or "", getattr(user, "password_hash", None)
+            )
+        ):
+            raise InvalidCredentialsError()
+
     async def me(self, token: str) -> UserInfo:
         payload = self.user_auth.decode_token(token)
         impersonated = bool(payload.get("impersonated"))
@@ -1401,7 +1419,10 @@ class AuthService:
         }
 
     async def logout(
-        self, refresh_token: str, id_token_hint: Optional[str] = None
+        self,
+        refresh_token: str,
+        id_token_hint: Optional[str] = None,
+        client_ip: Optional[str] = None,
     ) -> Optional[str]:
         """登出：吊销本地 refresh 家族 + 产出 Keycloak RP-initiated logout URL。
 
@@ -1410,7 +1431,10 @@ class AuthService:
         1. **本地吊销（安全底线，必做）**：解析 refresh token 的 iss/sub 反查租户+用户，
            吊销该用户所有 refresh 家族。幂等降级 —— 解码失败 / 缺 iss/sub / issuer 无法
            映射 / 用户不存在时静默返回（logout 不抛 500，只 log warning）。
-        2. **结束 Keycloak 侧 SSO 会话**：产出 ``end_session_endpoint`` URL，由路由层
+        2. **记录登出审计**：Keycloak SSO 会话在本地吊销后写 ``auth.logout``；
+           本地密码登录的 HS256 refresh token 无 iss，先验签并确认 type=refresh，
+           解析出租户/用户后同样写 ``auth.logout``（该 token 无服务端 Keycloak 会话可结束）。
+        3. **结束 Keycloak 侧 SSO 会话**：产出 ``end_session_endpoint`` URL，由路由层
            交给浏览器跳转。只做本地吊销不清 Keycloak cookie 是「假登出」——浏览器残留的
            ``KEYCLOAK_IDENTITY`` / ``KEYCLOAK_SESSION`` 会让下一次 authorize 在用户无感
            的情况下重新签发 code，静默登回原用户（无法切换账号）。
@@ -1444,7 +1468,7 @@ class AuthService:
         sub = claims.get("sub")
         sid = claims.get("sid")
         if not issuer:
-            logger.warning("logout refresh token 缺 iss，静默返回")
+            await self._logout_local(refresh_token, client_ip)
             return None
 
         try:
@@ -1468,6 +1492,12 @@ class AuthService:
 
         # 1) 本地吊销先行：无论后续能否产出 SSO 登出 URL，本地会话都必须已失效。
         await self.revoke_user_sessions(tenant_id, user.id)
+        await self._record_logout_audit(
+            tenant_id,
+            user=user,
+            client_ip=client_ip,
+            auth_type="sso",
+        )
 
         # 2) 构造 Keycloak 侧登出 URL（纯函数）。失败只降级，不影响已完成的本地吊销。
         from jonex_core.common.realm_util import realm_name_for_tenant
@@ -1491,6 +1521,79 @@ class AuthService:
 
         logger.info("logout 完成本地吊销并产出 SSO 登出 URL: tenant=%s", tenant_id)
         return url
+
+    async def _logout_local(
+        self, refresh_token: str, client_ip: Optional[str]
+    ) -> None:
+        """处理本地 HS256 refresh token 的登出审计。
+
+        本地密码登录签发的 refresh token 无 iss；先验签并确认 type=refresh，
+        身份信息才可信。无效 token / 缺少租户或用户标识时静默返回；用户已删除时
+        仍按 token 内的身份记录审计，避免登出无痕。
+        """
+        try:
+            payload = self.user_auth.decode_token(refresh_token)
+        except JonexException as exc:
+            logger.warning("logout 本地 refresh token 无效，静默返回: %s", exc)
+            return
+        if payload.get("type") != "refresh":
+            logger.warning("logout 本地 token 非 refresh 类型，静默返回")
+            return
+        try:
+            tenant_id = require_tenant(payload.get("tenant_id"))
+            user_id = int(payload.get("sub"))
+        except (JonexException, TypeError, ValueError) as exc:
+            logger.warning("logout 本地 refresh token 缺少租户或用户标识，静默返回: %s", exc)
+            return
+
+        try:
+            user = await self.user_repo.get_by_id(user_id, tenant_id)
+        except Exception:  # noqa: BLE001 - 查询失败不阻塞登出
+            logger.exception(
+                "logout 查询本地用户失败: tenant=%s user_id=%s", tenant_id, user_id
+            )
+            user = None
+        username = (user.username if user is not None else None) or (
+            str(payload.get("username")) if payload.get("username") else None
+        )
+        await self._record_logout_audit(
+            tenant_id,
+            user=user,
+            user_id=user_id,
+            username=username,
+            client_ip=client_ip,
+            auth_type="local",
+        )
+
+    async def _record_logout_audit(
+        self,
+        tenant_id: str,
+        *,
+        user: Optional[User],
+        client_ip: Optional[str],
+        auth_type: str,
+        user_id: Optional[int] = None,
+        username: Optional[str] = None,
+    ) -> None:
+        """记录用户主动登出审计（同步直写，失败降级不阻塞登出）。"""
+        try:
+            from capabilities.platform.services.audit_log_service import AuditLogService
+
+            svc = AuditLogService(self.session)
+            await svc.record(
+                tenant_id=tenant_id,
+                log_type="LOGIN",
+                action="auth.logout",
+                outcome="SUCCESS",
+                service_name="platform",
+                user_id=user.id if user is not None else user_id,
+                username=user.username if user is not None else username,
+                ip=client_ip,
+                request_params={"auth_type": auth_type},
+                sync=True,
+            )
+        except Exception:
+            logger.exception("记录登出审计日志失败（不影响登出流程）")
 
     async def revoke_user_sessions(self, tenant_id: str, user_id: int) -> None:
         """吊销用户所有已登录会话（refresh 家族），账号停用 / SLO 共用。

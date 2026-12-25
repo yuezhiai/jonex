@@ -18,7 +18,6 @@ from fastapi import APIRouter, Body, Depends, Path, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from jonex_core.common.database import get_db
-from jonex_core.common.open_api_base_url import OPEN_API_PUBLIC_BASE_URL_HEADER
 from jonex_core.common.response import success_response
 from jonex_core.common.tenant import extract_tenant_id
 from jonex_core.security.permission import require_permission
@@ -87,15 +86,8 @@ async def get_mcp_service_detail(
     ``ResourceNotFoundError``（404），不透露服务是否存在于其它空间。
     """
     tenant_id = extract_tenant_id(request)
-    request_base_url = (
-        request.headers.get(OPEN_API_PUBLIC_BASE_URL_HEADER)
-        if request is not None
-        else None
-    )
     svc = McpServiceService(db)
-    result = await svc.get_service_detail(
-        tenant_id, service_id, space_id, request_base_url=request_base_url
-    )
+    result = await svc.get_service_detail(tenant_id, service_id, space_id)
     return success_response(
         data=result.dict(),
         message="查询成功",

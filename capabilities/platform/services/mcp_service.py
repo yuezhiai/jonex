@@ -28,7 +28,6 @@ from capabilities.platform.models.mcp_key import McpKey
 from capabilities.platform.repository.mcp_key_repository import (
     McpKeyServiceMappingRepository,
 )
-from capabilities.platform.repository.open_api_key_repository import OpenApiKeyRepository
 from capabilities.platform.repository.mcp_service_repository import (
     McpServiceRepository,
     SYSTEM_SERVICE_DESCRIPTION,
@@ -37,6 +36,9 @@ from capabilities.platform.repository.mcp_service_repository import (
     SYSTEM_SERVICE_TOOL,
 )
 from capabilities.platform.services.open_api_access import build_api_access_info
+from capabilities.platform.services.open_api_key_internal_client import (
+    get_authorized_open_api_key_count,
+)
 from capabilities.platform.services.tool_description_policy import (
     ToolDescriptionViolation,
     validate_tool_description,
@@ -277,7 +279,6 @@ class McpServiceService:
         tenant_id: str,
         service_id: str,
         space_id: str,
-        request_base_url: str | None = None,
     ) -> McpServiceDetailResponse:
         """查询单个领域服务详情（跨 schema 聚合）。
 
@@ -286,13 +287,10 @@ class McpServiceService:
 
         平台内置「知识写入」系统条目不在 ``knowledge_base.services`` 中，空间
         隔离下同样按「不存在」处理（404），不再走特殊路由。
-
-        ``request_base_url`` 为网关透传的当前请求公开基址（请求头
-        ``X-Open-Api-Public-Base-Url``），仅作为配置缺失时的最低优先级回落。
         """
         tenant_id = require_tenant(tenant_id)
         space_id = self._require_space_id(space_id)
-        base_url = resolve_open_api_base_url(request_base_url)
+        base_url = resolve_open_api_base_url()
 
         row = await self.repo.get_service_detail(tenant_id, service_id, space_id)
         if not row:
@@ -407,9 +405,11 @@ class McpServiceService:
         mcp_count = sum(
             1 for key, _level in rows if McpKey._derive_status(key) == "active"
         )
-        open_api_count = await OpenApiKeyRepository(
-            self.session
-        ).count_active_by_service(tenant_id, service_id)
+        # 开放 API Key 已迁到业务领域能力（business.business_domain.v1），经内部端点统计指定服务的已授权数量；
+        # 原进程内查询无 0 兜底，失败直接上抛，这里保持一致不做静默降级。
+        open_api_count = await get_authorized_open_api_key_count(
+            tenant_id, service_id
+        )
         return AuthorizedKeySummaryResponse(
             mcp_key_count=mcp_count,
             open_api_key_count=open_api_count,

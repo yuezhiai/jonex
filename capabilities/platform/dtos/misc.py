@@ -2,9 +2,9 @@ from datetime import datetime
 from typing import Any, Optional
 
 try:
-    from pydantic.v1 import BaseModel, Field
+    from pydantic.v1 import BaseModel, Field, validator
 except ImportError:
-    from pydantic import BaseModel, Field
+    from pydantic import BaseModel, Field, validator
 
 
 # ============ 租户管理 ============
@@ -106,7 +106,13 @@ class AuditLogResponse(BaseModel):
     path: Optional[str] = None
     key_id: Optional[str] = None
     key_prefix: Optional[str] = None
+    #: 高危动作标识（服务端按静态白名单派生；前端用于高危告警展示）
+    is_high_risk: Optional[bool] = None
     created_at: Optional[datetime] = None
+
+    @validator("is_high_risk", pre=True, always=True)
+    def _coerce_high_risk(cls, value):
+        return value if isinstance(value, bool) else None
 
     class Config:
         orm_mode = True

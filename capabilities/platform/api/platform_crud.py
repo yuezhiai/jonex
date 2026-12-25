@@ -67,6 +67,26 @@ async def _operator_permissions(_p: dict) -> set[str]:
     )
 
 
+def _operator_profile(_p: dict, operator_permissions: set[str]) -> dict:
+    """构造 RBAC 审计所需操作者来源快照（只取服务端登录态，不接受客户端自报）。"""
+    if _p.get("impersonated"):
+        actor_source = "impersonation"
+    elif "platform:admin" in (operator_permissions or set()):
+        actor_source = "platform_admin"
+    else:
+        actor_source = "tenant_admin"
+    return {
+        "actor_source": actor_source,
+        "operator_tenant_id": _p.get("tenant_id"),
+        "operator_user_id": _p.get("user_id"),
+        "operator_username": _p.get("username"),
+        "impersonated": bool(_p.get("impersonated")),
+        "original_tenant_id": _p.get("original_tenant_id"),
+        "operator_is_platform_admin": "platform:admin" in (operator_permissions or set()),
+        "operator_permissions": sorted(operator_permissions or set()),
+    }
+
+
 async def _resolve_target_tenant(
     request: Request, db, target_tenant_id: str | None, current: dict
 ) -> str:
@@ -298,9 +318,12 @@ async def create_user(
     role_ids = req.role_ids or ([req.role_id] if req.role_id is not None else [])
     if role_ids:
         # [jonex] B1（D4）：建用户时直接选「租户管理员」角色同样要拦，否则绕过 PUT roles
+        operator_permissions = await _operator_permissions(_p)
         await svc.set_roles(
             tenant_id, result.id, role_ids,
-            operator_permissions=await _operator_permissions(_p),
+            operator_permissions=operator_permissions,
+            operator_profile=_operator_profile(_p, operator_permissions),
+            trigger="create_user",
         )
     else:
         # 未指定角色 → 兜底绑该租户「普通用户」。不绑的话用户只写遗留列 users.role、
@@ -412,9 +435,12 @@ async def set_user_roles(
     tenant_id = await _resolve_target_tenant(request, db, req.target_tenant_id, current)
     svc = UserService(db)
     # [jonex] B1（D4）：D4 的主入口 —— 「租户管理员只能由平台管理员指定」
+    operator_permissions = await _operator_permissions(_p)
     await svc.set_roles(
         tenant_id, user_id, req.role_ids,
-        operator_permissions=await _operator_permissions(_p),
+        operator_permissions=operator_permissions,
+        operator_profile=_operator_profile(_p, operator_permissions),
+        trigger="user_roles_update",
     )
     return success_response(message="用户角色已更新")
 
@@ -509,9 +535,12 @@ async def set_role_users(
     tenant_id = extract_tenant_id(request)
     svc = RoleService(db)
     # [jonex] B1（D4）：往「租户管理员」角色里塞人也是「指定租户管理员」，需透传操作者码
+    operator_permissions = await _operator_permissions(_p)
     await svc.set_users(
         tenant_id, role_id, req.user_ids,
-        operator_permissions=await _operator_permissions(_p),
+        operator_permissions=operator_permissions,
+        operator_profile=_operator_profile(_p, operator_permissions),
+        trigger="role_users_update",
     )
     return success_response(message="角色用户已更新")
 
@@ -527,7 +556,12 @@ async def set_role_permissions(
     tenant_id = extract_tenant_id(request)
     operator_permissions = await _operator_permissions(_p)
     svc = RoleService(db)
-    await svc.set_permissions(tenant_id, role_id, req.permission_ids, operator_permissions=operator_permissions)
+    await svc.set_permissions(
+        tenant_id, role_id, req.permission_ids,
+        operator_permissions=operator_permissions,
+        operator_profile=_operator_profile(_p, operator_permissions),
+        trigger="role_permissions_update",
+    )
     return success_response(message="角色权限已更新")
 
 

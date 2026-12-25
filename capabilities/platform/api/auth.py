@@ -12,6 +12,7 @@ from jonex_core.common.database import get_db
 from jonex_core.common.response import success_response
 from jonex_core.common.exceptions import (
     ImpersonationRefreshForbiddenError,
+    PermissionDeniedError,
     InvalidParameterError,
     OidcAccessDeniedError,
     OidcAuthorizationCodeError,
@@ -29,8 +30,13 @@ from jonex_core.security.user_auth import (
     get_current_user_for_impersonation_end,
 )
 from capabilities.platform.auth.auth_service import AuthService, build_sso_error_url
+from jonex_core.security.step_up import (
+    create_step_up_token,
+    step_up_max_age_seconds,
+)
 from capabilities.platform.dtos.auth import (
     LoginRequest,
+    StepUpRequest,
     LoginTicketRequest,
     ExchangeTicketRequest,
     ImpersonateRequest,
@@ -39,6 +45,21 @@ from capabilities.platform.dtos.auth import (
 logger = get_logger("platform.api.auth")
 
 router = APIRouter()
+
+
+def _extract_client_ip(request: Request | None) -> str | None:
+    """取真实客户端 IP：优先 Sidecar 透传的 X-Forwarded-For，回落到直连地址。"""
+    if request is None:
+        return None
+    headers = getattr(request, "headers", None)
+    forwarded = headers.get("X-Forwarded-For", "") if headers is not None else ""
+    if forwarded:
+        first = forwarded.split(",")[0].strip()
+        if first:
+            return first
+    client = getattr(request, "client", None)
+    return client.host if client is not None else None
+
 
 # 登录页配置冲突只告警一次（进程级）：配了「隐藏租户框」却没配默认租户时，
 # 隐藏会让登录页无法提交（租户是登录必填，见本模块 login 的 X-Tenant-ID 校验），
@@ -116,11 +137,7 @@ async def login(
     if not tenant_id:
         raise InvalidParameterError(message=translate("err.tenant.required", fallback="该请求必须携带明确租户"))  # 原消息: 该请求必须携带明确租户
     svc = AuthService(db)
-    # 提取真实客户端 IP（Sidecar 转发的 X-Forwarded-For），fallback 到直连 IP
-    client_ip = (
-        request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-        or (request.client.host if request.client else None)
-    )
+    client_ip = _extract_client_ip(request)
     result = await svc.login(tenant_id, req, client_ip=client_ip)
 
     # 本地密码登录也下发 refresh httpOnly cookie（与 SSO oidc_callback 同口径），
@@ -149,6 +166,46 @@ async def me(authorization: str = Header(...), db=Depends(get_db)):
     svc = AuthService(db)
     result = await svc.me(token)
     return success_response(data=result.dict())
+
+
+@router.post("/step-up")
+async def step_up(
+    req: StepUpRequest,
+    current: dict = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """高危管理操作重新认证：校验当前账号密码，签发短期步进认证凭证。"""
+    if current.get("impersonated"):
+        raise PermissionDeniedError(
+            message=translate(
+                "err.auth.step_up_impersonation_forbidden",
+                fallback="模拟态不允许执行步进认证",
+            ),
+            details={"reason": "impersonation_not_allowed"},
+        )
+    if step_up_max_age_seconds() <= 0:
+        raise PermissionDeniedError(
+            message=translate(
+                "err.auth.step_up_disabled",
+                fallback="步进认证未启用，无法执行高危操作",
+            ),
+            details={"reason": "step_up_disabled"},
+        )
+    svc = AuthService(db)
+    await svc.verify_step_up_password(
+        current["tenant_id"], int(current["user_id"]), req.password
+    )
+    token, ttl = create_step_up_token(
+        user_id=int(current["user_id"]),
+        tenant_id=current["tenant_id"],
+    )
+    return success_response(
+        data={
+            "step_up_token": token,
+            "token_type": "bearer",
+            "expires_in": ttl,
+        }
+    )
 
 
 @router.post("/refresh")
@@ -212,10 +269,7 @@ async def login_ticket(
     if not authorization.startswith("Bearer "):
         raise InvalidParameterError(message=translate("err.auth.missing_bearer_token", fallback="缺少 Bearer token"))  # 原消息: 缺少 Bearer token
     token = authorization[7:].strip()
-    client_ip = (
-        request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-        or (request.client.host if request.client else None)
-    ) if request else None
+    client_ip = _extract_client_ip(request)
     user_agent = request.headers.get("User-Agent", "")[:1024] if request else None
     svc = AuthService(db)
     result = await svc.create_login_ticket(req, token, client_ip, user_agent)
@@ -248,7 +302,11 @@ async def logout(request: Request, db=Depends(get_db)):
     sso_logout_url = None
     if refresh_token:
         svc = AuthService(db)
-        sso_logout_url = await svc.logout(refresh_token, id_token_hint=id_token)
+        sso_logout_url = await svc.logout(
+            refresh_token,
+            id_token_hint=id_token,
+            client_ip=_extract_client_ip(request),
+        )
     # 无论是否携带 refresh token，都清掉 httpOnly cookie，杜绝登出后凭旧 cookie 续期。
     # 必须在返回的 JSONResponse 上 delete_cookie：FastAPI 返回 Response 对象时丢弃注入的 response 参数。
     resp = success_response(data={"sso_logout_url": sso_logout_url}, message="已登出")

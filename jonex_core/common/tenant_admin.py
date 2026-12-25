@@ -23,6 +23,8 @@
 """
 from __future__ import annotations
 
+from typing import Iterable
+
 from jonex_core.security.permission import has_permission
 
 #: 管理员标识码（唯一定义点；其它模块只做别名，不要再写字面量）。
@@ -64,9 +66,32 @@ async def is_tenant_admin(tenant_id: str, user_id: str | None) -> bool:
     return await has_permission(tenant_id, uid, PLATFORM_ADMIN_CODE)
 
 
+def is_exact_tenant_admin_codes(codes: Iterable[str]) -> bool:
+    """精确租户管理员谓词（纯函数）：持有 ``tenant:admin`` 且**不**持有 ``platform:admin``。
+
+    超管 API Key 管理面专用。平台管理员即使因角色矩阵同时带有 ``tenant:admin``
+    也不符合「仅本租户 tenant:admin」的契约（不得复用 :func:`is_tenant_admin`，
+    后者把 ``platform:admin`` 判真）。
+    """
+    code_set = {str(code) for code in (codes or ())}
+    return TENANT_ADMIN_CODE in code_set and PLATFORM_ADMIN_CODE not in code_set
+
+
+async def is_exact_tenant_admin(tenant_id: str, user_id: str | None) -> bool:
+    """精确租户管理员（超管 Key 管理面唯一判定入口，fail-closed）。"""
+    uid = coerce_user_id(user_id)
+    if uid is None:
+        return False
+    if not await has_permission(tenant_id, uid, TENANT_ADMIN_CODE):
+        return False
+    return not await has_permission(tenant_id, uid, PLATFORM_ADMIN_CODE)
+
+
 __all__ = [
     "PLATFORM_ADMIN_CODE",
     "TENANT_ADMIN_CODE",
     "coerce_user_id",
     "is_tenant_admin",
+    "is_exact_tenant_admin",
+    "is_exact_tenant_admin_codes",
 ]

@@ -32,6 +32,28 @@ class AuditLogSink:
         self._queue: Optional[asyncio.Queue] = None
         self._task: Optional[asyncio.Task] = None
         self._running = False
+        # 丢失/写库失败计数：进程内可观测，避免队列满或写失败被静默吞掉。
+        self._dropped_entries = 0
+        self._failed_entries = 0
+        self._failed_batches = 0
+
+    def stats(self) -> dict:
+        """返回写入器运行计数，供监控/排障读取。"""
+        return {
+            "dropped_entries": self._dropped_entries,
+            "failed_entries": self._failed_entries,
+            "failed_batches": self._failed_batches,
+            "queue_size": self._queue.qsize() if self._queue is not None else 0,
+        }
+
+    def _mark_dropped(self, count: int, reason: str) -> None:
+        self._dropped_entries += count
+        logger.warning(
+            "AuditLogSink 丢弃 %d 条审计（%s），累计丢弃=%d",
+            count,
+            reason,
+            self._dropped_entries,
+        )
 
     # ---- 生命周期 ----
 
@@ -64,7 +86,7 @@ class AuditLogSink:
     def put(self, entry: dict):
         """投递单条审计条目到队列（非阻塞，满时按级别降级）"""
         if self._queue is None or not self._running:
-            logger.warning("AuditLogSink 未启动，丢弃审计条目")
+            self._mark_dropped(1, "not_running")
             return
         try:
             self._queue.put_nowait(entry)
@@ -78,7 +100,7 @@ class AuditLogSink:
                     logger.warning("审计队列满，尝试同步直写")
                     asyncio.create_task(self._sync_write([entry]))
             else:
-                logger.warning("审计队列满，丢弃 INFO 级条目: %s", entry.get("action"))
+                self._mark_dropped(1, f"queue_full level={level}")
 
     def put_batch(self, entries: List[dict]):
         """批量投递（逐个 put，由背压策略处理）"""
@@ -149,7 +171,14 @@ class AuditLogSink:
                 session.add_all(objects)
                 await session.commit()
         except Exception:
-            logger.exception("审计日志批量写入失败，丢弃 %d 条", len(entries))
+            self._failed_batches += 1
+            self._failed_entries += len(entries)
+            logger.exception(
+                "审计日志批量写入失败，丢弃 %d 条（累计失败批次=%d，累计失败条数=%d）",
+                len(entries),
+                self._failed_batches,
+                self._failed_entries,
+            )
 
 
 # ---- 全局单例 ----

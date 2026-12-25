@@ -14,10 +14,16 @@ from capabilities.platform.repository.permission_repository import PermissionRep
 from capabilities.platform.repository.role_repository import RoleRepository
 from capabilities.platform.repository.role_permission_repository import RolePermissionRepository
 from capabilities.platform.repository.user_role_repository import UserRoleRepository
+from capabilities.platform.services.tenant_admin_audit import (
+    TENANT_ADMIN_GRANT_ACTION,
+    TENANT_ADMIN_REVOKE_ACTION,
+    record_tenant_admin_change,
+)
 from capabilities.platform.services.admin_role_guard import (
     PLATFORM_ADMIN_CODE,
     TENANT_ADMIN_CODE,
     assert_can_assign_roles,
+    find_admin_role_ids,
 )
 from capabilities.platform.dtos.platform import (
     RoleCreateRequest,
@@ -139,6 +145,8 @@ class RoleService:
         role_id: int,
         permission_ids: list[int],
         operator_permissions: set[str] | None = None,
+        operator_profile: dict | None = None,
+        trigger: str = "role_permissions_update",
     ) -> None:
         tenant_id = require_tenant(tenant_id)
         role = await self.repo.get_by_id(role_id, tenant_id)
@@ -153,6 +161,10 @@ class RoleService:
             )
 
         normalized_permission_ids = list(dict.fromkeys(permission_ids))
+        before_permission_ids = set(
+            await self.role_perm_repo.get_permission_ids(tenant_id, role_id)
+        )
+        includes_tenant_admin = False
         for permission_id in normalized_permission_ids:
             permission = await self.permission_repo.get_by_id_shared(permission_id)
             if not permission:
@@ -160,6 +172,8 @@ class RoleService:
                 message=translate("err.permission.not_found", params={"permission_id": str(permission_id)}, fallback=f"权限不存在: {permission_id}")
             )  # 原消息: 权限不存在: {permission_id}
             operator_codes = operator_permissions or set()
+            if getattr(permission, "code", None) == _TENANT_ADMIN:
+                includes_tenant_admin = True
             # 权限码驱动：仅当前操作者持有 platform:admin 时可授予平台级权限码
             if getattr(permission, "scope", "tenant") == "platform" and _PLATFORM_ADMIN not in operator_codes:
                 raise PermissionDeniedError(
@@ -178,11 +192,38 @@ class RoleService:
                     )
                 )
 
+        admin_permission = await self.permission_repo.get_by_code(_TENANT_ADMIN)
+        before_has_tenant_admin = (
+            admin_permission is not None
+            and admin_permission.id in before_permission_ids
+        )
+
         await self.role_perm_repo.set_permissions(tenant_id, role_id, normalized_permission_ids)
         # 角色维度失效：服务层用自身 session 取该角色用户 ids（勿在内核另开连接）
         user_ids = list(await self.user_role_repo.get_users_for_role(tenant_id, role_id))
         await invalidate_users_permissions(tenant_id, user_ids)
         logger.info(f"设置角色权限: role_id={role_id}, perms={normalized_permission_ids}")
+
+        if before_has_tenant_admin != includes_tenant_admin:
+            await record_tenant_admin_change(
+                self.session,
+                tenant_id,
+                action=(
+                    TENANT_ADMIN_GRANT_ACTION
+                    if includes_tenant_admin
+                    else TENANT_ADMIN_REVOKE_ACTION
+                ),
+                resource="role",
+                resource_id=role_id,
+                operator=operator_profile,
+                details={
+                    "trigger": trigger,
+                    "target_role_id": role_id,
+                    "target_role_name": role.name,
+                    "permission_code": _TENANT_ADMIN,
+                    "affected_user_ids": user_ids,
+                },
+            )
 
     async def set_users(
         self,
@@ -190,6 +231,8 @@ class RoleService:
         role_id: int,
         user_ids: list[int],
         operator_permissions: set[str] | None = None,
+        operator_profile: dict | None = None,
+        trigger: str = "role_users_update",
     ) -> None:
         """分配角色的用户集合（delete-then-insert）。"""
         tenant_id = require_tenant(tenant_id)
@@ -208,6 +251,10 @@ class RoleService:
             )
 
         normalized_user_ids = list(dict.fromkeys(user_ids))
+        admin_role_ids = await find_admin_role_ids(self.session, tenant_id, [role_id])
+        before_role_user_ids = set(
+            await self.user_role_repo.get_users_for_role(tenant_id, role_id)
+        )
         # [jonex] B1（N5①）：set_users_for_role 是 delete-then-insert，
         # 原实现只失效新名单 → **被移出角色的人**缓存不动，最多 30s 内仍持已撤销的权限。
         # repo 现在返回被移出的 id 集合，两边一起失效。
@@ -221,6 +268,37 @@ class RoleService:
             f"设置角色用户: role_id={role_id}, users={normalized_user_ids}, "
             f"removed={sorted(removed_user_ids or ())}"
         )
+
+        if admin_role_ids:
+            after_user_ids = set(normalized_user_ids)
+            added_user_ids = sorted(after_user_ids - before_role_user_ids)
+            revoked_user_ids = sorted(before_role_user_ids - after_user_ids)
+            common = {
+                "trigger": trigger,
+                "target_role_id": role_id,
+                "target_role_name": role.name,
+                "admin_role_ids": admin_role_ids,
+            }
+            if added_user_ids:
+                await record_tenant_admin_change(
+                    self.session,
+                    tenant_id,
+                    action=TENANT_ADMIN_GRANT_ACTION,
+                    resource="role",
+                    resource_id=role_id,
+                    operator=operator_profile,
+                    details={**common, "granted_user_ids": added_user_ids},
+                )
+            if revoked_user_ids:
+                await record_tenant_admin_change(
+                    self.session,
+                    tenant_id,
+                    action=TENANT_ADMIN_REVOKE_ACTION,
+                    resource="role",
+                    resource_id=role_id,
+                    operator=operator_profile,
+                    details={**common, "revoked_user_ids": revoked_user_ids},
+                )
 
     async def get_users(self, tenant_id: str, role_id: int) -> list[int]:
         tenant_id = require_tenant(tenant_id)

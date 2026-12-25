@@ -22,38 +22,8 @@ def create_platform_router() -> APIRouter:
     from capabilities.platform.api.mcp_service_api import router as mcp_svc_router
     router.include_router(mcp_svc_router, prefix="/platform", tags=["MCP 服务目录"])
 
-    from capabilities.platform.api.open_api_key_api import router as open_api_key_router
-    router.include_router(
-        open_api_key_router, prefix="/platform", tags=["开放 API Key 管理"]
-    )
-
-    from capabilities.platform.api.open_api_introspect_api import (
-        router as open_api_introspect_router,
-    )
-    router.include_router(
-        open_api_introspect_router, prefix="/platform", tags=["开放 API Key 自省"]
-    )
-
-    from capabilities.platform.api.open_api_catalog_api import (
-        router as open_api_catalog_router,
-    )
-    router.include_router(
-        open_api_catalog_router, prefix="/platform", tags=["开放 API 服务目录"]
-    )
-
-    from capabilities.platform.api.open_api_docs_api import (
-        router as open_api_docs_router,
-    )
-    router.include_router(
-        open_api_docs_router, prefix="/platform", tags=["开放 API 接入文档"]
-    )
-
-    from capabilities.platform.api.open_api_permission_api import (
-        router as open_api_permission_router,
-    )
-    router.include_router(
-        open_api_permission_router, prefix="/platform", tags=["开放 API 接口权限"]
-    )
+    # 开放 API Key 管理与认证自省已迁到 business.business_domain.v1 能力（business-domain 容器），
+    # Gateway 经 Sidecar /invoke（管理面）与内部 REST（自省）调用，不再挂在 platform。
 
     from capabilities.platform.api.identity_integration_config import (
         router as identity_config_router,

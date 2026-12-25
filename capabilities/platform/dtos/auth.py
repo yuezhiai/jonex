@@ -17,6 +17,12 @@ class LoginRequest(BaseModel):
     password: str
 
 
+class StepUpRequest(BaseModel):
+    """高危管理操作重新认证：仅需当前账号密码。"""
+
+    password: str
+
+
 class UserInfo(BaseModel):
     user_id: int
     username: str

@@ -61,3 +61,5 @@ class AuditEntry(BaseModel):
 class AuditEntryBatch(BaseModel):
     """批量入库载体"""
     entries: List[AuditEntry]
+    #: 严格模式：调用方为高危管理写动作要求落库失败即返回错误（fail-closed）。
+    strict: bool = False
