@@ -63,9 +63,9 @@ export function getLangHeader(): string {
   return locale === 'en' ? 'en-US' : 'zh-CN';
 }
 
-/** 登录接口 401 语义为凭据错误，不做 token 过期处理（兼容相对路径 /auth/login 与绝对路径 /api/v1/auth/login） */
-function isLoginRequest(config: AxiosRequestConfig | undefined): boolean {
-  return /\/auth\/login(\?.*)?$/.test(config?.url ?? '');
+/** 凭据校验接口（登录、步进认证）401 语义为凭据错误，不做 token 过期处理（兼容相对/绝对路径） */
+function isCredentialCheckRequest(config: AxiosRequestConfig | undefined): boolean {
+  return /\/auth\/(login|step-up)(\?.*)?$/.test(config?.url ?? '');
 }
 
 /** 刷新接口自身 401 说明 refresh token 已失效，不能再次触发刷新（防递归） */
@@ -73,8 +73,14 @@ function isRefreshRequest(config: AxiosRequestConfig | undefined): boolean {
   return /\/auth\/refresh(\?.*)?$/.test(config?.url ?? '');
 }
 
-/** 已自动刷新重放过的请求：同一请求只重放一次，避免刷新后仍 401 时无限重试 */
-const retriedRequests = new WeakSet<object>();
+/**
+ * 已自动刷新重放过的请求标记：同一请求只重放一次，避免刷新后仍 401 时无限重试。
+ * 用 config 自定义属性而非 WeakSet——axios 每次 `client(config)` 都会合并出新的 config 对象，
+ * WeakSet 里的旧 config 引用对重放后的请求无效，无法阻止无限重放。
+ */
+interface AuthRetryConfig extends AxiosRequestConfig {
+  __authRetried?: boolean;
+}
 
 async function unwrap<T>(promise: Promise<AxiosResponse<ApiResponse<T>>>): Promise<T> {
   const response = await promise;
@@ -135,28 +141,34 @@ export function createRequest(options: CreateRequestOptions = {}): ApiClient {
     async (error) => {
       if (axios.isAxiosError(error)) {
         const apiError = toHttpApiError(error);
-        const config = error.config;
+        const config = error.config as AuthRetryConfig | undefined;
         const canAutoRetry =
           apiError.status === 401 &&
           handle401 &&
-          !isLoginRequest(config) &&
+          !isCredentialCheckRequest(config) &&
           !isRefreshRequest(config) &&
           !tokenExpiredHandled &&
-          (config == null || !retriedRequests.has(config));
+          !config?.__authRetried;
 
         // 自动刷新并重放一次：access token 失效但 refresh token 仍有效时滑动续期，
         // 用户无感知；刷新失败或 refresh 也失效才真正走会话失效（emitSessionExpired）。
         if (canAutoRetry && config) {
           const ok = await refreshTokens();
           if (ok) {
-            retriedRequests.add(config);
+            config.__authRetried = true;
             // 用新 access token 重新发原请求
+            config.headers = config.headers ?? {};
             config.headers.Authorization = `Bearer ${readAccessToken()}`;
             return client(config);
           }
         }
 
-        if (apiError.status === 401 && handle401 && !isLoginRequest(config) && !tokenExpiredHandled) {
+        if (
+          apiError.status === 401 &&
+          handle401 &&
+          !isCredentialCheckRequest(config) &&
+          !tokenExpiredHandled
+        ) {
           tokenExpiredHandled = true;
           // 发会话失效信号（清 token + jonex:token-expired 事件），跳转由监听者统一执行；
           // 调试开关 jonex_disable_401_redirect 的判定已收敛在 shell-sdk emitSessionExpired 内。

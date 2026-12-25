@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { BrowserRouter, Routes, Route, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom';
+import { normalizeRouterPathname } from './utils/routerPathGuard';
 import { ConfigProvider, Spin } from 'antd';
 import { StyleProvider } from '@ant-design/cssinjs';
 import zhCN from 'antd/locale/zh_CN';
@@ -174,6 +175,17 @@ function RequireAuth({ children }: { children: ReactNode }) {
   return <>{children}</>;
 }
 
+/**
+ * 地址栏含编码行终止符（如 `%0A`）时，react-router 解码后会让 shell 的通配路由匹配失败
+ * 导致白屏；先把它二次编码成字面量再交给路由匹配（见 routerPathGuard）。
+ */
+function RouterPathGuard() {
+  const location = useLocation();
+  const safePathname = normalizeRouterPathname(location.pathname);
+  if (safePathname === location.pathname) return null;
+  return <Navigate to={`${safePathname}${location.search}${location.hash}`} replace />;
+}
+
 function AuthenticatedLayout() {
   return (
     <RequireAuth>
@@ -215,6 +227,7 @@ function App() {
         <BrowserRouter>
           {/* 子应用之间的跳转（jonex:navigate）：交给本 router 做 SPA 导航，不重载文档 */}
           <CrossAppNavigator />
+          <RouterPathGuard />
           <Routes>
             <Route path="/login" element={<Login />} />
             {/* SSO「无访问权限」错误页：由后端 /oidc/callback 302 过来，用户此刻没有登录态，
