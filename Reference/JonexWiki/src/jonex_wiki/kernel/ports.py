@@ -37,9 +37,17 @@ class RevisionFileArtifact:
     verified_identity: tuple | None = field(default=None,init=False,repr=False)
 
     @classmethod
-    def from_file(cls, path, source_file):
+    def from_file(cls, path, source_file, *, observe_chunk=None):
         file=Path(source_file);before=file.stat()
-        with file.open('rb') as stream:checksum=hashlib.file_digest(stream,'sha256').hexdigest()
+        with file.open("rb") as stream:
+            if observe_chunk is None:
+                checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+            else:
+                digest = hashlib.sha256()
+                while data := stream.read(1024 * 1024):
+                    digest.update(data)
+                    observe_chunk(data)
+                checksum = digest.hexdigest()
         after=file.stat()
         def identity(s):return (s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
         if identity(before)!=identity(after):raise ValueError('private artifact changed while hashing')

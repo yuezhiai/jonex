@@ -84,6 +84,62 @@ def record_labels(record):
     return result
 
 
+def append_records(db, records, *, digest=None):
+    """Write one source group into the shared FTS5 vocabulary and count its rows."""
+    counts = Counter()
+    for record in records:
+        if hasattr(record, "model_dump"):
+            record = record.model_dump()
+        if {"question", "answer", "supporting_facts", "diagnosis"} & record.keys():
+            raise ValueError("QA_FIELDS_NOT_COMPILER_INPUTS")
+        rid = record["record_id"]
+        labels = record_labels(record)
+        # Exact spans/claims remain compatible; complete original text
+        # stays in the parent publication rather than every packet.
+        # Cold payloads are compressed: retain every old/extension field,
+        # including qualifiers and proposal evidence, without projection loss.
+        payload = deepcopy(record)
+        for span in payload.get('source_spans') or []:
+            if span.get('text'):
+                span.setdefault('source_excerpt',span['text'])
+        for proposal in payload.get('link_proposals') or []:
+            proposal.setdefault('evidence_locations',[{k:ref.get(k) for k in
+                ('source_id','passage_id','chunk_id')} for ref in proposal.get('evidence_refs',[])])
+        content = encoded(payload)
+        previous = db.execute("SELECT payload FROM records WHERE id=?", (rid,)).fetchone()
+        if previous:
+            if zlib.decompress(previous[0]).decode() != content:
+                raise ValueError("CONTRIBUTION_ID_COLLISION")
+            continue
+        ordinal = db.execute("INSERT INTO records(id,payload) VALUES(?,?)",
+                             (rid, zlib.compress(content.encode(), 6))).lastrowid
+        db.executemany("INSERT INTO occurrences VALUES(?,?,?,?)",
+            [(key, ordinal, raw, role) for key, (raw, role) in labels.items()])
+        db.executemany("INSERT INTO record_sources VALUES(?,?)",[
+            (ordinal,sid) for sid in sorted({s['source_id'] for s in payload.get('source_spans') or []})])
+        from jonex_wiki.domain.reading.support_scope import legal_support, source_of
+        for group_no, refs in enumerate(legal_support(payload)):
+            db.execute('INSERT INTO support_groups VALUES(?,?)',(ordinal,group_no))
+            db.executemany('INSERT INTO support_sources VALUES(?,?,?)',
+                [(ordinal,group_no,sid) for sid in sorted({source_of(ref) for ref in refs})])
+        db.execute("INSERT INTO search(rowid,names,body) VALUES(?,?,?)",
+            (ordinal, fts_text(" ".join(v[0] for v in labels.values())), fts_text(record.get("proposition", ""))))
+        if digest is not None:
+            digest.update((rid + ":" + content + "\n").encode())
+        count_record(counts, record, len(labels))
+    return counts
+
+
+def count_record(counts, record, label_count):
+    """Identical coverage accounting on initial write and partition withdrawal."""
+    counts["records"] += 1
+    counts["occurrences"] += label_count
+    for field in ("original_names", "entity_mentions", "source_spans", "qualifiers", "link_proposals"):
+        counts["with_" + field] += bool(record.get(field))
+    counts["without_recall_labels"] += not bool(label_count)
+    counts["relation_proposals"] += sum(bool(p.get("relation")) for p in record.get("link_proposals", []))
+
+
 def build_index(records, destination, *, scope):
     """Consume source-independent records once; retain no copies of source bodies.
 
@@ -99,7 +155,6 @@ def build_index(records, destination, *, scope):
     temporary = destination.with_suffix(".building")
     if temporary.exists():
         raise FileExistsError(temporary)
-    counts = Counter()
     digest = hashlib.sha256((RULE + ':' + encoded(scope)).encode())
     try:
         with sqlite3.connect(temporary) as db:
@@ -118,50 +173,7 @@ def build_index(records, destination, *, scope):
                 CREATE VIRTUAL TABLE search USING fts5(names,body,content='',
                     tokenize='unicode61 remove_diacritics 2');
             """)
-            for record in records:
-                if hasattr(record, "model_dump"):
-                    record = record.model_dump()
-                if {"question", "answer", "supporting_facts", "diagnosis"} & record.keys():
-                    raise ValueError("QA_FIELDS_NOT_COMPILER_INPUTS")
-                rid = record["record_id"]
-                labels = record_labels(record)
-                # Exact spans/claims remain compatible; complete original text
-                # stays in the parent publication rather than every packet.
-                # Cold payloads are compressed: retain every old/extension field,
-                # including qualifiers and proposal evidence, without projection loss.
-                payload = deepcopy(record)
-                for span in payload.get('source_spans') or []:
-                    if span.get('text'):
-                        span.setdefault('source_excerpt',span['text'])
-                for proposal in payload.get('link_proposals') or []:
-                    proposal.setdefault('evidence_locations',[{k:ref.get(k) for k in
-                        ('source_id','passage_id','chunk_id')} for ref in proposal.get('evidence_refs',[])])
-                content = encoded(payload)
-                previous = db.execute("SELECT payload FROM records WHERE id=?", (rid,)).fetchone()
-                if previous:
-                    if zlib.decompress(previous[0]).decode() != content:
-                        raise ValueError("CONTRIBUTION_ID_COLLISION")
-                    continue
-                ordinal = db.execute("INSERT INTO records(id,payload) VALUES(?,?)",
-                                     (rid, zlib.compress(content.encode(), 6))).lastrowid
-                db.executemany("INSERT INTO occurrences VALUES(?,?,?,?)",
-                    [(key, ordinal, raw, role) for key, (raw, role) in labels.items()])
-                db.executemany("INSERT INTO record_sources VALUES(?,?)",[
-                    (ordinal,sid) for sid in sorted({s['source_id'] for s in payload.get('source_spans') or []})])
-                from jonex_wiki.domain.reading.support_scope import legal_support, source_of
-                for group_no, refs in enumerate(legal_support(payload)):
-                    db.execute('INSERT INTO support_groups VALUES(?,?)',(ordinal,group_no))
-                    db.executemany('INSERT INTO support_sources VALUES(?,?,?)',
-                        [(ordinal,group_no,sid) for sid in sorted({source_of(ref) for ref in refs})])
-                db.execute("INSERT INTO search(rowid,names,body) VALUES(?,?,?)",
-                    (ordinal, fts_text(" ".join(v[0] for v in labels.values())), fts_text(record.get("proposition", ""))))
-                digest.update((rid + ":" + content + "\n").encode())
-                counts["records"] += 1
-                counts["occurrences"] += len(labels)
-                for field in ("original_names", "entity_mentions", "source_spans", "qualifiers", "link_proposals"):
-                    counts["with_" + field] += bool(record.get(field))
-                counts["without_recall_labels"] += not bool(labels)
-                counts["relation_proposals"] += sum(bool(p.get("relation")) for p in record.get("link_proposals", []))
+            counts = append_records(db, records, digest=digest)
             identity = digest.hexdigest()
             db.executemany("INSERT INTO meta VALUES(?,?)", [
                 ("rule", RULE), ("scope", encoded(scope)), ("identity", identity),

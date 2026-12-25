@@ -340,10 +340,31 @@ def _fast_path_conflict(
     Returns a conflict code when every occurrence contradicts the claim, and
     ``_UNVERIFIED_PROTECTION`` when no occurrence could be located at all.
     """
-    claim = _features(normalize(claim_text))
-    windows = _matched_windows(normalize(source_text), surface_claim)
+    normalized_claim = normalize(claim_text)
+    normalized_source = normalize(source_text)
+    folded = normalized_source.replace("\r\n", "\n").replace("\r", "\n")
+    if normalized_claim == normalized_source and (folded.isascii() or folded == folded.casefold()):
+        # The full nonempty folded surface has exactly one occurrence. Both
+        # edges are the outermost kept characters, with no expanding fold.
+        # Recover the same original clause without materializing one Python
+        # offset for every character in this verbatim archive excerpt.
+        folded = folded.casefold()
+        start = _COLLAPSE_KEEP_RE.search(folded).start()
+        end = len(folded) - _COLLAPSE_KEEP_RE.search(folded[::-1]).start()
+        if unit := _TRAILING_PERCENT.match(folded, end):
+            end = unit.end()
+        left, right = _clause_bounds(folded, start, end)
+        windows = [(folded[left:right], start - left, end - left)]
+    else:
+        windows = _matched_windows(normalized_source, surface_claim)
     if not windows:
         return _UNVERIFIED_PROTECTION
+    if any(window == normalized_claim or (normalized_claim.isascii() and window == normalized_claim.lower())
+           for window, _, _ in windows):
+        # An identical clause has identical protected features. The matcher
+        # still establishes its original boundaries and numeric punctuation.
+        return None
+    claim = _features(normalized_claim)
     conflict: Optional[str] = None
     for window, match_start, match_end in windows:
         window_conflict = _window_conflict(claim, window, match_start, match_end)
@@ -389,8 +410,7 @@ def _number_atoms(value: str, date_spans: Sequence[Tuple[int, int]]) -> FrozenSe
     return frozenset(atoms)
 
 
-def _unit_atoms(value: str) -> FrozenSet[str]:
-    value_tokens = set(_tokens(value))
+def _unit_atoms(value: str, value_tokens: set[str]) -> FrozenSet[str]:
     atoms = {
         canonical
         for token, canonical in _UNIT_ALIASES.items()
@@ -406,8 +426,7 @@ def _comparison_atoms(value: str) -> FrozenSet[str]:
     )
 
 
-def _is_negated(value: str) -> bool:
-    tokens = set(_tokens(value))
+def _is_negated(value: str, tokens: set[str]) -> bool:
     return bool(tokens & _NEGATION_WORDS) or any(
         fragment in value for fragment in _NEGATION_FRAGMENTS
     )
@@ -415,8 +434,10 @@ def _is_negated(value: str) -> bool:
 
 def _features(value: str) -> _FactFeatures:
     dates, date_spans = _date_atoms(value)
-    tokens = _meaningful_tokens(value)
-    unit_tokens = set(_UNIT_ALIASES)
+    words = _tokens(value)
+    word_set = set(words)
+    tokens = tuple(word for word in words if word not in _STOPWORDS)
+    unit_tokens = _UNIT_ALIASES
     anchors = {
         token
         for token in tokens
@@ -431,8 +452,8 @@ def _features(value: str) -> _FactFeatures:
         anchors=frozenset(anchors),
         numbers=_number_atoms(value, date_spans),
         dates=dates,
-        units=_unit_atoms(value),
-        negated=_is_negated(value),
+        units=_unit_atoms(value, word_set),
+        negated=_is_negated(value, word_set),
         comparisons=_comparison_atoms(value),
     )
 

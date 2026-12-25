@@ -187,7 +187,11 @@ def _replace_cells(line, edits):
     return line
 
 
-def project_table_edits(view, manuscripts, bodies, *, strict):
+def _equivalent(a, b):
+    return a == b or (_number(a) is not None and _number(a) == _number(b))
+
+
+def project_table_edits(view, manuscripts, bodies, *, strict, candidates=None):
     """Apply only facts tied to the registered table, row, and unchanged field."""
     if not manuscripts:
         return {}, []
@@ -220,11 +224,10 @@ def project_table_edits(view, manuscripts, bodies, *, strict):
                 previous = original_cells.get(point)
                 if (previous is None or value == previous or cell.get("formula")
                         or cell.get("normalized_value") or cell.get("date_candidate")
-                        or _number(value) is None or _number(previous) != _number(_value(cell))
-                        or _number(value) == _number(previous)):
+                        or not _equivalent(previous, _value(cell)) or _equivalent(value, previous)):
                     continue
                 actual = computed[source_path].get(point)
-                if actual is not None and _number(actual["value"]) != _number(value):
+                if actual is not None and not _equivalent(actual["value"], value):
                     if strict:
                         raise ConflictError(f"人工稿对同一表格字段有不同改法：{table['table_id']} {cell['coordinate']}")
                     ambiguous[source_path].add(point)
@@ -234,18 +237,22 @@ def project_table_edits(view, manuscripts, bodies, *, strict):
                     "citation": _citation(path, manuscript["id"], line),
                 }
 
+    if not computed:
+        return {}, []
+
     for source_path, by_point in computed.items():
         for point in ambiguous[source_path]:
             by_point.pop(point, None)
         by_point.update(list(_sum_cells(tables[source_path], by_point)))
 
     updated = {}
-    for path, body in bodies.items():
+    for path in candidates(computed) if candidates else bodies:
+        body = bodies[path]
         changes = defaultdict(dict)
         for source_path, header, rows in _linked_tables(path, body, computed):
             for line, offset, value, cell in _known_cells(tables[source_path], header, rows):
                 correction = computed[source_path].get((cell["row_index"], cell["column_index"]))
-                if correction and _number(value) == _number(correction["original"]):
+                if correction and _equivalent(value, correction["original"]):
                     changes[line][offset] = correction["value"]
                     if "calculation" in correction and correction["citation"]["path"] == path:
                         correction["citation"] = {**correction["citation"], "line": line + 1}

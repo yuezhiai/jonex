@@ -10,6 +10,7 @@
 - update_documents_target_schema_version：schema 变更后文档过期标记
 """
 from base64 import b64encode
+from datetime import datetime, timezone
 import json
 import logging
 import re
@@ -262,6 +263,23 @@ class LlmWikiSchemaService:
         await self.apply_schema_to_engine(tenant_id, kb_id, row.schema_version)
         return row
 
+    async def preview_composition(self, tenant_id: str, request: dict) -> dict:
+        from ..dtos.composition_schema import PreviewComposition
+        from jonex_core.capability.atomic.jonex_wiki.client import get_jonex_wiki_client
+        from .model_setting_service import resolve_dispatch_models
+
+        tenant_id = require_tenant(tenant_id)
+        kb_id = request["knowledge_base_id"]
+        if await self._require_llm_wiki_kb(tenant_id, kb_id) != "jonex_wiki":
+            raise InvalidParameterError(message="仅 Jonex Wiki 支持内容编排")
+        payload = PreviewComposition(**{key: request[key] for key in ("composition", "instruction", "sample", "offset", "trial_path", "revision")
+                                        if key in request})
+        data = payload.dict(exclude_none=True)
+        if payload.instruction.strip() or payload.trial_path:
+            models = await resolve_dispatch_models(tenant_id, kb_id, kb_type="jonex_wiki")
+            data["model"] = models.get("compile_wiki", "")
+        return await get_jonex_wiki_client().preview_composition(tenant_id, kb_id, data)
+
     async def save_schema(self, tenant_id: str, request: SaveLlmWikiSchemaRequest | dict,
                           *, user_id: Optional[str] = None) -> dict:
         """保存（CAS 留档）→ apply 投影 → 更新文档 target 版本（方案 §7）。"""
@@ -324,15 +342,16 @@ class LlmWikiSchemaService:
             agents_md_extra = (req.agents_md_extra or "").strip()
             agents_md = agents_md_extra
             if req.composition is not None:
-                config["composition"] = req.composition.dict()
+                config["composition"] = req.composition.dict(exclude_none=True)
                 agents_md_extra = ""
-                if config["composition"] == WikiContentComposition().dict():
+                if config["composition"] == WikiContentComposition().dict(exclude_none=True):
                     agents_md = ""
                 else:
                     encoded = b64encode(json.dumps(
                         config["composition"], ensure_ascii=False, separators=(",", ":")
                     ).encode("utf-8")).decode("ascii")
-                    agents_md = "wiki-composition:v1\n" + encoded
+                    version = "v2" if req.composition.plan else "v1"
+                    agents_md = f"wiki-composition:{version}\n" + encoded
         else:
             entity_types = [t.dict() for t in req.entity_types]
             concept_types = [c.dict() for c in req.concept_types]
@@ -408,6 +427,7 @@ class LlmWikiSchemaService:
                         tenant_id, kb_id, kb_type="jonex_wiki",
                     )
                 ).get("compile_wiki", "")
+                requested_at = datetime.now(timezone.utc).replace(tzinfo=None)
                 result = await get_jonex_wiki_client().apply_schema(
                     kb_name=kb_id, tenant_id=tenant_id, kb_id=kb_id,
                     schema_version=version,
@@ -431,10 +451,11 @@ class LlmWikiSchemaService:
                 return result
             await self._repo.mark_sync(tenant_id, kb_id, version,
                                        sync_status=SYNC_SYNCED, applied=True)
-            if kb_type == "jonex_wiki" and generate:
-                from .wiki_generation import request_first_generation
+            if kb_type == "jonex_wiki":
+                from .wiki_generation import request_first_generation, track_schema_compile
 
-                if not await request_first_generation(tenant_id, kb_id, version):
+                await track_schema_compile(tenant_id, kb_id, version, result.get("prompt") or {}, requested_at)
+                if generate and not await request_first_generation(tenant_id, kb_id, version):
                     return {"applied": False, "schema_version": version,
                             "error": "内容编排已更新，请刷新后重新生成"}
             return result
@@ -458,6 +479,7 @@ class LlmWikiSchemaService:
                     "   SET llm_wiki_target_schema_version = :ver, updated_at = CURRENT_TIMESTAMP"
                     " WHERE tenant_id = :tid AND knowledge_base_id = :kb"
                     "   AND is_deleted = 0 AND status = 'ready'"
+                    "   AND (llm_wiki_target_schema_version IS NULL OR llm_wiki_target_schema_version <= :ver)"
                 ),
                 {"ver": schema_version, "tid": tenant_id, "kb": kb_id},
             )
@@ -485,6 +507,8 @@ class LlmWikiSchemaService:
             "concept_types": row.concept_types or [],
             "agents_md_extra": row.agents_md_extra or "",
         }
+        if (row.config_snapshot or {}).get("composition"):
+            doc["composition"] = row.config_snapshot["composition"]
         return {"yaml_text": _yaml.safe_dump(
             doc, allow_unicode=True, sort_keys=False, default_flow_style=False)}
 
@@ -516,6 +540,8 @@ class LlmWikiSchemaService:
         try:
             entity_types = [LlmWikiEntityType(**t).dict() for t in (doc.get("entity_types") or [])]
             concept_types = [LlmWikiConceptType(**c).dict() for c in (doc.get("concept_types") or [])]
+            composition = (WikiContentComposition.parse_obj(doc["composition"])
+                           if doc.get("composition") is not None else None)
             agents_md_extra = str(doc.get("agents_md_extra") or "")
         except Exception as exc:
             raise InvalidParameterError(
@@ -523,7 +549,11 @@ class LlmWikiSchemaService:
                 details={"error_code": "LLM_WIKI_SCHEMA_INVALID_YAML", "error": str(exc)[:200]},
             ) from exc
 
-        if "other" not in [t["code"] for t in entity_types]:
+        kb_id = str(request.get("knowledge_base_id") or "")
+        is_jonex = await self._require_llm_wiki_kb(tenant_id, kb_id) == "jonex_wiki"
+        if composition and not is_jonex:
+            raise InvalidParameterError(message="仅 Jonex Wiki 支持内容编排")
+        if not is_jonex and "other" not in [t["code"] for t in entity_types]:
             raise InvalidParameterError(
                 message=translate(
                     "err.llm_wiki_schema.invalid_entity_type",
@@ -537,7 +567,8 @@ class LlmWikiSchemaService:
         if dry_run:
             return {"valid": True, "entity_types": entity_types,
                     "concept_types": concept_types,
-                    "agents_md_extra": agents_md_extra}
+                    "agents_md_extra": agents_md_extra,
+                    "composition": composition.dict(exclude_none=True) if composition else None}
 
         # 非 dry-run：组装 SaveLlmWikiSchemaRequest 走统一保存（CAS + apply + target 更新）
         return await self.save_schema(
@@ -550,7 +581,7 @@ class LlmWikiSchemaService:
                 model=doc.get("model"),
                 entity_types=entity_types,
                 concept_types=concept_types,
-                agents_md_extra=agents_md_extra,
+                agents_md_extra=agents_md_extra, composition=composition,
             ),
             user_id=user_id,
         )

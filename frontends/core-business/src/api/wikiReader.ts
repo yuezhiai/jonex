@@ -31,7 +31,14 @@ export interface WikiCompilePublication {
   active: boolean;
   published_at: string | null;
   source_count: number | null;
-  usage: { tokens: number; partial: boolean } | null;
+  usage: { tokens: number; partial: boolean; input?: number; output?: number } | null;
+  wall_ms?: number | null;
+  kind?: 'full' | 'incremental' | 'edit' | 'decision' | 'outline' | 'authored' | null;
+  page_count?: number | null;
+  article_count?: number;
+  outline_changed?: boolean;
+  preview?: boolean;
+  review?: { state: string; calls?: number; tokens?: number; elapsed_ms?: number; attempt?: number; truncated?: boolean };
 }
 
 interface WikiCompileHistoryResponse {
@@ -150,6 +157,8 @@ interface BackendPageContent extends Partial<Omit<WikiPageContent, 'references' 
   /** 适配器输出的 canonical 路径（与 path 一致；显式映射，避免 camelCase 漏转） */
   engine_path?: string;
   table_data?: WikiPageContent['tableData'];
+  article_tables?: WikiPageContent['articleTables'];
+  protected_documents?: string[];
   images_total?: number;
   bundle_sha?: string;
   image_error?: string;
@@ -257,16 +266,69 @@ function mapView(res: BackendOutlineView): WikiOutlineView {
  * `documentId` 非空 = 文档级阅读视图（文档详情页的「Wiki 界面」）：页面清单按该文档
  * 过滤，落库的知识库级目录做过滤投影（目录本身仍是知识库级的，不会被改写）。
  */
-export function getWikiOutline(kbId: string, documentId?: string, revision?: string): Promise<WikiOutlineView> {
+const OUTLINE_CACHE_TTL_MS = 2 * 60 * 1000;
+const OUTLINE_CACHE_LIMIT = 24;
+const outlineCache = new Map<string, { value: WikiOutlineView; at: number }>();
+const loadingOutlines = new Map<string, symbol>();
+const outlineCacheKey = (kbId: string, documentId?: string, revision?: string) =>
+  `${kbId}\u0000${documentId || ''}\u0000${revision || ''}`;
+
+/** [perf] 切 tab/remount 时同步命中上次 outline，避免每次都重新拉 1MB+ 目录。 */
+export function peekWikiOutline(kbId: string, documentId?: string, revision?: string): WikiOutlineView | null {
+  const key = outlineCacheKey(kbId, documentId, revision);
+  const entry = outlineCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.at > OUTLINE_CACHE_TTL_MS) {
+    outlineCache.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+/** 发布/还原/编辑后调用：清掉该知识库（文档）的 outline 缓存。 */
+export function invalidateWikiOutline(kbId: string, documentId?: string): void {
+  const prefix = `${kbId}\u0000${documentId ? documentId + '\u0000' : ''}`;
+  for (const key of [...outlineCache.keys()]) {
+    if (key.startsWith(prefix)) outlineCache.delete(key);
+  }
+  for (const key of loadingOutlines.keys()) {
+    if (key.startsWith(prefix)) loadingOutlines.delete(key);
+  }
+}
+
+export function getWikiOutline(
+  kbId: string, documentId?: string, revision?: string, options?: { force?: boolean },
+): Promise<WikiOutlineView> {
+  const key = outlineCacheKey(kbId, documentId, revision);
+  if (!options?.force) {
+    const cached = peekWikiOutline(kbId, documentId, revision);
+    if (cached) return Promise.resolve(cached);
+  }
+  // A response started before a rollback may arrive after the new outline.
+  const attempt = Symbol();
+  loadingOutlines.set(key, attempt);
   return getData<BackendOutlineView>(
     request.get('/knowledge-base/wiki/outline', {
       params: {
         knowledge_base_id: kbId,
         ...(documentId ? { document_id: documentId } : {}),
         ...(revision ? { bundle_sha: revision } : {}),
+        // [perf] 阅读器只要 article/table 页与精简字段：大库响应 11MB → ~1MB。
+        view: 'reader',
       },
     }),
-  ).then(mapView);
+  ).then((res) => {
+    const mapped = mapView(res);
+    if (loadingOutlines.get(key) !== attempt) return mapped;
+    if (outlineCache.size >= OUTLINE_CACHE_LIMIT) {
+      const oldest = outlineCache.keys().next().value;
+      if (oldest) outlineCache.delete(oldest);
+    }
+    outlineCache.set(key, { value: mapped, at: Date.now() });
+    return mapped;
+  }).finally(() => {
+    if (loadingOutlines.get(key) === attempt) loadingOutlines.delete(key);
+  });
 }
 
 /** 读取单个页面（canonical 路径）+ 页面级 References。 */
@@ -295,6 +357,8 @@ export function getWikiReaderPage(kbId: string, path: string, revision?: string)
     references: mapReferences(res.references),
     sourceLinks: res.source_links ?? {},
     tableData: res.table_data,
+    articleTables: res.article_tables,
+    protectedDocuments: res.protected_documents,
     images: res.images || [],
     imagesTotal: res.images_total || 0,
     bundleSha: res.bundle_sha,

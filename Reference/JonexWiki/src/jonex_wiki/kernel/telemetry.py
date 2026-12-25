@@ -10,6 +10,8 @@ from contextlib import AbstractContextManager, nullcontext, contextmanager
 from contextvars import ContextVar
 from collections import Counter
 import time
+import sys
+from pathlib import Path
 from functools import wraps
 from typing import Any, Optional
 
@@ -34,6 +36,21 @@ def current_runtime_telemetry() -> Optional[RuntimeTelemetryRecorder]:
     return _active_recorder.get()
 
 
+def _process_memory_kib():
+    """Linux worker RSS and lifetime high-water mark, including other tasks."""
+    if not sys.platform.startswith("linux"):
+        return {}
+    try:
+        fields = {}
+        for line in Path("/proc/self/status").read_bytes().splitlines():
+            name, _, value = line.partition(b":")
+            if name in (b"VmRSS", b"VmHWM"):
+                fields["rss_kib" if name == b"VmRSS" else "process_hwm_kib"] = int(value.split()[0])
+        return fields
+    except (OSError, ValueError, IndexError):
+        return {}
+
+
 def telemetry_stage(
     recorder: Optional[RuntimeTelemetryRecorder], name: str
 ) -> AbstractContextManager:
@@ -43,6 +60,10 @@ def telemetry_stage(
 
     @contextmanager
     def measured():
+        # Bound I/O even when a stage runs once per passage. Samples describe
+        # process memory at boundaries and do not attribute it to one task.
+        sample = recorder.stage_calls[name] < 2 and len(recorder.stage_events) < 4096
+        before = _process_memory_kib() if sample else {}
         started = time.perf_counter_ns()
         try:
             yield
@@ -53,7 +74,9 @@ def telemetry_stage(
             if len(recorder.stage_events) < 4096 or name == 'compile_total':
                 recorder.stage_events.append({'stage':name,
                     'start_ms':round((started-recorder.started_ns)/1_000_000,3),
-                    'end_ms':round((ended-recorder.started_ns)/1_000_000,3)})
+                    'end_ms':round((ended-recorder.started_ns)/1_000_000,3),
+                    **{"start_" + k: v for k, v in before.items()},
+                    **{"end_" + k: v for k, v in (_process_memory_kib() if sample else {}).items()}})
 
     return measured()
 

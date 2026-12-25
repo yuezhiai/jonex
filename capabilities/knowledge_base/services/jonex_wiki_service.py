@@ -804,11 +804,12 @@ class JonexWikiService:
         )
 
     async def get_outline(self, kb_name: str, tenant_id: str, kb_id: str,
-                          document_id: str = "", *, bundle_sha: str = "") -> dict:
+                          document_id: str = "", *, bundle_sha: str = "", view: str = "") -> dict:
         """读 Wiki 阅读目录（action list_wiki_outline），文档级过滤可选。"""
         return await self._client.get_outline(
             kb_name=kb_name, tenant_id=tenant_id, kb_id=kb_id,
             document_id=document_id, **({"bundle_sha": bundle_sha} if bundle_sha else {}),
+            **({"view": view} if view else {}),
         )
 
     async def draft_outline(self, kb_name: str, tenant_id: str, kb_id: str,

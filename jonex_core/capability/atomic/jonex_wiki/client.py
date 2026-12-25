@@ -108,7 +108,10 @@ class JonexWikiClient(ABC):
 
     @abstractmethod
     async def get_outline(self, kb_name: str, tenant_id: str, kb_id: str,
-                          document_id: str = "", *, bundle_sha: str = "") -> dict: ...
+                          document_id: str = "", *, bundle_sha: str = "", view: str = "") -> dict: ...
+
+    async def preview_composition(self, tenant_id: str, kb_id: str, request: dict) -> dict:
+        raise NotImplementedError("Composition preview requires a Wiki engine")
 
     async def draft_outline(self, kb_name: str, tenant_id: str, kb_id: str,
                             request: dict, user_id=None) -> dict: ...
@@ -304,7 +307,7 @@ class RemoteJonexWikiClient(JonexWikiClient):
                     redis.call('EXPIRE', KEYS[1], ARGV[5])
                     return 1
                 """, 1, key, f"query:{kb_id}", task_id, f"scope:{kb_id}",
-                    json.dumps(start.get('source_document_ids')), SESSION_TTL)
+                    json.dumps({"ids":start.get("source_document_ids"),"bundle_sha":start.get("bundle_sha")}), SESSION_TTL)
                 if not bound:
                     raise RuntimeError("Wiki search cancelled")
             last_progress = None
@@ -397,14 +400,19 @@ class RemoteJonexWikiClient(JonexWikiClient):
                                    "document_id": document_id, "limit": limit},
                                   tenant_id, kb_id)
 
-    async def get_outline(self, kb_name, tenant_id, kb_id, document_id: str = "", *, bundle_sha=""):
+    async def get_outline(self, kb_name, tenant_id, kb_id, document_id: str = "", *, bundle_sha="", view=""):
         data = {"kb": kb_name, "document_id": document_id}
         if bundle_sha:
             data["bundle_sha"] = bundle_sha
+        if view:
+            data["view"] = view
         return await self._invoke("list_wiki_outline", data, tenant_id, kb_id)
 
     async def authored_edit(self, tenant_id, kb_id, operation, **options):
         return await self._invoke("authored_edit", {"operation": operation, **options}, tenant_id, kb_id)
+
+    async def preview_composition(self, tenant_id, kb_id, request):
+        return await self._invoke("preview_wiki_composition", {"kb": kb_id, "request": request}, tenant_id, kb_id)
 
     async def draft_outline(self, kb_name, tenant_id, kb_id, request, user_id=None):
         return await self._invoke("draft_wiki_outline",

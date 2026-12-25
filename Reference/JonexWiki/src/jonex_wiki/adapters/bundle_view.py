@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
+from bisect import bisect_left, insort
 from functools import cached_property, lru_cache
 from pathlib import Path
 from threading import RLock
@@ -52,6 +54,41 @@ def _media_type(path: str) -> str:
 _REVISION_HEADER_LOCK = RLock()
 _FILE_PROOF_LOCK = RLock()
 _FILE_PROOFS = OrderedDict()
+
+def _verify_batch(batch):
+    """Hash a bounded batch without touching another thread's view or cache."""
+    checked = []
+    retries = 0
+    for rel, path, stat, expected in batch:
+        target = Path(path)
+        for attempt in range(3):
+            with target.open("rb", buffering=0) as stream:
+                if stat.st_size < 65536:
+                    data = stream.read(65536)
+                    if len(data) == stat.st_size:
+                        actual = hashlib.sha256(data).hexdigest()
+                    else:
+                        stream.seek(0)
+                        actual = hashlib.file_digest(stream, "sha256").hexdigest()
+                else:
+                    actual = hashlib.file_digest(stream, "sha256").hexdigest()
+                read_id = DirectoryBundleView._file_identity(os.fstat(stream.fileno()))
+            after = target.lstat()
+            before_id = DirectoryBundleView._file_identity(stat)
+            after_id = DirectoryBundleView._file_identity(after)
+            if before_id == read_id == after_id:
+                break
+            # Sibling hard-link retirement changes ctime. Only a stable
+            # re-read of the same inode and bytes can accept that race.
+            if (before_id[:-1] != read_id[:-1] or read_id[:-1] != after_id[:-1]
+                    or actual != expected or attempt == 2):
+                raise ValueError(f"bundle artifact changed during verification: {rel}")
+            stat = after
+            retries += 1
+        if actual != expected:
+            raise ValueError(f"bundle artifact checksum mismatch: {rel}")
+        checked.append((rel, after_id, expected))
+    return checked, retries
 
 
 def remember_verified_file(identity, checksum):
@@ -113,9 +150,11 @@ class DirectoryBundleView(BundleView):
         self._dir = Path(revision_dir)
         self.is_published_revision = self._dir.parent.name != "staging"
         self._verified_files: Dict[str, tuple] = {}
-        manifest_path = self._dir / "indexes" / "manifest.json"
-        index = json.loads(manifest_path.read_text("utf-8"))
+        from .layer_manifest import read_index
+        index = self._index = read_index(self._dir)
         self._manifest_raw = {key: index[key] for key in ("bundle_sha", "files") if key in index}
+        from .editor_layer import shared_directories
+        self._shared = shared_directories(self._dir, self._manifest_raw.get("files", {}))
         self._revision_raw = read_revision_header(self._dir)
 
         bundle_sha = self._manifest_raw.get("bundle_sha") or self._dir.name
@@ -126,12 +165,35 @@ class DirectoryBundleView(BundleView):
         # 供 decode_previous_files 校验（其内容哈希 corpus_sha256 都在
         # rev_* 之上算出，不能换成 bundle_sha）。
         self.revision_id = self._revision_raw.get("revision_id") or bundle_sha
+        from .source_stage import KEY, INPUT_KEY, ParentFiles, InputFiles
         self.manifest_hash = bundle_sha
+        self._inherited = ParentFiles(self, index[KEY]) if KEY in index else None
+        if INPUT_KEY in index:
+            self._inherited = InputFiles(self, index[INPUT_KEY])
+
+    @cached_property
+    def _packs(self):
+        from .immutable_packs import Packs
+        # Single-page reads use only one pack. The integrity walk below
+        # still explicitly verifies every pack, including unlisted ones.
+        return Packs(self._dir, self._shared, defer_payload=True)
+
+    def _pack(self, path):
+        from .immutable_packs import DIR, kind
+        if DIR in path.split("/"):
+            raise ValueError("unregistered physical pack")
+        if kind(path):
+            return self._packs.get(path, self._manifest_raw["files"].get(path))
+        return None
 
     @cached_property
     def manifest(self) -> Dict[str, Any]:
         """Build the compatibility projection when a caller requests it."""
         files_raw = self._manifest_raw.get("files", {})
+        if "fact-overlay.json" in files_raw:
+            # This public listing describes readable bytes. The storage
+            # manifest (including the delta) still seals the revision ID.
+            files_raw = self._effective._manifest_raw["files"]
         counts = {
             "sources": self._revision_raw.get("source_count", 0),
             "pages": self._revision_raw.get("page_count", 0),
@@ -153,17 +215,73 @@ class DirectoryBundleView(BundleView):
             "counts": counts,
         }
 
+    @cached_property
+    def _ordered_paths(self) -> tuple[str, ...]:
+        # A view is bound to one immutable manifest. All entries with a
+        # common prefix are contiguous in lexicographic order.
+        return tuple(sorted(self._manifest_raw.get("files", {})))
+
+    @cached_property
+    def _local_paths(self) -> tuple[str, ...]:
+        return tuple(sorted(self._manifest_raw["files"].local))
+
     def list_entries(self, prefix: str = "") -> List[str]:
-        keys = list(self._manifest_raw.get("files", {}).keys())
+        from .editor_layer import PREFIXES
+        from .layer_manifest import FileMap
+        files = self._manifest_raw.get("files", {})
+        if (prefix and isinstance(files, FileMap) and not prefix.startswith(PREFIXES)
+                and not any(p.startswith(prefix) for p in PREFIXES)):
+            paths = self._local_paths
+        else:
+            paths = self._ordered_paths
+        if prefix:
+            start = end = bisect_left(paths, prefix)
+            while end < len(paths) and paths[end].startswith(prefix):
+                end += 1
+            keys = list(paths[start:end])
+        else:
+            keys = list(paths)
         # indexes/manifest.json 因自指被排除在 files 清单外，但 core decode_previous_files
         # 需要读取它（lexical 身份）；补回以兼容两套读者。
-        if (self._dir / "indexes" / "manifest.json").is_file():
-            keys.append("indexes/manifest.json")
-        if prefix:
-            keys = [k for k in keys if k.startswith(prefix)]
-        return sorted(set(keys))
+        manifest = "indexes/manifest.json"
+        if ((not prefix or manifest.startswith(prefix)) and manifest not in self._manifest_raw.get("files", {})
+                and (self._dir / manifest).is_file()):
+            insort(keys, manifest)
+        return keys
+
+    @cached_property
+    def _effective(self):
+        from .fact_overlay import materialized
+        return materialized(self)
+
+    def _requires_projection(self, path):
+        if "fact-overlay.json" not in self._manifest_raw.get("files", {}):
+            return False
+        from .fact_overlay import derived
+        return derived(path)
 
     def read_bytes(self, path: str) -> bytes:
+        if self._requires_projection(path):
+            from .fact_overlay import METADATA, claim_lines, metadata_bytes
+            if path in METADATA:
+                return metadata_bytes(self, path)
+            if path == "claims/index.jsonl":
+                return b"".join(claim_lines(self))
+            return self._effective.read_bytes(path)
+        return self._storage_bytes(path)
+
+    def _storage_bytes(self, path: str) -> bytes:
+        if ("fact-overlay.json" in self._manifest_raw.get("files", {}) or self._index.get("effective_parent")):
+            if path == "indexes/manifest.json":
+                return json.dumps(self._effective._index, sort_keys=True, separators=(",", ":"),
+                                  ensure_ascii=False).encode()
+            if path not in self._manifest_raw["files"]:
+                raise FileNotFoundError(path)
+        if self._inherited and path in self._inherited.paths:
+            return self._inherited.parent.read_bytes(path)
+        if pack := self._pack(path):
+            return pack.read(self._manifest_raw["files"][path])
+        self._check_shared(path)
         target = self._dir / path
         before = target.stat()
         expected = self._manifest_raw.get("files", {}).get(path)
@@ -192,8 +310,25 @@ class DirectoryBundleView(BundleView):
                      or _has_file_proof(self._file_identity(stat),checksum)))
 
     def verified_file_path(self, path):
+        if self._requires_projection(path):
+            return self._effective.verified_file_path(path)
+        return self._storage_path(path)
+
+    def _storage_path(self, path):
+        if self._inherited and path in self._inherited.paths:
+            return self._inherited.parent.verified_file_path(path)
+        if pack := self._pack(path):
+            from .immutable_packs import project_path
+            return project_path(self, path, self._manifest_raw["files"][path], pack)
+        self._check_shared(path)
         target=self._dir/path;checksum=self._manifest_raw['files'][path];before=target.stat()
         if not self.has_verified_file(path,checksum,before):
+            if path == "catalog.sqlite":
+                from .editor_layer import verified_catalog
+                if verified_catalog(self, checksum, before):
+                    self._verified_files[path] = self._file_identity(before)
+                    remember_verified_file(self._file_identity(before), checksum)
+                    return str(target)
             with target.open('rb') as stream:actual=hashlib.file_digest(stream,'sha256').hexdigest()
             after=target.stat()
             if actual!=checksum or self._file_identity(before)!=self._file_identity(after):
@@ -202,60 +337,186 @@ class DirectoryBundleView(BundleView):
             remember_verified_file(self._file_identity(after),checksum)
         return str(target)
 
+    def _check_shared(self, path):
+        from .editor_layer import PREFIXES, _shared
+        if not self._shared or not path.startswith(PREFIXES):
+            return
+        if path not in self._manifest_raw["files"] or ".." in Path(path).parts:
+            raise ValueError("UNREGISTERED_SHARED_FILE")
+        directory, relative = path.split("/", 1)
+        base = self._shared[directory]
+        target = _shared(self._dir, directory, base.parent.name)
+        if target != base or (self._dir / path).resolve() != target.resolve() / relative:
+            raise ValueError("INVALID_SHARED_PATH")
+
     def verify_manifest_identity(self) -> None:
         """Verify the content address using the pinned file list, without reading bodies."""
         files = self._manifest_raw.get("files")
+        from .layer_manifest import FileMap
+        if isinstance(files, FileMap):
+            if files.base == self.manifest_hash:
+                files.check_root()
+                if files.local != files.projection["header"]["files"]:
+                    raise ValueError("bundle manifest identity mismatch")
+                return
+            files = files.local
         if not isinstance(files, dict) or bundle_sha_from_files(files) != self.manifest_hash:
             raise ValueError("bundle manifest identity mismatch")
 
     def file_reference(self,path):
+        if self._requires_projection(path):
+            return self._effective.file_reference(path)
+        if self._inherited and path in self._inherited.paths:
+            return self._inherited.parent.file_reference(path)
+        if pack := self._pack(path):
+            from .immutable_packs import MemberReference
+            checksum = self._manifest_raw["files"][path]
+            return MemberReference(path, checksum, lambda: self.read_bytes(path),
+                                   extent=(str(pack.path), *pack.index[checksum]))
         return RevisionFileReference(path,self._manifest_raw['files'][path],lambda:self.read_bytes(path),
             str(self._dir/path),lambda:self.verified_file_path(path))
+
+    def verify_publication(self) -> None:
+        """Validate a frozen edit without opening files inherited from its pinned base."""
+        from .layer_manifest import FileMap
+        from .editor_layer import MARKER
+        files = self._manifest_raw["files"]
+        if not isinstance(files, FileMap) or MARKER not in files or not self._shared:
+            return self.verify_integrity()
+        files.check_root()
+        self._verify_files(files.local, inherited=True)
+        # Hard links change ctime. Carry only the exact post-verification
+        # identities across worker restarts. Losing the cache is harmless.
+        from .editor_layer import save_local_proofs
+        try:
+            save_local_proofs(self)
+        except OSError:
+            pass
 
     def verify_integrity(self) -> None:
         """Verify every file and the directory's content-addressed identity."""
         listed = self._manifest_raw.get("files")
-        if not isinstance(listed, dict):
+        from .layer_manifest import FileMap
+        if isinstance(listed, FileMap):
+            listed.all_shared()
+        if not isinstance(listed, Mapping):
             raise ValueError("bundle file manifest is missing")
-        actual = {
-            path.relative_to(self._dir).as_posix()
-            for path in self._dir.rglob("*") if path.is_file()
-        } - {"indexes/manifest.json"}
-        if actual != set(listed):
-            raise ValueError("bundle file manifest differs from directory contents")
-        digest = hashlib.sha256()
-        for path in sorted(actual):
-            target = self._dir / path
-            stat = target.stat()
-            if self.has_verified_file(path,listed[path],stat):
-                from jonex_wiki.kernel.telemetry import count_work
-                count_work('bundle_integrity_hashes_reused')
-                data_hash = bytes.fromhex(listed[path])
-            else:
-                before = target.stat()
-                with target.open("rb") as stream:
-                    data_hash = hashlib.file_digest(stream, "sha256").digest()
-                after = target.stat()
-                if (data_hash.hex() == listed[path]
-                        and self._file_identity(before) == self._file_identity(after)):
-                    self._verified_files[path] = self._file_identity(after)
-                    remember_verified_file(self._file_identity(after),listed[path])
-            if data_hash.hex() != listed[path]:
-                raise ValueError(f"bundle artifact checksum mismatch: {path}")
-            digest.update(path.encode())
-            digest.update(b"\0")
-            digest.update(data_hash)
-        if digest.hexdigest() != self.manifest_hash or (
-            self.is_published_revision and self.manifest_hash != self._dir.name
-        ):
+        self._verify_files(listed, inherited=False)
+
+    def _verify_files(self, listed, *, inherited):
+        self.verify_manifest_identity()
+        if self.is_published_revision and self.manifest_hash != self._dir.name:
             raise ValueError("bundle directory identity mismatch")
+        # Enumerate and prove in filesystem order. The manifest identity is
+        # already derived from the ordered checksums, so file bodies need
+        # neither a second traversal nor a sorted list of stat objects.
+        from jonex_wiki.kernel.telemetry import count_work
+        seen = set()
+        if self._inherited:
+            self._inherited.verify()
+            seen.update(self._inherited.paths)
+        reused = 0
+
+        def accept(result):
+            checked, retries = result
+            if retries:
+                count_work("bundle_integrity_ctime_rechecks", retries)
+            for rel, identity, checksum in checked:
+                self._verified_files[rel] = identity
+                remember_verified_file(identity, checksum)
+
+        # On a fresh APFS clone, thousands of small first reads dominate
+        # publication. Queue bounded batches; a warm walk starts no threads.
+        from concurrent.futures import ThreadPoolExecutor
+        from collections import deque
+        import sys
+        parallel = sys.platform == "darwin" and len(listed) >= 4096
+        pending, batch = deque(), []
+        from .editor_layer import shared_directories
+        shared = shared_directories(self._dir, self._manifest_raw["files"])
+        from .immutable_packs import DIR
+        stack = [(self._dir, "")]
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="wiki-hash") as pool:
+            while stack:
+                directory, prefix = stack.pop()
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        rel = prefix + entry.name
+                        if rel in ("wiki/" + DIR, "json-shards/" + DIR):
+                            if not entry.is_dir(follow_symlinks=False) or inherited:
+                                raise ValueError("unexpected immutable pack directory")
+                            continue
+                        if rel in shared:
+                            if not inherited:
+                                stack.append((shared[rel], rel + "/"))
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append((entry.path, rel + "/"))
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            raise ValueError("unexpected bundle entry: " + rel)
+                        if rel == "indexes/manifest.json":
+                            continue
+                        expected = listed.get(rel)
+                        if expected is None or rel in seen:
+                            raise ValueError("bundle file manifest differs from directory contents")
+                        seen.add(rel)
+                        stat = entry.stat(follow_symlinks=False)
+                        if self.has_verified_file(rel, expected, stat):
+                            # A new view can reuse the compiler's process-wide
+                            # proof. Retain that exact identity in the view too:
+                            # the durable edit seal is built from this walk.
+                            self._verified_files[rel] = self._file_identity(stat)
+                            reused += 1
+                            continue
+                        batch.append((rel, entry.path, stat, expected))
+                        if len(batch) == 128:
+                            if parallel:
+                                pending.append(pool.submit(_verify_batch, batch))
+                                if len(pending) >= 8:
+                                    accept(pending.popleft().result())
+                            else:
+                                accept(_verify_batch(batch))
+                            batch = []
+            accept(_verify_batch(batch))
+            for future in pending:
+                accept(future.result())
+        if not inherited:
+            # Refresh the physical directory, even for an already opened
+            # view. Verification must observe a removed or replaced pack.
+            self.__dict__.pop("_packs", None)
+            from .immutable_packs import verify_coverage, remember_coverage
+            if verify_coverage(self, seen, listed):
+                count_work("bundle_integrity_hashes_reused", reused)
+                count_work("bundle_files_verified", len(seen))
+                return
+            loose = frozenset(seen)
+            self._packs.verify(self._dir, listed, seen)
+            if seen == listed.keys():
+                remember_coverage(self, loose, listed)
+        count_work("bundle_integrity_hashes_reused", reused)
+        count_work("editor_local_files_verified" if inherited else "bundle_files_verified", len(seen))
+        if seen != listed.keys():
+            raise ValueError("bundle file manifest differs from directory contents")
 
     def open_sqlite(self, path: str):
+        if self._requires_projection(path):
+            self._effective.verified_file_path(path)
+            return self._effective.open_sqlite(path)
         # dev search.py opens FTS read/write today; this protocol pins read-only
         # immutable so a published bundle can never be mutated by a query.
         target = (self._dir / path).resolve()
         uri = f"file:{target}?mode=ro&immutable=1"
-        return sqlite3.connect(uri, uri=True)
+        db = sqlite3.connect(uri, uri=True)
+        if path == "catalog.sqlite" and "editor-layer.json" in self._manifest_raw["files"]:
+            from .article_indexes import attach, members
+            try:
+                attach(db, [Path(self.verified_file_path(n)) for n in members(self._manifest_raw["files"])],
+                       view=self)
+            except BaseException:
+                db.close()
+                raise
+        return db
 
     def resolve_evidence(self, ref: Mapping[str, Any]) -> Dict[str, Any]:
         # table_reader.py reads tables straight through open_sqlite; no live

@@ -51,7 +51,11 @@ def _clean(text: Any) -> str:
 def _optional_artifact(pub: Path, path: str) -> dict:
     if not (pub / path).is_file():
         return {}
-    value = load_json_artifact(lambda name: (pub / name).read_bytes(), path)
+    read = lambda name: (pub / name).read_bytes()
+    if path == "query/source_relations.json" and (pub / "indexes/manifest.json").is_file():
+        from jonex_wiki.adapters.bundle_view import DirectoryBundleView
+        read = DirectoryBundleView(tenant_id="", context_id="", revision_dir=pub).read_bytes
+    value = load_json_artifact(read, path)
     return value if isinstance(value, dict) else {}
 
 

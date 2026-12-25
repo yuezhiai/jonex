@@ -189,9 +189,7 @@ class IdentityIndex(BaseModel):
 def _add(bucket: Dict[str, List[str]], key: str, value: str) -> None:
     if not key:
         return
-    values = bucket.setdefault(key, [])
-    if value not in values:
-        values.append(value)
+    bucket.setdefault(key, []).append(value)
 
 
 def build_identity_index(contributions: Any, *,
@@ -222,7 +220,7 @@ def build_identity_index(contributions: Any, *,
     for bucket in (index.entity_to_facts, index.entity_to_pages, index.topic_to_facts,
                    index.topic_to_pages, index.fact_to_pages):
         for key in list(bucket):
-            bucket[key] = sorted(bucket[key])
+            bucket[key] = sorted(set(bucket[key]))
     return index
 
 

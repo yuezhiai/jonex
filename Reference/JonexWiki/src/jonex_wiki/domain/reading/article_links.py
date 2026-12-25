@@ -42,8 +42,15 @@ def has_escaping_relative_link(owner, body):
 
 
 def authored_link_targets(path, body):
+    # Long articles cite successive spans of the same source. The fragment
+    # never changes its owner. Keep only the last resolution in this call,
+    # preserving duplicates, order, escaping and the original URL parser.
+    previous = target = None
     for link in MARKDOWN_LINK.finditer(body):
-        target = resolve_link(path, link.group(2))
+        raw = link.group(2)
+        key = raw.partition("#")[0] if "<" not in raw and ">" not in raw else raw
+        if previous != key:
+            previous, target = key, resolve_link(path, raw)
         if target:
             yield target
 

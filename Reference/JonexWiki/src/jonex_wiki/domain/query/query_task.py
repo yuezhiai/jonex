@@ -181,7 +181,7 @@ def create_query_runner(session_factory, settings, layout: Layout, gw, executor=
         previous_query_id = query_options.get("previous_query_id")
         previous_question = None
         version_guard = layout.version_lock(tenant_id, kb_id) if previous_query_id is not None else nullcontext()
-        from jonex_wiki.domain.source_visibility import bundle_document_ids, ensure_sources_visible
+        from jonex_wiki.domain.source_visibility import bundle_document_ids, ensure_sources_visible, ensure_current_facts
         async with version_guard, session_factory() as session:
             published = (layout.versions_dir(tenant_id, kb_id, row.bundle_sha)
                          if row.bundle_sha else layout.resolve_published(tenant_id, kb_id))
@@ -195,6 +195,7 @@ def create_query_runner(session_factory, settings, layout: Layout, gw, executor=
                 )
             if published is None or not published.is_dir():
                 raise NotFoundError(f"知识库 {kb_id} 无已发布 bundle")
+            ensure_current_facts(layout, tenant_id, kb_id, published)
             bundle_sha = published.name
             await ensure_sources_visible(session, tenant_id, kb_id, published)
 
@@ -273,6 +274,7 @@ def create_query_runner(session_factory, settings, layout: Layout, gw, executor=
                                     if len(bundle_document_ids(published)) <= 10000 else None),
             "latency_ms": int((time.monotonic() - start) * 1000),
         }
+        ensure_current_facts(layout, tenant_id, kb_id, published)
         log.info("query done kb=%s sha=%s latency_ms=%d", kb_id, bundle_sha, out["latency_ms"])
         return out
 

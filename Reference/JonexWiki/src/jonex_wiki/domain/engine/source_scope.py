@@ -11,6 +11,11 @@ def is_overview(title):
     return bool(_OVERVIEW.search(title))
 
 
+def scope_mentions(text):
+    text = re.sub(r'^\s*[#*\-]+\s*', '', text)
+    return _SUBJECT.findall(text[:1500]), set(_PERIOD.findall(text))
+
+
 def build_source_scopes(archive, claims):
     """One linear pass over sources and supported text; no new semantic assertions."""
     scopes = {}
@@ -35,9 +40,7 @@ def build_source_scopes(archive, claims):
     for claim in claims:
         if claim.support_status != 'SUPPORTED' or claim.unresolved_evidence:
             continue
-        text = re.sub(r'^\s*[#*\-]+\s*', '', claim.text)
-        names = _SUBJECT.findall(text[:1500])
-        mentions = set(_PERIOD.findall(text))
+        names, mentions = scope_mentions(claim.text)
         for sid in {ref.source_id for ref in claim.evidence}:
             periods[sid].update(mentions)
             subjects[sid].update((name.strip(), 'supported_clause_mention') for name in names)

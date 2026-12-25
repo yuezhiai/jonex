@@ -1,5 +1,6 @@
-import { useMemo, useState } from 'react';
-import { Button, Input, InputNumber, Space } from 'antd';
+import { memo, useMemo, useRef, useState } from 'react';
+import MarkdownContent from '@/components/MarkdownContent';
+import { Button, Input, InputNumber, Popconfirm, Space } from 'antd';
 import { DeleteOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { fromMarkdown } from 'mdast-util-from-markdown';
@@ -117,6 +118,27 @@ function WikiTableCell({ label, value, disabled, onChange }: {
     }} />;
 }
 
+// Keep generated source links byte-for-byte when someone is editing prose.
+export function articleTextParts(raw: string) {
+  const sources = /(?:[ \t]*[·•]?[ \t]*\[[^\]\n]+\]\((?:\.\.\/)*sources\/articles\/[^()\s]+\.md#span=\d+-\d+\))+[ \t]*$/u.exec(raw);
+  const suffix = sources?.[0] ?? '';
+  return { text: raw.slice(0, raw.length - suffix.length), suffix, count: suffix.split('#span=').length - 1 };
+}
+
+function shiftBlock(block: Block, delta: number): Block {
+  const move = (r: Range) => ({ start: r.start + delta, end: r.end + delta });
+  const range = move(block);
+  if (block.kind === 'text') return { ...block, ...range, contentStart: block.contentStart + delta };
+  if (block.kind === 'table') return { ...block, ...range, cells: block.cells.map(row => row.map(move)) };
+  if (block.kind === 'image') return { ...block, ...range, captionRange: move(block.captionRange),
+    widthRange: block.widthRange && move(block.widthRange) };
+  return { ...block, ...range };
+}
+
+const TextPreview = memo(function TextPreview({ text }: { text: string }) {
+  return /[*_~$\x60\[]/.test(text) ? <MarkdownContent content={text} wikiMath /> : <>{text}</>;
+});
+
 export default function WikiArticleBlocks({ markdown, disabled, onChange, onSelect }: {
   markdown: string;
   disabled: boolean;
@@ -124,33 +146,64 @@ export default function WikiArticleBlocks({ markdown, disabled, onChange, onSele
   onSelect: (start: number, end: number, blockEnd: number) => void;
 }) {
   const { t } = useTranslation();
-  const blocks = useMemo(() => readWikiBlocks(markdown), [markdown]);
+  const [active, setActive] = useState(-1);
+  const cached = useRef<{ value: string; blocks: Block[] } | undefined>(undefined);
+  const blocks = useMemo(() => cached.current?.value === markdown ? cached.current.blocks : readWikiBlocks(markdown), [markdown]);
   const selectBlock = (block: Range) => onSelect(block.end, block.end, block.end);
   return (
     <section className="wiki-edit-blocks">
       {blocks.map((block, index) => {
         const label = t(`wikiEditing.block.${block.kind === 'text' ? block.label : block.kind}`);
         const name = `${label} ${index + 1}`;
-        const raw = markdown.slice(block.kind === 'text' ? block.contentStart : block.start, block.end);
+        const source = markdown.slice(block.kind === 'text' ? block.contentStart : block.start, block.end);
+        const { text: raw, suffix, count } = block.kind === 'text' ? articleTextParts(source) : { text: source, suffix: '', count: 0 };
         const change = (range: Range, next: string) => {
           const updated = replaceWikiRange(markdown, range, next);
           const shift = updated.length - markdown.length;
+          // Local single-line replacements cannot move a neighbouring
+          // heading or table. Reparse on structural edits and mode changes.
+          if (block.kind === 'text' && range !== block && range.start === block.contentStart && range.end === block.end - suffix.length &&
+            !/[\n\r]/.test(next + raw) && !/^\s*(?:[#>*~_\x60|+<!-]|\d+[.)]|\[)/.test(next) &&
+            !next.includes('|') && !/ {4}/.test(next.slice(0, 4))) {
+            cached.current = { value: updated, blocks: blocks.map((other, i) => i < index ? other :
+              i === index ? { ...block, end: block.end + shift } : shiftBlock(other, shift)) };
+          } else cached.current = undefined;
           onSelect(range.end + shift, range.end + shift, block.end + shift);
           onChange(updated);
         };
         return (
-          <section className="wiki-edit-block" aria-label={name} key={`${index}:${block.kind}`}>
+          <section className={'wiki-edit-block is-' + (block.kind === 'text' ? block.label : block.kind) + (active === index ? ' is-editing' : '')} aria-label={name} key={`${index}:${block.kind}`}>
             {block.kind !== 'raw' && (
               <div className="wiki-edit-block-label">
-                <span>{label}</span>
-                <Button type="text" size="small" danger disabled={disabled}
-                  aria-label={t('wikiEditing.deleteBlock', { name })} icon={<DeleteOutlined />}
-                  onClick={() => change(block, '')} />
+                <Popconfirm title={'删除这个' + label + '？'} okText="删除" cancelText="取消"
+                  onConfirm={() => { setActive(-1); change(block, ''); }}>
+                  <Button type="text" size="small" disabled={disabled}
+                    aria-label={t('wikiEditing.deleteBlock', { name })} icon={<DeleteOutlined />} />
+                </Popconfirm>
               </div>
             )}
-            {block.kind === 'text' && (
-              <Input.TextArea aria-label={name} value={raw} disabled={disabled} autoSize={{ minRows: 1, maxRows: 12 }}
-                onFocus={() => selectBlock(block)}
+            {block.kind === 'text' && active !== index && (
+              <div className="wiki-text-preview" role="button" aria-label={'编辑' + name} tabIndex={disabled ? -1 : 0}
+                onClick={e => { e.preventDefault(); if (!disabled) setActive(index); }}
+                onKeyDown={e => { if (!disabled && ['Enter',' '].includes(e.key)) { e.preventDefault(); setActive(index); } }}>
+                <TextPreview text={raw} />
+              </div>
+            )}
+            {count > 0 && <span className="wiki-source-hint" title="编辑正文会保留这些来源链接，可在 Markdown 源码中查看">引用 {count}</span>}
+            {block.kind === 'text' && active === index && (
+              <Input.TextArea autoFocus aria-label={name} value={raw} variant="borderless"
+                onKeyDown={e => { if (e.key === 'Escape') setActive(-1); }} disabled={disabled} autoSize={{ minRows: 1, maxRows: 12 }}
+                onFocus={e => {
+                  selectBlock(block);
+                  const field = e.currentTarget;
+                  requestAnimationFrame(() => {
+                    if (document.activeElement !== field) return;
+                    const tools = field.closest('.wiki-article-edit')?.querySelector('.wiki-write-tools');
+                    if (tools && field.getBoundingClientRect().top < tools.getBoundingClientRect().bottom) {
+                      field.closest('.wiki-edit-block')?.scrollIntoView({ block: 'start' });
+                    }
+                  });
+                }}
                 onSelect={(event) => {
                   const { selectionStart, selectionEnd, value } = event.currentTarget;
                   const originalOffset = (offset: number) => offset + (raw.includes('\r\n')
@@ -159,7 +212,7 @@ export default function WikiArticleBlocks({ markdown, disabled, onChange, onSele
                 }}
                 onChange={(event) => {
                   const text = event.target.value.replace(/(?:\r?\n){2,}/g, '\n');
-                  change({ start: block.contentStart, end: block.end }, block.label === 'heading' ? text.replace(/[\r\n]/g, ' ') : text);
+                  change({ start: block.contentStart, end: block.end - suffix.length }, block.label === 'heading' ? text.replace(/[\r\n]/g, ' ') : text);
                 }} />
             )}
             {block.kind === 'image' && (

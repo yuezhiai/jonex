@@ -34,6 +34,7 @@ NON_CANONICAL_WIKI_PATH = "NON_CANONICAL_WIKI_PATH"
 
 # Every directory and filename stem must match lowercase kebab-case.
 _SEGMENT_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+_NORMAL_PATH = re.compile(r"(?:[a-z0-9]+(?:-[a-z0-9]+)*/)+[a-z0-9]+(?:-[a-z0-9]+)*\.md")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 _MAX_PATH_LENGTH = 240
@@ -50,6 +51,9 @@ def normalize_wiki_path(value: str) -> str:
     """
     if not isinstance(value, str):
         raise ValueError(NON_CANONICAL_WIKI_PATH)
+    if (len(value) <= _MAX_PATH_LENGTH and _NORMAL_PATH.fullmatch(value)
+            and all(len(part) <= _MAX_SEGMENT_LENGTH for part in value.split("/"))):
+        return value
     v = value.strip().lower()
     if (
         not v

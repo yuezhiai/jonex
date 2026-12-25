@@ -1,12 +1,17 @@
 """Drafts live in Platform, while Engine owns the published version pointer."""
 
+import asyncio
 import base64
 import binascii
 import hashlib
+import json
+import logging
+import time
+from datetime import datetime, timezone
 import re
 from difflib import SequenceMatcher
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from jonex_core.capability.atomic.jonex_wiki.client import get_jonex_wiki_client
 from jonex_core.common.database import get_db_session
@@ -29,6 +34,39 @@ _OUTLINE_PATH = ""
 _ASSET = re.compile(r"#wiki-authored-asset/([a-f0-9]{64})(?![a-f0-9])")
 _SHA = re.compile(r"[a-f0-9]{64}")
 _REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+
+
+def validate_review(item):
+    allowed={"id","digest","action","evidence_id","value","conditions","reason"}
+    if (not isinstance(item,dict) or set(item)-allowed or
+            not all(isinstance(v,str) for k,v in item.items() if k!="conditions") or
+            not _SHA.fullmatch(item.get("digest","")) or not 1<=len(item.get("id",""))<=160 or
+            item.get("action") not in ("source","human","follow","independent","coexist","replace","rule","defer")
+            or not isinstance(item.get("conditions",{}),dict)
+            or len(json.dumps(item,ensure_ascii=False).encode())>131072):
+        raise InvalidParameterError(message="核对参数无效")
+    return item
+
+
+def _validate_rebase_actions(conflicts,actions,body):
+    for item in conflicts:
+        human=item["human"]
+        incoming=item["incoming"]
+        action=actions.get(item["id"])
+        if (action not in ("source","manual","human")
+                or action=="human" and human and human not in body
+                or action=="source" and (incoming and incoming not in body or
+                    human and human not in incoming and human in body)
+                or action=="manual" and (human and human in body or not body.strip())):
+            raise ResourceConflictError(message="草稿与所选处理方式不符，请重新核对")
+
+
+def _decision_payload(actor,data):
+    request_id=data.get("request_id")
+    if not isinstance(request_id,str) or not _REQUEST_ID.fullmatch(request_id):
+        raise InvalidParameterError(message="核对请求标识无效")
+    return dict(batch_id=request_id,actor_id=actor,base_bundle_sha=_require_revision(data.get("base_revision")),
+                decisions=[validate_review(data.get("decision"))],asset_ids=[])
 
 
 def _image_type(content):
@@ -108,6 +146,48 @@ def _merge_stale_article(row, expected, base_revision, title, body):
     return merged_title, _merge_text(open_body, saved_change["body"], body)
 
 
+def _cell_operations(operations):
+    result = {}
+    if not isinstance(operations, list) or len(operations) > 500:
+        raise InvalidParameterError(message="表格修改超出限制")
+    for item in operations:
+        if (not isinstance(item, dict) or not isinstance(item.get("table_id"), str)
+                or not 0 < len(item["table_id"]) <= 256
+                or type(item.get("row")) is not int or not 1 <= item["row"] <= 1048576
+                or type(item.get("column")) is not int or not 1 <= item["column"] <= 16384
+                or item.get("op") not in ("add", "replace", "delete")
+                or not all(isinstance(item.get(k), str) and len(item[k]) <= 32768 for k in ("expected", "value"))
+                or (item["op"] == "delete") != (item["value"] == "")
+                or (item["op"] == "add") != (item["expected"] == "")
+                or set(item) != {"table_id", "row", "column", "op", "expected", "value"}):
+            raise InvalidParameterError(message="请检查表格修改的目标和内容")
+        key = item["table_id"], item["row"], item["column"]
+        if key in result and result[key] != item:
+            raise _draft_merge_conflict()
+        result[key] = item
+    if len(json.dumps(operations, ensure_ascii=False).encode()) > MAX_ARTICLE_BYTES:
+        raise InvalidParameterError(message="表格修改超出限制")
+    return result
+
+
+def _merge_cells(row, expected, incoming):
+    # _merge_stale_article already checked the revision and its base Bundle.
+    snapshot = (row.recent_revisions or {}).get(str(expected)) or {}
+    before = _cell_operations((snapshot.get("change") or {}).get("operations", []))
+    current = _cell_operations(row.change.get("operations", []))
+    edited = _cell_operations(incoming)
+    for key in before.keys() | edited.keys():
+        if edited.get(key) == before.get(key):
+            continue
+        if current.get(key) not in (before.get(key), edited.get(key)):
+            raise _draft_merge_conflict()
+        if key in edited:
+            current[key] = edited[key]
+        else:
+            current.pop(key, None)
+    return list(current.values())
+
+
 def _summarize_changes(draft):
     lines = draft["base_body"].splitlines()
     edited = draft["body"].splitlines()
@@ -119,6 +199,11 @@ def _summarize_changes(draft):
             changed.append({"before": "\n".join(lines[start:end])[:200], "after": "\n".join(edited[left:right])[:200]})
         if len(changed) >= 6:
             break
+    for cell in draft.get("operations", []):
+        if len(changed) >= 6:
+            break
+        label = f"第{cell['row']}行第{cell['column']}列 "
+        changed.append({"before": label + cell["expected"][:180], "after": label + cell["value"][:180]})
     return changed
 
 
@@ -137,6 +222,31 @@ def _matches_articles(drafts, revisions):
     return isinstance(revisions, dict) and revisions == {
         row.path: row.revision for row in drafts if row.path
     }
+
+
+def _article_payload(drafts):
+    return [
+        {"path": row.path, "base_revision": row.base_revision, "actor_id": row.actor_id,
+         "operations": row.change.get("operations", []),
+         "intent": row.change.get("intent", "correct"), "resolutions": row.change.get("resolutions", {}),
+         **{field: row.change[field] for field in ("body", "base_body", "title", "resolved_conflicts")}}
+        for row in drafts if row.path
+    ]
+
+
+def _prepare_payload(scope, actor_id, base, drafts, articles):
+    """The UI request ID only exists at confirmation. Key the engine batch
+    by the exact persisted snapshot, including authors and draft generations."""
+    if (not articles or len(articles) > 100 or len(articles) != len(drafts)
+            or any(row.base_revision != base for row in drafts)
+            or any(_ASSET.search(a["body"]) for a in articles)):
+        return None
+    data = dict(base_bundle_sha=base, actor_id=actor_id, articles=articles)
+    identity = [scope, [(row.path, row.revision) for row in drafts], data]
+    raw = json.dumps(identity, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    if len(raw) > MAX_BATCH_BYTES:
+        return None
+    return dict(data, batch_id="draft_" + hashlib.sha256(raw).hexdigest())
 
 
 class WikiAuthoredEditService:
@@ -175,12 +285,13 @@ class WikiAuthoredEditService:
             raise InvalidParameterError(message="文章路径无效")
         return await self.wiki.authored_edit(*scope, "article", path=path, bundle_sha=revision)
 
-    async def _workspace(self, session, scope, current, previous):
-        drafts = await self._drafts(session, scope)
+    async def _workspace(self, session, scope, current, previous, drafts=None):
+        if drafts is None:
+            drafts = await self._drafts(session, scope)
         outline = await session.get(WikiAuthoredDraft, (*scope, _OUTLINE_PATH))
         outline_needs_review = False
         if outline and outline.change and outline.base_revision != current:
-            published = (await self.wiki.get_outline(scope[1], *scope, bundle_sha=current)).get("outline")
+            published = (await self.wiki.get_outline(scope[1], *scope, bundle_sha=current, view="editor_base")).get("outline")
             outline_needs_review = _outline_content(published) != _outline_content(outline.change["base_outline"])
         return {
             "base_revision": current,
@@ -201,7 +312,17 @@ class WikiAuthoredEditService:
         scope = await self._scope(tenant_id, kb_id, actor_id)
         current, previous = await self._current(scope)
         async with get_db_session() as session:
-            return await self._workspace(session, scope, current, previous)
+            drafts = await self._drafts(session, scope)
+            result = await self._workspace(session, scope, current, previous, drafts)
+            prepared = _prepare_payload(scope, actor_id, current, drafts, _article_payload(drafts))
+        if prepared:
+            try:
+                result["draft_review"] = await asyncio.wait_for(self.wiki.authored_edit(
+                    *scope, "preparation_status", payload={"batch_id": prepared["batch_id"]}), timeout=.5)
+            except Exception as exc:
+                logging.getLogger(__name__).info("Wiki draft preview skipped type=%s", type(exc).__name__)
+                result["draft_review"] = {"state": "unavailable"}
+        return result
 
     @staticmethod
     def _article_response(article, row):
@@ -213,6 +334,9 @@ class WikiAuthoredEditService:
             "base_title": draft["base_title"] if draft else article["title"],
             "base_revision": row.base_revision if draft else article["bundle_sha"],
             "current_revision": article["bundle_sha"], "revision": row.revision if row else 0,
+            "operations": (draft or {}).get("operations", []),
+            "resolutions":(draft or {}).get("resolutions",{}),
+            "intent":(draft or {}).get("intent","correct"),
             "pending": bool(draft), "conflicts": article.get("conflicts", []),
         }
 
@@ -231,7 +355,7 @@ class WikiAuthoredEditService:
 
             if row.base_revision != article["bundle_sha"]:
                 merged = await self._rebase_article(scope, article, row)
-                result.update(markdown=merged["markdown"], base_revision=article["bundle_sha"],
+                result.update(markdown=merged["markdown"], base_revision=article["bundle_sha"], resolutions={},
                               base_markdown=article["body"], base_title=article["title"],
                               conflicts=[*result["conflicts"], *merged["conflicts"]])
                 if row.change["title"] == row.change["base_title"]:
@@ -249,9 +373,19 @@ class WikiAuthoredEditService:
         base_revision = _require_revision(data.get("base_revision"))
         body, title = data.get("markdown"), data.get("title")
         resolutions = data.get("resolved_conflicts") or []
+        actions=data.get("resolutions") or {}
+        intent=data.get("intent","correct")
+        if (intent not in ("correct","editorial","rule") or not isinstance(actions,dict) or len(actions)>200
+                or any(v not in ("human","source","manual") for v in actions.values())
+                or not isinstance(resolutions,list) or not all(isinstance(k,str) for k in resolutions)
+                or set(resolutions)!=set(actions)):
+            raise InvalidParameterError(message="请逐项明确处理方式")
+        operations = data.get("operations")
+        if operations is not None:
+            operations = list(_cell_operations(operations).values())
         if (not isinstance(body, str) or len(body.encode("utf-8")) > MAX_ARTICLE_BYTES
                 or not isinstance(title, str) or not title.strip() or len(title) > 256
-                or not isinstance(resolutions, list) or len(resolutions) > 50
+                or not isinstance(resolutions, list) or len(resolutions) > 200
                 or not all(isinstance(item, str) and len(item) <= 64 for item in resolutions)):
             raise InvalidParameterError(message="请填写有效的文章标题和正文")
         title = title.strip()
@@ -262,9 +396,13 @@ class WikiAuthoredEditService:
             row = await session.get(WikiAuthoredDraft, (*scope, path))
             expected_revision = data.get("expected_revision")
             if row and row.revision != expected_revision:
-                if resolutions:
+                if (resolutions or (row.change or {}).get("resolutions") or
+                        (row.change or {}).get("intent","correct")!=intent):
                     raise _draft_merge_conflict()
                 title, body = _merge_stale_article(row, expected_revision, base_revision, title, body)
+                if operations is not None:
+                    operations = _merge_cells(row, expected_revision, operations)
+                    _cell_operations(operations)
                 if len(body.encode("utf-8")) > MAX_ARTICLE_BYTES:
                     raise InvalidParameterError(message="合并后的文章超过大小限制")
             else:
@@ -274,19 +412,34 @@ class WikiAuthoredEditService:
                 raise ResourceConflictError(message="已发布内容有更新，请重新打开后编辑")
             if draft and row.base_revision != base_revision:
                 merged = await self._rebase_article(scope, current, row)
-                required = {item["id"] for item in merged["conflicts"]}
-                if not required.issubset(resolutions):
-                    raise ResourceConflictError(message="请先核对草稿与最新发布之间的冲突")
+                _validate_rebase_actions(merged["conflicts"],actions,body)
             available = {item["id"] for item in current.get("conflicts", [])}
-            resolved = sorted(available.intersection([*resolutions, *(draft or {}).get("resolved_conflicts", [])]))
+            prior_actions=draft.get("resolutions",{}) if draft and row.base_revision==base_revision else {}
+            resolved = sorted(available.intersection([*resolutions, *prior_actions]))
             base_body, base_title = current["body"], current["title"]
             change = None
-            if (body, title) != (base_body, base_title) or resolved:
+            if operations is None:
+                operations = (draft or {}).get("operations", [])
+            if operations and draft and row.base_revision != base_revision:
+                raise ResourceConflictError(message="表格基础版本已更新，请核对后重新选择修改位置")
+            if (body, title) != (base_body, base_title) or resolved or operations:
                 await self._assets_in(session, scope, _ASSET.findall(body), _ASSET.findall(base_body))
                 change = {"body": body, "title": title, "base_body": base_body,
-                          "base_title": base_title, "resolved_conflicts": resolved}
+                          "base_title": base_title, "resolved_conflicts": resolved, "operations": operations,
+                          "intent":intent,"resolutions":{k:v for k,v in
+                                {**prior_actions,**actions}.items() if k in resolved}}
             row = self._save(session, scope, path, row, base_revision, actor_id, change)
-            return self._article_response(current, row)
+            response = self._article_response(current, row)
+        # The draft has committed. A failed optimisation cannot fail the save,
+        # and cannot bypass the normal upload lock or publication confirmation.
+        try:
+            async with get_db_session() as session:
+                drafts = await self._drafts(session, scope)
+                payload = _prepare_payload(scope, actor_id, base_revision, drafts, _article_payload(drafts))
+            await asyncio.wait_for(self.wiki.authored_edit(*scope, "prepare", payload=payload), timeout=.5)
+        except Exception as exc:
+            logging.getLogger(__name__).info("Wiki prepublication skipped type=%s", type(exc).__name__)
+        return response
 
     async def save_outline(self, tenant_id, kb_id, actor_id, data):
         scope = await self._scope(tenant_id, kb_id, actor_id)
@@ -299,7 +452,7 @@ class WikiAuthoredEditService:
         except (AttributeError, TypeError, RecursionError) as exc:
             raise InvalidParameterError(message="目录层级无效") from exc
         current, previous = await self._current(scope)
-        published = (await self.wiki.get_outline(kb_id, *scope, bundle_sha=current)).get("outline")
+        published = (await self.wiki.get_outline(kb_id, *scope, bundle_sha=current, view="editor_base")).get("outline")
         async with get_db_session() as session:
             await _lock_upload_window(session, *scope, wait=True)
             row = await session.get(WikiAuthoredDraft, (*scope, _OUTLINE_PATH))
@@ -372,57 +525,115 @@ class WikiAuthoredEditService:
                     return {"content_base64": base64.b64encode(row.content).decode(), "media_type": row.media_type}
         return await self.wiki.authored_edit(*scope, "asset", asset_id=asset_id, bundle_sha=bundle_sha)
 
-    async def _freeze(self, session, scope, actor_id, data):
+    async def guide(self, tenant_id, kb_id, actor_id, data):
+        from .wiki_review_guides import manage_guides, preview_options
+
+        scope = await self._scope(tenant_id, kb_id, actor_id)
+        if data["operation"] != "preview":
+            return await manage_guides(scope, actor_id, data)
+        revision = _require_revision(data.get("base_revision"))
+        return await self.wiki.authored_edit(*scope, "guide", bundle_sha=revision,
+                                             options=preview_options(data, MAX_ARTICLE_BYTES))
+
+    async def conflicts(self,tenant_id,kb_id,actor_id,data):
+        scope=await self._scope(tenant_id,kb_id,actor_id)
+        options={k:data[k] for k in ("state","offset","limit") if k in data}
+        page=await self.wiki.authored_edit(*scope,"reviews",options=options)
+        if options.get("state","open") in ("open","deferred","active") and page["items"]:
+            # Projection is keyed by immutable publication. Never store editor excerpts here.
+            async with get_db_session() as session:
+                for item in page["items"]:
+                    params=dict(t=scope[0],kb=scope[1],sha=page["bundle_sha"],id=item["id"],
+                                digest=item["digest"],state=item["state"],kind=item["kind"])
+                    await session.execute(text("""INSERT INTO knowledge_base.wiki_conflicts
+                        (tenant_id,knowledge_base_id,bundle_sha,issue_id,evidence_digest,state,kind)
+                        VALUES (:t,:kb,:sha,:id,:digest,:state,:kind) ON CONFLICT DO NOTHING"""),params)
+                    evidence=[dict(**params,ordinal=i,document=row["document_id"],
+                                   location=row.get("coordinate") or str(row.get("start","")))
+                              for i,row in enumerate(item["evidence"])]
+                    if evidence:
+                        await session.execute(text("""INSERT INTO knowledge_base.wiki_conflict_evidence
+                          (tenant_id,knowledge_base_id,bundle_sha,issue_id,ordinal,document_id,location)
+                          VALUES (:t,:kb,:sha,:id,:ordinal,:document,:location) ON CONFLICT DO NOTHING"""),evidence)
+        return page
+
+    async def preview_decision(self,tenant_id,kb_id,actor_id,data):
+        scope=await self._scope(tenant_id,kb_id,actor_id)
+        payload=_decision_payload(actor_id,data)
+        payload.pop("asset_ids")
+        return await self.wiki.authored_edit(*scope,"reviews",preview=payload)
+
+    async def publish_decision(self,tenant_id,kb_id,actor_id,data):
+        return await self.publish(tenant_id,kb_id,actor_id,data,decision=True)
+
+    async def _freeze(self, session, scope, actor_id, data, *, decision=False):
         request_id = data.get("request_id")
         if not isinstance(request_id, str) or not _REQUEST_ID.fullmatch(request_id):
             raise InvalidParameterError(message="发布请求标识无效")
         base_revision = _require_revision(data.get("base_revision"))
         confirmation = {"base_revision": base_revision, "revisions": data.get("revisions"),
                         "outline_revision": data.get("outline_revision")}
+        if not decision and data.get("only_selected") is True:
+            confirmation["only_selected"] = True
+        if decision:
+            payload=_decision_payload(actor_id,data)
+            confirmation["decision"]=payload["decisions"][0]
+            confirmation.update(revisions={},outline_revision=None)
         batch = await session.get(WikiAuthoredPublication, (*scope, request_id))
         if batch is not None:
             if batch.confirmation != confirmation or batch.actor_id != actor_id:
                 raise ResourceConflictError(message="发布请求标识已被使用")
             return batch
+        if decision:
+            batch=WikiAuthoredPublication(tenant_id=scope[0],knowledge_base_id=scope[1],request_id=request_id,
+                actor_id=actor_id,confirmation=confirmation,payload=payload)
+            session.add(batch)
+            return batch
         drafts = await self._drafts(session, scope)
-        outline = next((row for row in drafts if not row.path), None)
         requested_outline = confirmation["outline_revision"]
+        if confirmation.get("only_selected"):
+            requested = confirmation["revisions"]
+            if not isinstance(requested, dict) or any(
+                not path or type(revision) is not int or revision < 1 for path, revision in requested.items()
+            ):
+                raise InvalidParameterError(message="请选择有效的文章草稿")
+            drafts = [row for row in drafts if (row.path in requested if row.path else bool(requested_outline))]
+        outline = next((row for row in drafts if not row.path), None)
         if (not _matches_articles(drafts, confirmation["revisions"]) or
                 (outline and outline.revision != requested_outline) or
                 (not outline and requested_outline not in (None, 0)) or not drafts):
             raise ResourceConflictError(message="待发布内容有变化，请重新确认")
         base_outline = outline.change["base_outline"] if outline else None
         if outline and outline.base_revision != base_revision:
-            published = (await self.wiki.get_outline(scope[1], *scope, bundle_sha=base_revision)).get("outline")
+            published = (await self.wiki.get_outline(scope[1], *scope, bundle_sha=base_revision, view="editor_base")).get("outline")
             if _outline_content(published) != _outline_content(base_outline):
                 raise ResourceConflictError(message="已发布目录有更新，请核对后重新保存目录草稿")
             base_outline = published
-        articles = [
-            {"path": row.path, "base_revision": row.base_revision, "actor_id": row.actor_id,
-             **{field: row.change[field] for field in ("body", "base_body", "title", "resolved_conflicts")}}
-            for row in drafts if row.path
-        ]
+        articles = _article_payload(drafts)
         asset_ids = set(_ASSET.findall("\n".join(row["body"] for row in articles)))
         existing_ids = set(_ASSET.findall("\n".join(row["base_body"] for row in articles)))
         assets = await self._assets_in(session, scope, asset_ids, existing_ids)
-        total_body = sum(len(row["body"].encode()) + len(row["base_body"].encode()) for row in articles)
+        total_body = sum(len(row["body"].encode()) + len(row["base_body"].encode()) +
+                         len(json.dumps(row["operations"],ensure_ascii=False).encode()) for row in articles)
         if (len(articles) > 100 or len(assets) > 50
                 or total_body + sum(len(asset.content) for asset in assets) > MAX_BATCH_BYTES):
             raise InvalidParameterError(message="本批修改和图片超过 6 MiB")
+        prepared = _prepare_payload(scope, actor_id, base_revision, drafts, articles)
         batch = WikiAuthoredPublication(tenant_id=scope[0], knowledge_base_id=scope[1],
             request_id=request_id, actor_id=actor_id, confirmation=confirmation,
-            payload={"batch_id": request_id, "base_bundle_sha": base_revision, "articles": articles,
+            payload={**(prepared or {"batch_id": request_id, "base_bundle_sha": base_revision, "articles": articles}),
                      "outline": outline.change["outline"] if outline else None,
                      "base_outline": base_outline,
                      "asset_ids": [asset.asset_id for asset in assets]})
         session.add(batch)
         return batch
 
-    async def publish(self, tenant_id, kb_id, actor_id, data):
+    async def publish(self, tenant_id, kb_id, actor_id, data, *, decision=False):
+        started = time.monotonic()
         scope = await self._scope(tenant_id, kb_id, actor_id)
         async with get_db_session() as session:
             await _lock_upload_window(session, *scope, wait=True)
-            batch = await self._freeze(session, scope, actor_id, data)
+            batch = await self._freeze(session, scope, actor_id, data, decision=decision)
             if batch.result is not None:
                 return batch.result
             payload = dict(batch.payload)
@@ -434,6 +645,18 @@ class WikiAuthoredEditService:
 
         try:
             result = await self.wiki.authored_edit(*scope, "publish", payload=payload)
+            # Store publication measurements in the idempotent receipt. Async
+            # semantic reviews are metered separately against the same bundle.
+            result = {**result, "publication": {
+                "kind": ("decision" if decision else "edit" if confirmation["revisions"] else "outline"),
+                "article_count": len(confirmation["revisions"]),
+                "outline_changed": bool(confirmation["outline_revision"]),
+                "published_at": datetime.now(timezone.utc).isoformat(),
+                "wall_ms": round((time.monotonic() - started) * 1000),
+            }}
+            # Keep the public retry/receipt contract separate from the reusable engine batch.
+            if payload["batch_id"] != request_id:
+                result = {**result, "batch_id": request_id}
         except (InvalidParameterError, ResourceConflictError, ResourceNotFoundError) as exc:
             async with get_db_session() as session:
                 await _lock_upload_window(session, *scope, wait=True)
@@ -446,6 +669,18 @@ class WikiAuthoredEditService:
             saved = await session.get(WikiAuthoredPublication, (*scope, request_id))
             if saved.result is not None:
                 return saved.result
+            if decision:
+                item=confirmation["decision"]
+                await session.execute(text("""INSERT INTO knowledge_base.wiki_fact_decisions
+                    (tenant_id,knowledge_base_id,request_id,actor_id,issue_id,evidence_digest,action,
+                     previous_bundle_sha,bundle_sha) VALUES (:t,:kb,:req,:actor,:id,:digest,:action,:base,:sha)
+                     ON CONFLICT DO NOTHING"""),
+                    dict(t=scope[0],kb=scope[1],req=request_id,actor=actor_id,id=item["id"],
+                         digest=item["digest"],action=item["action"],base=confirmation["base_revision"],
+                         sha=result["bundle_sha"]))
+                saved.result=result
+                saved.error=None
+                return result
             revisions = {**confirmation["revisions"], _OUTLINE_PATH: confirmation["outline_revision"]}
             for row in await self._drafts(session, scope):
                 if row.revision == revisions.get(row.path):

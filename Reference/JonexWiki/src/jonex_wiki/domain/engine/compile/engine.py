@@ -15,7 +15,8 @@ import asyncio
 import json
 import logging
 from dataclasses import dataclass
-from typing import Any, List, Mapping
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Sequence
 
 from jonex_wiki.kernel.contracts import (
     EffectiveRuntimeSnapshot,
@@ -49,9 +50,27 @@ from jonex_wiki.domain.engine.query.algorithm import (
 
 def _article_work_pending(view, curation):
     """A source-unchanged Bundle may still need the direct-file writer."""
-    return bool(curation.get('agent_article_rule')) and (
-        view is None or 'articles/authored/index.md' not in view.list_entries()
-    )
+    if not curation.get("agent_article_rule"):
+        return False
+    if view is None:
+        return True
+    entries = view.list_entries()
+    if "articles/authored/index.md" not in entries:
+        return True
+    if "compile_agent.json" not in entries:
+        # Older completed writers may have an index without this receipt.
+        return False
+    try:
+        summary = json.loads(view.read_bytes("compile_agent.json"))
+    except (OSError, KeyError, TypeError, ValueError):
+        return True
+    if not isinstance(summary, dict):
+        return True
+    # Source-only fallback articles have a valid index, but lack reusable
+    # drafts. An explicit new compile must be allowed to finish them even
+    # when no source has changed.
+    missing = summary.get("source_only_articles", [])
+    return not isinstance(missing, list) or bool(missing)
 
 
 # eab1e58 left sealed private candidates when bounded article turns failed.
@@ -135,7 +154,8 @@ def _prune_dangling_displays(contribution_set, claims):
                         "detail": "contribution {} is no longer shown on {} ({})".format(
                             record.record_id, display.page_path, display.claim_id),
                     })
-        records.append(record.model_copy(update={"displays": keep}))
+        records.append(record if len(keep) == len(record.displays)
+                       else record.model_copy(update={"displays": keep}))
     if not dropped:
         return contribution_set, dropped
     from jonex_wiki.domain.engine.compile import source_contribution
@@ -185,6 +205,14 @@ def _compilation_manifest(manifest: dict) -> dict:
         key: value for key, value in (manifest.get("curation") or {}).items()
         if key not in _RUNTIME_ONLY_CURATION_KEYS
     }
+    # A v2 plan is consumed after source preparation. The full manifest still
+    # participates in publication/retry identity and the writer checks its own
+    # layout, model and evidence fingerprints. Keep the actual source prompt.
+    if relevant["curation"].get("article_source_prompt_sha256"):
+        relevant["curation"].pop("agent_article_composition", None)
+        if "prompt_shas" in relevant:
+            relevant["prompt_shas"] = {key: value for key, value in relevant["prompt_shas"].items()
+                                       if key != "compile_main"}
     return relevant
 
 
@@ -211,15 +239,80 @@ def _publication_manifest_matches(previous, current: dict) -> bool:
 
 def _compilation_runtime_matches(old, current) -> bool:
     """Compare the effective compiler runtime inputs."""
-    return (
-        ((old.code.compiler_sha256 == current.code.compiler_sha256)
-         if old.code.compiler_sha256 and current.code.compiler_sha256
-         else old.code.source_tree_sha256 == current.code.source_tree_sha256)
-        and old.prompt_checksum == current.prompt_checksum
-        and old.environment_overrides == current.environment_overrides
-        and {key: value for key, value in old.models.items() if key not in {"query", "embedding"}}
-        == {key: value for key, value in current.models.items() if key not in {"query", "embedding"}}
-    )
+    return not _runtime_differences(old, current)
+
+
+def _runtime_differences(old, current):
+    """Fixed reason names only. Avoid putting prompt text or env values in telemetry."""
+    def models(runtime):
+        return {k: v for k, v in runtime.models.items() if k not in {"query", "embedding"}}
+    identity = ("compiler_sha256" if old.code.compiler_sha256 and current.code.compiler_sha256
+                else "source_tree_sha256")
+    differences = set()
+    if getattr(old.code, identity) != getattr(current.code, identity):
+        differences.add("compiler")
+    if old.prompt_checksum != current.prompt_checksum:
+        differences.add("prompt")
+    if old.environment_overrides != current.environment_overrides:
+        differences.add("environment")
+    if models(old) != models(current):
+        differences.add("models")
+    return differences
+
+
+def _previous_differences(previous, tenant, context, manifest, runtime):
+    if (previous.tenant_id, previous.context_id) != (tenant, context):
+        return {"scope"}
+    reasons = _runtime_differences(previous.effective_runtime, runtime)
+    old, new = map(_compilation_manifest, (previous.manifest, manifest))
+    for k in old.keys() | new.keys():
+        if k not in old or k not in new or old[k] != new[k]:
+            reasons.add("manifest_" + (k if k in {"curation", "prompt_shas", "models"} else "other"))
+    return reasons
+
+
+def _previous_reuse_differences(previous, tenant, context, manifest, runtime, source_inventory):
+    def migration_manifest(value):
+        return {**value, "curation": {key: val for key, val in (value.get("curation") or {}).items()
+                                      if key not in _RUNTIME_ONLY_CURATION_KEYS}}
+
+    def source_signature(snapshot):
+        return [{key: val for key, val in entry.model_dump().items() if key != "compiler_fingerprint"}
+                for entry in snapshot.entries]
+
+    if ((manifest.get("curation") or {}).get("publication_only_migration")
+            and (previous.tenant_id, previous.context_id) == (tenant, context)
+            and source_signature(previous.source_inventory) == source_signature(source_inventory)
+            and migration_manifest(previous.manifest) == migration_manifest(manifest)
+            and previous.effective_runtime.prompt_checksum == pipeline.PROMPT_CHECKSUM):
+        return set()
+    return _previous_differences(previous, tenant, context, manifest, runtime)
+
+
+def _previous_view_reuse_differences(view, tenant, context, manifest, runtime, source_inventory):
+    """Reject incompatible directory parents before opening compiler rows.
+
+    A matching header is only a candidate: the ordinary decoder still checks
+    every cross-artifact invariant and checksum before making state reusable.
+    """
+    from types import SimpleNamespace
+
+    try:
+        provenance = json.loads(view.read_bytes("provenance.json"))
+        header = json.loads(view.read_bytes("manifest.json"))
+        previous = SimpleNamespace(tenant_id=provenance["tenant_id"], context_id=provenance["context_id"],
+            manifest=header["manifest"], source_inventory=SourceInventorySnapshot.model_validate(provenance["source_inventory"]),
+            effective_runtime=EffectiveRuntimeSnapshot.model_validate(provenance["effective_runtime"]))
+        return _previous_reuse_differences(previous, tenant, context, manifest, runtime, source_inventory)
+    except (KeyError, TypeError, AttributeError, ValueError):
+        return set()  # Leave invalid/legacy header handling to the full decoder.
+
+
+def _record_previous_dependency_mismatch(reasons):
+    from jonex_wiki.kernel.telemetry import count_work
+    count_work("previous_bundle_dependency_mismatch")
+    for reason in reasons:
+        count_work("previous_dependency_" + reason)
 
 
 def build_table_registry(directory_view: Any) -> dict[str, dict[str, str]]:
@@ -311,6 +404,64 @@ class RevisionArtifacts:
         self.error_count = len(self.errors)
 
 
+class _ParentReferences(Mapping):
+    """Build a reference only when the encoder actually asks for its path."""
+
+    def __init__(self, view, input_hashes, original=None):
+        self.original = original
+        self.view = view
+        self.hashes = getattr(view, "_manifest_raw", {}).get("files")
+        if self.hashes is None:
+            self.hashes = {e["path"]: e["sha256"] for e in view.manifest["files"]}
+        self.inputs = input_hashes
+
+    def _eligible(self, path):
+        if (path.startswith("json-shards/state/compiler/") and self.inputs is not None
+                and getattr(self.view, "_validated_compiler_input", None) is not None):
+            return path in self.inputs
+        if path in ("claims/index.jsonl", "claims.jsonl"):
+            return (path in (self.inputs if self.inputs is not None else self.hashes)
+                    and callable(getattr(self.original, "file_reference", None)))
+        return (path.startswith(("wiki/", "json-shards/", "articles/linked/"))
+                and (self.inputs is None or self.inputs.get(path) == self.hashes[path]))
+
+    def __getitem__(self, path):
+        from jonex_wiki.kernel.ports import RevisionFileReference
+        if not self._eligible(path):
+            raise KeyError(path)
+        if path in ("claims/index.jsonl", "claims.jsonl"):
+            # Only a source prefix is cloned here. Public edit overlays must
+            # never be incorporated in the next automatic input.
+            return self.original.file_reference(path)
+        private = getattr(self.view, "_validated_compiler_input", None)
+        if private is not None and self.inputs is not None and path.startswith("json-shards/state/compiler/"):
+            return RevisionFileReference(path, self.inputs[path], lambda: private.read_bytes(path))
+        read = self.view.read_bytes
+        if self.inputs is not None and "fact-overlay.json" in self.hashes:
+            # _eligible already matched the checksum of this exact storage
+            # member against the verified, pre-edit compiler input.
+            read = self.view._storage_bytes
+        return RevisionFileReference(path=path, sha256=self.hashes[path],
+                                     read_bytes=lambda: read(path))
+
+    def __iter__(self):
+        for path in self.hashes:
+            if self._eligible(path):
+                yield path
+        if self.inputs is not None and getattr(self.view, "_validated_compiler_input", None) is not None:
+            for path in self.inputs:
+                if path.startswith("json-shards/state/compiler/") and path not in self.hashes:
+                    yield path
+
+    def __len__(self):
+        return sum(1 for _ in self)
+
+    def __bool__(self):
+        if not hasattr(self, "_any"):
+            self._any = any(self)
+        return self._any
+
+
 class LLMWikiV1Engine:
     """Concrete implementation of the LLM-Wiki compilation algorithm.
 
@@ -393,6 +544,7 @@ class LLMWikiV1Engine:
         article_composition=None,
         omission_confirmations: "Sequence[Mapping[str, Any]]" = (),
         agent_compiler=None,
+        include_result_content: bool = True,
     ) -> tuple[RevisionArtifacts, str]:
         """Compile source records and, when configured, agent-authored articles.
 
@@ -439,6 +591,9 @@ class LLMWikiV1Engine:
                 curation['agent_article_preference_sha256'] = hashlib.sha256(article_preference.encode()).hexdigest()
             if article_composition is not None:
                 curation['agent_article_composition'] = article_composition.checkpoint_identity()
+                if getattr(article_composition, "plan", None):
+                    import hashlib
+                    curation["article_source_prompt_sha256"] = hashlib.sha256(compile_main_prompt.encode()).hexdigest()
         manifest = {**manifest, "curation": curation}
 
         if cancel:
@@ -519,6 +674,7 @@ class LLMWikiV1Engine:
         article_source_identity = source_identity(revision_id) if (
             article_source_key and agent_compiler is not None and not omission_confirmations) else ""
         previous_view = None
+        input_hashes = None
 
         def is_authoring_parent(view):
             return (view is not None and getattr(view, "is_published_revision", False)
@@ -569,8 +725,11 @@ class LLMWikiV1Engine:
             if read_parent is not None:
                 from jonex_wiki.domain.reading.authored_edits import rebase_automatic
                 parent = await asyncio.to_thread(read_parent)
-                if parent is not None and parent.revision_id == resume_parent:
+                if parent is None or parent.revision_id == resume_parent:
                     manual_overlays = await asyncio.to_thread(rebase_automatic, parent, summary["files"], view)
+            if summary.get("article_navigation"):
+                from jonex_wiki.domain.engine.compile.article_composition import refresh_index
+                await asyncio.to_thread(refresh_index, summary["files"], summary, view)
             source_entries = set(view.list_entries())
             summary["article_source_dependencies"] = {
                 path: sorted({target for target in authored_link_targets(path, content.decode("utf-8"))
@@ -659,6 +818,7 @@ class LLMWikiV1Engine:
         # accepted for backward compatibility but cannot restore state without
         # a bundle, so it is intentionally ignored.
         previous = None
+        prepared_state = None
         # A completed retry candidate can supply reusable compiler work while
         # its publication still belongs on the currently published revision.
         parent_revision = publication_parent_revision
@@ -671,7 +831,9 @@ class LLMWikiV1Engine:
                         if parent_revision is None:
                             parent_revision = view.revision_id
                         published_manifest = await asyncio.to_thread(
-                            lambda: json.loads(view.read_text("manifest.json")))
+                            lambda: json.loads(view._storage_bytes("manifest.json"))
+                            if "fact-overlay.json" in getattr(view, "_manifest_raw", {}).get("files", {})
+                            else json.loads(view.read_text("manifest.json")))
                         if (
                             not omission_confirmations
                             and view.tenant_id == tenant_id
@@ -715,8 +877,29 @@ class LLMWikiV1Engine:
                             ), previous_bundle
                         from jonex_wiki.domain.engine.compile.bundle_codec import decode_previous_files, decode_previous_view
                         if hasattr(view, "verify_integrity"):
-                            previous = await asyncio.to_thread(decode_previous_view, view)
+                            from jonex_wiki.domain.reading.authored_edits import compiler_input
+                            from dataclasses import replace
                             previous_view = view
+                            original = await asyncio.to_thread(compiler_input, view)
+                            reasons = await asyncio.to_thread(_previous_view_reuse_differences,
+                                original, tenant_id, context_id, manifest, effective_runtime, source_inventory)
+                            if reasons:
+                                await asyncio.to_thread(original.verify_integrity)
+                                _record_previous_dependency_mismatch(reasons)
+                                from jonex_wiki.kernel.telemetry import count_work
+                                count_work("previous_bundle_restore_skipped")
+                            else:
+                                prepared_state = await asyncio.to_thread(pipeline.build_state, all_artifacts)
+                                previous = await asyncio.to_thread(
+                                    decode_previous_view, original, for_compile=True,
+                                    current_archive=prepared_state[0].source_archive, defer_contributions=True)
+                                if original is not view:
+                                    # The public parent owns article edits and hard links. Only
+                                    # byte-identical files may be shared with its private input.
+                                    input_hashes = getattr(original, "_manifest_raw", {}).get("files")
+                                    if input_hashes is None:
+                                        input_hashes = {e["path"]:e["sha256"] for e in original.manifest["files"]}
+                                    previous = replace(previous, revision_id=view.revision_id)
                         else:
                             previous = await asyncio.to_thread(lambda: decode_previous_files(
                                 {path: view.read_bytes(path) for path in view.list_entries()},
@@ -736,48 +919,9 @@ class LLMWikiV1Engine:
                         else:
                             previous = await asyncio.to_thread(
                                 bundle_codec.decode_previous_bundle, previous_bundle)
-                    publication_only_migration = bool(
-                        (manifest.get("curation") or {}).get(
-                            "publication_only_migration", False
-                        )
-                    )
-                    old_manifest = dict(previous.manifest)
-                    old_curation = dict(old_manifest.get("curation") or {})
-                    old_curation.pop("publication_only_migration", None)
-                    for _key in _RUNTIME_ONLY_CURATION_KEYS:
-                        old_curation.pop(_key, None)
-                    old_manifest["curation"] = old_curation
-                    current_manifest = dict(manifest)
-                    current_curation = dict(current_manifest.get("curation") or {})
-                    current_curation.pop("publication_only_migration", None)
-                    for _key in _RUNTIME_ONLY_CURATION_KEYS:
-                        current_curation.pop(_key, None)
-                    current_manifest["curation"] = current_curation
-                    def _source_content_signature(snapshot):
-                        return [
-                            {k: v for k, v in entry.model_dump().items()
-                             if k != "compiler_fingerprint"}
-                            for entry in snapshot.entries
-                        ]
-                    reusable_publication_state = (
-                        publication_only_migration
-                        and previous.tenant_id == tenant_id
-                        and previous.context_id == context_id
-                        and _source_content_signature(previous.source_inventory)
-                        == _source_content_signature(source_inventory)
-                        and old_manifest == current_manifest
-                        and previous.effective_runtime.prompt_checksum
-                        == pipeline.PROMPT_CHECKSUM
-                    )
-                    if not reusable_publication_state and (
-                        previous.tenant_id != tenant_id
-                        or previous.context_id != context_id
-                        or _compilation_manifest(previous.manifest) != _compilation_manifest(manifest)
-                        or not _compilation_runtime_matches(
-                            previous.effective_runtime, effective_runtime)
-                    ):
-                        from jonex_wiki.kernel.telemetry import count_work
-                        count_work("previous_bundle_dependency_mismatch")
+                    if previous is not None and (reasons := _previous_reuse_differences(
+                            previous, tenant_id, context_id, manifest, effective_runtime, source_inventory)):
+                        _record_previous_dependency_mismatch(reasons)
                         previous = None
                 except ValueError as exc:
                     # A stale publication is not an invalid cache: falling
@@ -816,6 +960,7 @@ class LLMWikiV1Engine:
                 count_work("unchanged_revision_reuse_refused")
                 if dict(fresh_digests) != curr_digests:
                     all_artifacts = fresh_artifacts
+                    prepared_state = None
                     curr_digests = fresh_digests
                     source_inventory = _fresh_inventory
                 previous_key = None
@@ -829,8 +974,8 @@ class LLMWikiV1Engine:
                     previous.digest_map):
                 artifacts = RevisionArtifacts(
                     revision_id=previous.revision_id,
-                    pages={path: snapshot.model_dump() for path, snapshot in previous.state.pages.items()},
-                    claims=[claim.model_dump() for claim in previous.claims], graph=[], ledger=[], errors=[],
+                    pages={path: snapshot.model_dump() for path, snapshot in previous.state.pages.items()} if include_result_content else {},
+                    claims=[claim.model_dump() for claim in previous.claims] if include_result_content else [], graph=[], ledger=[], errors=[],
                     checksums={}, digest_map=dict(previous.digest_map),
                     source_inventory_digest=previous.source_inventory.digest,
                     runtime_snapshot_checksum=previous.runtime_snapshot_checksum,
@@ -895,9 +1040,11 @@ class LLMWikiV1Engine:
                 previous.revision_id if previous is not None else ""
             ),
             previous=previous,
+            prepared_state=prepared_state,
             sources=sources,
         )
 
+        del prepared_state
         if omission_confirmations:
             from jonex_wiki.domain.engine.compile.omission_repair import apply_confirmed_omissions
             from jonex_wiki.domain.engine.compile.content_validation import ClaimDraft, EvidenceRef, validate_claim_evidence
@@ -915,17 +1062,21 @@ class LLMWikiV1Engine:
                 claims.extend(claim for claim in added if claim.claim_id not in {c.claim_id for c in claims})
             state._publication = None
         from jonex_wiki.domain.engine.compile.relation_increment import project_state_relations
-        projected = await asyncio.to_thread(project_state_relations, state, claims)
+        with telemetry_stage(telemetry, "publication_relations"):
+            projected = await asyncio.to_thread(project_state_relations, state, claims,
+                cache_scope=(tenant_id, context_id), source_versions=curr_digests)
         if projected.pages != state.pages:
             state = projected
             state._publication = None
-
         # Persist directory split decisions before building query/navigation
         # artifacts and before deriving the immutable revision identity.
         from jonex_wiki.domain.engine.compile.rendering import stabilize_directory_shards
-        stable_state = await asyncio.to_thread(stabilize_directory_shards, state)
+        with telemetry_stage(telemetry, "directory_shard_layout"):
+            stable_state = await asyncio.to_thread(stabilize_directory_shards, state)
         if stable_state is not state:
             state = stable_state
+
+        del projected, stable_state
 
         if progress:
             await progress.update("", "validate", 85, "Running final validation")
@@ -973,11 +1124,21 @@ class LLMWikiV1Engine:
                         previous_render_signatures=previous.render_signatures if previous is not None else None,
                         render_signatures_out=render_signatures,
                         rendered_pages_out=rendered_pages,
+                        defer_unchanged_text=bool(previous is not None and previous.corpus is not None
+                            and isinstance(previous.corpus.files, bundle_codec._PinnedWikiText)
+                            and getattr(store, "supports_file_references", False)
+                            and getattr(store, "supports_private_artifacts", False)
+                            and getattr(store, "supports_json_shards", False)),
                     )
                     claim_audit = pipeline.enforce_claim_policy(state, claims, policy=claim_policy)
             return corpus, claim_audit, render_signatures, rendered_pages, validated_errors
 
         corpus, claim_audit, render_signatures, rendered_pages, error_book = await asyncio.to_thread(prepare_publication)
+        if previous is not None:
+            # Claim validation is the last consumer of the parent's claims and
+            # issues. Current shared rows remain owned by the new snapshot.
+            previous.claims = []
+            previous.error_book = None
         runtime_snapshot_checksum = bundle.snapshot_checksum(
             effective_runtime
         )
@@ -985,15 +1146,26 @@ class LLMWikiV1Engine:
         contribution_set, dangling = await asyncio.to_thread(_prune_dangling_displays, contribution_set, claims)
         if dangling:
             error_book = _record_contribution_rejections(error_book, dangling, state)
-        with telemetry_stage(telemetry, 'contribution_payload'):
-            contribution_payload = await asyncio.to_thread(source_contribution.payload, contribution_set)
-
         from jonex_wiki.domain.engine.compile.publication import RULE_VERSION as evidence_rule_version
-        with telemetry_stage(telemetry, 'publication_identity'):
-            publication_checksum = await asyncio.to_thread(bundle_codec.canonical_checksum, {
-                'state':{key:value for key,value in state}, 'claims':claims,
-                'error_book':error_book, 'source_contributions':contribution_payload,
-                'evidence_rule_version':evidence_rule_version})
+        catalog_directory = (store.private_index_directory() if
+            callable(getattr(store, "private_index_directory", None)) else None)
+        # Both downstream consumers use these exact, unmodified record objects
+        # during this publication. Avoid serializing every row independently.
+        record_fingerprints = {} if catalog_directory is not None else None
+        relation_signatures = {} if catalog_directory is not None else None
+        claim_ranges = None
+        if (catalog_directory and getattr(store, "supports_private_artifacts", False)
+                and tenant_id and context_id and not Path(catalog_directory).is_symlink()):
+            from .claim_wire import ClaimRanges
+            claim_ranges = ClaimRanges(catalog_directory, tenant_id, context_id)
+        contribution_payload, publication_checksum = await asyncio.to_thread(
+            bundle_codec.publication_identity,
+            {"state": dict(state), "claims": claims, "error_book": error_book,
+             "evidence_rule_version": evidence_rule_version},
+            contribution_set, record_fingerprints=record_fingerprints,
+            relation_signatures=relation_signatures, page_index=corpus.page_index,
+            source_versions=curr_digests, claim_ranges=claim_ranges,
+        )
         revision_id = pipeline.derive_revision_id(
             curr_digests,
             publication_checksum=publication_checksum,
@@ -1033,12 +1205,15 @@ class LLMWikiV1Engine:
         if (previous is not None and previous_view is not None
                 and getattr(previous_view, "is_published_revision", True)
                 and getattr(store, "supports_file_references", False)):
-            from jonex_wiki.kernel.ports import RevisionFileReference
-            file_references = {entry["path"]: RevisionFileReference(
-                path=entry["path"], sha256=entry["sha256"],
-                read_bytes=lambda path=entry["path"]: previous_view.read_bytes(path))
-                for entry in previous_view.manifest["files"]
-                if entry["path"].startswith(("wiki/", "json-shards/"))}
+            if (agent_compiler is not None and input_hashes is not None and article_source_identity
+                    and not counts.get("failed_passage_count")
+                    and getattr(original, "_index", {}).get("private_source") is True
+                    and original._dir.parent.name == "authored-input" and original._packs.packs
+                    and len(previous_view._manifest_raw["files"]) >= 2048
+                    and getattr(store, "_last_view", None) is previous_view
+                    and previous_view.revision_id == parent_revision):
+                previous_view._validated_compiler_input = original
+            file_references = _ParentReferences(previous_view, input_hashes, original)
         def publication_files(revision_id):
             return bundle_codec.iter_bundle_files(
             revision_id=revision_id,
@@ -1064,9 +1239,15 @@ class LLMWikiV1Engine:
             previous_wiki_files=(previous.corpus.files if previous is not None and previous.corpus is not None else None),
             file_references=file_references,
             shard_artifacts=getattr(store, "supports_json_shards", False),
+            private_artifacts=getattr(store, "supports_private_artifacts", False),
+            catalog_directory=catalog_directory,
+            previous_source=original.read_bytes if previous_view is not None and previous is not None else None,
             previous=previous,
-            prepared_contribution_payload=contribution_payload,
+            consume_parent=previous is not None,
+            prepared_contribution_payload=contribution_payload, claim_ranges=claim_ranges,
+            record_fingerprints=record_fingerprints, relation_signatures=relation_signatures,
         )
+        has_previous_state = previous is not None
         key = None
         if agent_compiler is not None:
             if not hasattr(store,'finish_authored_revision') or not hasattr(store,'open_staged_revision'):
@@ -1078,6 +1259,22 @@ class LLMWikiV1Engine:
                     publication_files(revision_id), attempt_id=(article_source_key if keep_source else artifact_attempt_id),
                     parent_revision=parent_revision if previous is not None else None,
                     private_source=True, **source_options)
+            # The candidate now owns all source files. The writer and final
+            # publisher open those files directly and need only the parent view.
+            if previous_view is not None:
+                previous_view.__dict__.pop("_validated_compiler_input", None)
+            del previous, corpus, contribution_set, contribution_payload, claim_audit
+            del record_fingerprints, relation_signatures
+            if previous_view is not None:
+                original = None
+            del input_hashes
+            del file_references, render_signatures, rendered_pages, all_artifacts, error_book
+            if not include_result_content:
+                del state, claims
+                release = getattr(store, "release_compiler_buffers", None)
+                if callable(release):
+                    with telemetry_stage(telemetry, "source_release_buffers"):
+                        await asyncio.to_thread(release)
             view = store.open_staged_revision(candidate)
             revision_id, key = await finish_articles(candidate, view, counts)
         # ── pre-publication parent recheck (S7-B) ────────────────────────
@@ -1092,14 +1289,14 @@ class LLMWikiV1Engine:
             count_work("publication_parent_changed")
             raise ValueError("PUBLICATION_PARENT_CHANGED:{}:{}".format(
                 parent_revision, head))
-        if previous is None and head:
+        if not has_previous_state and head:
             count_work("publication_parent_recheck_skipped")
         if key is None:
             with telemetry_stage(telemetry, "bundle_render_and_persist"):
                 key = await store.stage_revision(
                     tenant_id, context_id, revision_id, publication_files(revision_id),
                     attempt_id=artifact_attempt_id,
-                    parent_revision=parent_revision if previous is not None else None,
+                    parent_revision=parent_revision if has_previous_state else None,
                     fingerprints=fingerprints,
                 )
 
@@ -1112,8 +1309,8 @@ class LLMWikiV1Engine:
 
         artifacts = RevisionArtifacts(
             revision_id=revision_id,
-            pages={path: snapshot.model_dump() for path, snapshot in state.pages.items()},
-            claims=[c.model_dump() for c in claims],
+            pages={path: snapshot.model_dump() for path, snapshot in state.pages.items()} if include_result_content else {},
+            claims=[c.model_dump() for c in claims] if include_result_content else [],
             graph=[],
             ledger=[],
             errors=[],
@@ -1214,6 +1411,7 @@ class LLMWikiV1Engine:
         previous_revision_id: str = "",
         previous: "bundle_codec.PreviousBundle | None" = None,
         sources: Any = None,
+        prepared_state=None,
     ) -> tuple[Any, ErrorBook, list, Any]:
         """``compile_mode=layered``: understand sources, then organize pages.
 
@@ -1233,7 +1431,7 @@ class LLMWikiV1Engine:
         from jonex_wiki.domain.engine.compile import understanding as understanding_module
         from jonex_wiki.kernel.telemetry import count_work
 
-        state, passage_order = pipeline.build_state(all_artifacts)
+        state, passage_order = prepared_state or pipeline.build_state(all_artifacts)
         if hasattr(model, "set_archive"):
             model.set_archive(state.source_archive)
         # ── S7-B: the increment gate ──────────────────────────────────────
@@ -1257,8 +1455,8 @@ class LLMWikiV1Engine:
             state._compile_delta = CompileDelta.between(state, previous_state, live_versions, previous_versions)
             # Archived inputs are read-only during compilation. Sharing exact
             # matches also preserves metadata sharing across source intervals.
-            if previous_state is not None:
-                for pid, passage in list(state.source_archive.items()):
+            if previous_state is not None and prepared_state is None:
+                for pid, passage in state.source_archive.items():
                     if passage.document_id in state._compile_delta.unchanged_documents:
                         state.source_archive[pid] = previous_state.source_archive[pid]
         moved_sources = set(state._compile_delta.changed_sources)
@@ -1267,15 +1465,24 @@ class LLMWikiV1Engine:
         previous_records: dict = {}
         previous_claims: dict = {}
         if previous is not None and previous_state is not None:
-            for path, page in previous_state.pages.items():
-                owners = {str(sid) for sid in (getattr(page, "source_ids", ()) or ())}
+            ownership = getattr(previous_state.pages, "source_ids", None)
+            if ownership is None:
+                ownership = ((path, page.source_ids) for path, page in previous_state.pages.items())
+            else:
+                ownership = ownership.items()
+            for path, source_ids in ownership:
+                owners = {str(sid) for sid in (source_ids or ())}
                 if owners and not (owners & (moved_sources | removed_sources)):
                     reusable_pages.add(path)
-            for record in (getattr(getattr(previous, "source_contributions", None),
-                                   "records", None) or ()):
-                for display in (getattr(record, "displays", ()) or ()):
-                    previous_records.setdefault(
-                        str(display.page_path), set()).add(str(record.record_id))
+            from .source_contribution import DeferredContributionSet
+            if isinstance(previous_contributions, DeferredContributionSet):
+                previous_records = previous_contributions.bindings
+            else:
+                for record in (getattr(getattr(previous, "source_contributions", None),
+                                       "records", None) or ()):
+                    for display in (getattr(record, "displays", ()) or ()):
+                        previous_records.setdefault(
+                            str(display.page_path), set()).add(str(record.record_id))
             for claim in (getattr(previous, "claims", None) or ()):
                 previous_claims.setdefault(str(getattr(claim, "page_path", "")),
                                           []).append(claim)
@@ -1304,6 +1511,8 @@ class LLMWikiV1Engine:
             telemetry=telemetry,
             cancel=cancel,
             compile_main_prompt=compile_main_prompt,
+            retain_checkpoints=False,
+            prepared_archive=state.source_archive if previous_state is None or prepared_state is not None else None,
         )
         result = await organization_module.organize_sources(
             state,
@@ -1314,12 +1523,11 @@ class LLMWikiV1Engine:
             telemetry=telemetry,
             cancel=cancel,
             reusable_pages=reusable_pages,
-            previous_pages=({path: previous_state.pages[path]
-                             for path in reusable_pages}
-                            if previous_state is not None else None),
+            previous_pages=previous_state.pages if previous_state is not None else None,
             previous_records=previous_records,
             previous_claims=previous_claims,
         )
+        del previous_records, previous_claims, reusable_pages
         understanding = result.understanding
         count_work("layered_understanding_passages", len(stage.order))
         count_work("layered_understanding_cache_hits", understanding.cache_hits)
@@ -1394,13 +1602,20 @@ class LLMWikiV1Engine:
         # checkpoint is *additionally* identity-checked against its own artifact
         # when it is loaded, so a stale reading cannot enter here at all.
         live_versions = dict(current_digests or {})
+        organized_state, organized_claims = result.state, result.claims
+        incoming = result.contributions
+        del result, understanding, stage
+        if isinstance(previous_contributions, source_contribution.DeferredContributionSet):
+            previous_contributions = await asyncio.to_thread(previous_contributions.resolve, incoming)
+            previous.source_contributions = previous_contributions
         contributions, rejections = await asyncio.to_thread(
-            source_contribution.reconcile_publication, previous_contributions,
-            incoming=result.contributions,
+            source_contribution.reconcile_snapshot, previous_contributions,
+            incoming=incoming, affected_sources=moved_sources | removed_sources,
             read_versions=live_versions,
             current_versions=live_versions,
-            read_at_revision=previous_revision_id,
+            read_at_revision=previous_revision_id, share_snapshot=True,
         )
+        del incoming
         count_work("layered_contributions_published", len(contributions.records))
         count_work("layered_contributions_withdrawn", len(rejections))
         # ── S7-B: publication-time source recheck ─────────────────────────
@@ -1429,19 +1644,20 @@ class LLMWikiV1Engine:
         # layered chain adds here is what only it knows: contributions it had to
         # withdraw or refuse, so a vanished fact is visible rather than silent.
         book = _record_contribution_rejections(ErrorBook(entries=[]), rejections,
-                                               result.state)
+                                               organized_state)
         # ── Final validation and bounded repair ────────────────────
         # Layered compilation is a different way to *produce* pages, not a
         # different publication standard: the same bounded repair rounds, the
         # same structural audit and the same publishability gate run before
         # anything is published.
         state, error_book, claims = await self._finalize_layered(
-            result.state, book, list(result.claims), model, routing,
-            telemetry=telemetry)
+            organized_state, book, organized_claims, model, routing,
+            telemetry=telemetry, cache_scope=(tenant_id, context_id), source_versions=live_versions)
         return state, error_book, claims, contributions
 
     async def _finalize_layered(self, state: Any, book: ErrorBook, claims: list,
-                                model: ModelPort, routing: dict, *, telemetry=None
+                                model: ModelPort, routing: dict, *, telemetry=None,
+                                cache_scope=None, source_versions=None
                                 ) -> tuple[Any, ErrorBook, list]:
         """Validate and finalize a layered compilation.
 
@@ -1461,7 +1677,9 @@ class LLMWikiV1Engine:
 
         # Carried snapshots may refer to identities absent from this revision.
         # Refresh the existing relation projection before the structural audit.
-        state = await asyncio.to_thread(project_state_relations, state, claims)
+        with telemetry_stage(telemetry, "finalize_relations"):
+            state = await asyncio.to_thread(project_state_relations, state, claims,
+                cache_scope=cache_scope, source_versions=source_versions)
         with telemetry_stage(telemetry, "finalize"):
             final = await finalize_error_book(
                 state,

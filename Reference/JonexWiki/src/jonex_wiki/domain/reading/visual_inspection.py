@@ -57,6 +57,8 @@ async def inspect_visual(
         obj = next((o for o in catalog["objects"] if o["object_id"] == oid), None)
         if obj is None:
             raise NotFoundError("RESOURCE_OBJECT_NOT_FOUND")
+        from jonex_wiki.domain.source_visibility import ensure_original_visible
+        ensure_original_visible(view,obj.get("document_id"))
         if obj["kind"] == "video_frame":
             if "page_number" in options:
                 raise ValidationError("VISUAL_INSPECTION_PAGE_ONLY_FOR_PDF")

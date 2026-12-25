@@ -560,6 +560,7 @@ def render_wiki_tree_incremental(
     state: CompilerState,
     previous_files: Mapping[str, str] | None = None,
     previous_signatures: Mapping[str, str] | None = None,
+    *, deferred_pages: dict | None = None,
 ) -> tuple[dict[str, bytes], dict[str, str], set[str]]:
     """Reuse published bytes when every renderer input for an artifact matches.
 
@@ -582,9 +583,20 @@ def render_wiki_tree_incremental(
             {'renderer':READING_RENDER_VERSION,'material':material}, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         ).encode("utf-8")).hexdigest()
         signatures[path] = signature
-        old = old_files.get(path.removeprefix("wiki/"))
-        if old is not None and old_signatures.get(path) == signature:
-            files[path] = old.encode("utf-8")
+        key = path.removeprefix("wiki/")
+        if old_signatures.get(path) == signature and key in old_files:
+            if deferred_pages is not None and key in state.pages and key != "index.md":
+                # Same exact inputs as _render_page, including links, scope,
+                # and inbound titles. Preserve the two fields needed for link
+                # auditing without reopening every Markdown body.
+                page = state.pages[key]
+                deferred_pages[key] = ({"related": page.related_pages,
+                                        "links": [link.model_dump() for link in page.links]}
+                                       if page.related_pages or page.links else None)
+                files[path] = b""  # replaced by the pinned mapping at the caller
+                count_work("wiki_render_bodies_deferred")
+            else:
+                files[path] = old_files[key].encode("utf-8")
             count_work("wiki_artifacts_reused")
         else:
             files[path] = render().encode("utf-8")

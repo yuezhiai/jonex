@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { Alert, Button, Drawer, Select, Spin, Tag, Image } from 'antd';
 import { useDocumentViewer, inferMediaType } from '@/components/DocumentViewer';
 import MarkdownContent from '@/components/MarkdownContent';
+import { getErrorMessage } from '@jonex/shared-lib';
 import {
   getWikiImageUrl, getWikiGraphTypes, searchWikiGraphNodes, getWikiGraphNeighbors, getWikiGraphEvidence, getWikiGraphNode,
   type WikiGraphNode, type WikiGraphEdge, type WikiGraphEvidence, type WikiGraphFamily,
@@ -38,11 +39,22 @@ function GraphBoard({ kbId, documentId = '', height = '100%' }: Props) {
   const connectors = useColumnConnectors(columns.length);
   useEffect(() => {
     let alive = true;
+    let timer: number | undefined;
     setTypes(null); setError('');
-    getWikiGraphTypes(kbId, { document_id: documentId }).then(result => {
-      if (alive) setTypes(result);
-    }).catch(err => { if (alive) setError(err?.message || t('common.loadFailed')); });
-    return () => { alive = false; };
+    // 首次打开会由引擎后台建图索引（大库分钟级）；返回 building=true 时保持
+    // spinner 并轮询，直到索引就绪再渲染，避免页面首击直接 500/超时。
+    const load = () => {
+      getWikiGraphTypes(kbId, { document_id: documentId }).then(result => {
+        if (!alive) return;
+        if (result.building) {
+          timer = window.setTimeout(load, 5000);
+          return;
+        }
+        setTypes(result);
+      }).catch(err => { if (alive) setError(getErrorMessage(err, t('common.loadFailed'))); });
+    };
+    load();
+    return () => { alive = false; if (timer !== undefined) window.clearTimeout(timer); };
   }, [kbId, documentId, reload, t]);
   const drill = useCallback((index: number, node: WikiGraphNode) => {
     setColumns(previous => {

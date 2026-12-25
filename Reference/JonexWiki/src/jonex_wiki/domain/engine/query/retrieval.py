@@ -1751,6 +1751,28 @@ def build_evidence_fallback(
     return fallback
 
 
+class _InheritedText(Mapping):
+    """Compiler-only text projection. An inherited page is fetched only on lookup."""
+    def __init__(self, local, previous, deferred):
+        self.local = local
+        self.previous = previous
+        self.deferred = deferred
+
+    def __len__(self):
+        return len(self.local)
+
+    def __iter__(self):
+        return iter(self.local)
+
+    def __contains__(self, key):
+        return key in self.local
+
+    def __getitem__(self, key):
+        if key not in self.local:
+            raise KeyError(key)
+        return self.previous[key] if key in self.deferred else self.local[key]
+
+
 def build_query_corpus(
     state: CompilerState,
     claims: List[ValidatedClaim],
@@ -1768,6 +1790,7 @@ def build_query_corpus(
     previous_render_signatures: Dict[str, str] | None = None,
     render_signatures_out: Dict[str, str] | None = None,
     rendered_pages_out: set[str] | None = None,
+    defer_unchanged_text: bool = False,
 ) -> QueryCorpus:
     """Materialize generated pages, original text and raw tables for search.
 
@@ -2252,12 +2275,13 @@ def build_query_corpus(
         active_constraints=[],
         directory_shards=dict(state.directory_shards),
     )
+    deferred = {} if defer_unchanged_text and previous_corpus is not None else None
     if render_signatures_out is not None:
         from jonex_wiki.domain.engine.compile.rendering import render_wiki_tree_incremental
         tree, signatures, changed_pages = render_wiki_tree_incremental(
             grounded_state,
             previous_corpus.files if previous_corpus is not None else None,
-            previous_render_signatures,
+            previous_render_signatures, deferred_pages=deferred,
         )
         render_signatures_out.update(signatures)
         if rendered_pages_out is not None:
@@ -2283,7 +2307,7 @@ def build_query_corpus(
         skip_paths=set(grouped),
     )
 
-    return QueryCorpus(
+    result = QueryCorpus(
         files=files,
         page_index=index,
         page_text=page_text,
@@ -2294,6 +2318,12 @@ def build_query_corpus(
         source_scopes=source_scopes,
         evidence_fallback=evidence_fallback,
     )
+    if deferred:
+        result = result.model_copy(update={
+            "files": _InheritedText(result.files, previous_corpus.files, deferred),
+            "page_text": _InheritedText(result.page_text, previous_corpus.files, deferred),
+        })
+    return result
 
 
 def _build_query_corpus_legacy(

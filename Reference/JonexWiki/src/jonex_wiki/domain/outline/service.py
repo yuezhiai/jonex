@@ -14,6 +14,8 @@ import hashlib
 import json
 import logging
 import uuid
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, Optional
 
 from sqlalchemy.exc import IntegrityError
@@ -52,6 +54,91 @@ log = logging.getLogger(__name__)
 _SCENE = "jonex_wiki_outline"
 _KB_TYPE = "jonex_wiki"
 
+# [perf] 阅读器只需要 article/table 页（其余 15k+ 概念/来源页只给检索/MCP 用），
+# 且逐页 scope/why_visit/fields/reference_count 在阅读端完全没消费。大库 16k 页
+# 的 outline 响应实测 11.3MB（scope 独占 4.2MB），多层代理 JSON 往返要 5-10s。
+# view="reader" 时在引擎出口裁剪，保留前端阅读/链接解析需要的字段。
+_READER_PAGE_TYPES = frozenset({"article", "table"})
+_READER_PAGE_FIELDS = ("path", "title", "type", "category", "description",
+                       "aliases", "tags", "reading")
+
+
+def _project_reader_payload(payload: dict) -> dict:
+    pages = payload.get("pages")
+    if not isinstance(pages, list):
+        return payload
+    payload["pages"] = [
+        {key: page[key] for key in _READER_PAGE_FIELDS if key in page}
+        for page in pages
+        if isinstance(page, dict) and page.get("type") in _READER_PAGE_TYPES
+    ]
+    return payload
+
+
+def _file_stamp(path: Path):
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size)
+
+
+@lru_cache(maxsize=4)
+def _catalog_cached(pub_str: str, document_id: str, stamp: tuple) -> tuple:
+    """[perf] 目录读取的页面清单投影，按不可变发布目录 + 文件指纹缓存。
+
+    16k 页的大库每次 get_view 都重跑 list_pages/list_page_documents 并组装
+    扁平目录项，实测热态仍要 ~1s CPU；发布目录按内容 sha 命名、内容不可变，
+    缓存键带上关键文件指纹即可安全复用（重新编译会换目录/换指纹）。
+    """
+    from jonex_wiki.domain.reading import list_page_documents as _list_docs
+    from jonex_wiki.domain.reading import list_pages as _list_pages
+
+    pub = Path(pub_str)
+    pages, doc_pages = _list_pages(pub), _list_docs(pub)
+    doc_slug = (
+        hashlib.sha256(document_id.encode("utf-8")).hexdigest()[:16]
+        if document_id else None
+    )
+    info = {}
+    if (pub / "compile_agent.json").is_file():
+        try:
+            info = json.loads((pub / "compile_agent.json").read_bytes())
+        except (ValueError, OSError):
+            pass
+    subjects = info.get("article_subjects") or {}
+    sources = info.get("article_sources") or {}
+    items: list[dict] = []
+    seen: set[str] = set()
+    for p in pages:
+        path = str(p.get("path") or "")
+        if not path or path in seen:
+            continue
+        ptype = str(p.get("type") or "concept")
+        if document_id and not OutlineService._belongs_to_doc(
+                doc_pages, path, ptype, document_id, doc_slug):
+            continue
+        seen.add(path)
+        items.append({
+            "path": path,
+            "title": _clean_title(p.get("title"), path),
+            "type": ptype,
+            "category": path.split("/", 1)[0] if "/" in path else "",
+            "description": _clip(p.get("description"), MAX_DESCRIPTION_LEN),
+            "aliases": [str(a) for a in (p.get("aliases") or [])][:10],
+            "tags": [str(t) for t in (p.get("tags") or [])][:10],
+            "why_visit": _clip(p.get("why_visit"), MAX_DESCRIPTION_LEN),
+            "fields": [str(f) for f in (p.get("fields") or [])][:40],
+            "scope": p.get("scope") if isinstance(p.get("scope"), dict) else {},
+            "reference_count": len(doc_pages.get(path) or ()),
+            **({"reading": {**(p.get("reading") or {}),
+                              **({"source": sources[path]} if sources.get(path) else {}),
+                              **({"subject": subjects[path]} if subjects.get(path) else {})}}
+               if isinstance(p.get("reading"), dict) or path in sources or path in subjects else {}),
+        })
+    items.sort(key=lambda p: (p.get("category") or "", p.get("title") or ""))
+    return tuple(items)
+
 
 class OutlineService:
     """Wiki 阅读目录读写服务（引擎侧）。"""
@@ -75,43 +162,16 @@ class OutlineService:
     async def _load_catalog(self, tenant_id: str, kb_id: str,
                             document_id: str = "", *, pub=None) -> list[dict]:
         """读引擎页面清单并归一化为目录/前端共用的扁平结构（可按文档过滤）。"""
-        from jonex_wiki.domain.reading import list_page_documents as _list_docs
-        from jonex_wiki.domain.reading import list_pages as _list_pages
-
         if pub is None:
             pub = self._published_dir(tenant_id, kb_id)
-        pages, doc_pages = await asyncio.to_thread(lambda: (_list_pages(pub), _list_docs(pub)))
-        doc_slug = (
-            hashlib.sha256(document_id.encode("utf-8")).hexdigest()[:16]
-            if document_id else None
-        )
-
-        items: list[dict] = []
-        seen: set[str] = set()
-        for p in pages:
-            path = str(p.get("path") or "")
-            if not path or path in seen:
-                continue
-            ptype = str(p.get("type") or "concept")
-            if document_id and not self._belongs_to_doc(doc_pages, path, ptype, document_id, doc_slug):
-                continue
-            seen.add(path)
-            items.append({
-                "path": path,
-                "title": _clean_title(p.get("title"), path),
-                "type": ptype,
-                "category": path.split("/", 1)[0] if "/" in path else "",
-                "description": _clip(p.get("description"), MAX_DESCRIPTION_LEN),
-                "aliases": [str(a) for a in (p.get("aliases") or [])][:10],
-                "tags": [str(t) for t in (p.get("tags") or [])][:10],
-                "why_visit": _clip(p.get("why_visit"), MAX_DESCRIPTION_LEN),
-                "fields": [str(f) for f in (p.get("fields") or [])][:40],
-                "scope": p.get("scope") if isinstance(p.get("scope"), dict) else {},
-                "reference_count": len(doc_pages.get(path) or ()),
-                **({"reading": p["reading"]} if isinstance(p.get("reading"), dict) else {}),
-            })
-        items.sort(key=lambda p: (p.get("category") or "", p.get("title") or ""))
-        return items
+        pub = Path(pub)
+        stamp = tuple(_file_stamp(pub / rel) for rel in (
+            "query/navigation.json", "claims.jsonl", "sources/registry.json",
+            "indexes/manifest.json", "compile_agent.json"))
+        cached = await asyncio.to_thread(
+            _catalog_cached, str(pub.resolve()), document_id or "", stamp)
+        # 返回浅拷贝外层 dict，调用方改字段不污染共享缓存。
+        return [dict(item) for item in cached]
 
     @staticmethod
     def _belongs_to_doc(doc_pages: dict, path: str, ptype: str,
@@ -127,7 +187,7 @@ class OutlineService:
     # 对外三个入口：读 / 起草 / 调整
     # ────────────────────────────────────────────────────────────
     async def get_view(self, tenant_id: str, kb_id: str, document_id: str = "", *,
-                       pub=None, historical: bool = False) -> dict:
+                       pub=None, historical: bool = False, view: str = "") -> dict:
         """读目录 + 页面清单（阅读页首屏一次拿全）。
 
         未生成过目录时 outline=None（前端显示「生成目录」引导），但 pages 一定
@@ -138,6 +198,11 @@ class OutlineService:
             pub = self.layout.resolve_published(tenant_id, kb_id)
         if pub is None:
             return self._view_payload(kb_id, [], None)
+        from .reader_projection import article_view, requested
+        if not document_id and requested(tenant_id, kb_id, pub):
+            compact = await asyncio.to_thread(article_view, self, tenant_id, kb_id, pub)
+            if compact is not None:
+                return compact
         pages = await self._load_catalog(tenant_id, kb_id, document_id, pub=pub)
         if not pages:
             # An empty published Bundle has no readable entries. Preserve the
@@ -175,6 +240,8 @@ class OutlineService:
             usage = await asyncio.to_thread(self._compile_usage, tenant_id, kb_id, pub)
             if usage is not None:
                 payload["compile_usage"] = usage
+        if view == "reader":
+            _project_reader_payload(payload)
         return payload
 
     def _version_outline(self, tenant_id, kb_id, pub, pages):
@@ -183,8 +250,9 @@ class OutlineService:
 
         view = DirectoryBundleView(tenant_id=tenant_id, context_id=kb_id, revision_dir=pub)
         if OUTLINE in view.list_entries(OUTLINE):
+            from jonex_wiki.domain.engine.compile.article_composition import read_composed_outline
             raw = json.loads(view.read_bytes(OUTLINE))["outline"]
-            return normalized_outline(raw, pages), "authored"
+            return normalized_outline(raw, pages, automatic=read_composed_outline(pub,pages)), "authored"
         compatibility = pub.parent.parent / "activation-outlines" / pub.name
         if compatibility.is_file():
             raw = json.loads(compatibility.read_bytes())

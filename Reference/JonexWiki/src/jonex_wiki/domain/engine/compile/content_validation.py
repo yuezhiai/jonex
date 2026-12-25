@@ -71,7 +71,7 @@ def _validate_claim_id(value: str) -> str:
 
 def source_text_limit(value: Any) -> int:
     """Allow a complete long HTML table with its verbatim source context."""
-    if (isinstance(value, str)
+    if (isinstance(value, str) and len(value) > _MAX_EXCERPT
             and len(re.findall(r"<table\b", value, re.IGNORECASE))
             == len(re.findall(r"</table\s*>", value, re.IGNORECASE))
             and any(len(m.group()) > _MAX_EXCERPT for m in

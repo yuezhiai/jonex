@@ -100,21 +100,38 @@ def clause_relations(statement, names):
                 result.append((subject,predicate,obj));break
     return result
 
-def build_source_relations(contributions, archive, snapshots, page_index, *, article_paths=None):
-    entities={};relations={};unbound=0;article_hashes={};passage_offsets={}
+def build_source_relations(contributions, archive, snapshots, page_index, *, article_paths=None,
+                           cache_directory=None, cache_scope=None, source_versions=None, record_signatures=None, public_parts=None):
     readers={}
     for path,entry in page_index.items():
         scope=_get(entry,'scope',{}) or {}
         if scope.get('reading_role')=='article':
             for sid in scope.get('source_ids',[]) or [_get(entry,'source_id','')]:
                 if sid:readers.setdefault(sid,[]).append((scope.get('article_start',0),scope.get('article_end',0),path))
-    for record in _get(contributions,'records',[]):
+    records = _get(contributions, 'records', [])
+    if cache_directory is not None and cache_scope and all(cache_scope) and source_versions is not None:
+        from .source_relation_cache import build_fragments
+        catalog = build_fragments(records, archive, snapshots, page_index, article_paths, readers,
+                                  cache_directory, cache_scope, source_versions, record_signatures, public_parts)
+    else:
+        catalog = _extract(records, archive, snapshots, page_index, article_paths, readers)
+    if any(s.get('source_metadata',{}).get('original_structure') for s in snapshots.values()):
+        from .source_identity import bind_article_identities
+        paths=article_paths or {sid:'sources/articles/'+sid+'.md' for sid in snapshots}
+        return bind_article_identities(catalog,snapshots,page_index,paths)
+    return catalog
+
+
+def _extract(records, archive, snapshots, page_index, article_paths, readers, only_source=None):
+    entities={};relations={};unbound=0;article_hashes={};passage_offsets={}
+    for record in records:
         if _get(record,'support_status')!='SUPPORTED' or _get(record,'unresolved_evidence',[]):continue
         original=_get(record,'original_names',{})
         names=list(original)+list(original.values())
         origin_pages=[_get(d,'page_path') for d in _get(record,'displays',[]) if _get(d,'page_path') in page_index]
         for span in _get(record,'source_spans',[]):
             sid=_get(span,'source_id');text=_get(span,'text','');snapshot=snapshots.get(sid,{})
+            if only_source is not None and sid != only_source:continue
             article=_get(snapshot,'text','');passage=archive.get(_get(span,'passage_id'))
             if not article or not passage or _get(passage,'source_id',sid)!=sid:continue
             passage_text=_get(passage,'text','');passage_key=(sid,_get(span,'passage_id'))
@@ -189,8 +206,4 @@ def build_source_relations(contributions, archive, snapshots, page_index, *, art
     catalog = {'schema_version':1,'rule':RULE,'entities':sorted(entities.values(),key=lambda x:x['entity_id']),
             'relations':sorted(relations.values(),key=lambda x:(x['source_id'],x['evidence']['start_char'],x['relation_id'])),
             'unbound_span_count':unbound,'identity_policy':'No global same-name merges; pronouns and unstated relations are not inferred.'}
-    if any(s.get('source_metadata',{}).get('original_structure') for s in snapshots.values()):
-        from .source_identity import bind_article_identities
-        paths=article_paths or {sid:'sources/articles/'+sid+'.md' for sid in snapshots}
-        return bind_article_identities(catalog,snapshots,page_index,paths)
     return catalog

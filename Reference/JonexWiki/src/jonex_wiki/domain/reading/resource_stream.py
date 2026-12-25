@@ -21,6 +21,8 @@ _TEXT_ORIGINAL = {".txt", ".md", ".markdown", ".json", ".csv", ".log", ".xml", "
 
 
 def published_original(view, layout, tenant_id, kb_id, source):
+    from jonex_wiki.domain.source_visibility import ensure_original_visible
+    ensure_original_visible(view,source["document_id"])
     expected = source.get("source_sha256")
     if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
         raise NotFoundError("RESOURCE_ORIGINAL_UNAVAILABLE")
@@ -71,6 +73,9 @@ async def _resource_response(layout, tenant_id, kb_id, revision, object_id, head
             obj = next((row for row in resources["objects"] if row["object_id"] == object_id), None)
         if obj is None:
             raise NotFoundError("RESOURCE_OBJECT_NOT_FOUND")
+        if not original_document:
+            from jonex_wiki.domain.source_visibility import ensure_original_visible
+            ensure_original_visible(view,obj.get("document_id"))
         if original_document:
             base, target, expected = published_original(view, layout, tenant_id, kb_id, obj)
             filename = obj.get("label") or target.name

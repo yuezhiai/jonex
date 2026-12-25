@@ -249,15 +249,20 @@ class WikiSourceChangeService:
             change = await _read_change(session, tenant_id, kb_id, change_id)
             if change.status != "compiling":
                 return
-            await self._finish_withdrawals(tenant_id, kb_id,
-                [(item["document_id"], change.actor_id) for item in change.removed_sources])
             result = await compiler.get_compile_status(kb_id, tenant_id, kb_id, change.compile_task_id)
             if result.get("status") == "completed":
                 bundle = (result.get("summary") or {}).get("bundle_sha")
-                if isinstance(bundle, str) and _BUNDLE.fullmatch(bundle):
-                    change.status, change.published_bundle = "done", bundle
+                if not isinstance(bundle, str) or not _BUNDLE.fullmatch(bundle):
+                    return
+                change.status, change.published_bundle = "done", bundle
             elif result.get("status") in ("failed", "cancelled"):
                 change.status, change.error = "failed", str(result.get("error") or "WIKI_MIXED_COMPILE_FAILED")[:1000]
+            else:
+                return
+            # Source withdrawal was durably accepted with the task. Do not
+            # delete in-flight inputs or strand DELETING rows on a failed run.
+            await self._finish_withdrawals(tenant_id, kb_id,
+                [(item["document_id"], change.actor_id) for item in change.removed_sources])
 
     async def _prepare(self, session, compiler, change):
         from .jonex_wiki_service import stage_jonex_wiki_ingest_source

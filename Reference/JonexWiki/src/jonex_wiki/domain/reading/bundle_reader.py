@@ -26,6 +26,7 @@ fields degrade to empty values instead of failing.
 from __future__ import annotations
 
 import json
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Mapping, Tuple
@@ -44,7 +45,26 @@ _MAX_CLAIMS_PER_QUERY = 500
 _BACKLINK_LIMIT = 30
 # [jonex] navigation.json 解析缓存槽位：单份解析后约 24MB，只在重新编译期间
 # 新旧两个 bundle 会短暂共存，4 个槽位足以覆盖且不会失控。
-_NAVIGATION_CACHE_SIZE = 4
+# [perf] 大库会把槽位内存放大（50MB 级 navigation / 76MB claims），可通过环境变量
+# JONEX_WIKI_READING_CACHE_SLOTS 收紧槽位，避免多库切换时把容器 RSS 顶满。
+def _env_cache_slots(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.getenv(name, str(default))))
+    except (TypeError, ValueError):
+        return default
+
+
+_NAVIGATION_CACHE_SIZE = _env_cache_slots("JONEX_WIKI_READING_CACHE_SLOTS", 4)
+_PAGES_CACHE_SIZE = _env_cache_slots("JONEX_WIKI_PAGES_CACHE_SLOTS", 2)
+_PAGE_DOCUMENTS_CACHE_SIZE = _env_cache_slots("JONEX_WIKI_PAGE_DOCS_CACHE_SLOTS", 4)
+
+
+def _file_stamp(path: Path):
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size)
 
 
 def _page_type(path: str) -> str:
@@ -74,7 +94,7 @@ def _merge_map(pub: Path, nav: Mapping[str, Any]) -> MergeMap:
 
 def merge_map(pub: Path) -> MergeMap:
     """Reading projection, identity by default; stored outlines stay unchanged."""
-    return _merge_map(pub, load_navigation(pub))
+    return _merge_map(pub, load_navigation(pub, structural=True))
 
 
 def merge_redirects(pub: Path) -> Dict[str, str]:
@@ -134,10 +154,24 @@ def _navigation_cached(pub_str: str, stamp: Tuple[int, int]) -> Dict[str, Any]:
     故可安全共享同一份对象。``maxsize`` 取小值：单份约 24MB，多 bundle 只在
     重新编译期间短暂共存。
     """
-    return load_json_artifact(lambda path:(Path(pub_str)/path).read_bytes(),'query/navigation.json')
+    pub = Path(pub_str)
+    from jonex_wiki.adapters.fact_overlay import MARKER
+    if (pub / MARKER).is_file():
+        from jonex_wiki.adapters.bundle_view import DirectoryBundleView
+        view = DirectoryBundleView(tenant_id="", context_id="", revision_dir=pub)
+        view.verify_manifest_identity()
+        if MARKER not in view._manifest_raw["files"]:
+            raise ValueError("UNREGISTERED_FACT_OVERLAY")
+        return load_json_artifact(view._storage_bytes, 'query/navigation.json')
+    return load_json_artifact(lambda path: (pub / path).read_bytes(), 'query/navigation.json')
 
 
-def load_navigation(pub: Path) -> Dict[str, Any]:
+def load_navigation(pub: Path, *, structural: bool = False) -> Dict[str, Any]:
+    # Structural consumers use only stable identities and ownership. Textual
+    # metadata, summaries and excerpts require the effective projection.
+    from jonex_wiki.adapters.fact_overlay import effective_root
+    if not structural:
+        pub = effective_root(pub)
     nav_file = pub / "query" / "navigation.json"
     try:
         stat = nav_file.stat()
@@ -149,6 +183,8 @@ def load_navigation(pub: Path) -> Dict[str, Any]:
 
 def load_links(pub: Path) -> Dict[str, Any]:
     """Read the backlink index; degrade to empty for pre-sinkdown bundles."""
+    from jonex_wiki.adapters.fact_overlay import effective_root
+    pub = effective_root(pub)
     path = pub / "indexes" / "links.json"
     if not path.is_file():
         return {"in_links": {}, "mentions": {}}
@@ -180,6 +216,8 @@ def _claims_by_page_cached(pub_str: str, stamp: tuple) -> tuple:
 
 def iter_claims(pub: Path, pages: Iterable[str] | None = None) -> Iterator[Dict[str, Any]]:
     """Read all claims, or only the requested page clusters, without rescanning."""
+    from jonex_wiki.adapters.fact_overlay import effective_root
+    pub = effective_root(pub)
     path = pub / "claims.jsonl"
     try:
         stat = path.stat()
@@ -191,17 +229,10 @@ def iter_claims(pub: Path, pages: Iterable[str] | None = None) -> Iterator[Dict[
         yield records[i]
 
 
-def list_pages(pub: Path) -> List[Dict[str, Any]]:
-    """Reading-tree pages with full ``PageIndexEntry`` metadata + type + snapshot.
-
-    The nested ``page`` block carries the snapshot fields (``source_ids``/
-    ``links``/``related_pages``/``version``) so list projections (e.g. the
-    graph view) do not need a per-page read.
-
-    Same-title pages are merged: only the winner appears, and it carries
-    ``merged_paths`` / ``merged_count`` so display surfaces can say how many
-    pages collapsed into it.
-    """
+@lru_cache(maxsize=_PAGES_CACHE_SIZE)
+def _list_pages_cached(pub_str: str, stamp: tuple) -> tuple:
+    """[perf] 不可变 bundle 的页面清单缓存：热路径不再每次重跑 16k 页的投影。"""
+    pub = Path(pub_str)
     nav = load_navigation(pub)
     page_index = nav.get("page_index", {})
     page_graph = nav.get("page_graph", {})
@@ -233,7 +264,25 @@ def list_pages(pub: Path) -> List[Dict[str, Any]]:
     for article in authored_articles(pub):
         pages.append({**article, "page": {"version": 0, "related_pages": [], "links": article.get("links", []),
                                           "source_ids": article["source_ids"]}})
-    return pages
+    return tuple(pages)
+
+
+def list_pages(pub: Path) -> List[Dict[str, Any]]:
+    """Reading-tree pages with full ``PageIndexEntry`` metadata + type + snapshot.
+
+    The nested ``page`` block carries the snapshot fields (source_ids/
+    links/related_pages/version) so list projections (e.g. the graph view) do not need a per-page read.
+
+    Same-title pages are merged: only the winner appears, and it carries
+    ``merged_paths`` / ``merged_count`` so display surfaces can say how many
+    pages collapsed into it.
+
+    [perf] 结果按 (目录, 文件指纹) 缓存；返回浅拷贝的外层 dict，调用方改字段
+    不会污染缓存（不可变发布目录下内部字段本就只读）。
+    """
+    pub = Path(pub)
+    stamps = (_file_stamp(pub / "query/navigation.json"), _file_stamp(pub / "indexes/manifest.json"))
+    return [dict(item) for item in _list_pages_cached(str(pub.resolve()), stamps)]
 
 
 def count_pages(pub: Path) -> Dict[str, int]:
@@ -247,7 +296,7 @@ def count_pages(pub: Path) -> Dict[str, int]:
     返回 ``{source: n, table: n, concept: n}``；**不做**平台词汇映射——
     section 词汇属于展示侧 adapter。
     """
-    nav = load_navigation(pub)
+    nav = load_navigation(pub, structural=True)
     page_index = nav.get("page_index", {}) or {}
     merge = _merge_map(pub, nav)
     counts: Dict[str, int] = {}
@@ -272,19 +321,43 @@ def read_page(pub: Path, page_id: str) -> Dict[str, Any]:
     ``page_id`` 允许是已被归并的 loser：直接返回 winner 的内容，并附带
     ``requested_path`` / ``redirected_from``，让旧链接与收藏继续可用。
     """
+    if page_id.startswith("full-tables/"):
+        # Some older publications have a complete registered table but no
+        # navigation page. Resolve only the exact path in this pinned inventory.
+        from .direct_file_evidence import _BundleEvidenceAccess
+        from .table_reading import read_table_data
+        from jonex_wiki.domain.engine.compile.table_navigation import full_table_path
+        access = _BundleEvidenceAccess(pub)
+        matches = [(s, tid) for s in access.sources for tid in s.get("table_ids", ())
+                   if page_id in access.files and full_table_path(s["source_id"],tid) == page_id]
+        if len(matches) != 1:
+            raise NotFoundError("表格未登记或来源不唯一")
+        source, tid = matches[0]
+        index = {"object_id":tid, "scope":{"source_id":source["source_id"]}}
+        table_data = read_table_data(pub,index)
+        if not table_data:
+            raise NotFoundError("该表格不可读取")
+        index["title"] = next(t["title"] for s in table_data["sheets"] for t in s["tables"] if t["table_id"] == tid)
+        return {"path":page_id, "type":"table", "index":index, "body":"", "content":"",
+                "page":{"version":0, "links":[], "related_pages":[], "source_ids":[source["source_id"]]},
+                "references":[{"document_id":source["document_id"],"excerpts":[],"claim_count":0}],
+                "table_data":table_data}
     if page_id.startswith("articles/authored/"):
         from jonex_wiki.domain.reading.authored_articles import read_authored
         article = read_authored(pub, page_id)
         if article is None:
             raise NotFoundError(f"页面 {page_id} 不存在")
         return article
+    from jonex_wiki.adapters.fact_overlay import effective_root
+    pub = effective_root(pub)
     nav = load_navigation(pub)
     page_index = nav.get("page_index", {})
     if page_id not in page_index:
         raise NotFoundError(f"页面 {page_id} 不存在")
     merge = _merge_map(pub, nav)
     target = merge.resolve(page_id)
-    wiki_file = pub / "wiki" / target
+    from jonex_wiki.adapters.editor_layer import member
+    wiki_file = member(pub, "wiki/" + target)
     if not wiki_file.is_file():
         raise NotFoundError(f"页面 {page_id} 不存在")
     raw = wiki_file.read_text("utf-8")
@@ -414,16 +487,10 @@ def get_claims(
     return {"items": items, "total": total}
 
 
-def list_page_documents(pub: Path) -> Dict[str, List[str]]:
-    """``page_path → 去重 document_id 列表`` (batch claim attribution).
-
-    ``frontmatter`` 的 ``source_ids`` 是 passage 指纹而非 document_id,只有
-    ``claims.jsonl`` 的 ``evidence``/``source_spans`` 带 document_id,是
-    page→document 的权威归属,供列表按文档过滤与「来源文档数」计数。
-
-    归并后归属取簇内并集并记在 winner 上：否则被并入的页面会把文档归属带走,
-    「按文档过滤页面清单」会漏页。
-    """
+@lru_cache(maxsize=_PAGE_DOCUMENTS_CACHE_SIZE)
+def _page_documents_cached(pub_str: str, stamps: tuple) -> Dict[str, tuple]:
+    """[perf] page→documents 映射缓存：避免每次读请求重扫几十 MB claims.jsonl。"""
+    pub = Path(pub_str)
     navigation = load_navigation(pub)
     merge = _merge_map(pub, navigation)
     documents: Dict[str, set] = {}
@@ -448,7 +515,31 @@ def list_page_documents(pub: Path) -> Dict[str, List[str]]:
     for article in authored_articles(pub):
         if article["document_ids"]:
             documents.setdefault(article["path"], set()).update(article["document_ids"])
-    return {p: sorted(d) for p, d in documents.items()}
+    return {p: tuple(sorted(d)) for p, d in documents.items()}
+
+
+def list_page_documents(pub: Path) -> Dict[str, List[str]]:
+    """``page_path → 去重 document_id 列表`` (batch claim attribution).
+
+    ``frontmatter`` 的 ``source_ids`` 是 passage 指纹而非 document_id,只有
+    ``claims.jsonl`` 的 ``evidence``/``source_spans`` 带 document_id,是
+    page→document 的权威归属,供列表按文档过滤与「来源文档数」计数。
+
+    归并后归属取簇内并集并记在 winner 上：否则被并入的页面会把文档归属带走,
+    「按文档过滤页面清单」会漏页。
+
+    [perf] 映射按 (目录, 文件指纹) 缓存；每次调用复制外层 dict + 内层 list，
+    调用方修改自己的副本不会污染缓存。
+    """
+    pub = Path(pub)
+    stamps = (
+        _file_stamp(pub / "query/navigation.json"),
+        _file_stamp(pub / "claims.jsonl"),
+        _file_stamp(pub / "sources/registry.json"),
+        _file_stamp(pub / "indexes/manifest.json"),
+    )
+    cached = _page_documents_cached(str(pub.resolve()), stamps)
+    return {p: list(d) for p, d in cached.items()}
 
 
 def _page_source_documents(pub: Path, navigation: dict,

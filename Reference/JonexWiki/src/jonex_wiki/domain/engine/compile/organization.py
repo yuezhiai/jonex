@@ -795,7 +795,7 @@ async def organize_sources(
         cancel.raise_if_cancelled()
     order = list(stage.order)
     reusable = set(reusable_pages or ())
-    previous_pages = dict(previous_pages or {})
+    previous_pages = previous_pages or {}
     previous_records = dict(previous_records or {})
     previous_claims = dict(previous_claims or {})
     concurrency = max(1, int(concurrency))

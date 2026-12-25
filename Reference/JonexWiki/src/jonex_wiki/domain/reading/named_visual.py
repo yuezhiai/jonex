@@ -225,6 +225,9 @@ def locate_named_visuals(view, question):
 def read_visual_target(view, layout, tenant_id, kb_id, target, max_bytes):
     """Read the registered original or frame and verify the bytes delivered."""
     obj = target.record
+    if target.kind in ("original_image","video_frame"):
+        from jonex_wiki.domain.source_visibility import ensure_original_visible
+        ensure_original_visible(view,obj.get("document_id"))
     if target.kind == "original_image":
         path, digest = source_original_path(layout, tenant_id, kb_id, obj)
         mime = IMAGE_TYPES.get(path.suffix.lower())

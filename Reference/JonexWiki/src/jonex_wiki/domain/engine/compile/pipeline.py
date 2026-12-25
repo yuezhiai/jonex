@@ -165,13 +165,14 @@ def build_claim_audit(
         if claim.support_status != "SUPPORTED"
     ]
 
-    supported_by_passage: Dict[str, List[str]] = {}
+    covered_passages: set[str] = set()
     unsupported_by_passage: Dict[str, List[str]] = {}
     for claim in claims:
         if claim.support_status == "SUPPORTED":
             spans_by_passage: Dict[str, List[Any]] = {}
             for span in claim.source_spans:
-                spans_by_passage.setdefault(span.passage_id, []).append(span)
+                if span.passage_id not in covered_passages:
+                    spans_by_passage.setdefault(span.passage_id, []).append(span)
             for passage_id, passage_spans in spans_by_passage.items():
                 passage_status, _reason = assess_claim_support(
                     claim.text,
@@ -179,9 +180,10 @@ def build_claim_audit(
                     has_unresolved_evidence=False,
                 )
                 if passage_status == "SUPPORTED":
-                    supported_by_passage.setdefault(passage_id, []).append(
-                        claim.claim_id
-                    )
+                    # The audit publishes claim identities globally, and only
+                    # tests whether each passage has at least one independently
+                    # supported claim. Further proofs cannot change coverage.
+                    covered_passages.add(passage_id)
         else:
             for passage_id in _claim_passage_ids(claim):
                 unsupported_by_passage.setdefault(passage_id, []).append(
@@ -194,7 +196,7 @@ def build_claim_audit(
             continue
         if not is_substantive_passage(passage.text):
             continue
-        if supported_by_passage.get(passage_id):
+        if passage_id in covered_passages:
             continue
         uncovered_passages.append(
             {

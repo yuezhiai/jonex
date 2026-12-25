@@ -38,7 +38,7 @@ function expressionWith(factor: string) {
   return `[+−-]?${term}(?:[ \\t]*${operator}[ \\t]*${term})*`;
 }
 function groupWith(content: string) {
-  return `(?:${functionName}[ \\t]*)?\\([ \\t]*${content}(?:,[ \\t]*${content})*[ \\t]*\\)${superscript}?`;
+  return `(?:${functionName}[ \\t]*|√[ \\t]*)?\\([ \\t]*${content}(?:,[ \\t]*${content})*[ \\t]*\\)${superscript}?`;
 }
 // Two bounded group levels cover the calculations in course answers. Already-delimited
 // LaTeX remains available for larger expressions and does not pass through this inference.
@@ -46,7 +46,7 @@ const group = groupWith(expressionWith(atom));
 const nestedGroup = groupWith(expressionWith(`${atom}|${group}`));
 const expression = expressionWith(`${atom}|${nestedGroup}`);
 const inlineFormula = new RegExp(`^${expression}$`, 'u');
-const formulaBoundary = '[\\wα-ωΑ-Ω₀-₉⁰¹²³⁴⁵⁶⁷⁸⁹∑./:@#`^]';
+const formulaBoundary = '[\\wα-ωΑ-Ω₀-₉⁰¹²³⁴⁵⁶⁷⁸⁹∑./:@#`^√]';
 const proseFormula = new RegExp(`(?<!${formulaBoundary})(${expression})(?!${formulaBoundary})`, 'gu');
 const obviousOperation = /[=≈≠≤≥<>±×÷+]/u;
 const scriptedSymbol = new RegExp(`^${letter}(?:${subscript}${superscript}?|${superscript})$`, 'u');
@@ -81,6 +81,7 @@ function formulaBody(text: string) {
       '^{' + [...digits].map(c => ordinaryDigits[superscriptDigits.indexOf(c)]).join('') + '}')
     .replace(/\^(?!\{)([A-Za-z]|[+-]?\d+)/gu, '^{$1}')
     .replace(/(\d)[ \u202f](?=\d{3}(?!\d))/gu, '$1\\,')
+    .replace(/√[ \t]*\(([^()\n]*)\)/gu, (_match, inner: string) => '\\sqrt{' + inner + '}')
     .replace(functions, (_match, name: string) => '\\' + name + ' ')
     .replace(/\.{3}/gu, '…')
     .replace(/[≈≠≤≥±×÷−·αβγδστφπΣ∑Δ…⋯]/gu, value => mathSymbols[value] + ' ');

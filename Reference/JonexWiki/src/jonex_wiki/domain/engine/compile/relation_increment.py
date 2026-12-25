@@ -265,10 +265,19 @@ def build_link_increment(contributions: Any, *,
                          proposals: Iterable[LinkProposal] = (),
                          page_index: Optional[Mapping[str, Any]] = None,
                          legacy_related: Optional[Mapping[str, Iterable[str]]] = None,
+                         cache_scope=None, source_versions=None, cache=None,
                          ) -> LinkIncrement:
-    """Decide every proposed link, and keep the legacy projection compatible."""
-    index = _target_index(page_index or {})
-    page_sources = _page_sources(page_index or {}, contributions)
+    """Reuse decisions only for an identified tenant and knowledge base."""
+    if cache_scope and len(cache_scope) == 2 and all(cache_scope) and source_versions is not None:
+        from .relation_dependencies import PROCESS_CACHE, resolve_pages
+        return resolve_pages(contributions, proposals, page_index or {}, legacy_related or {},
+                             cache_scope, source_versions, cache if cache is not None else PROCESS_CACHE)
+    return _decide_links(contributions, proposals=proposals, page_index=page_index or {},
+                         legacy_related=legacy_related, index=_target_index(page_index or {}),
+                         page_sources=_page_sources(page_index or {}, contributions))
+
+
+def _decide_links(contributions, *, proposals, page_index, legacy_related, index, page_sources):
     links: List[LinkRecord] = []
     pending: List[LinkRecord] = []
     seen: Dict[Tuple[str, ...], LinkRecord] = {}
@@ -470,13 +479,23 @@ DOWNGRADED_UNKNOWN_RELATION = "supported_relation_without_relation_kind"
 MAX_LINK_WHY_CHARS = 120
 
 
+def _page_fields(files):
+    from jonex_wiki.domain.engine.compile.mention_index import _parse_frontmatter_fields
+    from jonex_wiki.domain.engine.query.retrieval import _InheritedText
+    for path in sorted(files):
+        if isinstance(files, _InheritedText) and path in files.deferred:
+            yield path, files.deferred[path] or {}
+        else:
+            raw = files[path]
+            text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+            yield path, _parse_frontmatter_fields(text)
+
+
 def page_declared_relations(files: Mapping[str, Any]) -> List[Dict[str, Any]]:
     """Published links that declared a relation, for the downgrade audit."""
-    from jonex_wiki.domain.engine.compile.mention_index import _parse_frontmatter_fields
     out: List[Dict[str, Any]] = []
-    for path, raw in sorted(dict(files or {}).items()):
-        text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
-        for entry in _parse_frontmatter_fields(text).get("links") or ():
+    for path, fields in _page_fields(files or {}):
+        for entry in fields.get("links") or ():
             if not isinstance(entry, Mapping):
                 continue
             if str(entry.get("kind", "")) != KIND_SUPPORTED:
@@ -514,12 +533,9 @@ def proposals_from_pages(files: Mapping[str, Any]) -> Dict[str, Any]:
     The page frontmatter is the only producer here: this layer does not invent
     links, it audits and indexes the ones the compiler emitted.
     """
-    from jonex_wiki.domain.engine.compile.mention_index import _parse_frontmatter_fields
     proposals: List[LinkProposal] = []
     legacy: Dict[str, List[str]] = {}
-    for path, raw in sorted(dict(files or {}).items()):
-        text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
-        fields = _parse_frontmatter_fields(text)
+    for path, fields in _page_fields(files or {}):
         for entry in fields.get("links") or ():
             if not isinstance(entry, Mapping):
                 continue
@@ -641,14 +657,22 @@ __all__ += [
 ]
 
 
-def project_state_relations(state: Any, claims: Sequence[Any]) -> Any:
+def project_state_relations(state: Any, claims: Sequence[Any], *, cache_scope=None, source_versions=None) -> Any:
     """Project live source contributions into the ordinary page graph.
 
     Preserve unresolved mentions in state, never as clickable links. Legacy
     snapshots are compatibility inputs, and cannot self-authorize support.
     """
-    from jonex_wiki.domain.engine.compile.source_contribution import from_claims
-    contributions = from_claims(claims, pages=state.pages)
+    from jonex_wiki.domain.engine.compile.source_contribution import SourceContributionSet, from_claims
+    # Claims supply proposals only through live page mentions. A tree of
+    # legacy navigation targets resolves by path/name alone.
+    if any(page.link_mentions or page.links for page in state.pages.values()):
+        contributions = from_claims(claims, pages=state.pages)
+    elif any(page.related_pages for page in state.pages.values()):
+        contributions = SourceContributionSet(records=[])
+    else:
+        count_work("relation_projection_empty")
+        return state
     proposals = [LinkProposal.model_validate(value) for record in contributions.records
                  for value in record.link_proposals]
     proposal_targets = {}
@@ -667,7 +691,8 @@ def project_state_relations(state: Any, claims: Sequence[Any]) -> Any:
         # Related entries only supplement pages that have no detailed record.
         legacy[path] = [target for target in page.related_pages if target not in detailed]
     links = build_link_increment(contributions, proposals=proposals,
-                                 page_index=state.index, legacy_related=legacy)
+                                 page_index=state.index, legacy_related=legacy,
+                                 cache_scope=cache_scope, source_versions=source_versions)
     links_by_page = {}
     for record in links.links:
         links_by_page.setdefault(record.page_path, []).append(record)

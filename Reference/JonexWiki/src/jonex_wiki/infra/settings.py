@@ -131,7 +131,10 @@ class Settings(BaseSettings):
     # Explicit old settings retain a run-wide upper bound until migrated.
     agent_compile_max_input_tokens: int | None = Field(default=None, ge=100_000, le=100_000_000)
     agent_compile_final_input_tokens: int | None = Field(default=None, ge=4_000, le=10_000_000)
-    agent_compile_turn_max_output_tokens: int = Field(default=16_384, ge=1024, le=65_536)
+    # An article can cover an entire source. Cutting a valid draft short
+    # discards its contents and resends the evidence in two smaller requests.
+    # Larger turns require an explicitly configured, compatible gateway.
+    agent_compile_turn_max_output_tokens: int = Field(default=65_536, ge=1024, le=131_072)
     compile_input_max_restarts: int = Field(default=1, ge=0, le=10)
     # Optional private diagnostic recording. Empty means no raw request log.
     agent_record_root: str = ''

@@ -111,12 +111,21 @@ class _BundleEvidenceAccess:
         manifest = self.root / "indexes/manifest.json"
         if not manifest.is_file():
             manifest = self.root / "manifest.json"
-        files = json.loads(manifest.read_text())["files"]
+            files = json.loads(manifest.read_text())["files"]
+        else:
+            from jonex_wiki.adapters.layer_manifest import registered
+            files = registered(self.root)
         self.files = (
             files
-            if isinstance(files, dict)
+            if not isinstance(files, list)
             else {v["path"]: v["sha256"] for v in files}
         )
+        self.fact_view = None
+        from jonex_wiki.adapters.fact_overlay import MARKER
+        if MARKER in self.files:
+            from jonex_wiki.adapters.bundle_view import DirectoryBundleView
+            self.fact_view = DirectoryBundleView(tenant_id="", context_id="", revision_dir=self.root)
+            self.fact_view.verify_manifest_identity()
         self.sources = json.loads(self.read_text("sources/registry.json"))["sources"]
         self.by_source = {s["source_id"]: s for s in self.sources}
 
@@ -134,12 +143,22 @@ class _BundleEvidenceAccess:
             return "wiki/" + name
         raise ValueError("UNREGISTERED_PATH")
 
-    def path(self, name, *, max_bytes=None):
+    def path(self, name, *, max_bytes=None, structural=False):
         name = self.canonical(name)
+        if self.fact_view is not None and not structural:
+            from jonex_wiki.adapters.fact_overlay import derived, materialized
+            if derived(name):
+                path = Path(materialized(self.fact_view).verified_file_path(name))
+                if max_bytes is not None and path.stat().st_size > max_bytes:
+                    raise ValueError("FILE_EXCEEDS_READ_BUDGET")
+                return path
         path = (self.root / name).resolve()
-        if not path.is_relative_to(self.root):
-            raise ValueError("PATH_OUTSIDE_BUNDLE")
-        from jonex_wiki.adapters.bundle_view import DirectoryBundleView
+        if not path.is_relative_to(self.root) or (name.startswith(("wiki/", "json-shards/")) and not path.is_file()):
+            from jonex_wiki.adapters.editor_layer import member
+            path = member(self.root, name)
+        from jonex_wiki.adapters.bundle_view import (
+            DirectoryBundleView, _has_file_proof, remember_verified_file,
+        )
 
         identity = DirectoryBundleView._file_identity
         stat = path.stat()
@@ -147,15 +166,35 @@ class _BundleEvidenceAccess:
             raise ValueError("FILE_EXCEEDS_READ_BUDGET")
         before = identity(stat)
         if self._file_proofs.get(name) != before:
-            with path.open("rb") as stream:
-                actual = hashlib.file_digest(stream, "sha256").hexdigest()
-            if actual != self.files[name] or identity(path.stat()) != before:
-                raise ValueError("CONTENT_CHANGED")
+            checksum = self.files[name]
+            if not _has_file_proof(before, checksum):
+                from jonex_wiki.adapters.layer_manifest import FileMap
+                if name == "catalog.sqlite" and isinstance(self.files, FileMap):
+                    view = self.fact_view or DirectoryBundleView(
+                        tenant_id="", context_id="", revision_dir=self.root)
+                    view.verify_manifest_identity()
+                    if (view._manifest_raw["files"].get(name) != checksum
+                            or Path(view._storage_path(name)).resolve() != path):
+                        raise ValueError("CONTENT_CHANGED")
+                else:
+                    with path.open("rb") as stream:
+                        actual = hashlib.file_digest(stream, "sha256").hexdigest()
+                    if actual != checksum:
+                        raise ValueError("CONTENT_CHANGED")
+                if identity(path.stat()) != before:
+                    raise ValueError("CONTENT_CHANGED")
+                remember_verified_file(before, checksum)
             self._file_proofs[name] = before
         return path
 
-    def read_text(self, name, *, max_bytes=None):
-        return self.path(name, max_bytes=max_bytes).read_text()
+    def read_text(self, name, *, max_bytes=None, structural=False):
+        return self.path(name, max_bytes=max_bytes, structural=structural).read_text()
+
+    def locator_db(self):
+        if self.fact_view is not None:
+            from jonex_wiki.adapters.fact_overlay import locator_db
+            return locator_db(self.fact_view)
+        return self._db("catalog.sqlite")
 
     def article(self, sid):
         name = "sources/articles/" + sid + ".md"
@@ -165,7 +204,7 @@ class _BundleEvidenceAccess:
             self._articles = {}
             for path in self.files:
                 if path.startswith("sources/digests/") and path.endswith(".json"):
-                    digest = json.loads(self.read_text(path))
+                    digest = json.loads(self.read_text(path, structural=True))
                     article = (
                         path.replace(
                             "sources/digests/", "sources/articles/"
@@ -180,6 +219,13 @@ class _BundleEvidenceAccess:
         db = sqlite3.connect(
             self.path(name).as_uri() + "?mode=ro&immutable=1", uri=True
         )
+        if name == "catalog.sqlite" and "editor-layer.json" in self.files and self.fact_view is None:
+            from jonex_wiki.adapters.article_indexes import attach, members
+            try:
+                attach(db, [self.path(n) for n in members(self.files)])
+            except BaseException:
+                db.close()
+                raise
         db.execute("PRAGMA query_only=ON")
         if hasattr(db, "enable_load_extension"):
             db.enable_load_extension(False)
@@ -236,7 +282,7 @@ class DirectFileEvidence:
                 entry["path"] = path
                 name = f"sources/digests/{Path(path).stem}.json"
                 try:
-                    digest = json.loads(self.access.read_text(name, max_bytes=_MAX_SCOPE_DIGEST_BYTES))
+                    digest = json.loads(self.access.read_text(name, max_bytes=_MAX_SCOPE_DIGEST_BYTES, structural=True))
                 except (OSError, ValueError):
                     digest = None
                 if isinstance(digest, dict) and digest.get("source_id") == sid:
@@ -811,6 +857,29 @@ class DirectFileEvidence:
     def _source_ids(self, path, quote, context=""):
         if path in self.source_paths:
             return [self.source_paths[path]]
+        if path.startswith("articles/authored/") and self.access.fact_view is not None:
+            from jonex_wiki.domain.reading.article_links import authored_link_targets
+            from jonex_wiki.domain.reading.authored_articles import _linked_source_owners, _source_paths
+            from jonex_wiki.adapters.article_indexes import members
+
+            for member in members(self.access.files):
+                with closing(self.access._db(member)) as db:
+                    indexed = db.execute("SELECT source_ids FROM authored_articles WHERE path=?", (path,)).fetchone()
+                if indexed is not None:
+                    break
+            if indexed is None:
+                return []
+            ids = json.loads(indexed[0])
+            if not ids or (len(ids) == 1 and len(self.access.by_source) == 1):
+                return ids
+            owners = _source_paths(self.access)
+            matched = set()
+            for target in authored_link_targets(path, context):
+                if target in owners:
+                    matched.add(owners[target][0])
+                matched.update(sid for sid, _ in _linked_source_owners(self.access, target))
+            matched.intersection_update(ids)
+            return sorted(matched) if len(matched) == 1 else []
         if path.startswith("articles/") and "catalog.sqlite" in self.access.files:
             try:
                 with closing(self.access._db("catalog.sqlite")) as db:

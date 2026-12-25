@@ -36,6 +36,7 @@ from jonex_wiki.domain.engine.compile.content_validation import (
     _derive_claim_id,
 )
 from jonex_wiki.domain.engine.models.compiler_state import SourceSpan
+from jonex_wiki.domain.scope import qualifiers
 
 CONTRIBUTION_RULE_VERSION = "source-contribution-v1"
 STALE_TASK_CODE = "SOURCE_CONTRIBUTION_STALE_TASK"
@@ -48,12 +49,6 @@ WITHDRAWN_CODE = "SOURCE_CONTRIBUTION_WITHDRAWN"
 # Deterministic, documented extractors.  They are hints for later merging, not
 # semantic judgements: provenance records which fields came from where.
 _ENTITY_RE = re.compile(r"\b[A-Z][A-Za-z0-9\-]*(?:\s+[A-Z][A-Za-z0-9\-]*)*\b")
-_QUALIFIER_RES: Sequence[tuple] = (
-    ("period", re.compile(r"\b(?:1[89]|20)\d{2}\b(?:\s*(?:-|–|to|until)\s*(?:1[89]|20)\d{2})?")),
-    ("percent", re.compile(r"\b\d+(?:[.,]\d+)?\s?%")),
-    ("amount", re.compile(r"(?:[$€£¥]|\b(?:USD|EUR|GBP|CNY|RMB|JPY)\b)\s?\d[\d,\.]*")),
-    ("unit", re.compile(r"\b\d+(?:[.,]\d+)?\s?(?:kg|km|mi|m|ft|ha|acres?|tonnes?|t|MW|GW|kWh|MWh|bps)\b")),
-)
 _ENTITY_STOPWORDS = frozenset({
     "The", "A", "An", "In", "On", "At", "By", "For", "From", "With", "And", "But",
     "This", "That", "These", "Those", "It", "He", "She", "They", "We", "His", "Her",
@@ -102,23 +97,6 @@ def entity_mentions(text: str, *, limit: int = 8) -> List[str]:
     return found
 
 
-def qualifiers(text: str, *, limit: int = 8) -> List[Dict[str, str]]:
-    """Periods, percentages, amounts and units that appear in the span text."""
-    found: List[Dict[str, str]] = []
-    seen = set()
-    for kind, pattern in _QUALIFIER_RES:
-        for match in pattern.finditer(str(text or "")):
-            value = " ".join(match.group(0).split())
-            key = (kind, value)
-            if key in seen:
-                continue
-            seen.add(key)
-            found.append({"kind": kind, "value": value})
-            if len(found) >= limit:
-                return found
-    return found
-
-
 class ContributionDisplay(BaseModel):
     """Where one source fact is shown.  Removing this never removes the fact."""
 
@@ -132,6 +110,7 @@ class SourceContributionRecord(BaseModel):
     """A source fact, with no page path anywhere in its identity."""
 
     record_id: str
+    fact_id: str | None = None  # optional for v1 records, defaults to the first record ID
     proposition: str
     normalized_proposition: str
     evidence: List[EvidenceRef] = Field(default_factory=list, max_length=20)
@@ -216,8 +195,9 @@ def _record_from_claim(claim: ValidatedClaim, *, topic_hint: str = "",
     for ref in evidence:
         for value in entity_mentions(ref.excerpt):
             names.setdefault(normalize_proposition(value), value)
+    identity = contribution_id(spans=spans, proposition=text)
     return SourceContributionRecord(
-        record_id=contribution_id(spans=spans, proposition=text),
+        record_id=identity, fact_id=identity,
         proposition=text,
         normalized_proposition=normalize_proposition(text),
         evidence=evidence,
@@ -237,18 +217,39 @@ def _record_from_claim(claim: ValidatedClaim, *, topic_hint: str = "",
 
 
 def _index(records: Sequence[SourceContributionRecord]) -> tuple:
+    # In ID order, repeated membership (including multiple spans from the
+    # same source) is adjacent in each posting list. Avoid a second set and
+    # sorted copy for every proposition, most of which have just one record.
     by_source: Dict[str, List[str]] = {}
     fact_index: Dict[str, List[str]] = {}
-    for record in records:
+
+    def append(index, key, record_id):
+        values = index.setdefault(key, [])
+        if not values or values[-1] != record_id:
+            values.append(record_id)
+
+    for record in sorted(records, key=lambda entry: entry.record_id):
         for span in record.source_spans:
-            ids = by_source.setdefault(str(span.source_id), [])
-            if record.record_id not in ids:
-                ids.append(record.record_id)
-        keys = fact_index.setdefault(record.normalized_proposition, [])
-        if record.record_id not in keys:
-            keys.append(record.record_id)
-    return ({key: sorted(value) for key, value in sorted(by_source.items())},
-            {key: sorted(value) for key, value in sorted(fact_index.items())})
+            append(by_source, str(span.source_id), record.record_id)
+        append(fact_index, record.normalized_proposition, record.record_id)
+    return ({key: by_source[key] for key in sorted(by_source)},
+            {key: fact_index[key] for key in sorted(fact_index)})
+
+
+def _single_source_claims(claims):
+    from jonex_wiki.domain.engine.models.claim import assess_claim_support
+    for claim in claims or ():
+        source_ids = sorted({span.source_id for span in claim.source_spans})
+        if len(source_ids) <= 1:
+            yield claim
+            continue
+        for source_id in source_ids:
+            spans = [span for span in claim.source_spans if span.source_id == source_id]
+            refs = [ref for ref in claim.evidence if ref.source_id == source_id]
+            unresolved = [ref for ref in claim.unresolved_evidence if ref.source_id == source_id]
+            status, reason = assess_claim_support(claim.text, spans, has_unresolved_evidence=bool(unresolved))
+            yield claim.model_copy(update={"source_spans": spans, "evidence": refs,
+                "unresolved_evidence": unresolved, "support_status": status, "support_reason": reason})
 
 
 def from_claims(claims: Iterable[ValidatedClaim], *,
@@ -265,26 +266,12 @@ def from_claims(claims: Iterable[ValidatedClaim], *,
     provenance = {
         "proposition": "compiled_claim_text",
         "evidence": "validated_claim_evidence",
-        "qualifiers": "deterministic_extractor_v1",
+        "qualifiers": "scoped_extractor_v2",
         "entity_mentions": "capitalized_run_extractor_v1",
         "topic_hint": "page_topic_hint" if hints else "none",
     }
     records: Dict[str, SourceContributionRecord] = {}
-    expanded = []
-    from jonex_wiki.domain.engine.models.claim import assess_claim_support
-    for claim in claims or ():
-        source_ids = sorted({span.source_id for span in claim.source_spans})
-        if len(source_ids) <= 1:
-            expanded.append(claim)
-            continue
-        for source_id in source_ids:
-            spans = [span for span in claim.source_spans if span.source_id == source_id]
-            refs = [ref for ref in claim.evidence if ref.source_id == source_id]
-            unresolved = [ref for ref in claim.unresolved_evidence if ref.source_id == source_id]
-            status, reason = assess_claim_support(claim.text, spans, has_unresolved_evidence=bool(unresolved))
-            expanded.append(claim.model_copy(update={"source_spans": spans, "evidence": refs,
-                "unresolved_evidence": unresolved, "support_status": status, "support_reason": reason}))
-    for claim in expanded:
+    for claim in _single_source_claims(claims):
         candidate = _record_from_claim(claim, topic_hint=hints.get(claim.page_path, ""),
                                        provenance=provenance)
         existing = records.get(candidate.record_id)
@@ -324,6 +311,91 @@ def from_claims(claims: Iterable[ValidatedClaim], *,
     )
 
 
+def reconcile_snapshot(previous, *, incoming, affected_sources, **versions):
+    """A complete compile snapshot can reuse identical records and their bindings.
+
+    A changed source must also refresh all co-supported records. A title edit or
+    a different rendering of the same proposition need not mint another fact.
+    """
+    if previous is None:
+        return reconcile_publication(None, incoming=incoming, **versions)
+
+    def owners(row):
+        return frozenset(str(s.source_id) for s in (row.source_spans or row.evidence))
+
+    def measure(row, sources):
+        # Require a single typed measure and preserve its unit, subject and date.
+        if len(sources) != 1:
+            return None
+        text = row.normalized_proposition
+        matches = re.finditer(r"(?<![\w.])[-+]?\d+(?:[,.]\d+)*(?=\s*(?:%|元|美元|万元|亿元|kg\b|km\b|days?\b))"
+                              r"|(?<=[\u3400-\u9fff])[-+]?\d+(?:[,.]\d+)*(?=\s*(?:%|元|美元|万元|亿元))", text)
+        match = next(matches, None)
+        if match and not next(matches, None) and len(text[:match.start()].strip()) >= 2:
+            return sources, text[:match.start()], text[match.end():]
+        return None
+
+    def unique_matches(rows, wanted_meanings, wanted_measures):
+        meanings, measures = {}, {}
+        for row in rows:
+            sources = owners(row)
+            meaning = sources, row.normalized_proposition
+            if meaning in wanted_meanings:
+                meanings[meaning] = None if meaning in meanings else row
+            if wanted_measures:
+                typed = measure(row, sources)
+                if typed in wanted_measures:
+                    measures[typed] = None if typed in measures else row
+        return meanings, measures
+
+    affected = set(affected_sources)
+    affected.update(s for s, revision in previous.source_versions.items()
+                    if versions["current_versions"].get(s) != revision)
+    old = {row.record_id: row for row in previous.records}
+    fresh = {row.record_id for row in incoming}
+    if len(fresh) != len(incoming) or any(not owners(row) for row in previous.records):
+        return reconcile_publication(previous, incoming=incoming, **versions)
+    for key in old.keys() - fresh:
+        affected.update(owners(old[key]))
+    # Only new identities need fallback matching. Look for ambiguous candidates
+    # across *all* rows on both sides, including rows whose identity survived.
+    wanted_meanings, wanted_measures = set(), set()
+    for row in incoming:
+        if row.record_id in old:
+            continue
+        sources = owners(row)
+        affected.update(sources)
+        if sources and row.normalized_proposition:
+            wanted_meanings.add((sources, row.normalized_proposition))
+        typed = measure(row, sources)
+        if typed is not None:
+            wanted_measures.add(typed)
+    before, after, moved = {}, {}, {}
+    if wanted_meanings or wanted_measures:
+        before, old_measures = unique_matches(previous.records, wanted_meanings, wanted_measures)
+        after, new_measures = unique_matches(incoming, wanted_meanings, wanted_measures)
+        moved = {row.record_id: old_measures[key] for key, row in new_measures.items()
+                 if row and old_measures.get(key) and old_measures[key].record_id not in fresh}
+        del old_measures, new_measures
+    updates = []
+    for row in incoming:
+        sources = owners(row)
+        prior = old.get(row.record_id)
+        if not prior:
+            key = sources, row.normalized_proposition
+            if after.get(key) is row:
+                prior = before.get(key) or moved.get(row.record_id)
+        if prior:
+            stable = prior.fact_id or prior.record_id
+            if row.fact_id != stable:
+                row = row.model_copy(update={"fact_id":stable})
+            if not (sources & affected) and row == prior:
+                continue
+        updates.append(row)
+    del old, fresh, before, after, moved, wanted_meanings, wanted_measures
+    return reconcile_publication(previous, incoming=updates, affected_sources=affected, **versions)
+
+
 def reconcile_publication(
     previous: Optional[SourceContributionSet], *,
     incoming: Sequence[SourceContributionRecord],
@@ -331,6 +403,7 @@ def reconcile_publication(
     current_versions: Mapping[str, str],
     read_at_revision: str = "",
     affected_sources: Optional[Iterable[str]] = None,
+    share_snapshot: bool = False,
 ) -> Tuple[SourceContributionSet, List[Dict[str, str]]]:
     """One compile's publication entry for the contribution ledger.
 
@@ -358,7 +431,7 @@ def reconcile_publication(
         current_versions=current_versions,
         task=task,
         affected_sources=affected,
-        rejections=rejections,
+        rejections=rejections, share_snapshot=share_snapshot,
     )
     return merged, rejections
 
@@ -385,14 +458,14 @@ def assert_fresh(task: ContributionTask, current_versions: Mapping[str, str]) ->
 
 
 def _prune(record: SourceContributionRecord, live_sources: Mapping[str, str],
-           affected: Iterable[str] = ()) -> Optional[SourceContributionRecord]:
+           affected: Iterable[str] = (), *, share_snapshot: bool = False) -> Optional[SourceContributionRecord]:
     """Drop the locations of sources that no longer stand; keep the rest.
 
     A source that is being replaced counts as not standing: its locations leave
     the record first, and the task's own records re-add whatever survives.  A
     record that still holds another source's location keeps the fact.
     """
-    replaced = {str(source_id) for source_id in affected}
+    replaced = affected if isinstance(affected, set) else {str(source_id) for source_id in affected}
     keep = lambda source_id: str(source_id) in live_sources and str(source_id) not in replaced
     spans = [span for span in record.source_spans if keep(span.source_id)]
     if record.source_spans and not spans:
@@ -402,6 +475,8 @@ def _prune(record: SourceContributionRecord, live_sources: Mapping[str, str],
         return None
     if not spans and not evidence:
         return None
+    if share_snapshot and len(evidence) == len(record.evidence) and len(spans) == len(record.source_spans):
+        return record
     return record.model_copy(update={"evidence": evidence, "source_spans": spans})
 
 
@@ -411,6 +486,7 @@ def reconcile(current: SourceContributionSet, *,
               task: Optional[ContributionTask] = None,
               affected_sources: Optional[Iterable[str]] = None,
               display_moves: Optional[Mapping[str, str]] = None,
+              share_snapshot: bool = False,
               rejections: Optional[List[Dict[str, str]]] = None) -> SourceContributionSet:
     """Apply one task's contributions to the set the previous Bundle carried.
 
@@ -439,20 +515,24 @@ def reconcile(current: SourceContributionSet, *,
     affected |= {source_id for source_id in dict(current.source_versions or {})
                  if source_id not in live}
 
+    live_ids = set(live)
     kept: Dict[str, SourceContributionRecord] = {}
+    def with_current_displays(record):
+        # Preserve the parent and input lists, including their order. Only a
+        # moved or out-of-order display needs a new immutable snapshot here.
+        displays = record.displays
+        if not share_snapshot or any(moved.get(item.page_path, item.page_path) != item.page_path for item in displays):
+            displays = [ContributionDisplay(page_path=moved.get(item.page_path, item.page_path),
+                                            claim_id=item.claim_id) for item in displays]
+        ordered = sorted(displays, key=lambda item: (item.page_path, item.claim_id))
+        if displays is record.displays and ordered == displays:
+            return record
+        return record.model_copy(update={"displays": ordered})
+
     for record in current.records:
-        trimmed = _prune(record, live, affected) if affected else record
-        if trimmed is None:
-            continue
-        if affected and any(str(span.source_id) in affected for span in record.source_spans):
-            # This source's contribution is being replaced: drop its display
-            # bindings only if the record survives on other sources.
-            pass
-        displays = []
-        for display in trimmed.displays:
-            path = moved.get(display.page_path, display.page_path)
-            displays.append(ContributionDisplay(page_path=path, claim_id=display.claim_id))
-        kept[trimmed.record_id] = trimmed.model_copy(update={"displays": displays})
+        trimmed = _prune(record, live, affected, share_snapshot=share_snapshot) if affected else record
+        if trimmed is not None:
+            kept[trimmed.record_id] = with_current_displays(trimmed)
 
     for record in incoming or ():
         sources = {str(span.source_id) for span in record.source_spans}
@@ -465,24 +545,18 @@ def reconcile(current: SourceContributionSet, *,
             continue
         if not sources and record.evidence:
             sources = {str(ref.source_id) for ref in record.evidence}
-        if sources and not sources & set(live):
+        if sources and not sources & live_ids:
             # Its only sources are gone: the contribution is withdrawn, not kept
             # as an orphan.  Reported, so the loss is auditable.
             notes.append({"source_id": sorted(sources)[0], "code": WITHDRAWN_CODE,
                           "detail": "contribution {} has no live source".format(
                               record.record_id)})
             continue
-        displays = [ContributionDisplay(page_path=moved.get(item.page_path, item.page_path),
-                                        claim_id=item.claim_id)
-                    for item in record.displays]
-        kept[record.record_id] = record.model_copy(update={"displays": displays})
+        kept[record.record_id] = with_current_displays(record)
 
     records = [kept[key] for key in sorted(kept)]
-    for record in records:
-        record.displays.sort(key=lambda item: (item.page_path, item.claim_id))
-    published_now = {record.record_id for record in records}
     for record in current.records:
-        if record.record_id in published_now:
+        if record.record_id in kept:
             continue
         source_ids = sorted({str(span.source_id) for span in record.source_spans})
         if any(source_id in live for source_id in source_ids):
@@ -496,6 +570,7 @@ def reconcile(current: SourceContributionSet, *,
                       "publication (sources: {})".format(
                           record.record_id, ",".join(source_ids) or "none"),
         })
+    del kept
     by_source, fact_index = _index(records)
     merge_versions = dict(current.source_versions)
     merge_versions.update({key: value for key, value in live.items()})
@@ -555,23 +630,163 @@ def to_claims(contributions: SourceContributionSet,
     return claims
 
 
+def publication_payload(contributions: SourceContributionSet) -> Dict[str, Any]:
+    """Read-only encoder input. Serialize each record only as its bytes are needed."""
+    from .bundle_codec import canonical_checksum
+    body = dict(contributions)
+    body["digest"] = canonical_checksum(body)
+    return body
+
+
 def payload(contributions: SourceContributionSet) -> Dict[str, Any]:
     """The exact JSON written into the Bundle."""
     body = contributions.model_dump()
-    digest = hashlib.sha256(
-        json.dumps(body, ensure_ascii=False, sort_keys=True,
-                   separators=(",", ":")).encode("utf-8")).hexdigest()
+    from .bundle_codec import canonical_checksum
+    digest = canonical_checksum(body)
     return {**body, "digest": digest}
 
 
 def verify(data: Mapping[str, Any]) -> None:
     """Reject a record set that does not match its own digest."""
     body = {key: value for key, value in dict(data).items() if key != "digest"}
-    digest = hashlib.sha256(
-        json.dumps(body, ensure_ascii=False, sort_keys=True,
-                   separators=(",", ":")).encode("utf-8")).hexdigest()
+    from .bundle_codec import canonical_checksum
+    digest = canonical_checksum(body)
     if digest != str(data.get("digest") or ""):
         raise ValueError("SOURCE_CONTRIBUTIONS_DIGEST_MISMATCH")
+
+
+class DeferredContributionSet:
+    """Verified parent rows retained on disk until the current snapshot is ready."""
+
+    def __init__(self, header, rows, bindings, wire):
+        self.header = header
+        self.rows = rows
+        self.bindings = bindings
+        self.wire = wire
+
+    def resolve(self, incoming):
+        from .bundle_codec import _canonical_json
+        from jonex_wiki.kernel.telemetry import count_work
+        by_id = {row.record_id: row for row in incoming}
+        records = []
+        shared = 0
+        try:
+            for record_id, fact_id, checksum, start, size in self.rows:
+                candidate = by_id.get(record_id)
+                if candidate is not None and candidate.fact_id != fact_id:
+                    candidate = candidate.model_copy(update={"fact_id": fact_id})
+                if candidate is not None and hashlib.sha256(_canonical_json(candidate).encode()).digest() == checksum:
+                    records.append(candidate)
+                    shared += 1
+                else:
+                    self.wire.seek(start)
+                    records.append(SourceContributionRecord.model_validate(json.loads(self.wire.read(size))))
+        finally:
+            self.wire.close()
+        count_work("previous_contribution_rows_shared", shared)
+        count_work("previous_contribution_rows_restored", len(records) - shared)
+        return self.header.model_copy(update={"records": records})
+
+
+class PartitionedContributionReader:
+    """Validate rows per shard and preserve their exact wire digest in list order.
+
+    Verify the original canonical bytes, before schema defaults on old records.
+    A bounded spool lets the compiler read back in logical (not shard) order
+    without carrying an additional complete encoded corpus on the Python heap.
+    """
+    def __init__(self, spans, *, wire=None, defer=False):
+        self.spans = spans
+        self.wire = wire
+        self.wire_rows = {}
+        self.transformed = False
+        self.defer = defer
+        self.bindings = {}
+
+    def read_record(self, raw):
+        from .bundle_codec import _canonical_json
+        record = SourceContributionRecord.model_validate(raw)
+        return self._validated_record(record, _canonical_json(raw).encode("utf-8"))
+
+    def read_wire(self, content):
+        """The exact canonical bytes were generated by our shard encoder."""
+        record = SourceContributionRecord.model_validate_json(content)
+        return self._validated_record(record, content)
+
+    def _validated_record(self, record, content):
+        self.transformed = True
+        if self.defer:
+            for display in record.displays:
+                self.bindings.setdefault(display.page_path, set()).add(record.record_id)
+            location = (record.record_id, record.fact_id, hashlib.sha256(content).digest(),
+                        self.wire.tell(), len(content))
+            self.wire.write(content)
+            return location
+        for index, span in enumerate(record.source_spans):
+            record.source_spans[index] = self.spans.get(span, span)
+        if self.wire is None:
+            self.wire_rows[id(record)] = content
+        else:
+            self.wire_rows[id(record)] = (self.wire.tell(), len(content))
+            self.wire.write(content)
+        return record
+
+    def finish(self, data, *, claims):
+        if not self.transformed:
+            return load_previous(data, claims=claims, spans=self.spans)
+        from .bundle_codec import _canonical_fragments
+        if data.get("version") != CONTRIBUTION_RULE_VERSION:
+            raise ValueError("SOURCE_CONTRIBUTIONS_VERSION_UNSUPPORTED")
+        expected = data.pop("digest", None)
+        digest = hashlib.sha256()
+        digest.update(b"{")
+        for index, key in enumerate(sorted(data)):
+            if index:
+                digest.update(b",")
+            digest.update((json.dumps(key, ensure_ascii=False) + ":").encode())
+            if key == "records":
+                digest.update(b"[")
+                for n, record in enumerate(data[key]):
+                    if n:
+                        digest.update(b",")
+                    content = record[-2:] if self.defer else self.wire_rows.pop(id(record))
+                    if self.wire is not None:
+                        start, length = content
+                        self.wire.seek(start)
+                        content = self.wire.read(length)
+                    digest.update(content)
+                digest.update(b"]")
+            else:
+                for fragment in _canonical_fragments(data[key]):
+                    digest.update(fragment.encode())
+        digest.update(b"}")
+        if digest.hexdigest() != expected:
+            raise ValueError("SOURCE_CONTRIBUTIONS_DIGEST_MISMATCH")
+        if self.defer:
+            rows = data.pop("records")
+            header = SourceContributionSet.model_validate(data)
+            return DeferredContributionSet(header, rows, self.bindings, self.wire)
+        return SourceContributionSet.model_validate(data)
+
+
+def load_previous(data, *, claims, spans):
+    """Consume decoder-owned JSON so raw and validated record trees never coexist in full."""
+    if not data:
+        return load(data, claims=claims)
+    if data.get("version") != CONTRIBUTION_RULE_VERSION:
+        raise ValueError("SOURCE_CONTRIBUTIONS_VERSION_UNSUPPORTED")
+    verify(data)
+    data.pop("digest")
+    records = data.get("records")
+    if isinstance(records, list):
+        for i, raw in enumerate(records):
+            record = SourceContributionRecord.model_validate(raw)
+            # SourceSpan is frozen. Reuse only exact validated values, including
+            # both digests, the interval and the verbatim quotation.
+            for j, span in enumerate(record.source_spans):
+                record.source_spans[j] = spans.get(span, span)
+            records[i] = record
+    return SourceContributionSet.model_validate(data)
 
 
 def load(data: Optional[Mapping[str, Any]], *,
@@ -608,6 +823,7 @@ __all__ = [
     "qualifiers",
     "rebind_displays",
     "reconcile_publication",
+    "reconcile_snapshot",
     "WITHDRAWN_CODE",
     "reconcile",
     "to_claims",

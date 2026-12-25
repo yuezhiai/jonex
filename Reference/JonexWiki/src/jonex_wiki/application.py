@@ -218,11 +218,13 @@ class WikiApplication:
             await self.executor.purge_expired_queries(s, ttl_seconds=settings.query_task_ttl_seconds)
             await s.commit()
         # 孤儿 staging 清理 + bundle GC
-        for orphan in self.layout.root.rglob("compile/staging/*"):
+        for orphan in self.layout.root.glob("*/*/compile/staging/*"):
             if (orphan.is_dir() and not orphan.name.startswith(".")
                     and not (orphan.parent.parent / "PAUSED").is_file()):
                 shutil.rmtree(orphan, ignore_errors=True)
-        for kb_compile in self.layout.root.rglob("compile"):
+        recent = []
+        reviews = []
+        for kb_compile in self.layout.root.glob("*/*/compile"):
             if not kb_compile.is_dir():
                 continue
             kb_id, tenant_id = kb_compile.parent.name, kb_compile.parent.parent.name
@@ -233,6 +235,13 @@ class WikiApplication:
                     QueryTaskRow.bundle_sha.isnot(None),
                 ))).scalars())
             self.layout.prune_versions(tenant_id, kb_id, settings.keep_bundles, pins)
+            from jonex_wiki.adapters.authored_facts import CORRECTIONS
+            active = self.layout.resolve_published(tenant_id, kb_id)
+            if active and (active / CORRECTIONS).is_file():
+                reviews.append((tenant_id, kb_id, active.name))
+            from jonex_wiki.adapters.editor_reserve import recover
+            if candidate := recover(self.layout, tenant_id, kb_id):
+                recent.append(candidate)
         # FTS5 启动自检(spec §13)
         import sqlite3 as _sq
         try:
@@ -243,8 +252,25 @@ class WikiApplication:
             raise SystemExit(f"SQLite 未编译 FTS5,拒绝启动: {e}")
         loop = asyncio.get_running_loop()
         loop.set_default_executor(ThreadPoolExecutor(max_workers=settings.blocking_pool_size))
+        # Load the same segmentation dictionary used for writes and lookup
+        # once per process, before the first user has to publish Chinese text.
+        from jonex_wiki.domain.engine.compile.material_aggregation import fts_text
+        await asyncio.to_thread(fts_text, "分词")
+        # Existing installations have no reserve until their first new
+        # compilation. Backfill a bounded set without delaying readiness.
+        from jonex_wiki.domain.reading.authored_publication import _replenish
+        from jonex_wiki.domain.reading.semantic_review import schedule
+        self._semantic_stopping = False
+        for tenant, kb, sha in reviews:
+            schedule(self, tenant, kb, sha)
+        for _, scope, sha in sorted(recent, reverse=True)[:2]:
+            _replenish(self, scope, sha)
 
     async def stop(self) -> None:
+        from jonex_wiki.domain.reading.authored_publication import discard_prepared
+        from jonex_wiki.domain.reading.semantic_review import stop
+        await stop(self)
+        await discard_prepared(self)
         if hasattr(self, "_scenarios"):
             await self._scenarios.stop()
         if self._sheet_worker is not None:
@@ -1035,6 +1061,8 @@ class WikiApplication:
                 from jonex_wiki.domain.source_visibility import bundle_document_ids, ensure_sources_visible
                 await ensure_sources_visible(s, tenant_id, kb_id, published)
                 source_ids = bundle_document_ids(published)
+                from jonex_wiki.domain.reading.semantic_review import schedule
+                schedule(self, tenant_id, kb_id, published.name)
                 row = await QueryTaskRepo().create(s, tenant_id=tenant_id, kb_id=kb_id,
                                                    question=question, bundle_sha=published.name)
                 query_id = row.query_id
@@ -1053,7 +1081,7 @@ class WikiApplication:
         if trace_id:
             options["trace_id"] = trace_id
         self.executor.submit_query(row, **options)
-        return {"task_id": query_id, "kind": "query",
+        return {"task_id": query_id, "kind": "query", "bundle_sha":published.name,
                 "source_document_ids": sorted(source_ids) if len(source_ids) <= 10000 else None}
 
     async def get_task(self, tenant_id: str, task_id: str) -> dict:
@@ -1063,6 +1091,10 @@ class WikiApplication:
                 row = await QueryTaskRepo().get(s, tenant_id, task_id)
                 if row is None:
                     raise NotFoundError(f"任务 {task_id} 不存在")
+                if row.bundle_sha and row.result:
+                    from jonex_wiki.domain.source_visibility import ensure_current_facts
+                    requested = self.layout.versions_dir(tenant_id, row.kb_id, row.bundle_sha)
+                    ensure_current_facts(self.layout, tenant_id, row.kb_id, requested)
                 return {"task_id": row.query_id, "kind": TaskKind.query.value, "status": row.status,
                         "stage": row.stage, "error": row.error, "result": row.result,
                         "progress": row.progress, "kb_id": row.kb_id}
@@ -1071,7 +1103,8 @@ class WikiApplication:
             if row is None:
                 raise NotFoundError(f"任务 {task_id} 不存在")
             return {"task_id": row.task_id, "kind": row.kind, "status": row.status,
-                    "stage": row.stage, "error": row.error, "summary": row.summary}
+                    "stage": row.stage, "error": row.error, "summary": row.summary,
+                    "compile_prompt_sha256": (row.summary or {}).get("compile_prompt_sha256")}
 
     async def list_tasks(self, tenant_id: str, kb_id: str, kind: str | None = None,
                          limit: int = 50, offset: int = 0) -> dict:
@@ -1080,7 +1113,8 @@ class WikiApplication:
                                                 offset=offset)
             return {"tasks": [
                 {"task_id": r.task_id, "kind": r.kind, "status": r.status,
-                 "stage": r.stage, "error": r.error}
+                 "stage": r.stage, "error": r.error,
+                 "compile_prompt_sha256": (r.summary or {}).get("compile_prompt_sha256")}
                 for r in rows]}
 
     async def cancel_task(self, tenant_id: str, task_id: str) -> dict:
@@ -1175,11 +1209,50 @@ class WikiApplication:
             pub = self._read_version(tenant_id, kb_id, bundle_sha)
             await self._ensure_read_visible(tenant_id, kb_id, pub)
             view = ArtifactStoreAdapter(self.layout, tenant_id=tenant_id, kb_id=kb_id).open_revision(pub.name)
-            return await asyncio.to_thread(read_edit, view, path)
+            result = await asyncio.to_thread(read_edit, view, path)
+            if not bundle_sha or pub == self.layout.resolve_published(tenant_id, kb_id):
+                from jonex_wiki.domain.reading.authored_publication import prime_editor
+                prime_editor(self, tenant_id, kb_id, view, path)
+            return result
+
+    async def review_authored(self, tenant_id: str, kb_id: str, *, options: dict, preview=None):
+        from jonex_wiki.adapters.artifact_store import ArtifactStoreAdapter
+        from jonex_wiki.domain.engine.compile.fact_decisions import review_page
+        from jonex_wiki.domain.reading.authored_edits import prepare_edits, AuthoredPublication, EDITS
+        import json
+        async with self.layout.version_lock(tenant_id,kb_id):
+            pub=self._published_dir(tenant_id,kb_id)
+            await self._ensure_read_visible(tenant_id,kb_id,pub)
+            view=ArtifactStoreAdapter(self.layout,tenant_id=tenant_id,kb_id=kb_id).open_revision(pub.name)
+            if preview is None:
+                from jonex_wiki.domain.reading.semantic_review import schedule
+                schedule(self, tenant_id, kb_id, pub.name)
+                page = await asyncio.to_thread(review_page,view,**options)
+                if (tenant_id, kb_id, pub.name) in getattr(self, "_semantic_jobs", {}):
+                    page.setdefault("semantic_review", {"state": "checking"})
+                if EDITS in view.list_entries(EDITS):
+                    page["table_warnings"] = json.loads(view.read_bytes(EDITS)).get("table_warnings", [])
+                return page
+            request=AuthoredPublication.model_validate(preview)
+            files,_=await asyncio.to_thread(prepare_edits,view,request,None)
+            metadata=json.loads(files[EDITS])
+            changes=metadata.get("pending",[]) + metadata.get("manual_preview", [])
+            # Preview and confirmation carry the same frozen decision.
+            # Speculate only on a validated single manual-text resolution.
+            if "manual_preview" in metadata:
+                from jonex_wiki.domain.reading.authored_publication import prepare_authored
+                await prepare_authored(self, tenant_id, kb_id, preview)
+            return {"bundle_sha":pub.name,"articles":[p for p in files if p.endswith(".md")],
+                    "changes":[{"path":row.get("table_path") or row.get("source_path"),
+                        "coordinate":row.get("coordinate"), "before":row["original"], "after":row["value"]}
+                        for row in changes[:100]],"total":len(changes)}
 
     async def publish_authored(self, tenant_id: str, kb_id: str, payload: dict) -> dict:
         from jonex_wiki.domain.reading.authored_publication import publish_authored
-        return await publish_authored(self, tenant_id, kb_id, payload)
+        result = await publish_authored(self, tenant_id, kb_id, payload)
+        from jonex_wiki.domain.reading.semantic_review import schedule
+        schedule(self, tenant_id, kb_id, result["bundle_sha"])
+        return result
 
     async def authored_versions(self, tenant_id: str, kb_id: str) -> dict:
         from jonex_wiki.domain.reading.publications import list_publications
@@ -1204,7 +1277,8 @@ class WikiApplication:
             return await asyncio.to_thread(view.read_bytes, asset["path"]), asset
 
     async def _ensure_read_visible(self, tenant_id: str, kb_id: str, pub: Path) -> None:
-        from jonex_wiki.domain.source_visibility import ensure_sources_visible
+        from jonex_wiki.domain.source_visibility import ensure_sources_visible, ensure_current_facts
+        ensure_current_facts(self.layout, tenant_id, kb_id, pub)
         async with self.session_factory() as session:
             await ensure_sources_visible(session, tenant_id, kb_id, pub)
 
@@ -1250,6 +1324,12 @@ class WikiApplication:
         from jonex_wiki.adapters.bundle_view import DirectoryBundleView
         from jonex_wiki.domain.reading.image_service import page_images
         image_view = DirectoryBundleView(tenant_id=tenant_id, context_id=kb_id, revision_dir=pub)
+        from jonex_wiki.domain.reading.authored_edits import EDITS
+        if EDITS in image_view.list_entries(EDITS):
+            import json
+            protected = set(json.loads(image_view.read_bytes(EDITS)).get("protected_documents", []))
+            result["protected_documents"] = sorted(protected.intersection(
+                ref["document_id"] for ref in result.get("references", [])))
         try:
             if result.get("type") == "article":
                 from jonex_wiki.domain.reading.authored_articles import bind_article_images
@@ -1359,7 +1439,7 @@ class WikiApplication:
         return self._outline
 
     async def get_outline(self, tenant_id: str, kb_id: str, document_id: str = "",
-                          bundle_sha: str = "") -> dict:
+                          bundle_sha: str = "", view: str = "") -> dict:
         """读目录 + 页面清单（阅读页首屏一次拿全；document_id 非空 = 文档级投影）。"""
         async with self.layout.version_lock(tenant_id, kb_id):
             current = self.layout.resolve_published(tenant_id, kb_id)
@@ -1367,11 +1447,15 @@ class WikiApplication:
             if pub is not None:
                 await self._ensure_read_visible(tenant_id, kb_id, pub)
             result = await self._outline_service().get_view(
-                tenant_id, kb_id, document_id, pub=pub, historical=pub != current)
+                tenant_id, kb_id, document_id, pub=pub, historical=pub != current, view=view)
             result["bundle_sha"] = pub.name if pub is not None else None
             previous = self.layout.previous_publication(tenant_id, kb_id)
             result["previous_revision"] = previous.name if previous is not None else None
             return result
+
+    async def preview_composition(self, tenant_id: str, kb_id: str, request: dict) -> dict:
+        from jonex_wiki.domain.outline.composition_preview import preview
+        return await preview(self._outline_service(), tenant_id, kb_id, request, self._ensure_read_visible)
 
     async def draft_outline(self, tenant_id: str, kb_id: str, request: dict,
                             *, user_id=None) -> dict:
@@ -1420,15 +1504,17 @@ class WikiApplication:
                                             prompt_key=prompt_key, template=template,
                                             expected_version=expected_version)
             task, created = (None, False)
+            source_ids = []
             if request_compile or previous.template.strip() != template.strip():
                 task, created = await self._queue_compile_after_prompt_edit(
-                    s, tenant_id, kb_id, compile_model)
+                    s, tenant_id, kb_id, compile_model, source_ids=source_ids)
             await s.commit()
         if created and self.executor is not None:
             self.executor.submit(task)
         return {"prompt_key": prompt_key, "version": row.version,
                 "template_sha": template_sha(row.template),
-                "compile_task_id": task.task_id if task is not None else None}
+                "compile_task_id": task.task_id if task is not None else None,
+                "compile_source_ids": source_ids}
 
     async def delete_prompt(self, tenant_id: str, kb_id: str, prompt_key: str,
                             *, compile_model: str = "") -> None:
@@ -1453,15 +1539,19 @@ class WikiApplication:
 
     async def _queue_compile_after_prompt_edit(self, session, tenant_id: str,
                                                kb_id: str,
-                                               compile_model: str = "") -> tuple[TaskRow | None, bool]:
+                                               compile_model: str = "", *,
+                                               source_ids: list[str] | None = None) -> tuple[TaskRow | None, bool]:
         """确保该 KB 有一条排队中的编译任务（prompt/模型变化后调用）。
 
         [jonex] P3b（方案 B）：``compile_model`` 是本次请求带来的模型快照。
         已有排队任务时**刷新**它的快照（还没开跑 ⇒ 换模型该生效）；复用而不刷新
         会出现「平台刚保存了新模型、这条 queued 任务仍用旧模型编完」。
         """
-        if not await DocumentRepo().list_parsed_for_compile(session, tenant_id, kb_id):
+        parsed = await DocumentRepo().list_parsed_for_compile(session, tenant_id, kb_id)
+        if not parsed:
             return None, False
+        if source_ids is not None:
+            source_ids.extend(doc.document_id for doc in parsed)
         await self._require_no_mixed_compile(session, tenant_id, kb_id)
         queued = await TaskRepo().queued_compile_for_kb(session, tenant_id, kb_id)
         if queued is not None:

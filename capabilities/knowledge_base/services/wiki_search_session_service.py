@@ -233,14 +233,15 @@ class WikiSearchSessionService:
                 continue
             kb_id = field[6:]
             try:
-                source_ids = json.loads(state.get('scope:' + kb_id, 'null'))
+                bound=json.loads(state.get('scope:' + kb_id, 'null'))
+                source_ids=bound.get("ids") if isinstance(bound,dict) else None
             except (TypeError, ValueError):
                 source_ids = None
             if (not isinstance(source_ids, list) or len(source_ids) > 10000 or
                     any(not isinstance(value, str) or not value for value in source_ids)):
                 raise ResourceNotFoundError(message='检索来源范围无法核验')
-            scopes.append((kb_id, source_ids))
-        if not required_kbs.issubset({kb_id for kb_id, _ in scopes}):
+            scopes.append((kb_id, source_ids,bound.get("bundle_sha")))
+        if not required_kbs.issubset({kb_id for kb_id, _, _ in scopes}):
             raise ResourceNotFoundError(message='检索来源范围无法核验')
         if not scopes:
             if state.get('status') == 'done':
@@ -254,11 +255,11 @@ class WikiSearchSessionService:
             raise ResourceNotFoundError(message='检索来源范围无法核验')
         checker = SearchHistoryService()
         async with get_db_session() as session:
-            for kb_id, source_ids in scopes:
+            for kb_id, source_ids,bundle_sha in scopes:
                 snapshot = SimpleNamespace(
                     knowledge_base_id=kb_id, references=[],
                     extra_metadata={'knowledge_base_ids': [kb_id], 'query_outcomes': [
-                        {'kb_id': kb_id, 'source_document_ids': source_ids}]},
+                        {'kb_id': kb_id,'bundle_sha':bundle_sha, 'source_document_ids': source_ids}]},
                 )
                 await checker._assert_history_readable(session, tenant_id, user_id, snapshot)
 
@@ -290,10 +291,15 @@ async def resolve_wiki_evidence(tenant_id, data):
     try:
         result = await client._invoke("resolve_evidence", {"query_id": data["query_id"], "handle": data["handle"]},
                                       tenant_id, data["knowledge_base_id"])
+        # A revision is a registered editorial decision, not an uploaded file.
+        # Only trust the underlying source IDs attested by the engine.
+        ids = (set(result.pop("source_document_ids", ())) if result.get("kind") == "authored_revision"
+               else {result["document_id"]})
         async with get_db_session() as session:
-            docs = await KnowledgeDocumentRepository(session).get_by_ids([result["document_id"]], tenant_id)
-        if (not docs or docs[0].knowledge_base_id != data["knowledge_base_id"]
-                or getattr(docs[0], 'status', None) in {'archived', 'deleting', 'deleted'}):
+            docs = await KnowledgeDocumentRepository(session).get_by_ids(sorted(ids), tenant_id)
+        if (not ids or {d.id for d in docs} != ids or any(
+                d.knowledge_base_id != data["knowledge_base_id"]
+                or getattr(d, "status", None) in {"archived", "deleting", "deleted"} for d in docs)):
             raise ResourceNotFoundError(message="Evidence source not found")
         return result
     finally:

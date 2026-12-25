@@ -30,6 +30,8 @@ export interface WikiGraphPage<T> {
 export interface WikiGraphTypes {
   knowledge_base_id: string; graph_revision: string;
   items: { node_type: string; count: number }[];
+  /** 首次打开时引擎在后台构建图索引，前端轮询 types 直到 building 消失。 */
+  building?: boolean;
 }
 export interface WikiGraphScope { graph_revision?: string; document_id?: string }
 function read<T>(path: string, kbId: string, options: object) {

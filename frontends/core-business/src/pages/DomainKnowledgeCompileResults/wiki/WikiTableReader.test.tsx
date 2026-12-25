@@ -6,6 +6,7 @@ import type { WikiTableData } from '@/types/domainKnowledge';
 
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock('@/api/wikiResources', () => ({ lookupWikiRecords: vi.fn() }));
+vi.mock('@/api/wikiReader', () => ({ getWikiReaderPage: vi.fn() }));
 vi.mock('antd', () => ({
   Alert: ({ title }: any) => <div>{title}</div>,
   Button: ({ children, onClick, disabled }: any) => <button onClick={onClick} disabled={disabled}>{children}</button>,

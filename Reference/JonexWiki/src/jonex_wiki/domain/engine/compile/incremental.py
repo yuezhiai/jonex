@@ -87,8 +87,24 @@ class WikiRenderIndex:
     @classmethod
     def from_state(cls, state: CompilerState) -> "WikiRenderIndex":
         index = cls()
+        # No snapshot can share the new index until we return it. Going
+        # through _set_page here copied the whole directory set for each
+        # additional member (and each high-degree inbound adjacency).
         for path in sorted(state.pages):
-            index._set_page(path, tuple(state.pages[path].related_pages))
+            edges = tuple(dict.fromkeys(state.pages[path].related_pages))
+            index.source_edges[path] = edges
+            for target in edges:
+                index.inbound_by_target.setdefault(target, set()).add(path)
+            index.direct_pages_by_dir.setdefault(_direct_parent(path), set()).add(path)
+            for ancestor in _ancestors(path):
+                counts = index.directory_page_counts
+                counts[ancestor] = counts.get(ancestor, 0) + 1
+        for directory in index.directory_page_counts:
+            parent = _parent(directory)
+            if parent is None:
+                index.top_level_dirs.add(directory)
+            else:
+                index.child_dirs_by_dir.setdefault(parent, set()).add(directory)
         return index
 
     def overlay(self) -> "WikiRenderIndexOverlay":

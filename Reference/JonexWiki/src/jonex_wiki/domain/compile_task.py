@@ -4,6 +4,7 @@
 ``LLMWikiV1Engine.compile``：manifest + ports → 引擎 → 空产出守卫 → 发布 → summary。
 """
 import asyncio
+import hashlib
 import json
 import logging
 import shutil
@@ -166,7 +167,8 @@ def create_compile_runner(session_factory, settings, layout: Layout, gw, executo
             if task is not None:
                 task.summary = {**saved,
                                 "source_snapshot": SourceArtifactPortAdapter.snapshot(docs),
-                                "compile_manifest": manifest, "compile_prompt": compile_main_prompt}
+                                "compile_manifest": manifest, "compile_prompt": compile_main_prompt,
+                                "compile_prompt_sha256": hashlib.sha256((rp.template or "").encode()).hexdigest()}
             await s.commit()
 
         # 2) ports
@@ -204,6 +206,7 @@ def create_compile_runner(session_factory, settings, layout: Layout, gw, executo
                 publication_parent_revision=publication_parent,
                 telemetry=recorder,
                 agent_compiler=agent_compiler,
+                include_result_content=False,
             )
 
         # Generated knowledge pages can be absent for native tables or source-only
@@ -222,8 +225,14 @@ def create_compile_runner(session_factory, settings, layout: Layout, gw, executo
         await asyncio.to_thread(_check_page_drop, prev_dir, candidate, docs, artifacts.page_count,
                                 float(getattr(settings, "compile_page_drop_threshold", 0.5)))
 
+        # Prepare the shared source and article indexes outside the activation
+        # lock. A failed optimization cannot veto a build.
+        from jonex_wiki.adapters.editor_reserve import provision
+        reserve_key = staging_key if not reused_unchanged and isinstance(store, ArtifactStoreAdapter) else None
+
         # 5) 发布（Layout 原子目录发布 + symlink 切换）
-        async with layout.publication_lock(tenant_id, kb_id, wait_resume):
+        async with (provision(store, reserve_key) as install,
+                    layout.publication_lock(tenant_id, kb_id, wait_resume)):
             async with session_factory() as s:
                 latest_docs = await DocumentRepo().list_parsed_for_compile(s, tenant_id, kb_id)
                 latest_manifest = await manifest_builder.build(
@@ -249,9 +258,15 @@ def create_compile_runner(session_factory, settings, layout: Layout, gw, executo
             if reused_unchanged:
                 sha = prev_ref
             else:
-                sha = await store.publish_revision(
-                    staging_key, tenant_id=tenant_id, context_id=kb_id,
-                    revision_id=artifacts.revision_id)
+                try:
+                    sha = await store.publish_revision(
+                        staging_key, tenant_id=tenant_id, context_id=kb_id,
+                        revision_id=artifacts.revision_id, expected_parent=prev_ref)
+                except FileExistsError as exc:
+                    if str(exc) != "STALE_PUBLICATION":
+                        raise
+                    raise ConflictError("发布版本已变化，已保留最新版本，请重新编译") from exc
+                install(sha)
                 try:
                     async with session_factory() as s:
                         pins = set((await s.execute(select(QueryTaskRow.bundle_sha).where(
@@ -269,6 +284,14 @@ def create_compile_runner(session_factory, settings, layout: Layout, gw, executo
             await store.clear_article_source()
         except OSError:
             log.warning("article checkpoint cleanup failed kb=%s", kb_id, exc_info=True)
+
+        if reserve_key:
+            from jonex_wiki.adapters.editor_layer import finalize_proofs
+            try:
+                await asyncio.to_thread(finalize_proofs, store, sha)
+            except Exception as exc:
+                # Activation has already succeeded. This cache is optional.
+                log.info("Post-cleanup edit proofs skipped type=%s", type(exc).__name__)
 
         # 5.5) 发布后投递独立 outline task（§6）：目录起草 LLM 可达几十秒，同步等会
         # 占编译并发槽 + 拖长编译时长；独立 task 让编译时长不变、失败可单独重试。
@@ -350,6 +373,9 @@ def create_compile_runner(session_factory, settings, layout: Layout, gw, executo
                         await runner(row, start=start,
                                      input_restart_count=input_restart_count,
                                      previous_candidate=previous_candidate)
+                        # The runner frame (including its store, writer and
+                        # temporary views) must be gone before collecting cycles.
+                        await asyncio.to_thread(ArtifactStoreAdapter.release_compiler_buffers)
                         return
                     except _StaleCompileInput as exc:
                         # A parse or prompt edit can commit while the model is

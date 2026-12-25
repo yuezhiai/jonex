@@ -39,7 +39,10 @@ def check_authored_table_links(view, files):
 
     has_index = _TABLE_INDEX in view.list_entries(_TABLE_INDEX)
     if has_index:
-        for line in view.read_bytes(_TABLE_INDEX).decode("utf-8").splitlines():
+        from jonex_wiki.adapters.fact_overlay import MARKER
+        data = (view._storage_bytes(_TABLE_INDEX) if MARKER in view.list_entries(MARKER)
+                else view.read_bytes(_TABLE_INDEX))
+        for line in data.decode("utf-8").splitlines():
             sheet = re.search(r"；工作表：([^；]+)", line)
             for match in _LINK.finditer(line):
                 target = _target(_TABLE_INDEX, match.group(2))
@@ -95,23 +98,28 @@ def _safe_read(access: _BundleEvidenceAccess, path: str) -> str:
     return target.read_text(encoding='utf-8')
 
 
-def _source_paths(access: _BundleEvidenceAccess) -> dict[str, tuple[str, str]]:
+def _source_paths(access: _BundleEvidenceAccess, *, wanted=None) -> dict[str, tuple[str, str]]:
     from jonex_wiki.domain.engine.compile.table_navigation import full_table_path
     owners = {}
+    articles = wanted is None or any(name.startswith('sources/articles/') for name in wanted)
+    tables = wanted is None or any(name.startswith('full-tables/') for name in wanted)
+    if not articles and not tables:
+        return {}
     for source_id, source in access.by_source.items():
         document_id = source.get('document_id')
         if not document_id:
             continue
-        paths = [access.article(source_id)]
-        paths.extend(full_table_path(source_id, table_id) for table_id in source.get('table_ids') or [])
+        paths = [access.article(source_id)] if articles else []
+        if tables:
+            paths.extend(full_table_path(source_id, table_id) for table_id in source.get('table_ids') or [])
         for path in paths:
-            if path and path in access.files:
+            if path and (wanted is None or path in wanted) and path in access.files:
                 owners.setdefault(path, set()).add((source_id, str(document_id)))
     return {path: next(iter(values)) for path, values in owners.items() if len(values) == 1}
 
 
-def iter_authored_articles(files, read):
-    """Read only Markdown articles reachable from the registered contents."""
+def _walk_authored_contents(files, read, *, include_bodies):
+    """Walk the registered index hierarchy in its published order."""
     if _ROOT_INDEX not in files:
         return
     indexes = deque([_ROOT_INDEX])
@@ -132,13 +140,22 @@ def iter_authored_articles(files, read):
             if Path(target).name == 'index.md':
                 indexes.append(target)
                 continue
+            fallback = match.group(1).strip() or Path(target).stem
+            if not include_bodies:
+                seen.add(target)
+                yield target, fallback, None
+                continue
             try:
                 article = read(target)
             except (OSError, ValueError, UnicodeError):
                 log.warning('Skipping invalid registered authored article %s', target)
                 continue
             seen.add(target)
-            yield target, _title(article, match.group(1).strip() or Path(target).stem), article
+            yield target, _title(article, fallback), article
+
+
+def iter_authored_articles(files, read):
+    yield from _walk_authored_contents(files, read, include_bodies=True)
 
 
 def _linked_source_owners(access: _BundleEvidenceAccess, path: str | None) -> set[tuple[str, str]]:
@@ -151,7 +168,7 @@ def _linked_source_owners(access: _BundleEvidenceAccess, path: str | None) -> se
     if not path or not path.startswith(prefixes) or path not in access.files or not path.endswith('.md'):
         return set()
     try:
-        metadata = _metadata(_safe_read(access, path))
+        metadata = _metadata(access.read_text(path, max_bytes=_MAX_ARTICLE_BYTES, structural=True))
         if metadata.get('kind') != 'page' or metadata.get('path') != path.removeprefix('wiki/'):
             return set()
         scope = metadata.get('scope') if isinstance(metadata.get('scope'), dict) else {}
@@ -171,6 +188,43 @@ def _linked_source_owners(access: _BundleEvidenceAccess, path: str | None) -> se
         return set()
 
 
+def _article_metadata(access, target, title, article, owners, linked_owners, *, targets=None):
+    """Both the listing and single-page reader use the published body's evidence."""
+    if targets is None:
+        targets = list(dict.fromkeys(authored_link_targets(target, article)))[:512]
+    linked = set()
+    for path in targets:
+        if direct := owners.get(path):
+            linked.add(direct)
+        if path not in linked_owners:
+            linked_owners[path] = _linked_source_owners(access, path)
+        linked.update(linked_owners[path])
+    return {
+        'path': target, 'title': title, 'type': 'article',
+        'description': _description(article),
+        'source_ids': sorted({source for source, _ in linked}),
+        'document_ids': sorted({document for _, document in linked}),
+        '_link_candidates': targets,
+    }
+
+
+def _table_entries(access):
+    """Inspect only registered table pages, retaining all ambiguous matches."""
+    from jonex_wiki.domain.engine.json_artifacts import load_json_artifact
+
+    def read(path):
+        return access.path(path, structural=True).read_bytes()
+
+    navigation = load_json_artifact(read, 'query/navigation.json', lazy_fields={
+        'source_scopes', 'page_source_ids', 'fact_mentions', 'page_links',
+        'page_index', 'claim_ids', 'page_number_map', 'page_graph', 'evidence_fallback',
+    })
+    pages = navigation.get('page_index') or {}
+    for name in pages:
+        if name.startswith('tables/'):
+            yield name, pages[name]
+
+
 @lru_cache(maxsize=4)
 def _catalog(root: str, stamp: tuple[int, int]) -> tuple[dict, ...]:
     del stamp
@@ -185,23 +239,9 @@ def _catalog(root: str, stamp: tuple[int, int]) -> tuple[dict, ...]:
         articles = {}
         linked_owners = {}
         for target, title, article in iter_authored_articles(access.files, lambda path: _safe_read(access, path)):
-            targets = list(dict.fromkeys(authored_link_targets(target, article)))[:512]
-            linked = set()
-            for path in targets:
-                direct = owners.get(path)
-                if direct:
-                    linked.add(direct)
-                if path not in linked_owners:
-                    linked_owners[path] = _linked_source_owners(access, path)
-                linked.update(linked_owners[path])
-            articles[target] = {
-                'path': target, 'title': title, 'type': 'article',
-                'description': _description(article),
-                'source_ids': sorted({source for source, _ in linked}),
-                'document_ids': sorted({document for _, document in linked}),
-                'reading': reader.article(target, title, article, {source for source, _ in linked}, owners),
-                '_link_candidates': targets,
-            }
+            item = _article_metadata(access, target, title, article, owners, linked_owners)
+            item['reading'] = reader.article(target, title, article, set(item['source_ids']), owners)
+            articles[target] = item
         # Article-to-article links are navigation, not evidence inheritance.
         for path, article in articles.items():
             article['links'] = [{'target_id': target, 'kind': 'navigation'}
@@ -223,35 +263,61 @@ def authored_articles(pub: Path) -> list[dict]:
 
 
 def read_authored(pub: Path, page_id: str, *, body_override: str | None = None) -> dict | None:
-    item = next((row for row in authored_articles(pub) if row['path'] == page_id), None)
-    if item is None:
+    # Resolve the registered index hierarchy first. Directory membership is
+    # necessary even for previews and is never inferred from a file name.
+    if not page_id.startswith("articles/authored/") or not (pub / "indexes/manifest.json").is_file():
         return None
     access = _BundleEvidenceAccess(pub)
-    body = _safe_read(access, page_id) if body_override is None else body_override
+    indexes = set()
+
+    def read_index(name):
+        indexes.add(name)
+        return _safe_read(access, name)
+
+    labels = {path: label for path, label, _ in _walk_authored_contents(
+        access.files, read_index, include_bodies=False)}
+    if page_id not in labels:
+        if len(labels) + len(indexes) < _MAX_ARTICLES:
+            return None
+        # At the traversal limit, invalid siblings can change which pages
+        # fit. Preserve the original admission order for this rare case.
+        labels = {path: title for path, title, _ in iter_authored_articles(
+            access.files, lambda name: _safe_read(access, name))}
+        if page_id not in labels:
+            return None
+    published = _safe_read(access, page_id)
+    wanted = dict.fromkeys(authored_link_targets(page_id, published))
+    targets = list(wanted)[:512]
+    if body_override is not None:
+        wanted.update(dict.fromkeys(authored_link_targets(page_id, body_override)))
+    owners = _source_paths(access, wanted=wanted)
+    linked_owners = {}
+    item = _article_metadata(access, page_id, _title(published, labels[page_id]), published,
+                             owners, linked_owners, targets=targets)
+    item['links'] = [{'target_id': target, 'kind': 'navigation'} for target in targets
+                     if target in labels and target != page_id]
+    body = published if body_override is None else body_override
     title = item['title'] if body_override is None else _title(body, item['title'])
     description = item['description'] if body_override is None else _description(body)
     # Convert only registered source-article links to platform document links.
     # The document viewer still performs the platform's authorization check.
     from urllib.parse import quote
-    owners = _source_paths(access)
     source_documents = {path: (sid, doc) for path, (sid, doc) in owners.items()
                         if path.startswith('sources/articles/') and doc in item['document_ids']}
     # Existing table pages provide the bounded human-readable table projection.
     # Only map a registered full-table file when its source and table identity
     # uniquely agree with a page in this same publication.
     table_pages = {}
-    navigation_file = pub / 'query/navigation.json'
-    if navigation_file.is_file():
-        from jonex_wiki.domain.reading.bundle_reader import load_navigation
+    if 'query/navigation.json' in access.files and any(name.startswith('full-tables/') for name in owners):
         from jonex_wiki.domain.engine.compile.table_navigation import full_table_path
         table_sources = {}
         for source_id, source in access.by_source.items():
             for table_id in source.get('table_ids') or []:
                 table_sources.setdefault(table_id, []).append((source_id, source.get('document_id')))
-        for page, entry in (load_navigation(pub).get('page_index') or {}).items():
+        for page, entry in _table_entries(access):
             # A raw table may have many chunk pages with the same object_id.
             # They are not competing human-readable table destinations.
-            if not page.startswith('tables/') or not isinstance(entry, dict):
+            if not isinstance(entry, dict):
                 continue
             scope = entry.get('scope') if isinstance(entry.get('scope'), dict) else {}
             table_id = entry.get('object_id') or scope.get('table_id')
@@ -264,6 +330,7 @@ def read_authored(pub: Path, page_id: str, *, body_override: str | None = None) 
                 if table in owners:
                     table_pages.setdefault(table, []).append(page)
 
+    article_tables = {}
     source_link_documents = {}
     source_links = {}
     source_items = {}
@@ -271,10 +338,16 @@ def read_authored(pub: Path, page_id: str, *, body_override: str | None = None) 
     def source_link(match):
         target = _target(page_id, match.group(2))
         pages = table_pages.get(target) or []
-        if len(pages) == 1:
-            return f"[{match.group(1)}](#wiki/{quote(pages[0], safe='')})"
+        if target in owners and target.startswith("full-tables/"):
+            page = pages[0] if len(pages) == 1 else target
+            article_tables.setdefault(page, {"page": page, "label": match.group(1), "document_id": owners[target][1]})
+            if len(pages) != 1:
+                return match.group(1)
+            return f"[{match.group(1)}](#wiki/{quote(page, safe='')})"
         direct = source_documents.get(target)
-        linked = {direct} if direct else _linked_source_owners(access, target)
+        if not direct and target not in linked_owners:
+            linked_owners[target] = _linked_source_owners(access, target)
+        linked = {direct} if direct else linked_owners[target]
         if len(linked) != 1:
             return match.group(0)
         sid, document = next(iter(linked))
@@ -302,6 +375,7 @@ def read_authored(pub: Path, page_id: str, *, body_override: str | None = None) 
         'index': {'title': title, 'description': description},
         'page': {'version': 0, 'related_pages': [], 'links': item['links'], 'source_ids': item['source_ids']},
         'body': body, 'content': body,
+        'article_tables': list(article_tables.values()),
         'source_link_documents': source_link_documents,
         'source_links': source_links,
         'references': [{'document_id': doc, 'excerpts': [], 'claim_count': 0} for doc in item['document_ids']],
@@ -335,18 +409,31 @@ def _matches_original_figure(view, asset, figure):
         return False
     try:
         source_id = Path(source_path).stem
-        digest = json.loads(view.read_bytes(f'sources/digests/{source_id}.json'))
+        from jonex_wiki.adapters.fact_overlay import MARKER, _base, descriptor, move_map
+        fact_view = getattr(view, "_manifest_raw", {}).get("files", {})
+        info = descriptor(view).get(source_id) if MARKER in fact_view else None
+        original_view = _base(view) if info else view
+        digest_path = f'sources/digests/{source_id}.json'
+        digest = json.loads(original_view._storage_bytes(digest_path) if MARKER in fact_view
+                            else original_view.read_bytes(digest_path))
         if (digest.get('source_id') != source_id or digest.get('document_id') != asset.get('document_id')
                 or digest.get('content_generation') != asset.get('content_generation')):
             return False
-        original = view.read_bytes(source_path)
+        original = original_view.read_bytes(source_path)
         source = original.decode('utf-8')
         start, end = asset.get('source_span') or ()
         if (not 0 <= start < end <= len(source) or source[start:end] != source_marker
-                or hashlib.sha256(original).hexdigest() != asset.get('source_body_sha256')
-                or sum(line.strip() == caption for line in source.splitlines()) != 1):
+                or hashlib.sha256(original).hexdigest() != asset.get('source_body_sha256')):
             return False
-        expected = next((entry['sha256'] for entry in view.manifest['files'] if entry['path'] == path), None)
+        if info:
+            offsets = move_map(info)
+            start, end = offsets.move(start), offsets.move(end, end=True)
+            source = view.read_text(source_path)
+        if source[start:end] != source_marker or sum(line.strip() == caption for line in source.splitlines()) != 1:
+            return False
+        registered = getattr(view, "_manifest_raw", {}).get("files")
+        expected = (registered.get(path) if registered is not None else
+                    next((entry['sha256'] for entry in view.manifest['files'] if entry['path'] == path), None))
         if expected != asset.get('sha256') or expected != Path(path).stem:
             return False
         view.verified_file_path(path)
@@ -396,7 +483,7 @@ def bind_article_images(view, page_id: str, body: str, document_ids: list[str], 
     from jonex_wiki.domain.reading.article_figures import supplement_article_figures
     from jonex_wiki.domain.reading.image_service import ASSET_ID, INDEX, _validate_index, open_index
 
-    if INDEX not in view.list_entries() or not document_ids:
+    if not document_ids or INDEX not in view.list_entries(INDEX):
         return body, [], 0
     pattern = re.compile(r'!\[([^\]\n]*)\]\(([^\s)]+)(?:\s+"[^"]*")?\)')
     selected = []
@@ -407,7 +494,7 @@ def bind_article_images(view, page_id: str, body: str, document_ids: list[str], 
         def bind(path, method, *, figure=None):
             if len(selected) >= limit:
                 return None
-            if not path or not path.startswith('media/assets/') or path not in view.list_entries():
+            if not path or not path.startswith('media/assets/') or path not in view.list_entries(path):
                 return None
             rows = db.execute(
                 "SELECT payload FROM images WHERE json_extract(payload, '$.path') = ? "

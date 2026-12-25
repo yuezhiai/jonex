@@ -7,19 +7,29 @@ from pathlib import Path
 PATH = "indexes/navigation_graph.json"
 
 
-def build(pub):
+def build(pub, *, registered=None):
     root = pub / "wiki"
     adjacency = {}
     broken = []
-    for file in sorted(root.rglob("index.md")):
+    indexes = (root.rglob("index.md") if registered is None else
+               (pub / name for name in registered if name.startswith("wiki/") and name.endswith("/index.md")))
+    for file in sorted(indexes):
         parent = file.relative_to(root).as_posix()
         children = []
         for match in re.finditer(
             r"(?m)^- \[\[([^\]|#]+)(?:\|[^\]]*)?\]\]", file.read_text()
         ):
             target = match.group(1)
-            path = (root / target).resolve()
-            if not path.is_relative_to(root.resolve()) or not path.is_file():
+            if registered is None:
+                path = (root / target).resolve()
+                valid = path.is_relative_to(root.resolve()) and path.is_file()
+            else:
+                # Private stages need not materialize unchanged leaf files.
+                # Use exactly the sealed publication set, never arbitrary paths.
+                relative = Path(target)
+                valid = not relative.is_absolute() and ".." not in relative.parts and (
+                    "wiki/" + relative.as_posix() in registered)
+            if not valid:
                 broken.append({"from": parent, "to": target})
                 continue
             children.append(target)

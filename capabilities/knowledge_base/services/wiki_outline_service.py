@@ -32,15 +32,18 @@ class WikiOutlineService:
     def _wiki(self) -> JonexWikiService:
         return self._wiki_override or JonexWikiService()
 
-    async def get_view(self, tenant_id: str, kb_id: str, document_id: str = "", *, bundle_sha: str = "") -> dict:
+    async def get_view(self, tenant_id: str, kb_id: str, document_id: str = "", *, bundle_sha: str = "",
+                       view: str = "") -> dict:
         """读目录 + 页面清单（透传引擎 ``OutlineService.get_view``）。
 
         未生成过目录时 ``outline=None``（前端显示「生成目录」引导），但 ``pages`` 一定返回。
         ``document_id`` 非空 = 文档级阅读视图：页面清单按该文档过滤 + 目录过滤投影。
+        ``view="reader"``：只回阅读器需要的 article/table 页与精简字段（大库 11MB→~1MB）。
         """
         return await self._wiki().get_outline(
             kb_name=kb_id, tenant_id=tenant_id, kb_id=kb_id, document_id=document_id,
             **({"bundle_sha": bundle_sha} if bundle_sha else {}),
+            **({"view": view} if view else {}),
         )
 
     async def draft(

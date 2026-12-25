@@ -1,7 +1,6 @@
-import { useRef } from 'react';
-import { Button, Input, Select, Space } from 'antd';
-import { ArrowUpOutlined, HolderOutlined, PlusOutlined, PushpinOutlined } from '@ant-design/icons';
-import { useTranslation } from 'react-i18next';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Button, Dropdown, Input, Modal, Select, Tree } from 'antd';
+import { EllipsisOutlined, FileTextOutlined, FolderOpenOutlined, PlusOutlined, RedoOutlined, SearchOutlined, UndoOutlined } from '@ant-design/icons';
 import type { WikiOutline, WikiOutlineEntry, WikiOutlineNode, WikiReaderPage } from '@/types/domainKnowledge';
 import { newLocalId } from '@/utils/uid';
 
@@ -9,13 +8,6 @@ type Dragged = { nodeId: string; path?: string };
 
 function mapFolder(nodes: WikiOutlineNode[], target: string, edit: (node: WikiOutlineNode) => WikiOutlineNode): WikiOutlineNode[] {
   return nodes.map((node) => node.id === target ? edit(node) : { ...node, children: mapFolder(node.children, target, edit) });
-}
-
-function reorder<T extends { order: number }>(items: T[], index: number, target: number): T[] {
-  if (index === target || target < 0) return items;
-  const updated = [...items];
-  updated.splice(target, 0, ...updated.splice(index, 1));
-  return updated.map((item, order) => ({ ...item, order }));
 }
 
 function flatten(nodes: WikiOutlineNode[]): WikiOutlineNode[] {
@@ -65,115 +57,230 @@ export function editableWikiOutline(outline: WikiOutline | null, pages: WikiRead
   };
 }
 
-export default function WikiOutlineEditor({ outline, onChange, disabled }: {
+type Node = WikiOutlineNode;
+type Row = { key: string; title: string; isLeaf: boolean; node: Node; parent?: string; path?: string; children?: Row[] };
+const orderItems = <T extends {order: number}>(arr: T[]) => arr.map((item, order) => ({ ...item, order }));
+
+export function moveFolder(outline: WikiOutline, id: string, parent?: string, at?: number) {
+  const nodes = flatten(outline.topics);
+  const source = nodes.find(n => n.id === id);
+  if (!source || (parent && (!nodes.some(n => n.id === parent) || flatten([source]).some(n => n.id === parent)))) return outline;
+  const insert = (siblings: Node[]) => {
+    const old = siblings.findIndex(n => n.id === id);
+    const rest = siblings.filter(n => n.id !== id);
+    const index = at == null ? rest.length : at - Number(old >= 0 && old < at);
+    rest.splice(index, 0, { ...source, kind: parent ? 'section' : 'topic' });
+    return orderItems(rest);
+  };
+  const walk = (siblings: Node[], owner?: string): Node[] => {
+    const next = owner === parent ? insert(siblings) : orderItems(siblings.filter(n => n.id !== id));
+    return next.map(n => n.id === id ? n : { ...n, children: walk(n.children, n.id) });
+  };
+  return { ...outline, topics: walk(outline.topics) };
+}
+
+// Deleting a folder never drops an article or a descendant. Root articles
+// have no direct parent, so they need a stable, explicit destination.
+export function dissolveFolder(outline: WikiOutline, id: string, fallbackId: string): WikiOutline {
+  const source = flatten(outline.topics).find(n => n.id === id);
+  if (!source) return outline;
+  const append = (items: WikiOutlineEntry[]) =>
+    orderItems([...items, ...source.entries.filter(e => !items.some(x => x.path === e.path))]);
+  function walk(nodes: Node[], root: boolean): Node[] {
+    return orderItems(nodes.flatMap((node): Node[] => {
+      if (node.id === id) return source!.children.map(child => ({ ...child, kind: root ? 'topic' : 'section' }));
+      const receives = node.children.some(child => child.id === id);
+      return [{ ...node, entries: receives ? append(node.entries) : node.entries, children: walk(node.children, false) }];
+    }));
+  }
+  const topics = walk(outline.topics, true);
+  if (outline.topics.includes(source) && source.entries.length) {
+    const fallback = topics.find(n => n.kind === 'unclassified');
+    if (fallback) return { ...outline, topics: mapFolder(topics, fallback.id, n => ({ ...n, entries: append(n.entries) })) };
+    topics.push({ id: fallbackId, title: '未归类', description: '', kind: 'unclassified', order: topics.length, entries: append([]), children: [] });
+  }
+  return { ...outline, topics };
+}
+
+export default function WikiOutlineEditor({ outline, onChange, disabled, onInspect, currentPath, footer }: {
   outline: WikiOutline;
   onChange: (outline: WikiOutline) => void;
   disabled: boolean;
+  onInspect?: (path: string) => void;
+  currentPath?: string;
+  footer?: React.ReactNode;
 }) {
-  const { t } = useTranslation();
-  const dragging = useRef<Dragged | null>(null);
-  const folders = flatten(outline.topics);
-  const title = (node: WikiOutlineNode) => node.title || t('wikiEditing.untitledFolder');
+  const [query, setQuery] = useState('');
+  const [moving, setMoving] = useState<Row[]>([]);
+  const [renaming, setRenaming] = useState('');
+  const [removing, setRemoving] = useState<Row>();
+  const [selected, setSelected] = useState<React.Key[]>([]);
+  const [expanded, setExpanded] = useState<React.Key[]>(() => outline.topics.map(n => n.id));
+  const undo = useRef<WikiOutline[]>([]);
+  const redo = useRef<WikiOutline[]>([]);
+  const list = useRef<HTMLDivElement>(null);
+  const [height, setHeight] = useState(480);
+  useLayoutEffect(() => {
+    const el = list.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const resize = new ResizeObserver(() => setHeight(Math.max(120, el.clientHeight)));
+    resize.observe(el);
+    return () => resize.disconnect();
+  }, []);
+  const { rows, lookup, folders } = useMemo(() => {
+    const lookup = new Map<string, Row>();
+    const folders: Row[] = [];
+    const add = (r: Row) => { lookup.set(r.key, r); return r; };
+    const needle = query.trim().toLowerCase();
+    const walk = (nodes: Node[], parent?: string, show = false): Row[] => nodes.flatMap(n => {
+      const visible = show || n.title.toLowerCase().includes(needle);
+      const row = add({ key: n.id, node: n, parent, isLeaf: false, title: n.title });
+      folders.push(row);
+      row.children = [
+        ...n.entries.filter(e => visible || e.title.toLowerCase().includes(needle)).map(e => add({
+          key: JSON.stringify([n.id, e.path]), path: e.path, node: n, parent: n.id, isLeaf: true, title: e.title,
+        })),
+        ...walk(n.children, n.id, visible),
+      ];
+      return visible || row.children.length ? [row] : [];
+    });
+    return { rows: walk(outline.topics), lookup, folders };
+  }, [outline, query]);
+  const group = (row: Row) => row.path && selected.includes(row.key)
+    ? selected.map(k => lookup.get(String(k))).filter((r): r is Row => !!r?.path) : [row];
+  // Same three levels as the Wiki outline schema. Measure the whole moved
+  // subtree, so a nested folder cannot make an otherwise valid draft unsavable.
+  const depth = (key?: string): number => key ? 1 + depth(lookup.get(key)?.parent) : 0;
+  const levels = (node: Node): number => 1 + Math.max(0, ...node.children.map(levels));
+  const canNest = (folder: Row, parent?: string) => depth(parent) + levels(folder.node) <= 3 &&
+    !flatten([folder.node]).some(child => child.id === parent);
 
-  function editFolder(id: string, edit: (node: WikiOutlineNode) => WikiOutlineNode) {
-    onChange({ ...outline, topics: mapFolder(outline.topics, id, edit) });
+  function record(next: WikiOutline) {
+    if (disabled || next === outline) return;
+    undo.current = [...undo.current.slice(-39), outline];
+    redo.current = [];
+    onChange(next);
   }
-
-  function addFolder(parentId?: string) {
-    const folder: WikiOutlineNode = {
-      id: `folder-${newLocalId()}`, title: t('wikiEditing.newFolder'), description: '',
-      kind: parentId ? 'section' : 'topic', order: outline.topics.length, entries: [], children: [],
-    };
-    if (parentId) {
-      editFolder(parentId, (node) => ({ ...node, children: [...node.children, { ...folder, order: node.children.length }] }));
-    } else {
-      onChange({ ...outline, topics: [...outline.topics, folder] });
+  function travel(back: boolean) {
+    const value = (back ? undo : redo).current.pop();
+    if (!value) return;
+    (back ? redo : undo).current.push(outline);
+    setRenaming('');
+    onChange(value);
+  }
+  function addFolder(parent?: string) {
+    const id = 'folder-' + newLocalId();
+    const folder: Node = { id, title: '新建目录', kind: parent ? 'section' : 'topic', description: '', order: 0, entries: [], children: [] };
+    setQuery('');
+    setExpanded(keys => [...keys, ...(parent ? [parent] : [])]);
+    record({ ...outline, topics: parent ? mapFolder(outline.topics, parent, n => ({ ...n, children: orderItems([folder, ...n.children]) }))
+      : orderItems([folder, ...outline.topics]) });
+    setRenaming(id);
+  }
+  function move(items: Row[], to?: string, before?: string) {
+    let updated = outline;
+    for (const row of items) {
+      updated = row.path ? moveOutlineItem(updated, { nodeId: row.node.id, path: row.path }, to!, before)
+        : moveFolder(updated, row.key, to);
+    }
+    if (to) setExpanded(keys => [...new Set([...keys, to])]);
+    record(updated);
+    setSelected([]);
+    setMoving([]);
+  }
+  function label(row: Row) {
+    const folder = !row.path;
+    const actions = [
+      ...(folder ? [{ key: 'rename', label: '重命名' },
+        { key: 'new', label: depth(row.key) < 3 ? '新建子目录' : '已到第三级', disabled: depth(row.key) >= 3 }] : []),
+      { key: 'move', label: group(row).length > 1 ? '移动选中的文章…' : '移动到…' },
+      ...(folder ? [{ key: 'delete', label: '删除目录…', danger: true }] : []),
+    ];
+    return <Dropdown trigger={['contextMenu']} disabled={disabled} menu={{ items: actions, onClick: ({ key }) => act(key) }}>
+      <div className="wiki-tree-row" data-node={row.key} aria-current={row.path && row.path === currentPath ? 'page' : undefined}>
+        {folder ? <FolderOpenOutlined /> : <FileTextOutlined />}
+        {renaming === row.key ? <input autoFocus aria-label="目录名称" maxLength={120} defaultValue={row.title}
+          onFocus={e => { e.stopPropagation(); e.target.select(); }} onClick={e => e.stopPropagation()}
+          onKeyDown={e => {
+            e.stopPropagation();
+            if (e.nativeEvent.isComposing) return;
+            if (e.key === 'Enter') e.currentTarget.blur();
+            if (e.key === 'Escape') { e.currentTarget.value = row.title; e.currentTarget.blur(); }
+          }} onBlur={e => {
+            e.stopPropagation();
+            const title = e.target.value.trim();
+            if (title && title !== row.title) record({ ...outline, topics: mapFolder(outline.topics, row.key, n => ({ ...n, title })) });
+            setRenaming('');
+          }} /> :
+          <span className="wiki-tree-title" title={row.title} onDoubleClick={() => { if (folder && !disabled) setRenaming(row.key); }}>{row.title}</span>}
+        <Dropdown disabled={disabled} trigger={['click']} menu={{ items: actions, onClick: ({ key }) => act(key) }}>
+          <button type="button" className="wiki-tree-more" aria-label={'操作 ' + row.title} onClick={e => e.stopPropagation()}><EllipsisOutlined /></button>
+        </Dropdown>
+      </div>
+    </Dropdown>;
+    function act(key: string) {
+      if (key === 'rename') setRenaming(row.key);
+      if (key === 'new') addFolder(row.key);
+      if (key === 'move') setMoving(group(row));
+      if (key === 'delete') setRemoving(row);
     }
   }
-
-  function dragProps(item: Dragged) {
-    return {
-      draggable: !disabled,
-      onDragStart: (event: React.DragEvent) => {
-        dragging.current = item;
-        event.dataTransfer.effectAllowed = 'move';
-        event.dataTransfer.setData('text/plain', item.path || item.nodeId);
-      },
-      onDragEnd: () => { dragging.current = null; },
-    };
-  }
-
-  function dropProps(folder: WikiOutlineNode, before?: string) {
-    return {
-      onDragOver: (event: React.DragEvent) => {
-        if (!disabled && dragging.current) event.preventDefault();
-      },
-      onDrop: (event: React.DragEvent) => {
-        if (disabled || !dragging.current) return;
-        event.preventDefault();
-        event.stopPropagation();
-        onChange(moveOutlineItem(outline, dragging.current, folder.id, before));
-        dragging.current = null;
-      },
-    };
-  }
-
-  function renderFolders(nodes: WikiOutlineNode[], parentId?: string) {
-    return (
-      <ul className="wiki-outline-edit-list">
-        {nodes.map((node, index) => (
-          <li key={node.id} {...dropProps(node)}>
-            <Space size={6} wrap className="wiki-outline-edit-folder">
-              <span className="wiki-edit-drag" aria-hidden="true" {...dragProps({ nodeId: node.id })}><HolderOutlined /></span>
-              <Input disabled={disabled} aria-label={t('wikiEditing.folderName')} value={node.title} maxLength={160}
-                onChange={(event) => editFolder(node.id, (folder) => ({ ...folder, title: event.target.value }))} />
-              <Button type="text" size="small" title={t('wikiEditing.pin')} aria-label={t('wikiEditing.pinFolder', { title: title(node) })}
-                icon={<PushpinOutlined />} disabled={disabled || index === 0} onClick={() => {
-                  const folders = reorder(nodes, index, 0);
-                  if (parentId) editFolder(parentId, (parent) => ({ ...parent, children: folders }));
-                  else onChange({ ...outline, topics: folders });
-                }} />
-              <Button size="small" type="text" icon={<PlusOutlined />} disabled={disabled} onClick={() => addFolder(node.id)}>
-                {t('wikiEditing.newFolder')}
-              </Button>
-            </Space>
-            {node.entries.length > 0 && (
-              <ul className="wiki-outline-edit-entries">
-                {node.entries.map((entry, entryIndex) => (
-                  <li key={entry.path} className="wiki-outline-edit-entry" {...dropProps(node, entry.path)}>
-                    <span className="wiki-edit-drag" aria-hidden="true" {...dragProps({ nodeId: node.id, path: entry.path })}><HolderOutlined /></span>
-                    <span>{entry.title}</span>
-                    <Button type="text" size="small" title={t('wikiEditing.moveUp')} aria-label={t('wikiEditing.moveUpEntry', { title: entry.title })}
-                      icon={<ArrowUpOutlined />} disabled={disabled || entryIndex === 0}
-                      onClick={() => editFolder(node.id, (folder) => ({ ...folder, entries: reorder(folder.entries, entryIndex, entryIndex - 1) }))} />
-                    <Button type="text" size="small" title={t('wikiEditing.pin')} aria-label={t('wikiEditing.pinEntry', { title: entry.title })}
-                      icon={<PushpinOutlined />} disabled={disabled || entryIndex === 0}
-                      onClick={() => editFolder(node.id, (folder) => ({ ...folder, entries: reorder(folder.entries, entryIndex, 0) }))} />
-                    <Select<string>
-                      size="small"
-                      aria-label={t('wikiEditing.moveEntry', { title: entry.title })}
-                      placeholder={t('wikiEditing.moveTo')}
-                      disabled={disabled || folders.length < 2}
-                      options={folders.filter((folder) => folder !== node && !folder.entries.some((row) => row.path === entry.path))
-                        .map((folder) => ({ value: folder.id, label: title(folder) }))}
-                      onChange={(target) => onChange(moveOutlineItem(outline, { nodeId: node.id, path: entry.path }, target))}
-                      style={{ minWidth: 110 }}
-                    />
-                  </li>
-                ))}
-              </ul>
-            )}
-            {node.children.length > 0 && renderFolders(node.children, node.id)}
-          </li>
-        ))}
-      </ul>
-    );
-  }
-
-  return (
-    <div className="wiki-outline-edit">
-      <Button icon={<PlusOutlined />} disabled={disabled} onClick={() => addFolder()}>{t('wikiEditing.newFolder')}</Button>
-      {renderFolders(outline.topics)}
+  return <section className="wiki-tree-editor" aria-label="编辑目录" onKeyDown={e => {
+    if (disabled || renaming || (e.target as HTMLElement).tagName === 'INPUT') return;
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); travel(!e.shiftKey); }
+    const node = lookup.get(String(selected[0]));
+    if (e.key === 'F2' && node && !node.path) { e.preventDefault(); setRenaming(node.key); }
+  }}>
+    <header><strong>编辑目录</strong>
+      <Button type="text" title="撤销目录修改" aria-label="撤销目录修改" size="small" icon={<UndoOutlined />} disabled={disabled || !undo.current.length} onClick={() => travel(true)} />
+      <Button type="text" title="重做目录修改" aria-label="重做目录修改" size="small" icon={<RedoOutlined />} disabled={disabled || !redo.current.length} onClick={() => travel(false)} />
+      <Button type="text" title="新建目录" aria-label="新建目录" size="small" icon={<PlusOutlined />} disabled={disabled} onClick={() => addFolder()} />
+    </header>
+    {footer}
+    <Input allowClear prefix={<SearchOutlined />} aria-label="搜索目录" placeholder="搜索目录与文章" value={query}
+      onChange={e => { setSelected([]); setQuery(e.target.value); }} />
+    <small>{query ? '清空搜索后可拖动排序' : '双击改名 · 拖动排序 · 右键更多操作'}</small>
+    <div ref={list} className="wiki-tree-scroll">
+      <Tree<Row> blockNode multiple height={height} treeData={rows} titleRender={label} selectedKeys={selected}
+        expandedKeys={query ? folders.map(f => f.key) : expanded} onExpand={setExpanded}
+        disabled={disabled} draggable={!disabled && !renaming && !query}
+        onSelect={(keys, info) => {
+          setSelected(keys);
+          if (info.node.path && keys.length === 1 && !info.nativeEvent.metaKey && !info.nativeEvent.ctrlKey) onInspect?.(info.node.path);
+        }}
+        allowDrop={({dragNode, dropNode, dropPosition}) => dragNode.path ? (!!dropNode.path || dropPosition === 0) :
+          !dropNode.path && canNest(dragNode, dropPosition === 0 ? dropNode.key : dropNode.parent)}
+        onDrop={({ dragNode, node, dropPosition, dropToGap }) => {
+          const position = dropPosition - Number(node.pos.split('-').pop());
+          if (!dragNode.path && dropToGap) {
+            const siblings = node.parent ? lookup.get(node.parent)!.node.children : outline.topics;
+            record(moveFolder(outline, dragNode.key, node.parent, siblings.findIndex(f => f.id === node.key) + Number(position > 0)));
+          } else if (node.path) {
+            const entries = node.node.entries;
+            const before = entries[entries.findIndex(e => e.path === node.path) + Number(position > 0)]?.path;
+            move(group(dragNode), node.node.id, before);
+          } else move(group(dragNode), node.node.id);
+        }} />
     </div>
-  );
+    <Modal title="移动到" open={!!moving.length} onCancel={() => setMoving([])} footer={null}>
+      <Select showSearch={{ optionFilterProp: 'label' }} placeholder="选择目标目录" style={{ width: '100%' }} value={undefined}
+        onChange={id => move(moving, id || undefined)}
+        options={[...(moving[0]?.path ? [] : [{label: '根目录', value: ''}]),
+          ...folders.filter(f => moving.every(r => r.path ? !f.node.entries.some(e => e.path === r.path) :
+            canNest(r, f.key))).map(f => ({ label: f.title, value: f.key }))]} />
+    </Modal>
+    <Modal title={'删除目录「' + (removing?.title || '') + '」？'} open={!!removing} okText="删除目录" cancelText="取消"
+      okButtonProps={{danger: true}} onCancel={() => setRemoving(undefined)}
+      onOk={() => {
+        if (!removing) return;
+        const next = dissolveFolder(outline, removing.key, 'unassigned-' + newLocalId());
+        const destination = removing.parent || next.topics.find(n => n.kind === 'unclassified')?.id;
+        if (destination) setExpanded(keys => [...new Set([...keys, destination])]);
+        setSelected([]);
+        record(next);
+        setRemoving(undefined);
+      }}>
+      子目录将提升一级，文章移到{removing?.parent ? '上一级目录' : '未归类'}。保留全部文章和原始文件。
+    </Modal>
+  </section>;
 }

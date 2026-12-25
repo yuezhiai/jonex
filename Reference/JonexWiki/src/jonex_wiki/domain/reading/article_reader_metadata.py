@@ -85,7 +85,9 @@ def _file_title(value, source_names):
         if not stem:
             continue
         if heading_key(value) == heading_key(stem):
-            return value, True
+            # A meaningful article title can legitimately equal the file stem.
+            # Replacing it with the first section makes sibling articles look alike.
+            return value, not is_topic(value)
         prefix = re.match(re.escape(stem) + r"\s*[·:：]\s*", value, re.I)
         if prefix:
             rest = value[prefix.end():].strip()
@@ -118,8 +120,7 @@ class ReaderSourceOutline:
         if "catalog.sqlite" not in access.files:
             return
         try:
-            path = access.path("catalog.sqlite").resolve()
-            with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+            with closing(access.locator_db()) as db:
                 self._read_index(db)
         except (OSError, TypeError, ValueError, sqlite3.Error):
             # Earlier bundles can still use their saved outline and article heading.

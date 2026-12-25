@@ -1,16 +1,18 @@
 import asyncio
 import json
+import logging
 import os
 import re
 import shutil
 import tempfile
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
 KB_ID_RE_RAW = r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$"
 # Checkpoint namespaces and cache keys become path segments; both are
 # program-generated (never model- or caller-supplied text).
 _SAFE_NAMESPACE = re.compile(r"^[a-z][a-z0-9-]{0,63}$")
+UNCONDITIONAL = object()  # None explicitly requires an empty knowledge base.
 
 
 class Layout:
@@ -163,18 +165,90 @@ class Layout:
             os.unlink(tmp)
             raise
 
-    def publish_bundle(self, tenant_id: str, kb_id: str, task_id: str, bundle_sha: str) -> None:
-        """spec §5.5 步骤 4-5:staging→versions(os.replace)+ symlink 切换(单步原子)。"""
+    @staticmethod
+    def _receipt_path(root, record):
+        if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", record["batch_id"])
+                or record["status"] != "published"
+                or any(not re.fullmatch(r"[a-f0-9]{64}",record[k])
+                       for k in ("previous_bundle_sha", "bundle_sha", "request_sha256"))):
+            raise ValueError("INVALID_PUBLICATION_INTENT")
+        return root / "authored-published" / (record["batch_id"] + ".json")
+
+    def _settle(self, root):
+        intent = root / "publish-intent.json"
+        if not intent.exists():
+            return
+        data = intent.read_bytes()
+        record = json.loads(data)
+        path = self._receipt_path(root,record)
+        # A crash before replace leaves an unactivated candidate. Never
+        # complete it automatically. After replace, persist its reply before
+        # allowing a subsequent rollback, manual or automatic publication.
+        if (root/"published").resolve() == root.resolve()/"versions"/record["bundle_sha"]:
+            self.atomic_write(path,data)
+        intent.unlink()
+
+    @contextmanager
+    def _activation(self, root):
+        """A short per-KB writer lock. The symlink swap is the commit point."""
+        import fcntl
+        root.mkdir(parents=True,exist_ok=True)
+        fd = os.open(root/"publication.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX)
+            self._settle(root)
+            yield
+        finally:
+            os.close(fd)
+
+    def recover_publication(self, tenant_id: str, kb_id: str) -> None:
+        root = self.kb_dir(tenant_id, kb_id) / "compile"
+        if (root / "publish-intent.json").exists():
+            with self._activation(root):
+                pass  # The same writer lock reconciles any interrupted commit.
+
+    def publish_bundle(self, tenant_id: str, kb_id: str, task_id: str, bundle_sha: str, *,
+                       transaction: dict | None = None, expected_parent=UNCONDITIONAL) -> None:
         compile_dir = self.kb_dir(tenant_id, kb_id) / "compile"
         versions = compile_dir / "versions"
         versions.mkdir(parents=True, exist_ok=True)
         target = versions / bundle_sha
-        if not target.exists():
-            os.replace(self.staging_dir(tenant_id, kb_id, task_id), target)
-        self.activate_version(tenant_id, kb_id, bundle_sha)
+        with self._activation(compile_dir):
+            if expected_parent is not UNCONDITIONAL:
+                current = self.resolve_published(tenant_id, kb_id)
+                if (current.name if current else None) != expected_parent:
+                    raise FileExistsError("STALE_PUBLICATION")
+            if transaction is not None:
+                receipt = self._receipt_path(compile_dir,transaction)
+                if transaction["bundle_sha"] != bundle_sha:
+                    raise ValueError("INVALID_PUBLICATION_INTENT")
+                if receipt.exists() or self.resolve_published(tenant_id,kb_id) != (
+                        versions/transaction["previous_bundle_sha"]).resolve():
+                    raise FileExistsError("STALE_PUBLICATION")
+                self.atomic_write(compile_dir/"publish-intent.json",
+                                  json.dumps(transaction,sort_keys=True).encode())
+            if not target.exists():
+                os.replace(self.staging_dir(tenant_id, kb_id, task_id), target)
+            self._activate(tenant_id,kb_id,bundle_sha)
+            if transaction is not None:
+                try:
+                    self._settle(compile_dir)
+                except OSError:
+                    # The visible pointer already committed. Leave the intent
+                    # in place and recover the receipt before another activation.
+                    logging.getLogger(__name__).warning("Publication receipt pending", exc_info=True)
 
-    def activate_version(self, tenant_id: str, kb_id: str, bundle_sha: str) -> None:
+    def activate_version(self, tenant_id: str, kb_id: str, bundle_sha: str, *,
+                         expected_parent=UNCONDITIONAL) -> None:
         """Atomically select an existing immutable bundle for new readers."""
+        with self._activation(self.kb_dir(tenant_id,kb_id)/"compile"):
+            if expected_parent is not UNCONDITIONAL:
+                current = self.resolve_published(tenant_id, kb_id)
+                if (current.name if current else None) != expected_parent:
+                    raise FileExistsError("STALE_PUBLICATION")
+            self._activate(tenant_id,kb_id,bundle_sha)
+
+    def _activate(self, tenant_id, kb_id, bundle_sha):
         compile_dir = self.kb_dir(tenant_id, kb_id) / "compile"
         target = self.versions_dir(tenant_id, kb_id, bundle_sha)
         if not target.is_dir():
@@ -195,7 +269,7 @@ class Layout:
         os.replace(tmp_link, link)
 
     def prune_versions(self, tenant_id: str, kb_id: str, keep_history: int | None,
-                       protected_refs: set[str] | None = None) -> list[str]:
+                       protected_refs: set[str] | None = None, *, retired: list[Path] | None = None) -> list[str]:
         """Retain the active version, requested history and all protected pins."""
         if keep_history is None:
             return []
@@ -220,13 +294,64 @@ class Layout:
         if previous is not None:
             keep.add(previous.name)
         keep.update(path.name for path in history[:max(0, keep_history)])
+        # Every retained edit addresses its complete base directly. Pin the
+        # base before renaming anything, including when the reader is a
+        # queued query, a previous activation or an explicit rollback pin.
+        from jonex_wiki.adapters.editor_layer import MARKER, base_name, has_bulk, mark_for_refresh, remove_retired
+        try:
+            for version in (active, *history):
+                if version.name in keep and (base := base_name(version)):
+                    keep.add(base)
+        except (OSError, ValueError, TypeError, KeyError):
+            return []
         removed = []
+        if any(path.name not in keep and has_bulk(path) for path in history):
+            mark_for_refresh(active)
         graph_cache = versions.parent / "graph-cache"
         for path in history:
             if path.name not in keep:
-                shutil.rmtree(path)
+                if retired is None and not (path / MARKER).is_file():
+                    shutil.rmtree(path)
+                else:
+                    # Under the version lock, remove the name atomically.
+                    # Physical cleanup can no longer race a pin/rollback.
+                    import uuid
+                    trash = self.staging_dir(tenant_id, kb_id, "retired-" + uuid.uuid4().hex)
+                    trash.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(path, trash)
+                    if retired is None:
+                        # Startup cleanup and synchronous retention must
+                        # preserve the same proofs as background retirement.
+                        remove_retired(trash, (tenant_id, kb_id), strict=True)
+                    else:
+                        retired.append(trash)
                 (versions.parent / "activation" / path.name).unlink(missing_ok=True)
                 (versions.parent / "activation-outlines" / path.name).unlink(missing_ok=True)
+                (versions.parent / "authored-semantic" / (path.name + ".json")).unlink(missing_ok=True)
+                projection = versions.parent / "pack-reads" / path.name
+                if projection.is_dir() and not projection.is_symlink() and not projection.parent.is_symlink():
+                    if retired is None:
+                        shutil.rmtree(projection)
+                    else:
+                        destination = trash.with_name(trash.name + "-pack-reads")
+                        os.replace(projection, destination)
+                        retired.append(destination)
+                cache = versions.parent / "fact-read" / path.name
+                if cache.is_dir() and not cache.is_symlink() and not cache.parent.is_symlink():
+                    if retired is None:
+                        shutil.rmtree(cache)
+                    else:
+                        destination = trash.with_name(trash.name + "-facts")
+                        os.replace(cache, destination)
+                        retired.append(destination)
+                reserve = versions.parent / "editor-reserve" / path.name
+                if reserve.is_dir() and not reserve.is_symlink():
+                    if retired is None:
+                        shutil.rmtree(reserve)
+                    else:
+                        destination = trash.with_name(trash.name + "-reserve")
+                        os.replace(reserve, destination)
+                        retired.append(destination)
                 removed.append(path.name)
                 if graph_cache.is_dir():
                     for schema in graph_cache.iterdir():

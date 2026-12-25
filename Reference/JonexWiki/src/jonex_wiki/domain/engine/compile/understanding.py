@@ -1216,6 +1216,8 @@ class UnderstandingStage:
         telemetry: Any = None,
         cancel: Optional[CancelPort] = None,
         compile_main_prompt: str = "",
+        retain_checkpoints: bool = True,
+        prepared_archive=None,
     ) -> None:
 
         from jonex_wiki.domain.engine.compile.repair.planner import compile_output_tokens
@@ -1237,7 +1239,8 @@ class UnderstandingStage:
         self.schema_checksum = understanding_schema_checksum()
         self.by_passage: Dict[str, Tuple[Any, SourceArtifact]] = {}
         for artifact in artifacts:
-            passage = pipeline.artifact_to_passage(artifact)
+            passage = (prepared_archive[pipeline.derive_passage_id(artifact)]
+                       if prepared_archive is not None else pipeline.artifact_to_passage(artifact))
             self.by_passage[passage.passage_id] = (passage, artifact)
         #: Keep programmatic table evidence in the archive for query reads,
         #: but honor the same compile flag as the shared compiler pipeline.
@@ -1245,6 +1248,7 @@ class UnderstandingStage:
                                  if pid in self.by_passage
                                  and state.source_archive[pid].source_metadata.get(
                                      "compile_table_values", True) is not False]
+        self.retain_checkpoints = retain_checkpoints
         self.result = LayeredUnderstanding(order=list(self.order))
         self.semaphore = asyncio.Semaphore(max(1, int(concurrency)))
         self.lock = asyncio.Lock()
@@ -1350,7 +1354,8 @@ class UnderstandingStage:
                             async with self.lock:
                                 self.result.support_recomputed += 1
                         async with self.lock:
-                            self.result.checkpoints[pid] = checkpoint
+                            if self.retain_checkpoints:
+                                self.result.checkpoints[pid] = checkpoint
                             self.result.cache_hits += 1
                             self.result.reused_records += len(checkpoint.records)
                             self.result.corrupted += int(corrupt)
@@ -1398,7 +1403,8 @@ class UnderstandingStage:
                     await persist_checkpoint(self.store, checkpoint)
                     store_ms += _elapsed_ms(writing)
                     async with self.lock:
-                        self.result.checkpoints[pid] = checkpoint
+                        if self.retain_checkpoints:
+                            self.result.checkpoints[pid] = checkpoint
                         self.result.corrupted += int(corrupt)
                         self.result.stale += stale
                         self.result.facts_rejected += len(checkpoint.rejected_reasons)

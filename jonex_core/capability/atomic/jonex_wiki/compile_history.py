@@ -32,6 +32,8 @@ def _measured_usage(work, restart_count):
     return {
         "tokens": sum(work.get(phase + "_prompt_tokens", 0) + work.get(phase + "_completion_tokens", 0)
                       for phase in phases),
+        "input": sum(work.get(phase + "_prompt_tokens", 0) for phase in phases),
+        "output": sum(work.get(phase + "_completion_tokens", 0) for phase in phases),
         "partial": bool(restart_count or any(work.get(phase + "_missing_usage", 0) for phase in phases)),
     }
 
@@ -56,6 +58,7 @@ async def _retained_versions(app, tenant_id, kb_id, paths):
     async with app.session_factory() as session:
         rows = (await session.execute(
             select(bundle.label("bundle_sha"), TaskRow.updated_at,
+                   reuse.label("kind"), TaskRow.summary["wall_ms"].as_integer().label("wall_ms"),
                    TaskRow.summary["work_counts"].label("work"),
                    TaskRow.summary["input_restart_count"].as_integer().label("restarts"))
             .where(TaskRow.tenant_id == tenant_id, TaskRow.kb_id == kb_id,
@@ -68,10 +71,22 @@ async def _retained_versions(app, tenant_id, kb_id, paths):
         first_publication.setdefault(row.bundle_sha, row)
     items = []
     for sha, path in paths.items():
+        preview = True
         try:
             await app._ensure_read_visible(tenant_id, kb_id, path)
         except ConflictError:
-            continue
+            # No historical content through the ordinary reader when a
+            # newer manual correction supersedes it. Keep an explicit
+            # restore target only if its sources have not been withdrawn.
+            if path == active:
+                continue
+            from jonex_wiki.domain.source_visibility import ensure_sources_visible
+            async with app.session_factory() as session:
+                try:
+                    await ensure_sources_visible(session, tenant_id, kb_id, path)
+                except ConflictError:
+                    continue
+            preview = False
         header = read_revision_header(path)
         row = first_publication.get(sha)
         items.append({
@@ -79,8 +94,20 @@ async def _retained_versions(app, tenant_id, kb_id, paths):
             "active": active is not None and sha == active.name,
             "published_at": row.updated_at.replace(tzinfo=row.updated_at.tzinfo or timezone.utc).isoformat() if row else None,
             "source_count": header.get("source_count"),
+            "page_count": header.get("page_count"),
+            "preview": preview,
+            "kind": row.kind if row else None,
+            "wall_ms": row.wall_ms if row else None,
             "usage": _measured_usage(row.work, row.restarts) if row else None,
         })
+        if (path.parent.parent / "authored-semantic" / (sha + ".json")).is_file():
+            from jonex_wiki.domain.reading.semantic_review import read_result
+            view = DirectoryBundleView(tenant_id=tenant_id, context_id=kb_id, revision_dir=path)
+            status = read_result(view).get("status", {})
+            if status:
+                items[-1]["review"] = {field: status[field] for field in
+                                       ("state", "calls", "tokens", "elapsed_ms", "attempt", "truncated")
+                                       if field in status}
     return {"versions": items}
 
 

@@ -94,7 +94,7 @@ def _attach_legacy_media(citations, view, question, answer):
     """
     clean = [{k: v for k, v in citation.items() if k != "media_assets"}
              for citation in citations]
-    if CATALOG not in view.list_entries():
+    if CATALOG not in view.list_entries(CATALOG):
         return clean
     catalog = json.loads(view.read_bytes(CATALOG))
     assets = {asset["asset_id"]: asset for asset in catalog.get("assets", [])}
@@ -123,8 +123,8 @@ def attach_media(citations, view, question, answer):
     Ordinary attachments are illustrations. Only image_observation references
     created by an actual read carry visual_evidence and a read receipt.
     """
-    from jonex_wiki.domain.reading.image_service import get_image, page_images, find_images
-    if 'indexes/images.sqlite' not in view.list_entries():
+    from jonex_wiki.domain.reading.image_service import INDEX, get_image, page_images, find_images
+    if INDEX not in view.list_entries(INDEX):
         return _attach_legacy_media(citations, view, question, answer)
     used = set()
     # A metadata citation and a visual observation may cite the same picture.
@@ -143,7 +143,7 @@ def attach_media(citations, view, question, answer):
             candidates = [{**get_image(view, evidence['asset_id'], citation['document_id']),
                 'usage': 'illustration', 'association_method': 'selected_source_image',
                 'actual_image_delivered': False}]
-        elif 'indexes/images.sqlite' in view.list_entries():
+        else:
             # Only exact captions/markers inside a verified delivered excerpt.
             # A source page gallery or merely being on the same PDF page is not enough.
             excerpt = str(citation.get('excerpt') or '')

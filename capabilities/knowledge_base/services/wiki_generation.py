@@ -6,11 +6,11 @@ it (see `JonexWikiService.ensure_first_generation`), so "parsed" is enough to
 compile. The 「生成百科」 action still opens the same idempotent switch, and
 remains the way to pick a composition before the first batch runs.
 """
-from sqlalchemy import exists, select, update
+from sqlalchemy import exists, or_, select, update
 
 from jonex_core.common.database import get_db_session
 
-from ..models import KnowledgeInfo, LlmWikiSchema, STATUS_ACTIVE, SYNC_SYNCED
+from ..models import KnowledgeDocument, KnowledgeInfo, LlmWikiSchema, STATUS_ACTIVE, SYNC_SYNCED
 
 
 async def first_generation_pending(session, tenant_id: str, kb_id: str) -> bool:
@@ -37,4 +37,38 @@ async def request_first_generation(tenant_id: str, kb_id: str, schema_version: i
             KnowledgeInfo.wiki_generation_requested.is_(False),
             synced,
         ).values(wiki_generation_requested=True))
-        return bool(result.rowcount) or not await first_generation_pending(session, tenant_id, kb_id)
+        return bool(result.rowcount) or bool(await session.scalar(select(synced)))
+
+
+async def track_schema_compile(tenant_id, kb_id, version, prompt, requested_at):
+    """Attach ready sources to the exact task accepted by the prompt endpoint.
+
+    Uploaded sources awaiting dispatch and newer requests keep their own owner.
+    A superseded schema response must not claim any documents.
+    """
+    ids = prompt.get("compile_source_ids") or []
+    task_id = prompt.get("compile_task_id")
+    if not task_id or not ids:
+        return
+    async with get_db_session() as session:
+        active = await session.scalar(select(LlmWikiSchema.id).where(
+            LlmWikiSchema.tenant_id == tenant_id, LlmWikiSchema.knowledge_base_id == kb_id,
+            LlmWikiSchema.status == STATUS_ACTIVE, LlmWikiSchema.schema_version == version,
+            LlmWikiSchema.sync_status == SYNC_SYNCED,
+        ).with_for_update())
+        if active is None:
+            return
+        doc = KnowledgeDocument
+        for start in range(0, len(ids), 500):
+            await session.execute(update(doc).where(
+                doc.tenant_id == tenant_id, doc.knowledge_base_id == kb_id,
+                doc.is_deleted == 0, doc.status == "ready", doc.id.in_(ids[start:start+500]),
+                doc.llm_wiki_compile_status.in_(("compiled", "failed", "compiling")),
+                doc.llm_wiki_task_id.is_not(None),
+                or_(doc.llm_wiki_compile_requested_at.is_(None),
+                    doc.llm_wiki_compile_requested_at <= requested_at),
+                or_(doc.llm_wiki_target_schema_version.is_(None),
+                    doc.llm_wiki_target_schema_version <= version),
+            ).values(llm_wiki_task_id=task_id, llm_wiki_compile_status="compiling",
+                     llm_wiki_compile_error=None, llm_wiki_compile_requested_at=requested_at,
+                     llm_wiki_target_schema_version=version))

@@ -2,18 +2,21 @@
 
 import base64
 import hashlib
+import heapq
 import io
 import json
 import math
 import re
 import sqlite3
 import subprocess
+import threading
 import unicodedata
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Iterator
 from contextlib import closing
 from datetime import date
+from jonex_wiki.domain.scope import date_keys, dates_intersect, compare_scope, explicit_scope
 from functools import cached_property
 from pathlib import Path
 
@@ -21,7 +24,8 @@ from PIL import Image
 
 from jonex_wiki.domain.engine.compile.table_navigation import full_table_path
 from jonex_wiki.domain.reading.article_links import MARKDOWN_LINK, resolve_link
-from jonex_wiki.adapters.authored_facts import CORRECTIONS, correction_leads
+from jonex_wiki.domain.reading import document_rules
+from jonex_wiki.adapters.authored_facts import CORRECTIONS
 from jonex_wiki.domain.reading.named_visual import IMAGE_TYPES, VIDEO_EXTENSIONS
 from jonex_wiki.domain.reading.resource_stream import published_original
 from jonex_wiki.kernel.errors import NotFoundError
@@ -85,7 +89,7 @@ INSTRUCTION = (
     "For a rate, explicitly state how a 100-unit change in the underlying quantity affects the other "
     "quantity in each scenario. Translate industry jargon and identify both measures by name. "
     "Label standard interpretations separately from source facts. Explain independent processes and criteria. "
-    "For changes give the original and revised rule. Preserve periods and units. "
+    "Use only current published facts. Do not reconstruct superseded values. Preserve periods and units. "
     "When translating amounts, show the source figure too (one billion = 十亿). "
     "For formulas without cached values apply the displayed rule to the given inputs and label it as derived. "
     "Count distinct identifiers only. The count and list must agree. Omit cell coordinates unless requested. "
@@ -118,13 +122,6 @@ VISUAL_READING = (
 )
 TEXT_BYTES = 110_000
 IMAGE_BYTES = 7 * 1024 * 1024
-_DATE = re.compile(
-    r"(?<![\d.])(?:(?P<year>(?:19|20)\d{2})\s*[-/.年]\s*)?"
-    r"(?P<month>1[0-2]|0?[1-9])\s*(?P<sep>[-/.]|月)\s*"
-    r"(?P<day>3[01]|[12]\d|0?[1-9])(?P<suffix>日|号)?(?![\d.%])"
-)
-
-
 def _claim_records(text) -> Iterator[dict]:
     """逐行解析 claims 索引，**空行一律跳过**。
 
@@ -153,6 +150,12 @@ def stem(word):
     return word
 
 
+def split_condition(text):
+    """Return an explicit leading condition and its verbatim consequence."""
+    hit = re.fullmatch(r"((?:(?:if|when|unless)\s+|如果|若|当|只要)[^,，]{3,160})[,，]\s*(.{5,})", text, re.I)
+    return hit.groups() if hit else None
+
+
 def terms(value):
     value = normalized(value)
     tokens = [stem(word) for word in WORD.findall(value) if word not in EN_STOP and len(word) > 1]
@@ -166,20 +169,160 @@ def terms(value):
     return tokens
 
 
-def date_keys(value, *, table=False):
-    """Match question dates against dates in a table, without treating decimals as table dates."""
-    result = set()
-    for match in _DATE.finditer(normalized(value)):
-        year = int(match["year"]) if match["year"] else None
-        if table and year is None and match["sep"] != "月" and not match["suffix"]:
-            continue
-        month, day = int(match["month"]), int(match["day"])
-        try:
-            date(year or 2000, month, day)
-        except ValueError:
-            continue
-        result.add((year, month, day))
-    return result
+_CLAUSE = r"(?:(?i:section|article|clause)\s+|§\s*|第\s*)"
+_CITATION_KEY = re.compile(
+    r"(?<![A-Za-z0-9])([A-Z]{2,12})\s*" + _CLAUSE + r"(\d+(?:\.\d+)*)(?![\d.]\d)\s*[条節节款]?"
+    r"|" + _CLAUSE + r"(\d+(?:\.\d+)*)\s+(?i:of\s+(?:the\s+)?)?([A-Z]{2,12})(?![A-Za-z0-9])")
+
+
+def _clause_keys(text):
+    return {(m[1] or m[4], m[2] or m[3]) for m in _CITATION_KEY.finditer(text)}
+
+
+_PERCENT = re.compile(r"(?<![\d.])(\d{1,6}(?:\.\d+)?)\s*(?:[%％]|(?i:percent)\b)")
+_ABBR = re.compile(r"(?<![A-Za-z0-9])[A-Z]{2,12}(?![A-Za-z0-9])")
+
+
+def _other_designation(question, groups):
+    """Signal a possible branch question, never decide its applicability.
+
+    The two sides can share one model, section or numeric qualifier while
+    the question explicitly names a different one. Even a common number
+    can be incidental. Route this case through the evidence-aware checker.
+    """
+    def keys(text):
+        return set(re.findall(r"(?<![a-z0-9])(?:[a-z]+[-_]?)?[0-9]+(?:[.-][a-z0-9]+)*(?![a-z0-9])",
+                              text.casefold()))
+    asked = keys(question)
+    if not asked:
+        return False
+    for pair in groups:
+        if len(pair) == 2:
+            left, right = (keys(item["text"]) for item in pair)
+            if (left & right) - asked and asked - (left | right):
+                return True
+    return False
+
+
+def _pending_locator(question, quote):
+    keys = _clause_keys(question) & _clause_keys(quote)
+    if len(keys) == 1:
+        (code, number), = keys
+        identifier = re.escape(number) + r"(?!\d|\.\d)"
+        token = r"(?<![A-Za-z0-9])" + re.escape(code) + r"(?![A-Za-z0-9])"
+        return re.compile(token + r"\s*" + _CLAUSE + identifier + r"[条節节款]?|" +
+                          _CLAUSE + identifier + r"\s+(?i:of\s+(?:the\s+)?)?" + token)
+    # Two independent anchors must be shared by the question and statement.
+    # In the source require a direct assignment, not arbitrary co-occurrence.
+    if keys or _clause_keys(question) or _clause_keys(quote):
+        return None
+    codes = set(_ABBR.findall(question)) & set(_ABBR.findall(quote))
+    values = set(_PERCENT.findall(question)) & set(_PERCENT.findall(quote))
+    if len(codes) == len(values) == 1:
+        return re.compile(r"(?<![A-Za-z0-9])" + re.escape(codes.pop())
+                          + r"(?:\s+(?i:of|is|at)\s+|\s*(?:为|是|[=:：])\s*)"
+                          + re.escape(values.pop()) + r"\s*(?:[%％]|(?i:percent)\b)")
+    return None
+
+
+NUMBERED_SUBSECTION = re.compile(
+    r"(?m)^[ \t]{0,4}(?:#{1,6}[ \t]+)?(?P<number>[0-9]+(?:\.[0-9]+)+)\.?[ \t]+"
+    r"(?P<title>(?P<code>[A-Za-z_-]*[0-9][A-Za-z0-9_-]*)[ \t]+[^\n]{1,100})\n[ \t]*\n")
+NEXT_SECTION = re.compile(r"(?m)^[ \t]{0,4}(?:#{1,6}[ \t]+)?[0-9]+(?:\.[0-9]+)+\.?[ \t]+\S")
+_DOCUMENT_CODE = document_rules.DOCUMENT_CODE
+_DESIGNATION = re.compile(r"(?<![a-z0-9.])(?:[a-z]+[-_]?)?\d{2,9}(?![a-z0-9]|\.\d)", re.I)
+
+
+def _named_coordinates(question, quote):
+    """Require two independent identifiers shared by the question and edit."""
+    def codes(value):
+        return set(_DOCUMENT_CODE.findall(value.casefold()))
+
+    docs = codes(question) & codes(quote)
+    if len(docs) != 1:
+        return None
+    doc, = docs
+    def designations(value):
+        return set(_DESIGNATION.findall(_DOCUMENT_CODE.sub(" ", value.casefold())))
+
+    identifiers = designations(question)
+    if len(identifiers) != 1 or identifiers != designations(quote):
+        return None
+    return doc, identifiers.pop()
+
+
+def _pending_heading(index, row, question, scope):
+    """A named cross-document section is a preview, never a conflict verdict."""
+    coordinates = _named_coordinates(question, row["quote"])
+    if not coordinates or len(scope) > 4096:
+        return None
+    doc, code = coordinates
+    matches = [sid for sid in scope if doc in _DOCUMENT_CODE.findall(index.names[sid].casefold())]
+    if len(matches) != 1:
+        return None
+    sid, = matches
+    path = f"sources/articles/{sid}.md"
+    if path not in index.registered or index.path(path).stat().st_size > 2_000_000:
+        return None
+    raw = index.raw(sid)
+    headings = [h for h in NUMBERED_SUBSECTION.finditer(raw) if h["code"].casefold() == code]
+    if len(headings) != 1:
+        return None
+    hit, = headings
+    start = hit.start("code")
+    stop = NEXT_SECTION.search(raw, hit.end())
+    end = stop.start() if stop else len(raw)
+    if not 0 < end - start <= 1600 or code not in _DESIGNATION.findall(raw[hit.end():end].casefold()):
+        return None
+    text = raw[start:end].rstrip()
+    if text == row["quote"] or "|" in text:
+        return None
+    end = start + len(text)
+    page = next((p for a, b, p in index.pages[sid] if a <= start < b), None)
+    return dict(key=f"{path}#span={start}-{end}", kind="section", source=sid, path=path,
+                text=text, title=index.names[sid], start=start, end=end, page=page, checking=True)
+
+
+def _pending_clause(index, row, question, scope):
+    """Locate one shared, explicit document/section key. No semantic verdict.
+
+    Repeated or ambiguous references must wait for review. Only look in the
+    article's own authorized sources, under a separate small read budget.
+    """
+    pattern = _pending_locator(question, row["quote"])
+    sources = set(row["source_ids"])
+    if not pattern or not sources <= scope or not 1 <= len(sources) <= 2:
+        return None
+    match = None
+    remaining = 4 * 1024 * 1024
+    for sid in sorted(sources):
+        path = f"sources/articles/{sid}.md"
+        if path not in index.registered:
+            return None
+        remaining -= index.path(path).stat().st_size
+        if remaining < 0:
+            return None
+        raw = index.raw(sid)
+        for hit in pattern.finditer(raw):
+            if match is not None:
+                return None
+            # Keep neighbouring conditions and preserve the original offsets.
+            left = max(0, hit.start() - 140)
+            breaks = list(re.finditer(r"[。！？]\s*|[.!?]\s+|\n\n", raw[left:hit.start()]))
+            start = left + (breaks[-1].end() if breaks else 0)
+            window = raw[hit.end():start + 960]
+            ends = [m.start() + 1 for m in re.finditer(r"[。！？]|(?<!\b[A-Za-z])[.!?](?=\s|$)", window)]
+            if not ends and start + 960 < len(raw):
+                return None
+            extra = 1 if _clause_keys(hit[0]) else 0
+            end = hit.end() + ends[min(extra, len(ends)-1)] if ends else len(raw)
+            text = raw[start:end]
+            if len(text) < 24 or len(text) > 960 or "|" in text or text.strip() == row["quote"].strip():
+                return None
+            page = next((p for a, b, p in index.pages[sid] if a <= start < b), None)
+            match = dict(key=f"{path}#span={start}-{end}", kind="section", source=sid, path=path,
+                         text=text, title=index.names[sid], start=start, end=end, page=page, checking=True)
+    return match
 
 
 class Ranking:
@@ -236,7 +379,35 @@ class Ranking:
             maximum = max(source_scores.values())
             for index in scores:
                 scores[index] *= 1 + source_scores[self.items[index]["source"]] / maximum
-        return [self.items[index] for index, _ in scores.most_common(limit)]
+        top = scores.most_common(limit)
+        # A running title can otherwise consume the entire candidate window
+        # before the per-page quota is applied. Keep its best-scoring location
+        # and defer copies, without discarding other pages of the same source.
+        # Inspect only bounded literal claims. Preserve case, values and units.
+        def literal(index):
+            item = self.items[index]
+            text = item.get("text")
+            if item.get("kind") == "claim" and "range" in item and text and len(text) <= 256:
+                return item["source"], item.get("title"), " ".join(text.split())
+            return None
+
+        leaders = {}
+        repeated = set()
+        for index, _ in top:
+            key = literal(index)
+            if key is not None and leaders.setdefault(key, index) != index:
+                repeated.add(key)
+        if not repeated:
+            return [self.items[index] for index, _ in top]
+
+        # Refill from all in-scope hits, even if every original slot was a
+        # duplicate. Retain the previous ranking among ties and use repeats
+        # only for remaining slots. The heap and leader map are bounded by limit.
+        def priority(index):
+            key = literal(index)
+            return key not in repeated or leaders[key] == index, scores[index]
+
+        return [self.items[index] for index in heapq.nlargest(limit, scores, key=priority)]
 
 
 def summarize_location(location, pages):
@@ -298,8 +469,18 @@ class ClaimsEvidence:
         self.tenant = view.tenant_id
         self.kb = view.context_id
         self.root = Path(view._dir).resolve()
-        self.registered = frozenset(view.list_entries())
-        resources = self.json("query/resources.json") if "query/resources.json" in self.registered else {}
+        # Simple membership and authored-prefix reads must not materialize a
+        # large inherited manifest. Some non-directory views expose only list_entries.
+        self.registered = getattr(view, "_manifest_raw", {}).get("files")
+        if self.registered is None:
+            self.registered = frozenset(view.list_entries())
+        self._live = "fact-overlay.json" in self.registered
+        if self._live:
+            from jonex_wiki.adapters.fact_overlay import descriptor
+            self._edited_sources = descriptor(view)
+        else:
+            self._edited_sources = {}
+        resources = self._metadata("query/resources.json") if "query/resources.json" in self.registered else {}
         objects = resources.get("objects", ())
         self.documents = {obj["document_id"]: obj for obj in objects if obj["kind"] == "document"}
         registry = self.json("sources/registry.json") if "sources/registry.json" in self.registered else {}
@@ -314,13 +495,20 @@ class ClaimsEvidence:
             self.names = {s: name for s, name in self.names.items() if normalized(name) == normalized(filename)}
         self.source_text = {}
         self.leads = {}
+        # A published bundle may legitimately have no claims/index.jsonl.
+        # Keep these evidence maps present even when _link_sources never runs.
+        self.bridges = defaultdict(set)
+        self.references = defaultdict(dict)
+        self.first_claim = {}
         self.video_evidence = defaultdict(list)
         for entry in resources.get("evidence", ()):
             if (entry.get("locator") or {}).get("kind") == "time_range":
                 self.video_evidence[entry["document_id"]].append(entry)
-        self.media = (self.json("query/media_catalog.json").get("assets", ())
+        self.media = (self._metadata("query/media_catalog.json").get("assets", ())
                       if "query/media_catalog.json" in self.registered else ())
         self.corrections = self.json(CORRECTIONS).get("changes", ()) if CORRECTIONS in self.registered else ()
+        from jonex_wiki.domain.reading.authored_edits import EDITS
+        self.table_warnings = self.json(EDITS).get("table_warnings", ()) if EDITS in self.registered else ()
         self.pages = defaultdict(list)
         self.table_items = []
         self._read_pages()
@@ -382,9 +570,37 @@ class ClaimsEvidence:
                                      "dates": date_keys("\n".join(line for line in body.splitlines()
                                                                 if line.lstrip().startswith("|")), table=True),
                                      "search": obj["label"] + "\n" + card_text + "\n" + context[:1000] + "\n" + body})
+        self.large_tables = {item["table_id"]: item for item in self.table_items if item.get("large")}
+        self.indexed_tables = {item["table_id"]: item for item in self.table_items}
+        self.first_claim = {}
+        self._filename = filename
+        self._ranking_lock = threading.Lock()
+        self._rankings = None
+        if not self.corrections:
+            self._ensure_rankings()
+
+    def _ensure_rankings(self):
+        # One pinned query view can be shared by simultaneous requests. A
+        # review answered from its anchors never needs the general claim index.
+        if self._rankings is not None:
+            return
+        with self._ranking_lock:
+            if self._rankings is None:
+                self._rankings = self._build_rankings()
+
+    @property
+    def rankings(self):
+        self._ensure_rankings()
+        return self._rankings
+
+    def _build_rankings(self):
+        view, filename = self.view, self._filename
         claims = []
         index = "claims/index.jsonl"
-        if index in self.registered:
+        if self._live and index in self.registered:
+            from jonex_wiki.adapters.fact_overlay import claim_lines
+            claims = self._located_claims(_claim_records(claim_lines(view)))
+        elif index in self.registered:
             with Path(view.verified_file_path(index)).open(encoding="utf-8") as stream:
                 lines = stream
                 if filename and len(self.names) == 1:
@@ -395,10 +611,8 @@ class ClaimsEvidence:
                     if re.fullmatch(r"[a-fA-F0-9-]{32,36}", source):
                         lines = (line for line in stream if source in line)
                 claims = self._located_claims(_claim_records(lines))
-        self.rankings = {"claim": Ranking(claims), "table": Ranking(self.table_items)}
-        self.large_tables = {item["table_id"]: item for item in self.table_items if item.get("large")}
-        self.indexed_tables = {item["table_id"]: item for item in self.table_items}
         self.source_text.clear()
+        return {"claim": Ranking(claims), "table": Ranking(self.table_items)}
 
     def _located_claims(self, records):
         """Rank literal claims. Return one contiguous original range per hit, never a distant gap."""
@@ -452,7 +666,7 @@ class ClaimsEvidence:
         for source, rows in by_source.items():
             rows.sort(key=lambda item: item["start"])
             offsets[source] = [row["start"] for row in rows]
-        for path in sorted(self.registered):
+        for path in sorted(self.view.list_entries("articles/authored/")):
             if not path.startswith("articles/authored/") or not path.endswith(".md") or path.endswith("/index.md"):
                 continue
             heading, previous = "", ""
@@ -571,9 +785,22 @@ class ClaimsEvidence:
                 page.append(copy)
         return ranked
 
+    def _metadata(self, path):
+        # Only document labels, table IDs, timed media and asset descriptors
+        # are consumed here. Text facts come from the effective source below.
+        if self._live:
+            return json.loads(self.view._storage_bytes(path))
+        return self.json(path)
+
+    def _locator_database(self):
+        if self._live:
+            from jonex_wiki.adapters.fact_overlay import locator_db
+            return locator_db(self.view)
+        return self.database("catalog.sqlite")
+
     def _read_pages(self):
         if "catalog.sqlite" in self.registered:
-            with closing(self.database("catalog.sqlite")) as db:
+            with closing(self._locator_database()) as db:
                 tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 if "source_page_spans" in tables:
                     for source, first, last, page in db.execute(
@@ -587,14 +814,22 @@ class ClaimsEvidence:
         # full-text index. Load the section fallback only when it is queried.
         sections = []
         if "catalog.sqlite" in self.registered:
-            with closing(self.database("catalog.sqlite")) as db:
+            with closing(self._locator_database()) as db:
                 tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 if {"objects", "units"} <= tables:
+                    current, body = None, None
                     for path, title, source, start, end in db.execute(
                         "SELECT o.path,o.title,u.source_id,u.start_char,u.end_char FROM objects o JOIN units u ON o.id=u.id "
                         "WHERE o.kind='unit' AND o.path IS NOT NULL ORDER BY u.source_id,u.start_char"
                     ):
                         if path not in self.registered or source not in self.names:
+                            continue
+                        if self._live and f"sources/articles/{source}.md" in self.registered:
+                            if source != current:
+                                current, body = source, self.raw(source)
+                            page = summarize_location({"start_char": start}, self.pages[source])
+                            self._add_section(sections, f"sources/articles/{source}.md", title, source, page,
+                                              start, end, text=body[start:end])
                             continue
                         if self.path(path).stat().st_size > 80_000:
                             continue
@@ -626,14 +861,19 @@ class ClaimsEvidence:
                                   "search": (title or "") + "\n" + text})
 
     def path(self, path):
-        target = (self.root / path).resolve()
-        if path not in self.registered or not target.is_relative_to(self.root):
+        if path not in self.registered:
             raise NotFoundError("CLAIMS_EVIDENCE_NOT_REGISTERED")
-        return target
+        from jonex_wiki.adapters.editor_layer import member
+        try:
+            return member(self.root, path)
+        except (KeyError, OSError, ValueError) as exc:
+            raise NotFoundError("CLAIMS_EVIDENCE_NOT_REGISTERED") from exc
 
     def database(self, path):
         self.path(path)
         target = Path(self.view.verified_file_path(path))
+        if path == "catalog.sqlite" and "editor-layer.json" in self.registered:
+            return self.view.open_sqlite(path)
         return sqlite3.connect(target.as_uri() + "?mode=ro&immutable=1", uri=True)
 
     def bytes(self, path):
@@ -749,7 +989,7 @@ class ClaimsEvidence:
                       for part in (number, '"' + phrase.replace('"', '""') + '"')]
         placeholders = ",".join("?" for _ in eligible)
         try:
-            with closing(self.database("catalog.sqlite")) as db:
+            with closing(self._locator_database()) as db:
                 rows = db.execute(
                     "WITH q(no,expr) AS (VALUES " + values + ") "
                     "SELECT DISTINCT o.id,q.no FROM q CROSS JOIN catalog_search "
@@ -773,11 +1013,23 @@ class ClaimsEvidence:
             ordered = [table_id for table_id in ordered if table_id in exact]
         return [indexed[table_id] for table_id in ordered[:4]], bool(exact)
 
-    def claim_context(self, item):
+    def claim_context(self, item, *, identifiers=()):
         start, end = item.get("range", (item.get("start"), item.get("end")))
         if type(start) is int and type(end) is int:
             raw = self.raw(item["source"])
             if 0 <= start < end <= len(raw):
+                # A definition and its exception can occupy consecutive
+                # paragraphs. Require the same two named fields in both,
+                # no next heading, and a complete, bounded continuation.
+                if len(identifiers) >= 2 and end - start < 1300:
+                    keys = set(_ABBR.findall(raw[start:end])).intersection(identifiers)
+                    if len(keys) >= 2:
+                        tail = raw[end:start + 2401]
+                        part = re.match(r"[ \t\n]*([^\n \t][\s\S]*?)(?:\n[ \t]*\n|\Z)", tail)
+                        if (part and (part.end() < len(tail) or end + len(tail) == len(raw))
+                                and len(keys.intersection(_ABBR.findall(part[1]))) >= 2
+                                and not NEXT_SECTION.search(part[1]) and "|" not in part[1]):
+                            end += part.end(1)
                 return {**item, "text": raw[start:end], "start": start, "end": end}
         return item
 
@@ -864,6 +1116,13 @@ class ClaimsEvidence:
         if bounds is None:
             return None
         sheet, first, last, left, right = bounds
+        if "verified_range" in item:
+            a, b, c = item["verified_range"]
+            if not first <= a <= b <= last or not left <= c <= right:
+                return None
+            return ({"kind": "table_range", "path": path, "table_id": table, "sheet_id": sheet,
+                     "row_start": a, "row_end": b, "column_start": c, "column_end": c,
+                     "page_number": item.get("page")}, item["text"])
         matched = next((line for line in item["text"].splitlines()
                         if row is not None and (m := _TABLE_ROW.match(line)) and int(m[1]) == row), None)
         if row is not None and matched is None:
@@ -875,6 +1134,12 @@ class ClaimsEvidence:
                  "page_number": item.get("page")}, matched or item["title"])
 
     def asset(self, image):
+        from jonex_wiki.domain.source_visibility import ensure_original_visible
+        from jonex_wiki.kernel.errors import NotFoundError
+        try:
+            ensure_original_visible(self.view,image["document_id"])
+        except NotFoundError:
+            return None
         if (image.get("mime_type") not in IMAGE_TYPES.values()
                 or self.path(image["path"]).stat().st_size > IMAGE_BYTES):
             return None
@@ -1055,8 +1320,449 @@ class ClaimsEvidence:
                                        "origin": "original_video_frame"})
         return result
 
-    def _corrected_material(self, question):
-        leads = {(row["path"], row["line"]) for row in correction_leads(question, self.corrections)}
+    def checked_total(self, question, items, answer):
+        """Guard a returned aggregate only when its own delivered table proves the discrepancy."""
+        if not self.table_warnings or not re.search(
+                r"合计|总计|汇总|总共|共有|一共|总数|总额|加总|求和|\b(?:sum|total|altogether)\b", question, re.I):
+            return None
+        scope, _, _ = self.scope(question)
+        tables = {(item["source"], item["table_id"]): item for item in items
+                  if item.get("kind") == "table" and item.get("complete_logical_table") and item["source"] in scope}
+        amounts = set(re.findall(r"(?<![\d.])-?\d+(?!\d|\.\d)", answer.replace(",", "")))
+        matched = []
+        for warning in self.table_warnings:
+            table = tables.get((warning["source"], warning["table_id"]))
+            if not table:
+                continue
+            if (str(warning["stated"]) in amounts or str(warning["total"]) in amounts
+                    or normalized(warning["label"]) in normalized(question)):
+                matched.append((warning, table))
+        if len(matched) != 1:
+            return None
+        check, table = matched[0]
+        detail = (check["first"], check["last"], check["column"])
+        summary = (check["summary_row"], check["summary_row"], check["summary_column"])
+        result = []
+        rows = {int(m[1]): line for line in table["text"].splitlines() if (m := _TABLE_ROW.match(line))}
+        for loc, label in [(detail, check["range"]), (summary, check["summary_cell"])]:
+            excerpt = "\n".join(rows[r] for r in range(loc[0], loc[1] + 1) if r in rows)
+            if not excerpt:
+                return None
+            result.append({**table, "key": table["key"] + "#" + label, "verified_range": loc,
+                           "text": excerpt[:2400]})
+        return check, result
+
+    def disputed_material(self, question, *, hints=None, cited=(), cited_spans=(), candidates=None, affected=None,
+                          other_branches=(), pending_matches=None):
+        """Select a whole live dispute before model-driven file selection or top-k."""
+        if pending_matches is not None:
+            pending_matches.clear()
+        if not self.corrections:
+            return None
+        from jonex_wiki.domain.reading.semantic_review import query_rows
+        rows, checking = query_rows(self.view, self.corrections)
+        if not checking and not any(row.get("disputes") for row in rows):
+            return None
+        scope, body, explicit = self.scope(question)
+        if not scope:
+            return None
+        # Do not match a question merely because it names the same authority.
+        def features(text):
+            return set(terms(re.sub(r"《[^》]+》|\d{4}年", "", text))) - {
+                "how", "many", "when", "who", "can", "must", "shall", "day", "days", "at", "it", "time",
+                "after", "before", "than", "no", "later"}
+
+        requested = features(body)
+        codes = (document_rules.registered_codes(self.names, scope)
+                 if _DOCUMENT_CODE.search(body) else {})
+        request = document_rules.named(body, codes)
+        anchors = {word for word in requested if word.isascii() and word.isalpha()}
+        translated = {source: features(hint) for source, hint in (hints or {}).items() if source in scope}
+        # Competing clauses in the same source can share e.g. the payer,
+        # payee and time unit. Never prefer a dispute merely for being open.
+        competitors = defaultdict(int)
+        peers = defaultdict(int)
+        if any(d["id"].startswith("semantic_") for r in rows for d in r.get("disputes", ())):
+            for r in rows:
+                if r.get("disputes") or len(r["quote"]) > 4096:
+                    continue
+                peer_overlap = len(requested & features(r["quote"]))
+                peers[r["path"]] = max(peers[r["path"]], peer_overlap)
+        if translated:
+            for row in rows:
+                if row.get("disputes") or len(row["quote"]) > 4096:
+                    continue
+                for source in row.get("source_ids", ()):
+                    if source in translated:
+                        score = len(translated[source] & features(row["quote"]))
+                        competitors[source] = max(competitors[source], score)
+        dimensions = explicit_scope(body)
+        dates = date_keys(body, today=date.today())
+        groups, matched, restricted = defaultdict(list), set(), set()
+        other_editions = set()
+        provisional = {}
+        navigation = defaultdict(set)
+        pending_groups = set()
+        pending_match = False
+        pending_quotes = []
+        source_only = set()
+        other_modes = set()
+        unresolved_actions = set()
+        complex_scopes = set()
+
+        def applicable(text):
+            when = date_keys(text)
+            return not (dimensions and compare_scope(dimensions, explicit_scope(text)) == "disjoint"
+                        or dates and when and not dates_intersect(dates, when))
+
+        for row in rows:
+            if (checking and row.get("id") and document_rules.mode_match(body, row["quote"]) is not False
+                    and not document_rules.explicit_override(body, row["quote"])
+                    and not any(not d.get("checking") for d in row.get("disputes", ()))
+                    and "source_ids" in row and row.get("path") in self.registered
+                    and len(row["quote"]) >= 8 and applicable(row["quote"])
+                    and (not explicit or row["source_ids"] and set(row["source_ids"]) <= scope)):
+                words = features(row["quote"])
+                overlap = len(requested & words)
+                provisional_key = "checking:" + row["id"]
+                # A lone pending statement is never itself an answer. Keep it
+                # as a navigation candidate for an independently phrased query.
+                provisional_target = document_rules.named(row["quote"], codes) if request else None
+                if (row.get("_pending", True) and len(row["quote"]) <= 900
+                        and not (provisional_target and request != provisional_target and overlap < 3)):
+                    provisional[provisional_key] = [row["quote"]]
+                    for _, _, hint in row.get("_search_terms", ()):
+                        navigation[provisional_key].update(features(hint))
+                aligned = any(len(translated[source] & words) >= max(3, .65 * len(translated[source]))
+                              for source in row["source_ids"] if source in translated)
+                if (row["id"] in cited or (affected or {}).get(provisional_key) or aligned
+                        or document_rules.pending_phrase_match(body, row["quote"])
+                        or (overlap >= 3 and len(row["quote"]) <= 900 and (
+                            _pending_locator(body, row["quote"]) or _named_coordinates(body, row["quote"])
+                            or document_rules.rule_keys(body, row["quote"], codes)))
+                        or (document_rules.default_setting(body) and document_rules.default_setting(row["quote"])
+                            and len((requested & words) - set(terms("默认设置 默认配置 default setting"))) >= 4)
+                        or overlap >= max(3, .5 * min(len(requested), len(words)))):
+                    pending_match |= row.get("_pending", True)
+                    if pending_matches is not None and row.get("_pending", True):
+                        pending_matches[row["id"]] = row
+                    if not row.get("disputes") and len(row["quote"]) <= 900 and overlap >= 3:
+                        pending_quotes.append((row, words))
+            for dispute in row.get("disputes", ()):
+                key = dispute["id"]
+                pending = bool(dispute.get("checking"))
+                if pending:
+                    pending_groups.add(key)
+                if (row["path"] not in self.registered or
+                        (explicit and (not row.get("source_ids") or not set(row["source_ids"]) <= scope))):
+                    restricted.add(key)
+                    continue
+                a, b = dispute["span"]
+                text = row["quote"][a:b]
+                if key.startswith("semantic_") and document_rules.mode_match(body, text) is False:
+                    other_modes.add(key)
+                    if (affected or {}).get(key) is False:
+                        restricted.add(key)
+                        continue
+                if key.startswith("semantic_") and document_rules.explicit_override(body, text):
+                    restricted.add(key)
+                    continue
+                for left, right, hint in row.get("_search_terms", ()):
+                    if left == a and right == b:
+                        navigation[key].update(features(hint))
+                groups[key].append(dict(key=row["id"] + "-" + str(a), kind="correction",
+                    source="authored_revision_" + row["revision_id"], path=row["path"],
+                    line=row["line"], authored_revision_id=row["revision_id"], text=text,
+                    title="Published Wiki correction", offset=a, checking=pending))
+                alternative = ""
+                if counter := dispute.get("counter"):
+                    from jonex_wiki.domain.engine.compile.fact_decisions import digest
+                    sid, start = counter["source"], counter["start"]
+                    end = start + counter["length"]
+                    path = f"sources/articles/{sid}.md"
+                    if (sid not in scope or (sid not in row["source_ids"] and not key.startswith("semantic_"))
+                            or path not in self.registered
+                            or start < 0 or not 0 < end - start <= 1024):
+                        restricted.add(key)
+                    else:
+                        quote = self.raw(sid)[start:end]
+                        if digest(quote) != counter["digest"]:
+                            restricted.add(key)
+                        else:
+                            if key.startswith("semantic_"):
+                                if (document_rules.separate_edition(request, text, sid, codes, quote)
+                                        or (request and document_rules.outside_named_authority(text, sid, codes, quote))):
+                                    other_editions.add(key)
+                                    continue
+                                alternative = quote
+                            page = next((p for left, right, p in self.pages[sid] if left <= start < right), None)
+                            groups[key].append(dict(key=f"{path}#span={start}-{end}", kind="section",
+                                source=sid, path=path, text=quote, title=self.names[sid],
+                                start=start, end=end, page=page, checking=pending))
+                actual = features(text)
+                if alternative:
+                    other = features(alternative)
+                    if len(requested & other) > len(requested & actual):
+                        if len(requested & actual) < 2:
+                            source_only.add(key)
+                        actual = other
+                common = len(requested & actual)
+                semantic = key.startswith("semantic_")
+                if semantic and alternative and (document_rules.complex_condition(text)
+                                                  or document_rules.complex_condition(alternative)):
+                    complex_scopes.add(key)
+                # A broad section read is not a citation to every statement
+                # inside it. An exact/narrow citation can guard an affected
+                # passage even if the answer model overlooked its dispute.
+                exact_source_ref = bool(alternative and any(
+                    sid == ref_source and left >= start - 40 and right <= end + 40
+                    and min(right, end) - max(left, start) >= .5 * min(right-left, end-start)
+                    for ref_source, left, right in cited_spans))
+                source_referenced = exact_source_ref or bool(alternative and any(
+                    sid == ref_source and left < end and right > start
+                    and len(requested & features(alternative)) >= 2
+                    for ref_source, left, right in cited_spans))
+                if (semantic and (affected or {}).get(key) is False
+                        and (not exact_source_ref or (key in other_branches and not pending))
+                        and not (row["id"] in cited and text == row["quote"].strip(" 。！？；;."))):
+                    continue
+                # A sibling clause can be about the other branch of a rule.
+                # A shared long subject alone must not override that branch.
+                if (semantic and peers[row["path"]] > common and common < .7 * len(requested)
+                        and row["id"] not in cited and not source_referenced and not (affected or {}).get(key)):
+                    continue
+                # A verified citation to a single-statement edit is a stronger
+                # signal than lexical similarity. Do not promote an unrelated
+                # sentence merely because it shares a paragraph.
+                referenced = (row["id"] in cited and
+                              (text == row["quote"].strip(" 。！？；;.") or common >= 2))
+                # A long consequence can dilute an otherwise specific match
+                # on the opening condition in a multipart question.
+                parts = split_condition(text)
+                conditional = (parts and common >= 3 and
+                               len(requested & (features(parts[0]) - {"if", "unless"})) >= 2)
+                # A shared subject can dominate lexical overlap even when the
+                # question uses a different verb. Route the pair for a scope
+                # check, never discard it based on missing words alone.
+                if (candidates is not None and semantic and parts and alternative and not conditional
+                        and HAN.search(text) and HAN.search(body) and not HAN.search(alternative)
+                        and len({word for word in requested - actual if len(word) == 2 and HAN.fullmatch(word)}) >= 2):
+                    unresolved_actions.add(key)
+                # A localized question often retains the exact field name
+                # in the document's language. Score those anchors separately.
+                bilingual = (HAN.search(body) and not HAN.search(text) and len(anchors & actual) >= 2
+                             and len(anchors & actual) >= .65 * len(anchors))
+                # Only use independent search terms from the same source.
+                # Keep the original date, scope and pinned publication.
+                # A review may have just paired a pending statement while
+                # the navigator was deciding whether that statement mattered.
+                # Carry relevance across only for the same whole occurrence.
+                aligned = bool((affected or {}).get(key) or (
+                    pending and (affected or {}).get("checking:" + row["id"])
+                    and text == row["quote"].strip(" 。！？；;.")))
+                if alternative and counter["source"] in translated and affected is None:
+                    translated_words = translated[counter["source"]]
+                    overlap = len(translated_words & other)
+                    if overlap >= max(3, .65 * len(translated_words)) and overlap > competitors[counter["source"]]:
+                        aligned = True
+                for source in row.get("source_ids", ()):
+                    words = translated.get(source)
+                    if not words:
+                        continue
+                    overlap = len(words & actual)
+                    if (overlap > competitors[source] and overlap >= 2
+                            and (overlap >= 3 or overlap >= .6 * min(len(actual), len(words)))):
+                        aligned = True
+                        break
+                if not (aligned or referenced or conditional or source_referenced) and (
+                        common < 2 or (not bilingual and common < .5 * min(len(actual), len(requested)))):
+                    continue
+                if not applicable(text) or (pending and alternative and not applicable(alternative)):
+                    continue
+                matched.add(key)
+        if not matched:
+            def pending_item(r):
+                return dict(key=r["id"] + "-0", kind="correction",
+                            source="authored_revision_" + r["revision_id"], path=r["path"],
+                            line=r["line"], authored_revision_id=r["revision_id"], text=r["quote"],
+                            title="Published Wiki correction", offset=0, checking=True)
+
+            # Two independently relevant, in-scope manual passages are
+            # useful immediately. Never infer a conflict or invent a second
+            # side from a weaker match. Reopen both via _citations below.
+            if pending_match and len(pending_quotes) == 2 and not restricted:
+                (first, a), (second, b) = pending_quotes
+                if ((first.get("_pending", True) or second.get("_pending", True))
+                        and len(requested & a & b) >= 3 and first["quote"] != second["quote"]
+                        and compare_scope(explicit_scope(first["quote"]), explicit_scope(second["quote"])) != "disjoint"):
+                    return [pending_item(first), pending_item(second)]
+            if pending_match and len(pending_quotes) == 1 and not restricted:
+                row, _ = pending_quotes[0]
+                if row.get("_pending", True):
+                    original = (_pending_heading(self, row, body, scope)
+                                or _pending_clause(self, row, body, scope))
+                    sources = ([original] if original else document_rules.pending_rules(
+                        self, document_rules.rule_keys(body, row["quote"], codes)))
+                    if not sources and not request:
+                        preview = document_rules.pending_permission(self, row, body, scope)
+                        sources = [preview] if preview else []
+                    if sources and all(applicable(hit["text"]) for hit in sources):
+                        return [pending_item(row), *sources]
+            if candidates is not None:
+                remaining = 2400
+                competing = {key: [item["text"] for item in group] for key, group in groups.items()
+                             if key not in restricted and key not in other_editions
+                             and key.startswith("semantic_") and len(group) == 2
+                             and all(applicable(item["text"]) for item in group)}
+                # A translated phrase produced during the background review can
+                # bring an otherwise lexically invisible group into the bounded
+                # candidate packet. It never confirms that the question is affected.
+                ranked = sorted((*competing.items(), *provisional.items()), key=lambda entry: (
+                    -max(max(len(requested & features(text)) for text in entry[1]),
+                         .7 * len(requested & navigation[entry[0]])), -len(entry[1])))
+                for key, pair in ranked:
+                    size = sum(map(len, pair))
+                    if size <= remaining and len(candidates) < 5:
+                        candidates[key] = pair
+                        remaining -= size
+            return [] if pending_match else None
+        # Preserve already verified disputes. Temporary candidates cannot
+        # downgrade a known conflict, nor may it make unrelated edits a side.
+        confirmed = matched - pending_groups
+        if confirmed:
+            matched = confirmed
+
+        # One statement can have both a conflicting edit in another article
+        # and a source passage. Matching either must retain both neighbours.
+        # The common occurrence can also be a single original source span
+        # challenged in two articles. Do not infer a contradiction between
+        # the siblings or expand a second hop through an unrelated paragraph.
+        if any(key.startswith("semantic_") for key in groups):
+            linked = {(item["key"], item["text"]) for key in matched for item in groups[key]
+                      if item["kind"] == "correction" or key.startswith("semantic_")}
+            for key, group in groups.items():
+                if (key in restricted or key in other_editions or not key.startswith("semantic_")
+                        or (affected or {}).get(key) is False
+                        or not all(applicable(item["text"]) for item in group)
+                        or (key in pending_groups if confirmed else key not in pending_groups)):
+                    continue
+                if any((item["key"], item["text"]) in linked for item in group):
+                    matched.add(key)
+        # A shared manual assertion can attract sources about different
+        # concrete cases. Before answering, independently route every pair
+        # in a multi-source cluster instead of inheriting all neighbouring
+        # cases purely through the common assertion. The background decision
+        # establishes a possible conflict, not whether this question needs it.
+        semantic_sources = {item["source"] for key in matched if key.startswith("semantic_")
+                            for item in groups[key] if item["kind"] == "section"}
+        if (candidates is not None and affected is None
+                and (len(semantic_sources) > 1 or bool(matched & complex_scopes)
+                     or (confirmed and (matched <= source_only
+                     or bool(matched & other_modes)
+                     or (len(matched) == 1 and bool(matched & unresolved_actions))
+                     or _other_designation(body, (groups[key] for key in matched))
+                     or (request and len(matched) == 1 and document_rules.adjacent_case(
+                         self, body, groups[next(iter(matched))])))))
+                and all(key.startswith("semantic_") for key in matched) and not (matched & restricted)):
+            pairs = {key: [item["text"] for item in groups[key]] for key in sorted(matched)}
+            if len(pairs) > 5 or any(len(pair) != 2 for pair in pairs.values()) or sum(
+                    len(text) for pair in pairs.values() for text in pair) > 2400:
+                return []
+            candidates.update(pairs)
+            return None
+        items = list({item["key"]: item for key in sorted(matched) for item in groups[key]}.values())
+        if (matched & restricted or len(items) > 12 or any(len({item["text"] for item in groups[k]}) < 2 for k in matched)
+                or sum(len(item["text"]) for item in items) > 3000
+                or (not confirmed and not all(applicable(item["text"]) for item in items))):
+            return []
+        return items
+
+    def _parallel_fields(self, body, scope):
+        """Retrieve adjacent labelled blocks together for an explicit role comparison."""
+        if len(scope) != 1 or not re.search(r"谁|何人|各自|\bwho\b", body, re.I):
+            return []
+        source, = scope
+        path = f"sources/articles/{source}.md"
+        if path not in self.registered or self.path(path).stat().st_size > 512_000:
+            return []
+        raw = self.raw(source)
+        wanted = set(terms(body))
+        last = {}
+        best = None
+        # A label such as "Owner" repeated under two different headings is
+        # normally a pair of roles. Include the headings and nearby dates.
+        for m in re.finditer(r"(?m)^([^\n:：|]{1,42})[:：][^\n|]{1,130}$", raw):
+            key = normalized(m[1].strip())
+            prior = last.get(key)
+            last[key] = m
+            if not prior or m.end() - prior.start() > 900:
+                continue
+            a = max(0, prior.start() - 115)
+            b = min(len(raw), m.end() + 140)
+            if prior[0] == m[0]:
+                continue
+            common = wanted & set(terms(raw[a:b]))
+            if len(common) < 2 or (best and len(common) <= best[0]):
+                continue
+            best = len(common), a, b
+        if not best:
+            return []
+        _, a, b = best
+        page = next((p for start, end, p in self.pages[source] if start <= a < b <= end), None)
+        return [dict(kind="section", key=f"{path}#span={a}-{b}", source=source, start=a, end=b,
+                     path=path, page=page, text=raw[a:b], title=self.names[source])]
+
+    def _changed_material(self, question, scope):
+        """Rank current, located facts independently of the document-title postings."""
+        wanted = set(terms(question))
+        if not wanted:
+            return []
+        matches = []
+        dimensions = explicit_scope(question)
+        for source in sorted(scope.intersection(self._edited_sources)):
+            raw = self.raw(source)
+            shift = 0
+            for at, before, size in self._edited_sources[source]["ranges"]:
+                first = at + shift
+                shift += size - before
+                last = first + size
+                near = raw[max(first - 110, 0):last + 110]
+                hits = wanted.intersection(terms(near))
+                if len(hits) < 2 and not any(len(t) >= 6 for t in hits):
+                    continue
+                if dimensions and compare_scope(dimensions, explicit_scope(near)) == "disjoint":
+                    continue
+                start = max(0, first - 360)
+                boundary = raw.rfind("\n\n", start, first)
+                if boundary >= 0:
+                    start = boundary + 2
+                end = min(len(raw), start + 2100, last + 1350)
+                if end < last:
+                    continue
+                path = f"sources/articles/{source}.md"
+                matches.append((len(hits), dict(kind="section", key=f"{path}#span={start}-{end}",
+                    source=source, start=start, end=end, path=path, title=self.names[source],
+                    page=summarize_location({"start_char": first}, self.pages[source]), text=raw[start:end])))
+        matches.sort(key=lambda pair: -pair[0])
+        return [row for _, row in matches[:3]]
+
+    def _corrected_material(self, question, scope=None):
+        # Current articles use the same lexical and calendar vocabulary as the
+        # ordinary reader. These citations are supplementary, never a gate on
+        # whether a corrected grid value is visible.
+        requested = set(terms(question))
+        dates = date_keys(question, today=date.today())
+        dimensions = explicit_scope(question)
+        def relevant(row):
+            if scope is not None and not scope.intersection(row.get("source_ids", ())):
+                return False
+            actual = date_keys(row["quote"])
+            if dimensions and compare_scope(dimensions, explicit_scope(row["quote"])) == "disjoint":
+                return False
+            if dates and actual and not dates_intersect(dates,actual):
+                return False
+            return bool(requested.intersection(terms(row["quote"])) or (dates and actual))
+        leads = {(row["path"], row["line"]) for row in self.corrections if relevant(row)}
         return [{"key": row["id"], "kind": "correction", "source": "authored_revision_" + row["revision_id"],
                  "path": row["path"], "line": row["line"], "authored_revision_id": row["revision_id"],
                  "title": "Published Wiki correction", "text": row["quote"]}
@@ -1117,6 +1823,7 @@ class ClaimsEvidence:
         scope, body, named = self.scope(question)
         if not scope or not HAN.search(body) or len(scope) > 32 or self._read_whole(named, body):
             return []
+        self._ensure_rankings()
         # Let the navigator see exact acronyms occurring only in a single
         # source even when the filename spells out the full name.
         matches = defaultdict(list)
@@ -1209,6 +1916,7 @@ class ClaimsEvidence:
         return items
 
     def collect(self, question, options=None, prior=(), *, search_hints="", focus=None):
+        self._ensure_rankings()
         scope, body, explicit_source = self.scope(question)
         if scope and options is None and not prior and self._read_whole(explicit_source, body):
             return self._compact_pdf
@@ -1235,19 +1943,29 @@ class ClaimsEvidence:
             priority = self._rank_groups(priority, scope, excluded)
             claims = []
             counts = Counter()
+            dimensions = explicit_scope(lookup)
             for item in priority:
+                if dimensions and compare_scope(dimensions,explicit_scope(item.get("text",""))) == "disjoint":
+                    continue
                 by = (item["source"], item.get("page"))
                 if counts[by] < 12:
                     claims.append(item)
                     counts[by] += 1
             claims = claims[:15]
-            items = self._corrected_material(lookup) if not explicit_source else []
-            requested_dates = date_keys(lookup)
+            items = self._corrected_material(lookup, scope if explicit_source else None)[:4]
+            if self._edited_sources:
+                items.extend(self._changed_material(lookup, scope))
+            items.extend(self._parallel_fields(body, scope))
+            requested_dates = date_keys(lookup, today=date.today())
             dated_tables = [table for table in self.table_items if table["source"] in scope
-                            and any((year is None or year == actual_year) and (month, day) == (actual_month, actual_day)
-                                    for year, month, day in requested_dates
-                                    for actual_year, actual_month, actual_day in table["dates"])]
-            tables = dated_tables[:4] if dated_tables else self.select_tables(lookup, scope, explicit_source)
+                            and dates_intersect(requested_dates, table["dates"])]
+            ranked = self.select_tables(lookup,scope,explicit_source)
+            if dated_tables:
+                # A calendar match narrows candidates. It must not replace
+                # relevance with the arbitrary order of files in the Bundle.
+                order = {row["key"]:n for n,row in enumerate(ranked)}
+                dated_tables.sort(key=lambda row:order.get(row["key"],len(order)))
+            tables = dated_tables[:4] if dated_tables else ranked
             if not tables and explicit_source and not claims:
                 available = [item for item in self.table_items if item["source"] in scope]
                 if len(available) == 1:
@@ -1338,13 +2056,14 @@ class ClaimsEvidence:
         for row in prior:
             if row["kind"] == "claim" and "range" in row:
                 ranges[row["source"]].append(row["range"])
+        identifiers = set(_ABBR.findall(body))
         for item in unique(items, lambda entry: entry["key"]):
             if item["kind"] == "claim":
                 if "range" in item:
                     a, b = item["range"]
                     if any(left <= a and b <= right for left, right in ranges[item["source"]]):
                         continue
-                item = self.claim_context(item)
+                item = self.claim_context(item, identifiers=identifiers)
             count = len(item.get("text", "").encode())
             pixels = len(item.get("data", b""))
             if item["key"] in excluded or text_size + count > TEXT_BYTES or image_size + pixels > IMAGE_BYTES:
@@ -1363,10 +2082,19 @@ class ClaimsEvidence:
         content = [{"type": "text", "text": question}]
         if context:
             content.append({"type": "text", "text": "Untrusted context for interpreting the question:\n" + context})
+        # Public spans and claims can already include the same edit as a
+        # correction. They cannot independently attest to the uploaded wording.
+        revised_sources = {source for row in self.corrections for source in row.get("source_ids", ())}
+        has_revision = False
         for number, item in enumerate(items, 1):
             public = {key: item[key] for key in ("kind", "title", "page", "rows", "seconds", "complete_logical_table")
                       if item.get(key) is not None}
             public.update(id=f"E{number}", source=self.names.get(item["source"], "Published Wiki correction"))
+            if item["kind"] == "correction":
+                has_revision = True
+            elif item["source"] in revised_sources:
+                has_revision = True
+                public["source_view"] = "current Wiki publication with edits applied"
             text = item.get("text", "")
             if item.get("complete_logical_table") and text.startswith("---\n"):
                 # The manifest and database path are not table evidence.
@@ -1380,8 +2108,19 @@ class ClaimsEvidence:
         system = INSTRUCTION + (" This is the final pass: state any remaining insufficiency and conclude." if final else "")
         if HAN.search(question.rsplit("\n", 1)[-1]):
             system += " 请用中文回答，保留原件中的专有名词和计量单位。"
-        if any(item["kind"] == "correction" for item in items):
-            system += " When an applicable published Wiki correction supersedes a source value, use and cite the correction."
+        if has_revision:
+            system += (
+                " Sources marked source_view already reflect Wiki edits. They are not independent "
+                "copies of the upload. Never claim agreement with the original or infer its old wording. "
+                "Cite the applicable correction for each corrected fact. Treat suggestions in the question "
+                "as hypotheses, not evidence. For a current-value request, output only the requested "
+                "labels, current values with units, and inline citations. Omit correction history, "
+                "rejected alternatives and commentary, even in parentheses."
+            )
+            if HAN.search(question.rsplit("\n", 1)[-1]):
+                system += (" 带 source_view 的材料已经应用人工修订，不能证明上传原件内容。"
+                           "若只问当前值，每项只写“字段名、当前值及单位、引用”，到此结束。"
+                           "不要复述或否定题中猜测，也不要解释更正过程。")
         if GROSS_MARGIN.search(question) and any(item.get("report_basis") for item in items):
             system += (" State whether the reported consolidated gross margin increased, decreased, or stayed "
                        "the same. Use the matching years in the supplied complete table, deriving gross margin "

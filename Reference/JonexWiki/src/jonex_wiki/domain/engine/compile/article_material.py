@@ -4,6 +4,7 @@ from bisect import bisect_right
 from collections import defaultdict
 from contextlib import closing
 import json
+import hashlib
 from pathlib import PurePosixPath
 import re
 import sqlite3
@@ -50,14 +51,17 @@ def _missing_spans(first, last, covered):
         yield first, last
 
 
-def collect_article_material(bundle, *, registered, table_briefs=None):
+def collect_article_material(bundle, *, registered, table_briefs=None, effective=None):
     """Read a sealed source candidate once. Locations refer to its canonical text."""
     bundle = bundle.resolve()
+    replacements, span_changes = effective or ({}, {})
 
     def read(relative):
         file = (bundle / relative).resolve()
         if relative not in registered or not file.is_relative_to(bundle):
             return ""
+        if relative in replacements:
+            return replacements[relative]
         try:
             return file.read_text(encoding="utf-8")
         except (OSError, UnicodeError):
@@ -98,6 +102,7 @@ def collect_article_material(bundle, *, registered, table_briefs=None):
     tables, figures, facts = defaultdict(list), defaultdict(list), defaultdict(dict)
     resources = objects("query/resources.json", "objects")
     labels = {r["document_id"]: r.get("label", "") for r in resources if r.get("kind") == "document"}
+    source_labels = {sid: labels.get(doc) for doc, sid in docs.items()}
     for row in resources:
         sid = docs.get(row.get("document_id"))
         if sid and row.get("kind") == "table" and row.get("table_id"):
@@ -105,24 +110,30 @@ def collect_article_material(bundle, *, registered, table_briefs=None):
             if text := read(table):
                 sample = _table_excerpt(text)
                 title = row.get("label") or "Table"
+                checksum = hashlib.sha256(text.encode()).hexdigest()
                 tables[sid].append((table, row["table_id"], title,
-                                    (row.get("native_locator") or {}).get("page_number"), sample))
+                                    (row.get("native_locator") or {}).get("page_number"), sample, checksum))
                 if table_briefs is not None:
                     sheet = re.search(r"^工作表：(.*)$", text, re.M)
                     table_briefs[sid].append({"id": row["table_id"], "source_id": sid,
                                               "source": labels.get(row["document_id"], ""),
                                               "sheet": sheet[1].strip() if sheet else "",
-                                              "title": title, "outline": sample})
+                                              "title": title, "outline": sample, "_content_sha256": checksum})
     for item in objects("query/media_catalog.json", "assets"):
         if item.get("path") in registered and (item.get("caption") or item.get("source_marker")):
             figures[item["source_path"]].append(item)
 
+    records = defaultdict(list)
     for line in read("claims/index.jsonl").splitlines():
         if not line.strip():
             continue
-        for loc in json.loads(line).get("source_locations", ()):
+        claim = json.loads(line)
+        for loc in claim.get("source_locations", ()):
             if loc.get("status") == "located":
-                facts[loc["source_id"]][loc["start_char"], loc["end_char"]] = loc.get("group")
+                key = loc["source_id"], loc["start_char"], loc["end_char"]
+                if identifier := claim.get("fact_id") or claim.get("record_id"):
+                    records[key].append(identifier)
+                facts[key[0]].setdefault(key[1:], loc.get("group"))
 
     for sid, (name, path) in sources.items():
         raw = read(path)
@@ -154,13 +165,13 @@ def collect_article_material(bundle, *, registered, table_briefs=None):
             if 0 <= a < b <= len(raw):
                 rows[max(0, bisect_right(starts, a) - 1)].append((a, b, group))
         placed = set()
+        included_tables = set()
         for i, section in enumerate(sections):
             first, last = section["start"], section["end"]
             parts = rows[i]
             # Repeated sentences can share a record id. Keep their other occurrences in context.
-            if not tables[sid]:
-                parts.extend((a, b, None) for a, b in _missing_spans(first, last, [(a,b) for a,b,_ in parts])
-                             if raw[a:b].strip())
+            parts.extend((a, b, None) for a, b in _missing_spans(first, last, [(a,b) for a,b,_ in parts])
+                         if raw[a:b].strip())
             items = []
             ordered = sorted(parts, key=lambda part: part[0])
             for n, (a, b, group) in enumerate(ordered):
@@ -179,20 +190,34 @@ def collect_article_material(bundle, *, registered, table_briefs=None):
                 if (previous and previous["fragment"] == fragment and group is not None
                         and group == previous["group"] and b - previous["start"] <= 2400
                         and not raw[previous["end"]:a].strip()):
+                    previous["records"].extend(records.get((sid, a, b), ()))
                     previous["end"] = max(b, previous["end"])
                     continue
                 items.append(dict(kind="claim" if group is not None else "excerpt", path=path, fragment=fragment,
-                                  source=sid, start=a, end=b, group=group))
+                                  source=sid, start=a, end=b, group=group, records=list(records.get((sid, a, b), ()))))
             for item in items:
-                item["text"] = raw[item["start"]:item["end"]].strip()
+                start, stop = item["start"], item["end"]
+                excerpt = raw[start:stop]
+                for change in reversed(span_changes.get(sid, ())):
+                    a = change["start"]
+                    b = a + len(change["original"])
+                    if a < stop and b >= start:
+                        excerpt = (excerpt[:max(0,a-start)] + (change["value"] if a >= start else "")
+                                   + excerpt[max(0,b-start):])
+                item["text"] = excerpt.strip()
+                if span_changes.get(sid) and item["text"] != raw[start:stop].strip():
+                    # Used solely to compare the old automatic input. Never sent to the writer.
+                    item["_prior_text"] = raw[start:stop].strip()
             cue = section["title"] + "\n" + "\n".join(item["text"] for item in items)
             labels = _numbers(_TABLE, cue)
-            for target, table_id, label, page, sample in tables[sid]:
+            for target, table_id, label, page, sample, checksum in tables[sid]:
                 if (len(sections) == 1 or labels & _numbers(_TABLE, label)
+                        or (i == len(sections) - 1 and table_id not in included_tables)
                         or any(row["fragment"] == f"#page={page}" for row in items)
                         or (not located and i == 0)):
+                    included_tables.add(table_id)
                     items.append(dict(kind="table", text=sample, path=target, fragment="",
-                                      label=label, source=sid, table_id=table_id))
+                                      label=label, source=sid, table_id=table_id, _content_sha256=checksum))
             images = []
             for image in figures[path]:
                 if image["path"] in placed:
@@ -213,5 +238,6 @@ def collect_article_material(bundle, *, registered, table_briefs=None):
                         item["kind"] = "image"
                         item["text"] = caption or image.get("label") or name
             if items:
-                yield {"title": section["title"], "seed": f"{path}#{first}", "items": items, "figures": images,
+                yield {"title": section["title"], "source_label": source_labels.get(sid) or name,
+                       "seed": f"{path}#{first}", "items": items, "figures": images,
                        "followups": list(dict.fromkeys(section["followups"]))}

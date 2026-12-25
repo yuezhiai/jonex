@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Button, Modal, Space, Spin, message } from 'antd';
+import { Alert, Button, Checkbox, Modal, Space, Spin, message } from 'antd';
 import { useTranslation } from 'react-i18next';
 import { useBlocker } from 'react-router-dom';
 import {
@@ -24,6 +24,16 @@ type OutlineEdit = { original: WikiOutline; outline: WikiOutline; base: string; 
 type EditState =
   | { kind: 'article'; value: WikiArticleEdit }
   | { kind: 'outline'; value: OutlineEdit };
+
+function hasChanges(edit: EditState) {
+  const articleEdit = edit.kind === 'article' ? edit.value : null;
+  const outlineEdit = edit.kind === 'outline' ? edit.value : null;
+  return articleEdit ? articleEdit.title !== articleEdit.article.title ||
+    articleEdit.markdown !== articleEdit.article.markdown || articleEdit.intent !== (articleEdit.article.intent || 'correct') ||
+    JSON.stringify(articleEdit.resolutions || {}) !== JSON.stringify(articleEdit.article.resolutions || {}) ||
+    JSON.stringify(articleEdit.operations ?? []) !== JSON.stringify(articleEdit.article.operations ?? [])
+    : outlineEdit?.needsReview || (outlineEdit ? JSON.stringify(outlineEdit.outline) !== JSON.stringify(outlineEdit.original) : false);
+}
 
 function errorText(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
@@ -63,13 +73,17 @@ export default function useWikiEditing({
   articlePath?: string;
   outline: WikiOutline | null;
   pages: WikiReaderPage[];
-  onPublished: () => void;
+  onPublished: (sha: string, draft?: WikiArticleEdit, outline?: WikiOutline) => void;
 }) {
   const { t } = useTranslation();
   const [workspace, setWorkspace] = useState<WikiEditWorkspace | null>(null);
   const [workspaceError, setWorkspaceError] = useState('');
-  const [savedArticle, setSavedArticle] = useState<WikiEditableArticle | null>(null);
-  const [edit, setEdit] = useState<EditState | null>(null);
+  const [edit, updateEdit] = useState<EditState | null>(null);
+  const editRef = useRef<EditState | null>(null);
+  const setEdit = useCallback((next: EditState | null) => {
+    editRef.current = next;
+    updateEdit(next);
+  }, []);
   const [opening, setOpening] = useState(false);
   const [saving, setSaving] = useState(false);
   const [editError, setEditError] = useState('');
@@ -100,7 +114,6 @@ export default function useWikiEditing({
 
   useEffect(() => {
     setWorkspace(null);
-    setSavedArticle(null);
     setEdit(null);
     setEditError('');
     setExit(null);
@@ -115,14 +128,6 @@ export default function useWikiEditing({
   }, [reloadWorkspace]);
 
   const summary = workspace?.drafts.find((draft) => draft.path === articlePath);
-  useEffect(() => {
-    if (!enabled || !articlePath || !summary?.revision) return;
-    let active = true;
-    getWikiEditableArticle(kbId, articlePath)
-      .then((article) => { if (active) setSavedArticle(article); })
-      .catch((error) => { if (active) setWorkspaceError(errorText(error, t('common.loadFailed'))); });
-    return () => { active = false; };
-  }, [kbId, enabled, articlePath, summary?.revision, workspace?.base_revision]);
 
   useEffect(() => {
     if (!batch) return;
@@ -142,9 +147,7 @@ export default function useWikiEditing({
 
   const articleEdit = edit?.kind === 'article' ? edit.value : null;
   const outlineEdit = edit?.kind === 'outline' ? edit.value : null;
-  const dirty = articleEdit ? articleEdit.title !== articleEdit.article.title ||
-    articleEdit.markdown !== articleEdit.article.markdown || articleEdit.resolved.length > 0
-    : outlineEdit ? JSON.stringify(outlineEdit.outline) !== JSON.stringify(outlineEdit.original) : false;
+  const dirty = !!edit && hasChanges(edit);
 
   useEffect(() => {
     if (!dirty) return;
@@ -157,7 +160,7 @@ export default function useWikiEditing({
   }, [dirty]);
 
   const guard = useCallback((proceed: () => void, stay?: () => void) => {
-    if (saving) {
+    if (saving || flight.current) {
       stay?.();
       return;
     }
@@ -177,7 +180,8 @@ export default function useWikiEditing({
     try {
       const article = await getWikiEditableArticle(kbId, path);
       if (scope.current === kbId && sequence === articleSequence.current) {
-        setEdit({ kind: 'article', value: { article, title: article.title, markdown: article.markdown, resolved: [] } });
+        setEdit({ kind: 'article', value: { article, title: article.title, markdown: article.markdown, operations: article.operations,
+          resolved: Object.keys(article.resolutions || {}), resolutions: article.resolutions || {}, intent: article.intent || 'correct'  } });
       }
     } catch (error) {
       if (scope.current === kbId && sequence === articleSequence.current) setEditError(errorText(error, t('common.loadFailed')));
@@ -194,50 +198,147 @@ export default function useWikiEditing({
       base: workspace.base_revision, revision: workspace.outline_revision ?? 0, needsReview: workspace.outline_needs_review === true } });
   }
 
-  async function save() {
-    if (!edit || saving) return false;
-    setSaving(true);
-    setEditError('');
+  const flight = useRef<Promise<boolean> | null>(null);
+  const committing = useRef(false);
+  const [autoSaving, setAutoSaving] = useState(false);
+
+  // A background save only advances the base of the draft. Keystrokes
+  // arriving while the PUT is in flight must survive its acknowledgement.
+  async function persist(snapshot: EditState) {
     try {
-      if (edit.kind === 'article') {
-        const { article, title, markdown, resolved } = edit.value;
+      if (snapshot.kind === 'article') {
+        const { article, title, markdown, resolved } = snapshot.value;
         const cleanTitle = title.trim();
         if (!cleanTitle) throw new Error(t('wikiEditing.titleRequired'));
         const next = await saveWikiArticle(kbId, {
           path: article.path, title: cleanTitle, base_revision: article.base_revision,
           expected_revision: article.revision,
           markdown: cleanTitle === article.title ? markdown : withWikiTitle(markdown, cleanTitle),
-          resolved_conflicts: resolved,
+          resolved_conflicts: resolved, resolutions: snapshot.value.resolutions, intent: snapshot.value.intent,
+          operations: snapshot.value.operations ?? [],
         });
-        if (scope.current !== kbId) return false;
-        setSavedArticle(next);
-        setWorkspace((current) => current ? {
+        const live = editRef.current;
+        if (scope.current !== kbId || live?.kind !== 'article' || live.value.article !== article) return false;
+        ++workspaceSequence.current;
+        setWorkspace(current => current && ({
           ...current,
           drafts: next.pending
-            ? [...current.drafts.filter((item) => item.path !== next.path), next]
-            : current.drafts.filter((item) => item.path !== next.path),
-        } : current);
-        void reloadWorkspace();
+            ? [...current.drafts.filter(item => item.path !== next.path), next]
+            : current.drafts.filter(item => item.path !== next.path),
+        }));
+        const acknowledged = live === snapshot;
+        const synced = acknowledged ? {
+          title: next.title, markdown: next.markdown, operations: next.operations,
+          resolutions: next.resolutions, resolved: Object.keys(next.resolutions || {}), intent: next.intent || 'correct' as const,
+        } : {
+          // Preserve edits made after a simultaneous title change.
+          markdown: title !== article.title ? withWikiTitle(live.value.markdown, next.title) : live.value.markdown,
+        };
+        setEdit({ kind: 'article', value: { ...live.value, ...synced, article: next } });
       } else {
-        const { outline, base, revision } = edit.value;
-        const validFolder = (folder: WikiOutline['topics'][number]): boolean =>
-          !!folder.title.trim() && folder.children.every(validFolder);
-        if (!outline.topics.every(validFolder)) throw new Error(t('wikiEditing.folderRequired'));
+        const { outline, base, revision } = snapshot.value;
+        const valid = (folder: WikiOutline['topics'][number]): boolean =>
+          !!folder.title.trim() && folder.children.every(valid);
+        if (!outline.topics.every(valid)) throw new Error(t('wikiEditing.folderRequired'));
         const next = await saveWikiOutline(kbId, { outline, base_revision: base, expected_revision: revision });
-        if (scope.current !== kbId) return false;
+        const live = editRef.current;
+        if (scope.current !== kbId || live?.kind !== 'outline' || live.value.revision !== revision) return false;
         ++workspaceSequence.current;
         setWorkspace(next);
+        setEdit({ kind: 'outline', value: { ...live.value, original: outline, revision: next.outline_revision ?? 0,
+          base: next.base_revision, needsReview: false } });
       }
-      setEdit(null);
-      message.success(t('wikiEditing.saved'));
       return true;
     } catch (error) {
       if (scope.current === kbId) setEditError(errorText(error, t('common.operationFailed')));
       return false;
-    } finally {
-      if (scope.current === kbId) setSaving(false);
     }
   }
+
+  async function flush() {
+    if (flight.current && !(await flight.current)) return false;
+    if (scope.current !== kbId || !editRef.current) return false;
+    if (!hasChanges(editRef.current)) return true;
+    setEditError('');
+    const work = persist(editRef.current);
+    flight.current = work;
+    try { return await work; } finally { if (flight.current === work) flight.current = null; }
+  }
+
+  async function save(close = true) {
+    if (committing.current || !editRef.current) return false;
+    committing.current = true;
+    setSaving(true);
+    try {
+      if (!(await flush())) return false;
+      if (close) { setEdit(null); void reloadWorkspace(); }
+      if (!close) message.success(t('wikiEditing.saved'));
+      return true;
+    } finally {
+      committing.current = false;
+      setSaving(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!dirty || saving || autoSaving || publishing || editError || exit || outlineEdit?.needsReview ||
+      (articleEdit && (!articleEdit.title.trim() || articleEdit.article.conflicts?.length))) return;
+    const timer = window.setTimeout(async () => {
+      if (committing.current || flight.current || editRef.current !== edit) return;
+      setAutoSaving(true);
+      try { await flush(); } finally { setAutoSaving(false); }
+    }, 1250);
+    return () => window.clearTimeout(timer);
+  }, [edit, dirty, saving, autoSaving, publishing, exit, editError]);
+
+  async function publishCurrent() {
+    if (committing.current || publishing || !editRef.current) return;
+    committing.current = true;
+    setPublishing(true);
+    setSaving(true);
+    try {
+      if (!(await flush())) return;
+      const live = editRef.current;
+      if (!live || scope.current !== kbId) return;
+      if (live.kind === 'article' && !live.value.article.pending) {
+        message.info('当前文章没有待发布的修改');
+        return;
+      }
+      const target = live.kind === 'article' ? live.value.article : null;
+      const base = target?.current_revision || (live.kind === 'outline' ? live.value.base : '');
+      const result = await publishWikiEdits(kbId, {
+        base_revision: base, request_id: newLocalId(), only_selected: true,
+        revisions: target ? { [target.path]: target.revision } : {},
+        outline_revision: live.kind === 'outline' ? live.value.revision : null,
+      });
+      if (scope.current !== kbId) return;
+      setEdit(null);
+      message.success(t('wikiEditing.published'));
+      if (result.bundle_sha !== revision) setWorkspace(null);
+      else void reloadWorkspace();
+      const tree = live.kind === 'outline' && result.previous_bundle_sha === base && base === revision &&
+        result.unchanged_articles_from === base &&
+        result.edit_base === 'immutable_base' && result.publication?.kind === 'outline' &&
+        result.publication.outline_changed && result.publication.article_count === 0 ? live.value.outline : undefined;
+      onPublished(result.bundle_sha, live.kind === 'article' ? live.value : undefined, tree);
+    } catch (error) {
+      if (scope.current === kbId) setEditError(errorText(error, t('common.operationFailed')));
+    } finally {
+      committing.current = false;
+      setSaving(false);
+      setPublishing(false);
+    }
+  }
+  useEffect(() => {
+    if (!edit) return;
+    function hotkey(event: KeyboardEvent) {
+      if (event.isComposing || !(event.ctrlKey || event.metaKey) || exit || event.repeat) return;
+      if (event.key.toLowerCase() === 's') { event.preventDefault(); void save(false); }
+      if (event.key === 'Enter') { event.preventDefault(); void publishCurrent(); }
+    }
+    window.addEventListener('keydown', hotkey);
+    return () => window.removeEventListener('keydown', hotkey);
+  });
 
   function openPublish() {
     if (!workspace) return;
@@ -257,13 +358,14 @@ export default function useWikiEditing({
     setPublishing(true);
     setPublishError('');
     try {
-      await publishWikiEdits(kbId, batch);
+      const result = await publishWikiEdits(kbId, batch);
       if (scope.current !== kbId) return;
       setBatch(null);
       setBatchWorkspace(null);
       message.success(t('wikiEditing.published'));
-      void reloadWorkspace();
-      onPublished();
+      if (result.bundle_sha !== revision) setWorkspace(null);
+      else void reloadWorkspace();
+      onPublished(result.bundle_sha);
     } catch (error) {
       if (scope.current === kbId) {
         setPublishError(errorText(error, t('common.operationFailed')));
@@ -313,24 +415,33 @@ export default function useWikiEditing({
       onOk={() => void publish()}
       closable={!publishing}
       confirmLoading={publishing}
+      okButtonProps={{ disabled: !batch || (!Object.keys(batch.revisions).length && !batch.outline_revision) }}
       onCancel={() => setBatch(null)}
       cancelButtonProps={{ disabled: publishing }}
       mask={{ closable: !publishing }}
     >
-      <p>{t('wikiEditing.confirmDescription')}</p>
+      <p>勾选本次要发布的内容。未选中的草稿会继续保留。</p>
       {batchWorkspace?.drafts.length ? <ul className="wiki-publish-articles">
         {batchWorkspace.drafts.map((article) => (
           <li key={article.path}>
-            <strong>{article.title}</strong>
+            <Checkbox disabled={publishing} checked={!!batch?.revisions[article.path]} onChange={e => {
+              if (!batch) return;
+              const revisions = { ...batch.revisions };
+              if (e.target.checked) revisions[article.path] = article.revision;
+              else delete revisions[article.path];
+              setBatch({ ...batch, only_selected: true, request_id: newLocalId(), revisions });
+            }}><strong>{article.title}</strong></Checkbox>
             {(article.changes || batchDetails[article.path] || []).map((change, index) => (
               <div className="wiki-publish-diff" key={index}>
-                <del>{change.before}</del><ins>{change.after}</ins>
+                <del>{change.before.trim()}</del><ins>{change.after.trim()}</ins>
               </div>
             ))}
           </li>
         ))}
       </ul> : null}
-      {batchWorkspace?.outline_pending && <p>{t('wikiEditing.pendingOutline')}</p>}
+      {batchWorkspace?.outline_pending && <Checkbox disabled={publishing} checked={!!batch?.outline_revision}
+        onChange={e => batch && setBatch({ ...batch, only_selected: true, request_id: newLocalId(),
+          outline_revision: e.target.checked ? batchWorkspace.outline_revision ?? null : null })}>{t('wikiEditing.pendingOutline')}</Checkbox>}
       {publishError && <Alert type="error" showIcon title={publishError} />}
       {publishError && batchChanged && (
         <Button onClick={openPublish}>{t('wikiEditing.reviewLatest')}</Button>
@@ -341,17 +452,26 @@ export default function useWikiEditing({
   return {
     workspace, workspaceError, reloadWorkspace, dirty, guard, opening, saving, editError,
     draftOutline,
-    savedArticle: enabled && savedArticle?.path === articlePath && savedArticle?.pending &&
-      savedArticle.revision === summary?.revision ? savedArticle : null,
+    hasArticleDraft: enabled && !!summary,
     outlineEdit, articleEdit,
-    setOutline: (outline: WikiOutline) => outlineEdit && setEdit({ kind: 'outline', value: { ...outlineEdit, outline } }),
-    setArticle: (value: WikiArticleEdit) => setEdit({ kind: 'article', value }),
+    setOutline: (outline: WikiOutline) => {
+      const current = editRef.current;
+      if (current?.kind === 'outline') { setEditError(''); setEdit({ kind: 'outline', value: { ...current.value, outline } }); }
+    },
+    setArticle: (value: WikiArticleEdit) => {
+      const live = editRef.current;
+      if (live?.kind === 'article') { setEditError(''); setEdit({ kind: 'article', value: { ...value, article: live.value.article } }); }
+    },
     openArticle, openOutline, save, openPublish, publishing,
     editorButtons: edit && (
-      <Space wrap>
-        <Button onClick={() => guard(() => setEditError(''))} disabled={saving}>{t('common.cancel')}</Button>
-        <Button type="primary" aria-label={t('wikiEditing.save')} onClick={() => void save()} disabled={!dirty && !outlineEdit?.needsReview} loading={saving}>{t('wikiEditing.save')}</Button>
-      </Space>
+      <div className="wiki-edit-actions">
+        <span role="status">{editError ? '请核对修改' : publishing ? '正在发布…' : autoSaving || saving ? '正在保存…' :
+          dirty ? '等待保存' : articleEdit?.article.pending || (outlineEdit && workspace?.outline_pending) ? '草稿已保存' : '无新修改'}</span>
+        <Button size="small" type="text" onClick={() => void save()} disabled={saving}>完成</Button>
+        <Button type="primary" loading={publishing} disabled={saving || (!dirty && !autoSaving &&
+          !(articleEdit?.article.pending || (outlineEdit && workspace?.outline_pending)))}
+          onClick={() => void publishCurrent()}>{outlineEdit ? '发布目录' : '发布本文'}</Button>
+      </div>
     ),
     modals: <>{exitModal}{publishModal}{opening && <Spin size="small" />}</>,
   };

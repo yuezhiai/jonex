@@ -32,6 +32,12 @@ async def get_outline(kb_id: str, request: Request, document_id: str = "", bundl
     return await request.app.state.app.get_outline(tenant_id, kb_id, document_id, bundle_sha)
 
 
+@router.post("/composition/preview")
+async def preview_composition(kb_id: str, body: dict, request: Request,
+                              tenant_id: str = Depends(require_tenant)):
+    return await request.app.state.app.preview_composition(tenant_id, kb_id, body)
+
+
 @router.post("/outline/draft")
 async def draft_outline(kb_id: str, body: DraftOutlineBody, request: Request,
                         tenant_id: str = Depends(require_tenant)):

@@ -12,7 +12,9 @@ try:
 except ImportError:
     from pydantic import BaseModel, Field, root_validator, validator
 
-from typing import Literal, Optional
+from typing import Optional
+
+from .composition_schema import WikiContentComposition
 
 # code 合法字符集（与 OpenKB resolve_entity_types 的清洗规则一致：[a-z0-9 _-]）
 _CODE_RE = re.compile(r"^[a-z0-9 _-]+$")
@@ -71,34 +73,6 @@ class LlmWikiConceptType(BaseModel):
                 "concept type code 必须为非空小写 ASCII（[a-z0-9 _-]）"
             )
         return v
-
-
-class WikiContentComposition(BaseModel):
-    directory: Literal["auto", "topic", "workflow", "custom"] = "auto"
-    articles: Literal["auto", "item", "topic"] = "auto"
-    columns: list[str] = Field(default_factory=list, max_items=12)
-    reader: str = Field(default="", max_length=500)
-
-    @validator("reader")
-    def _trim_reader(cls, value):
-        return value.strip()
-
-    @validator("columns", each_item=True)
-    def _column_name(cls, value):
-        name = value.strip()
-        if not name or len(name) > 40 or "\n" in name or "\r" in name:
-            raise ValueError("栏目名称应为 1 至 40 个字符")
-        return name
-
-    @root_validator(skip_on_failure=True)
-    def _has_custom_columns(cls, values):
-        if values["directory"] == "custom":
-            if not values["columns"]:
-                raise ValueError("自定栏目至少需要一个栏目名称")
-            values["columns"] = list(dict.fromkeys(values["columns"]))
-        else:
-            values["columns"] = []
-        return values
 
 
 class SaveLlmWikiSchemaRequest(BaseModel):

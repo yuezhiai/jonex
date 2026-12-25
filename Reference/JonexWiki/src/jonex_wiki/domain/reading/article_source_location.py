@@ -28,12 +28,25 @@ def _source_items(access, source_id):
     digest_path = f"sources/digests/{slug}.json"
     if digest_path not in access.files:
         return body, []
-    digest = json.loads(access.read_text(digest_path))
+    # Digests describe parser coordinates in the pinned source generation.
+    # Locate their original anchors first, then move them into current text.
+    old, offsets = body, None
+    if access.fact_view is not None:
+        from jonex_wiki.adapters.fact_overlay import _base, _slices, descriptor
+        from jonex_wiki.domain.engine.compile.effective_material import _SpanOffsets
+        info = descriptor(access.fact_view).get(source_id)
+        if info:
+            base = _base(access.fact_view)
+            old = base.read_text(original)
+            offsets = _SpanOffsets(_slices(source_id, info, old, body))
+    digest = json.loads(access.read_text(digest_path, structural=True))
     if digest.get("source_id") != source_id:
         return body, []
     rows = {}
     chunks = digest.get("source_metadata", {}).get("chunks", [])
-    for start, end, span in locate_parser_items(body, chunks):
+    for start, end, span in locate_parser_items(old, chunks):
+        if offsets is not None:
+            start, end = offsets.move(start), offsets.move(end, end=True)
         page, time = span.get("page_number"), span.get("time_start")
         page = page if type(page) is int and page > 0 else None
         time = time if _number(time) and time >= 0 else None
@@ -49,11 +62,20 @@ def locate_article_source(access, source_id, target, href, label, cache):
     start, end = 0, len(body)
     is_section = target.startswith("wiki/source-articles/")
     if is_section:
-        scope = _metadata(access.read_text(target)).get("scope") or {}
+        scope = _metadata(access.read_text(target, structural=True)).get("scope") or {}
         start, end = scope.get("article_start"), scope.get("article_end")
-        if not (type(start) is int and type(end) is int and 0 <= start < end <= len(body)
-                and hashlib.sha256(body.encode()).hexdigest() == scope.get("article_sha256")):
+        original_body, offsets = body, None
+        if access.fact_view is not None:
+            from jonex_wiki.adapters.fact_overlay import _base, descriptor, move_map
+            info = descriptor(access.fact_view).get(source_id)
+            if info:
+                original_body = _base(access.fact_view).read_text(access.article(source_id))
+                offsets = move_map(info)
+        if not (type(start) is int and type(end) is int and 0 <= start < end <= len(original_body)
+                and hashlib.sha256(original_body.encode()).hexdigest() == scope.get("article_sha256")):
             return {}
+        if offsets is not None:
+            start, end = offsets.move(start), offsets.move(end, end=True)
     candidates = [(bounds, span) for bounds, span in rows if bounds[0] < end and bounds[1] > start]
     fragment = parse_qs(urlsplit(href).fragment)
     # New articles point into the registered original. Page/time are derived from its parser

@@ -1,0 +1,22 @@
+.wiki-review {
+  .wiki-review-row {
+    width: 100%; display: grid; gap: 5px; text-align: start; cursor: pointer;
+    background: transparent; color: inherit; padding: 14px 10px; border: 0;
+    border-bottom: 1px solid var(--yx-border, #d5dce6); overflow-wrap: anywhere;
+    span { color: var(--yx-text-muted, #56647a); font-size: 12px; }
+    &:hover, &:focus-visible { background: rgba(57, 115, 210, .08); }
+  }
+  .wiki-review-detail {
+    display: grid; align-items: start; gap: 16px; overflow-wrap: anywhere;
+    > .ant-btn { justify-self: start; }
+    h4, p, dl, dd { margin: 0; }
+    dl { display: grid; grid-template-columns: 6em 1fr; gap: 12px; }
+    dt { color: var(--yx-text-muted, #56647a); }
+    dd, p { white-space: pre-wrap; }
+  }
+  .wiki-review-proof {
+    border: 1px solid var(--yx-border, #d5dce6); border-radius: 8px;
+    padding: 16px; display: grid; gap: 8px; line-height: 1.65;
+    mark { background-color: #fff0bb; color: #5b3a05; }
+  }
+}

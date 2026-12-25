@@ -50,14 +50,14 @@ def _with_context(view, asset, sources):
 def get_image(view, asset_id, document_id=""):
     if not ASSET_ID.fullmatch(asset_id or ""):
         raise ValidationError("IMAGE_ID_INVALID")
-    if INDEX in view.list_entries():
+    if INDEX in view.list_entries(INDEX):
         with closing(open_index(view)) as db:
             _validate_index(db)
             row = db.execute(
                 "SELECT payload FROM images WHERE asset_id=?", (asset_id,)
             ).fetchone()
             asset = json.loads(row[0]) if row else None
-    elif CATALOG in view.list_entries():
+    elif CATALOG in view.list_entries(CATALOG):
         asset = next(
             (
                 a
@@ -110,11 +110,11 @@ def find_images(view, options):
                 raise ValueError()
         except Exception as exc:
             raise ValidationError("IMAGE_CURSOR_SCOPE_MISMATCH") from exc
-    if INDEX not in view.list_entries():
+    if INDEX not in view.list_entries(INDEX):
         # Legacy bundles remain readable; they need a projection rebuild for
         # the indexed search, rather than an unbounded request-time scan.
         coverage = "image_index_unavailable"
-        if CATALOG in view.list_entries():
+        if CATALOG in view.list_entries(CATALOG):
             catalog = json.loads(view.read_bytes(CATALOG))
             if not catalog.get("assets") and not catalog.get("unresolved"):
                 coverage = "no_images"
@@ -196,7 +196,7 @@ def find_images(view, options):
 
 
 def page_images(view, paths, body, limit=24):
-    if INDEX not in view.list_entries() or not paths:
+    if not paths or INDEX not in view.list_entries(INDEX):
         return body, [], 0
     with closing(open_index(view)) as db:
         _validate_index(db)

@@ -54,7 +54,7 @@ def _date_axes(grid: dict, table: dict, sheet: dict) -> tuple[int, dict]:
     A general-format number alone is never sufficient evidence of a date.
     Source filenames and sheet names are supporting metadata, never values.
     """
-    for row in range(table["row_start"], min(table["row_start"] + 3, table["row_end"] + 1)):
+    for row in range(table["row_start"], min(table["row_start"] + 24, table["row_end"] + 1)):
         axes = {}
         for column in range(table["column_start"], table["column_end"] + 1):
             cell = grid.get((row, column), {})
@@ -80,7 +80,7 @@ def _date_axes(grid: dict, table: dict, sheet: dict) -> tuple[int, dict]:
                     "coordinate": cell.get("coordinate"),
                     "status": "formatted_date" if explicit else "candidate",
                     "evidence": evidence}
-        if len(axes) >= 2:
+        if len(axes) >= 2 or (axes and all(item["status"] == "formatted_date" for item in axes.values())):
             return row, axes
     return 0, {}
 
@@ -125,6 +125,7 @@ def project_table(connection: sqlite3.Connection, table: dict, sheet: dict,
     rows = [{"row": r, "cells": [{"column": c, "coordinate": coordinate(r, c),
         "raw_value": grid.get((r, c), {}).get("raw_value"),
         "value": _value(grid.get((r, c), {})),
+        "read_only": bool(grid.get((r, c), {}).get("date_candidate") or grid.get((r,c), {}).get("formula")),
         "formula": grid.get((r, c), {}).get("formula"),
         "cached_value": grid.get((r, c), {}).get("cached_value"),
         "number_format": grid.get((r, c), {}).get("number_format"),
@@ -227,7 +228,12 @@ def read_table_data(pub: Path, index: dict) -> dict | None:
     if not (pub / "sources/registry.json").is_file():
         return None
     registry = load_json_artifact(lambda name: (pub / name).read_bytes(), "sources/registry.json")
-    source = next((s for s in registry.get("sources", []) if table_id in s.get("table_ids", [])), None)
+    sources = [s for s in registry.get("sources", []) if table_id in s.get("table_ids", [])]
+    if len(sources) > 1:
+        sources = [s for s in sources if scope.get("source_id") in (s.get("source_id"),s.get("document_id"))]
+        if len(sources) != 1:
+            raise ValueError("TABLE_SOURCE_OWNER_AMBIGUOUS")
+    source = sources[0] if sources else None
     if not source or not source.get("tables"):
         return None
     expected_owner = str(scope.get("source_id") or "")
@@ -242,13 +248,18 @@ def read_table_data(pub: Path, index: dict) -> dict | None:
     expected = entry.get("sha256") if isinstance(entry, dict) else entry
     if not expected or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
         raise ValueError("TABLE_ARTIFACT_HASH_MISMATCH")
-    with sqlite3.connect("file:{}?mode=ro&immutable=1".format(path), uri=True) as conn:
+    from contextlib import closing
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
         conn.row_factory = sqlite3.Row
         sheets = [dict(s) for s in conn.execute("SELECT * FROM sheets ORDER BY order_index")]
         remaining = MAX_CELLS
-        for sheet in sheets:
+        selected = conn.execute("SELECT sheet_id FROM logical_tables WHERE table_id=?", (table_id,)).fetchone()
+        if selected is None:
+            return None
+        for sheet in sorted(sheets, key=lambda s: s["sheet_id"] != selected[0]):
             sheet["tables"] = []
-            for row in conn.execute("SELECT * FROM logical_tables WHERE sheet_id=? ORDER BY ordinal", (sheet["sheet_id"],)):
+            for row in conn.execute("SELECT * FROM logical_tables WHERE sheet_id=? ORDER BY table_id<>?, ordinal",
+                                    (sheet["sheet_id"], table_id)):
                 if remaining <= 0:
                     sheet["truncated"] = True
                     continue

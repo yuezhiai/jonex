@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import time
+from collections import OrderedDict
 from typing import Any
 
 from jonex_core.capability.base import BaseCapability
@@ -169,6 +170,30 @@ def _normalize_task_status(task: dict) -> dict:
     return t
 
 
+def _reader_outline(outline, pages):
+    """Limit the reader tree to its actual catalog without altering the version."""
+    if not isinstance(outline, dict):
+        return outline
+    allowed = {page["path"] for page in pages}
+    covered = set()
+
+    def visit(nodes):
+        result = []
+        for node in nodes:
+            entries = [entry for entry in node.get("entries", []) if entry.get("path") in allowed]
+            children = visit(node.get("children", []))
+            # An intentionally empty folder must still be editable. The
+            # compiler's fallback containing only internal pages is omitted.
+            if not entries and not children and (node.get("entries") or node.get("children")):
+                continue
+            covered.update(entry["path"] for entry in entries)
+            result.append({**node, "children": children, "entries": entries})
+        return result
+
+    topics = visit(outline.get("topics", []))
+    return {**outline, "topics": topics, "page_count": len(allowed), "covered_count": len(covered)}
+
+
 def _as_int(value) -> int:
     """[jonex] 宽松取非负整数（引擎计数/耗时缺失时归 0，不抛错）。"""
     try:
@@ -243,7 +268,7 @@ _ACTIONS = {
     # [jonex] 阅读侧：反向链接（链入本页）与 claim 级溯源审计
     "get_wiki_backlinks", "get_wiki_claims",
     # [jonex] Wiki 阅读目录（读/起草/调整，目录功能下沉到引擎）
-    "list_wiki_outline", "draft_wiki_outline", "adjust_wiki_outline",
+    "list_wiki_outline", "preview_wiki_composition", "draft_wiki_outline", "adjust_wiki_outline",
     # [jonex] 编译前预检：本库哪些产物需要重新解析（只读，供平台在派编译之前拦住）
     "parse_status", "query_graph", "query_resources", "scenario",
 }
@@ -257,6 +282,7 @@ def _project_query_result(result: dict, task_id: str, want_trace: bool) -> dict:
     }
     out.update({key: result[key] for key in
                 ("incomplete", "stop_reason", "failure_class") if key in result})
+    out["bundle_sha"]=result.get("bundle_sha")
     if 'source_document_ids' in result:
         scope = result['source_document_ids']
         # The Bundle scope is all-or-nothing: a malformed or oversized value
@@ -283,6 +309,13 @@ def _project_query_result(result: dict, task_id: str, want_trace: bool) -> dict:
     out["token_usage"] = {str(k): v for k, v in usage.items()
                           if isinstance(v, int) and not isinstance(v, bool) and v >= 0}
     config = result.get("config") or {}
+    # This engine path returns verified current quotes before any model call.
+    # Missing or projected counters cannot prove zero usage.
+    if (config.get("query_backend") == "claims_evidence"
+            and result.get("incomplete_reason") == "pending_review"
+            and type(result.get("model_calls")) is int and result["model_calls"] == 0
+            and not usage):
+        out["token_usage"] = {"total_tokens": 0, "model_calls": 0}
     out["full_table_ids"] = [str(v)[:200] for v in
                               (config.get("full_table_ids") or [])[:100]]
     if want_trace:
@@ -309,6 +342,10 @@ class JonexWikiCapability(BaseCapability):
     def __init__(self):
         super().__init__()
         self._app = None
+        # [perf] wiki-contents 页面树投影缓存：key=(tenant,kb,document_id,bundle_sha)，
+        # 值只读复用；有界 LRU 防止多库切换无限增长。可见性守卫仍每次经 app.list_pages 执行。
+        self._contents_cache: OrderedDict[tuple, dict] = OrderedDict()
+        self._contents_cache_limit = 8
 
     def _build_metadata(self) -> CapabilityMetadata:
         return CapabilityMetadata(
@@ -378,6 +415,8 @@ class JonexWikiCapability(BaseCapability):
             # 审计视图必须限定范围（按页面或按来源文档），否则一次全库 claim 没意义
             return bool(str(data.get("path") or "").strip()
                         or str(data.get("document_id") or "").strip())
+        if action == "preview_wiki_composition":
+            return isinstance(data.get("request"), dict) and isinstance(data["request"].get("composition"), dict)
         if action == "adjust_wiki_outline":
             return bool(str(data.get("instruction") or "").strip())
         if action in ("get_compile_status", "cancel_task"):
@@ -544,10 +583,25 @@ class JonexWikiCapability(BaseCapability):
                                           _as_int(data.get("limit")) or _MAX_CLAIMS_PER_QUERY)
         if action == "list_wiki_outline":
             bundle_sha = str(data.get("bundle_sha") or "")
-            result = await app.get_outline(tenant_id, kb_id, str(data.get("document_id") or ""),
-                                           **({"bundle_sha": bundle_sha} if bundle_sha else {}))
+            view = str(data.get("view") or "")
+            from contextlib import nullcontext
+            from jonex_wiki.domain.outline.reader_projection import article_directory
+
+            projection = (article_directory(tenant_id, kb_id, bundle_sha)
+                          if view in ("reader", "editor_base") else nullcontext())
+            with projection:
+                result = await app.get_outline(tenant_id, kb_id, str(data.get("document_id") or ""),
+                                               **({"bundle_sha": bundle_sha} if bundle_sha else {}),
+                                               **({"view": view} if view and view != "editor_base" else {}))
+            if view == "editor_base":
+                # Save and publish compare the same visible directory and pinned SHA.
+                return {"outline": result.get("outline"), "base_revision": result.get("bundle_sha")}
+            if view == "reader" and result.get("source") == "authored":
+                result["outline"] = _reader_outline(result.get("outline"), result["pages"])
             result["base_revision"] = result.get("bundle_sha")
             return result
+        if action == "preview_wiki_composition":
+            return await app.preview_composition(tenant_id, kb_id, data["request"])
         if action == "draft_wiki_outline":
             return await app.draft_outline(
                 tenant_id, kb_id, _outline_request(data), user_id=data.get("user_id"))
@@ -667,6 +721,14 @@ class JonexWikiCapability(BaseCapability):
         """
         pages_res = await app.list_pages(tenant_id, kb_id)
         pages = (pages_res or {}).get("pages", []) or []
+        layout = getattr(app, "layout", None)
+        published = layout.resolve_published(tenant_id, kb_id) if layout is not None else None
+        cache_key = (tenant_id, kb_id, document_id or "", published.name if published is not None else "")
+        if published is not None:
+            cached = self._contents_cache.get(cache_key)
+            if cached is not None:
+                self._contents_cache.move_to_end(cache_key)
+                return cached
         doc_slug = hashlib.sha256(document_id.encode("utf-8")).hexdigest()[:16] if document_id else None
         # [jonex] claim→document 归属映射只在**文档级过滤**时有用；KB 级请求
         # （document_id 为空，正是检索侧溯源与资产 tab 的调用形态）拿它没有
@@ -695,12 +757,18 @@ class JonexWikiCapability(BaseCapability):
                 "type": ptype,
                 "description": str(p.get("description") or ""),
             })
-        return {
+        result = {
             "summaries": grouped["summaries"],
             "concepts": grouped["concepts"],
             "entities": grouped["entities"],
             "document_id": document_id,
         }
+        if published is not None:
+            self._contents_cache[cache_key] = result
+            self._contents_cache.move_to_end(cache_key)
+            while len(self._contents_cache) > self._contents_cache_limit:
+                self._contents_cache.popitem(last=False)
+        return result
 
     async def _count_wiki_pages(self, app, tenant_id: str, kb_id: str) -> dict:
         """[jonex] 只返回三类页数（OpenKB 词汇），不构造页面对象。
@@ -886,6 +954,11 @@ class JonexWikiCapability(BaseCapability):
         scope = (tenant_id, kb_id)
         operation = data.get("operation")
         revision = str(data.get("bundle_sha") or "")
+        if operation == "guide":
+            from .guided_review import preview_guide
+            return await preview_guide(app, scope, revision, data.get("options") or {})
+        if operation=="reviews":
+            return await app.review_authored(*scope, options=data.get("options") or {},preview=data.get("preview"))
         if operation == "versions":
             return await app.authored_versions(*scope)
         if operation == "article":
@@ -901,7 +974,22 @@ class JonexWikiCapability(BaseCapability):
         if operation == "preview":
             return await app.preview_authored(*scope, str(data.get("path") or ""),
                                               str(data.get("body") or ""), bundle_sha=revision)
+        if operation == "prepare":
+            from jonex_wiki.domain.reading.authored_publication import prepare_authored
+            return await prepare_authored(app, *scope, data.get("payload"))
+        if operation == "preparation_status":
+            from jonex_wiki.domain.reading.authored_publication import preparation_status
+            return await preparation_status(app, *scope, (data.get("payload") or {}).get("batch_id"))
         if operation == "publish":
+            payload = data.get("payload") or {}
+            if payload.get("outline") is not None:
+                from jonex_wiki.domain.outline.reader_projection import article_directory
+                from .reader_pages import inherit_plain_pages
+
+                with article_directory(*scope, payload.get("base_bundle_sha")):
+                    published = await app.publish_authored(*scope, payload)
+                inherit_plain_pages(app, *scope, published)
+                return published
             return await app.publish_authored(*scope, data.get("payload"))
         if operation == "restore":
             return await app.restore_authored(*scope, revision, expected_current=str(data.get("expected_current") or ""))
@@ -937,7 +1025,8 @@ class JonexWikiCapability(BaseCapability):
         else:
             raise ValidationError(f"无效页面路径: {path}")
 
-        res = await app.read_page(tenant_id, kb_id, engine_path, **({"bundle_sha": bundle_sha} if bundle_sha else {}))
+        from .reader_pages import read_pinned_article
+        res = await read_pinned_article(app, tenant_id, kb_id, engine_path, bundle_sha)
         index = res.get("index") or {}
         page = res.get("page") or {}
         source_links = res.get("source_links")
@@ -1011,6 +1100,8 @@ class JonexWikiCapability(BaseCapability):
             "source_links": source_links if isinstance(source_links, dict) else {},
             "content": res.get("body") or "",
             "table_data": res.get("table_data"),
+            "article_tables": res.get("article_tables", []),
+            "protected_documents": res.get("protected_documents", []),
         }
 
     async def _get_backlinks(self, app, tenant_id: str, kb_id: str, path: str,

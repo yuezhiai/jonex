@@ -55,7 +55,12 @@ async def restore_publication(app, tenant_id, kb_id, bundle_sha, expected_curren
         if previous is None or previous.name != bundle_sha:
             raise NotFoundError("该版本已不在可恢复的两次发布内")
 
-        from jonex_wiki.domain.source_visibility import ensure_sources_visible
+        from jonex_wiki.domain.source_visibility import ensure_sources_visible, ensure_current_facts
+        # Only an explicit, compare-and-swap restore may undo a newer
+        # editorial decision. Ordinary reads, old links and unguarded legacy
+        # callers must still reject superseded knowledge.
+        if not expected_current:
+            ensure_current_facts(layout, tenant_id, kb_id, previous)
         async with app.session_factory() as session:
             check_backend = getattr(app, "_require_no_mixed_compile", None)
             if check_backend is not None:
@@ -79,12 +84,17 @@ async def restore_publication(app, tenant_id, kb_id, bundle_sha, expected_curren
             if (view.tenant_id, view.context_id, view.manifest_hash) != (tenant_id, kb_id, bundle_sha):
                 raise ValueError("版本归属或哈希不匹配")
             view.verify_integrity()
+            from jonex_wiki.domain.reading.authored_edits import metadata
+            metadata(view)  # also validate the private editorial state
 
         try:
             await asyncio.to_thread(validate_target)
         except (OSError, ValueError, KeyError) as exc:
             raise ValidationError("版本完整性校验失败") from exc
-        layout.activate_version(tenant_id, kb_id, bundle_sha)
+        try:
+            layout.activate_version(tenant_id, kb_id, bundle_sha, expected_parent=current.name)
+        except FileExistsError as exc:
+            raise ConflictError("校验期间已有新版本生效，请刷新后重新选择") from exc
         try:
             await asyncio.to_thread(layout.prune_versions, tenant_id, kb_id, 1, pins)
         except OSError:

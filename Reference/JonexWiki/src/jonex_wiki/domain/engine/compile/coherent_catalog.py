@@ -7,13 +7,15 @@ never entity identity. Every located object has its own content revision.
 from __future__ import annotations
 
 from contextlib import closing
+from collections.abc import Mapping
 from functools import cache
 import hashlib
-from itertools import chain
+from itertools import chain, islice
 import json
 from pathlib import Path
 import re
 import sqlite3
+import zlib
 import tempfile
 
 from jonex_wiki.domain.engine.compile.material_aggregation import build_index, encoded,fts_text
@@ -93,14 +95,62 @@ def add_object(db, kind, oid, revision, title, sources, *, parent=None, path=Non
 
 
 def build_core(*, scope, snapshots, corpus, records, relations, source_paths,
-               attachments, articles=(), producer=None,archive=None):
+               attachments, articles=(), producer=None,archive=None, private_file=False,
+               catalog_directory=None, previous_source=None, record_fingerprints=None, projection=None):
     """Build only from source-derived inputs; no questions or reviewer fields."""
-    with tempfile.TemporaryDirectory(prefix='wiki-catalog-') as directory:
+    cache_root = Path(catalog_directory) if catalog_directory is not None else None
+    if cache_root is not None and (cache_root.is_symlink() or not cache_root.is_dir()):
+        cache_root = None
+    try:
+        build_directory = tempfile.TemporaryDirectory(prefix='wiki-catalog-', dir=cache_root)
+    except OSError:
+        if cache_root is None:
+            raise
+        cache_root = None
+        build_directory = tempfile.TemporaryDirectory(prefix='wiki-catalog-')
+    with build_directory as directory:
         file = Path(directory)/PATH
-        record_values = [r.model_dump() if hasattr(r, 'model_dump') else r for r in records]
-        build_index(sorted(record_values, key=lambda r: r['record_id']), file, scope=scope)
-        with sqlite3.connect(file) as db:
-            db.executescript('''
+        from jonex_wiki.kernel.telemetry import current_runtime_telemetry, telemetry_stage
+        from .catalog_partitions import Segments, value
+        from jonex_wiki.domain.engine.query.retrieval import page_source_ids_from_markdown
+
+        recorder = current_runtime_telemetry()
+        pages = {}
+        for path, entry in sorted(corpus.page_index.items()):
+            metadata = entry.scope or {}
+            if metadata.get('reading_role') != 'article':
+                continue
+            sids = metadata.get('source_ids') or page_source_ids_from_markdown(corpus.files[path])
+            sid = next((s for s in sids if s in snapshots), None)
+            if sid is not None:
+                pages.setdefault(sid, []).append((path, entry))
+        segments = None
+        if (cache_root is not None and not articles
+                and all(scope.get(k) and scope[k] != '__unscoped__' for k in ('tenant', 'kb', 'publication'))
+                and attachments.keys() <= snapshots.keys()):
+            with telemetry_stage(recorder, "catalog_partition_plan"):
+                segments = Segments(catalog_directory, file, scope, (RULE, CONTEXT_RULE),
+                    snapshots, source_paths, pages, attachments, archive or {}, records, relations, previous_source,
+                    record_fingerprints)
+
+        if segments and projection is not None:
+            projection.bind(segments)
+
+        def changed_records():
+            return segments.records() if segments else map(value, records)
+
+        with telemetry_stage(recorder, "catalog_fact_index"):
+            if not segments:
+                ordered = sorted(records, key=lambda r: r.record_id if hasattr(r, 'record_id') else r['record_id'])
+                build_index(ordered, file, scope=scope)
+            else:
+                if not segments.old:
+                    build_index((), file, scope=scope)
+                with closing(sqlite3.connect(file)) as facts, facts:
+                    segments.write_records(facts)
+        with closing(sqlite3.connect(file)) as db, db:
+            if not segments or not segments.old:
+                db.executescript('''
                 CREATE TABLE objects(ordinal INTEGER PRIMARY KEY,kind TEXT,id TEXT,revision TEXT,parent TEXT,
                     title TEXT,path TEXT,source_ids TEXT,payload TEXT,capabilities TEXT,status TEXT,UNIQUE(kind,id));
                 CREATE INDEX object_parent ON objects(parent,ordinal);
@@ -164,12 +214,16 @@ def build_core(*, scope, snapshots, corpus, records, relations, source_paths,
                 CREATE TABLE identity_binding_sources(occurrence TEXT,group_no INTEGER,source_id TEXT,
                     PRIMARY KEY(occurrence,group_no,source_id));
             ''')
+                db.execute('CREATE INDEX legacy_by_record ON legacy_claims(record_id)')
+            previous_max, = db.execute("SELECT COALESCE(MAX(ordinal),0) FROM objects").fetchone()
             db.executemany('INSERT INTO meta VALUES(?,?)', [('catalog_rule', RULE), ('context_rule',CONTEXT_RULE),
                 ('producer', encoded(portable(producer or {})))])
             source_hashes = {}
             for sid, snap in sorted(snapshots.items()):
                 text = snap['text']; revision = hashlib.sha256(text.encode()).hexdigest()
                 source_hashes[sid] = revision
+                if segments and sid not in segments.sources:
+                    continue
                 metadata = portable(snap.get('source_metadata') or {})
                 title = metadata.get('source_name') or sid
                 source = {k: portable(v) for k, v in snap.items() if k not in ('text', 'passage_starts')}
@@ -177,15 +231,14 @@ def build_core(*, scope, snapshots, corpus, records, relations, source_paths,
                 add_object(db, 'source', sid, revision, title, [sid], path=source_paths[sid], payload=source,
                            capabilities=['open', 'children', 'resources'], status='available' if text else 'partial')
                 index_source_pages(db,sid,text,snap.get('source_metadata') or {},revision)
-            for path, entry in sorted(corpus.page_index.items()):
+            dirty_pages = ((sid, path, entry) for sid, group in pages.items()
+                           if not segments or sid in segments.sources for path, entry in group)
+            last_source = None
+            for sid, path, entry in dirty_pages:
+                if segments and last_source != sid:
+                    db.commit()  # close the previous source's FTS5 segment
+                    last_source = sid
                 metadata = entry.scope or {}
-                if metadata.get('reading_role') != 'article':
-                    continue
-                from jonex_wiki.domain.engine.query.retrieval import page_source_ids_from_markdown
-                sids = metadata.get('source_ids') or page_source_ids_from_markdown(corpus.files[path])
-                sid = next((s for s in sids if s in snapshots), None)
-                if sid is None:
-                    continue
                 text = snapshots[sid]['text']; a, b = metadata.get('article_start'), metadata.get('article_end')
                 if type(a) is not int or type(b) is not int or not 0 <= a < b <= len(text):
                     raise ValueError('CATALOG_UNIT_RANGE_INVALID:'+path)
@@ -213,8 +266,13 @@ def build_core(*, scope, snapshots, corpus, records, relations, source_paths,
                 db.execute('INSERT INTO dependencies VALUES(?,?,?,?,?,?)', ('unit', uid, 'source', sid, source_rev, 'locator'))
                 db.execute('INSERT INTO placements VALUES(?,?,?,?,?,?,?)',
                            (aid, uid, 'unit', uid, 'body', 'original continuous source section', 'exact_original_range'))
-            index_context(db,record_values,snapshots,archive or {},source_hashes)
-            groups = db.execute('SELECT DISTINCT parent FROM objects WHERE kind=? ORDER BY parent', ('unit',)).fetchall()
+            with telemetry_stage(recorder, "catalog_evidence_locations"):
+                relevant = archive or {}
+                if segments:
+                    wanted = {span.get('passage_id') for r in changed_records() for span in r.get('source_spans') or ()}
+                    relevant = {pid: relevant[pid] for pid in wanted if pid in relevant}
+                index_context(db,changed_records(),snapshots,relevant,source_hashes)
+            groups = db.execute('SELECT DISTINCT parent FROM objects WHERE kind=? AND ordinal>? ORDER BY parent', ('unit',previous_max)).fetchall()
             for aid, in groups:
                 rows = db.execute('SELECT id,title,source_ids,revision,payload FROM objects WHERE kind=? AND parent=? ORDER BY ordinal', ('unit', aid)).fetchall()
                 sids = sorted({sid for row in rows for sid in json.loads(row[2])})
@@ -229,24 +287,28 @@ def build_core(*, scope, snapshots, corpus, records, relations, source_paths,
                 db.execute('INSERT INTO collection_predicates VALUES(?,?,?)', (aid, encoded(predicate), digest(predicate)))
                 for row in rows:
                     db.execute('INSERT INTO dependencies VALUES(?,?,?,?,?,?)', ('article', aid, 'unit', row[0], row[3], 'body'))
-            for record in record_values:
+            for record in changed_records():
                 for display in record.get('displays') or []:
                     db.execute('INSERT OR IGNORE INTO legacy_claims VALUES(?,?,?)',
                                (display['claim_id'], display['page_path'], record['record_id']))
             occurrence_sources={n['entity_id']:n['source_id'] for n in relations.get('entities',[])}
-            for binding in relations.get('identity_bindings', []):
+            for binding in (relations.get('identity_bindings', []) if not segments or segments.bindings else ()):
                 db.execute('INSERT INTO identity_bindings VALUES(?,?,?)', (binding['occurrence_id'], binding['entity_id'], encoded(binding)))
                 fallback=sorted({binding['evidence']['source_id'],occurrence_sources.get(binding['occurrence_id'],binding['evidence']['source_id'])})
                 for no,sources in enumerate(binding.get('source_groups') or [fallback]):
                     db.execute('INSERT INTO identity_binding_groups VALUES(?,?)',(binding['occurrence_id'],no))
                     db.executemany('INSERT INTO identity_binding_sources VALUES(?,?,?)',[(binding['occurrence_id'],no,sid) for sid in sources])
             for node in [*relations.get('entities', []), *relations.get('article_entities', [])]:
+                if segments and 'entity:' + node['entity_id'] not in segments.graph:
+                    continue
                 sid = node['source_id']
                 sources=node.get('source_ids') or [sid]
                 groups=[[a['evidence']['source_id']] for a in node.get('evidence_alternatives',[])] or [sources]
                 add_object(db, 'entity', node['entity_id'], digest(node), node['label'], sources,
                            payload=node, body=node['label'], capabilities=['open', 'follow'],support_groups=groups)
             for relation in relations.get('relations', []):
+                if segments and 'relation:' + relation['relation_id'] not in segments.graph:
+                    continue
                 sid = relation['source_id']
                 if sid not in snapshots:
                     raise ValueError('CATALOG_RELATION_SOURCE_UNKNOWN')
@@ -257,6 +319,8 @@ def build_core(*, scope, snapshots, corpus, records, relations, source_paths,
                 add_object(db, 'relation', relation['relation_id'], digest(relation), relation['predicate'], relation.get('source_ids') or [sid],
                            payload=relation, body=ref['excerpt'],status=relation.get('support_status','unknown'))
             for sid, attachment in sorted(attachments.items()):
+                if segments and sid not in segments.sources:
+                    continue
                 for table in attachment.get('tables_inventory', []):
                     tid = table['table_id']; payload = {**{k:v for k,v in table.items() if k!='printed_text'}, 'source_id': sid, 'tables_path': attachment['tables'],
                         'tables_sha256':attachment.get('tables_sha256')}
@@ -266,11 +330,35 @@ def build_core(*, scope, snapshots, corpus, records, relations, source_paths,
                     display = title+' · '+str(table.get('sheet_id', ''))+' '+str(table.get('cell_range') or '')
                     add_object(db, 'table', tid, digest(payload), display, [sid], parent=sid, payload=payload,
                                body=title+'\n'+table.get('printed_text',''), capabilities=['read_file'])
-            bind_native_tables(db,snapshots,attachments,source_hashes)
+            changed = snapshots if not segments else {s: snapshots[s] for s in segments.sources if s in snapshots}
+            bind_native_tables(db,changed,attachments,source_hashes)
             add_articles(db, articles)
-            refresh_sources(db)
+            db.execute('INSERT INTO object_sources SELECT o.ordinal,j.value FROM objects o,json_each(o.source_ids) j '
+                       'WHERE o.ordinal>?', (previous_max,))
+            if not any(row.get("tables") or row.get("tables_inventory") for row in attachments.values()):
+                revisions = sorted(source_hashes.items())
+                db.execute("INSERT OR REPLACE INTO meta VALUES('native_cells_index',?)",
+                           (_native_signature(revisions),))
             coverage = coverage_summary(db)
             db.execute('INSERT INTO meta VALUES(?,?)', ('catalog_coverage', encoded(coverage)))
+        if private_file:
+            # Transfer ownership out of the build directory. Staging consumes
+            # the result by rename, after the reading projections have read it.
+            from jonex_wiki.kernel.ports import RevisionFileArtifact
+            with tempfile.NamedTemporaryFile(prefix="wiki-catalog-", suffix=".sqlite", dir=cache_root, delete=False) as temp:
+                private_path = Path(temp.name)
+            try:
+                file.replace(private_path)
+                if segments:
+                    with telemetry_stage(recorder, "catalog_checkpoint"):
+                        segments.save(private_path)
+                return RevisionFileArtifact.from_file(PATH, private_path), coverage
+            except BaseException:
+                private_path.unlink(missing_ok=True)
+                raise
+        if segments:
+            with telemetry_stage(recorder, "catalog_checkpoint"):
+                segments.save(file)
         return file.read_bytes(), coverage
 
 
@@ -404,20 +492,25 @@ def render_article_section(section, paths, resources, prefix):
     return body,spans
 
 
-def article_files(articles, catalog):
+def article_files(articles, catalog, *, cache_directory=None, scope=None, source_versions=None, projection=None):
     """Human-readable projections; the scoped catalog remains authoritative.
 
     These files deliberately stay outside legacy fact pages: synthesized prose
     is an orientation layer, not a new original-source citation.
     """
     with tempfile.TemporaryDirectory(prefix='wiki-article-projection-') as directory:
-        path=Path(directory)/PATH;path.write_bytes(catalog)
+        if isinstance(catalog, Path):
+            path = catalog
+        else:
+            path = Path(directory) / PATH
+            path.write_bytes(catalog)
         with sqlite3.connect(path) as db:
             from .relation_reading_projection import reading_files
             tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')")}
             has_relation_reading={'objects','units','records','record_locations','record_units','catalog_relations'} <= tables
             if has_relation_reading:
-                yield from reading_files(db)
+                yield from reading_files(db, cache_directory=cache_directory, scope=scope, source_versions=source_versions,
+                                         projection=projection)
             paths={uid:target for uid,target in db.execute("SELECT id,path FROM objects WHERE kind='unit'")}
             source_rows=list(db.execute("SELECT id,title,payload FROM objects WHERE kind='source'"))
             sources={sid:json.loads(payload) for sid,_,payload in source_rows}
@@ -501,6 +594,8 @@ def index_context(db,records,snapshots,archive,source_hashes):
     empty_source_revision = hashlib.sha256(b'').hexdigest()
     passage_hashes = {}
     unit_ids_by_path = None
+    widths = dict(db.execute(
+        "SELECT source_id, max(end_char-start_char) FROM units GROUP BY source_id"))
 
     @cache
     def article_lead(source_id, article_key):
@@ -508,6 +603,32 @@ def index_context(db,records,snapshots,archive,source_hashes):
             'SELECT id,start_char,end_char FROM units WHERE source_id=? AND article_key=? '
             'ORDER BY start_char LIMIT 1', (source_id,article_key)
         ).fetchone()
+
+    # Task identities, payloads and reference targets depend on the unit,
+    # not the number of records pointing into it. Keep only this compile's
+    # referenced units. Insert tasks in first-occurrence order as before.
+    reference_tasks = {}
+    introduction_tasks = {}
+
+    def unit_references(uid, raw):
+        nonlocal unit_ids_by_path
+        if uid in reference_tasks:
+            return reference_tasks[uid]
+        tasks = []
+        for ref in json.loads(raw):
+            target = None
+            if ref.get('status') == 'resolved' and ref.get('target'):
+                if unit_ids_by_path is None:
+                    unit_ids_by_path = dict(db.execute("SELECT path,id FROM objects WHERE kind='unit'"))
+                target = unit_ids_by_path.get('wiki/' + ref['target'])
+            task = object_id('context', uid, 'explicit_reference', target or ref.get('mention'), ref.get('status'))
+            reason = encoded(ref)
+            db.execute('INSERT OR IGNORE INTO context_tasks VALUES(?,?,?,?,?,?,?,?,?)',
+                       (task, '', uid, 'explicit_reference', target or '', 1,
+                        'context_available' if target else 'unresolved', 'explicit_reference_in_same_source', reason))
+            tasks.append((task, reason))
+        reference_tasks[uid] = tasks
+        return tasks
 
     for record in records:
         rid=record['record_id']
@@ -534,8 +655,12 @@ def index_context(db,records,snapshots,archive,source_hashes):
                     (task,rid,'','source_location','',1,'unresolved','no_unique_or_verified_passage_mapping',encoded({'source_id':sid})))
                 db.execute('INSERT OR IGNORE INTO context_members VALUES(?,?,?)',(rid,task,'unresolved_source_location'))
                 continue
+            # Any overlapping unit must end strictly after start. Subtracting
+            # its source's maximum width gives an exact indexed lower bound,
+            # even with long or nested units. Retain the true end predicate.
             units=db.execute('SELECT id,article_key,context_refs FROM units '
-                'WHERE source_id=? AND start_char<? AND end_char>? ORDER BY start_char',(sid,end,start)).fetchall()
+                'WHERE source_id=? AND start_char>? AND start_char<? AND end_char>? ORDER BY start_char',
+                (sid, start - (widths.get(sid) or 0), end, start)).fetchall()
             for uid,article_key,context_refs in units:
                 db.execute('INSERT OR IGNORE INTO record_units VALUES(?,?,?)',(rid,ordinal,uid))
                 db.execute('INSERT OR IGNORE INTO record_topics VALUES(?,?,?,?)',
@@ -543,27 +668,22 @@ def index_context(db,records,snapshots,archive,source_hashes):
                 lead=article_lead(sid, article_key)
                 if lead and (record.get('unbound') or start>lead[1]):
                     lead_unit,lead_start,lead_end=lead
-                    intro_end=source.find('\n\n',lead_start,lead_end)
-                    if intro_end<0:intro_end=lead_end
-                    task=object_id('context',uid,'original_lead',lead_unit)
-                    db.execute('INSERT OR IGNORE INTO context_tasks VALUES(?,?,?,?,?,?,?,?,?)',
-                        (task,'',uid,'original_lead',lead_unit,1,'context_available',
-                         'same_original_article_boundary',encoded({'semantic_resolution':'not_assessed',
-                         'intro_range':[lead_start,intro_end]})))
+                    if uid not in introduction_tasks:
+                        intro_end=source.find('\n\n',lead_start,lead_end)
+                        if intro_end<0:intro_end=lead_end
+                        task=object_id('context',uid,'original_lead',lead_unit)
+                        db.execute('INSERT OR IGNORE INTO context_tasks VALUES(?,?,?,?,?,?,?,?,?)',
+                            (task,'',uid,'original_lead',lead_unit,1,'context_available',
+                             'same_original_article_boundary',encoded({'semantic_resolution':'not_assessed',
+                             'intro_range':[lead_start,intro_end]})))
+                        introduction_tasks[uid] = task
+                    task = introduction_tasks[uid]
                     db.execute('INSERT OR IGNORE INTO context_members VALUES(?,?,?)',(rid,task,encoded({'unbound':record.get('unbound') or [],
                         'reason':'stored gap or source hit follows its owning article/section introduction'})))
-                for ref in json.loads(context_refs):
-                    target=None
-                    if ref.get('status')=='resolved' and ref.get('target'):
-                        if unit_ids_by_path is None:
-                            # Source units stay fixed for the entire context binding phase.
-                            unit_ids_by_path = dict(db.execute("SELECT path,id FROM objects WHERE kind='unit'"))
-                        target=unit_ids_by_path.get('wiki/'+ref['target'])
-                    task=object_id('context',uid,'explicit_reference',target or ref.get('mention'),ref.get('status'))
-                    db.execute('INSERT OR IGNORE INTO context_tasks VALUES(?,?,?,?,?,?,?,?,?)',
-                        (task,'',uid,'explicit_reference',target or '',1,'context_available' if target else 'unresolved',
-                         'explicit_reference_in_same_source',encoded(ref)))
-                    db.execute('INSERT OR IGNORE INTO context_members VALUES(?,?,?)',(rid,task,encoded(ref)))
+                refs = unit_references(uid, context_refs)
+                if refs:
+                    db.executemany('INSERT OR IGNORE INTO context_members VALUES(?,?,?)',
+                                   ((rid, key, reason) for key, reason in refs))
 
 
 def refresh_sources(db):
@@ -617,6 +737,9 @@ def enrich_resources(publication):
     """Finish the private candidate after the existing native media builder."""
     publication = Path(publication)
     with sqlite3.connect(publication/PATH) as db:
+        # build_core already indexed every existing object, including restored
+        # partitions. Enrichment only appends media and never reassigns owners.
+        previous_max = db.execute('SELECT COALESCE(MAX(ordinal),0) FROM objects').fetchone()[0]
         media = publication/'query/media_catalog.json'
         if media.is_file():
             source_texts={}
@@ -658,14 +781,139 @@ def enrich_resources(publication):
                                     'source image text location; semantic association unverified'))
         bind_native_observations(db,publication)
         index_native_cells(db,publication)
-        refresh_sources(db)
+        db.execute('INSERT INTO object_sources SELECT o.ordinal,j.value FROM objects o,json_each(o.source_ids) j '
+                   'WHERE o.ordinal>?', (previous_max,))
         coverage = coverage_summary(db)
         db.execute('UPDATE meta SET value=? WHERE key=?', (encoded(coverage), 'catalog_coverage'))
     (publication/COVERAGE).write_text(encoded(coverage))
     return coverage
 
 
-def index_authored_articles(path, registered_files, overlays, *, rebuild=False):
+def _legacy_article_index(db, existing, previous, vacant, articles):
+    """Prove an old contentless index can lose one row without stale postings."""
+    if not vacant or vacant not in existing or set(previous) != {vacant}:
+        return False
+    titles = {target: title for target, title, _ in articles}
+    if titles != dict(db.execute("SELECT path,title FROM authored_articles")):
+        return False
+    if db.execute("SELECT 1 FROM block_placements WHERE article LIKE 'articles/authored/%' LIMIT 1").fetchone():
+        return False
+    try:
+        if set(existing.values()) != {n for n, in db.execute("SELECT rowid FROM authored_search")}:
+            return False
+        # A delete on contentless FTS5 is valid only for exactly the original
+        # postings. Compare a one-row shadow index before reusing anything.
+        db.execute("CREATE VIRTUAL TABLE temp.expected USING fts5(title, body, "
+                   "content='', tokenize='unicode61 remove_diacritics 2')")
+        text = (fts_text(titles[vacant]), fts_text(previous[vacant]))
+        db.execute("INSERT INTO temp.expected VALUES(?,?)", text)
+        db.execute("CREATE VIRTUAL TABLE temp.prior_vocab USING fts5vocab(main, authored_search, instance)")
+        db.execute("CREATE VIRTUAL TABLE temp.expected_vocab USING fts5vocab(temp, expected, instance)")
+        old = db.execute("SELECT term,col,offset FROM prior_vocab WHERE doc=? ORDER BY term,col,offset",
+                         (existing[vacant],))
+        new = db.execute("SELECT term,col,offset FROM expected_vocab ORDER BY term,col,offset")
+        from itertools import zip_longest
+        return text if all(a == b for a, b in zip_longest(old, new)) else False
+    except sqlite3.OperationalError:
+        # A legacy SQLite build may lack fts5vocab. Rebuild in that case.
+        return False
+
+
+def _source_owners(db, registered_files):
+    owners = {}
+    for target, sources in db.execute(
+        """SELECT CASE WHEN kind='table' THEN json_extract(payload,'$.page_path')
+                       ELSE path END,source_ids
+           FROM objects WHERE kind IN ('source','unit','table')"""
+    ):
+        if target in registered_files:
+            owners.setdefault(target, set()).update(json.loads(sources))
+    return owners
+
+
+def _span_facts(db, source, start, end, widths=None, fact_ids=None):
+    if widths is None:
+        widths = {}
+    if source not in widths:
+        widths[source] = db.execute(
+            "SELECT max(end_char-start_char) FROM record_locations WHERE source_id=? AND status='located'",
+            (source,)).fetchone()[0] or 0
+    rows = db.execute(
+        "SELECT DISTINCT record FROM record_locations WHERE source_id=? AND start_char>? AND start_char<? "
+        "AND end_char>? AND status='located'", (source, start-widths[source], end, start))
+    for record, in rows:
+        if fact_ids is not None and record in fact_ids:
+            fact = fact_ids[record]
+        else:
+            row = db.execute("SELECT payload FROM records WHERE id=?", (record,)).fetchone()
+            fact = json.loads(zlib.decompress(row[0])).get("fact_id") if row else None
+            if fact_ids is not None and len(fact_ids) < 65536:
+                fact_ids[record] = fact
+        yield record, fact
+
+
+def cache_article_spans(db, articles, files, limit=65000):
+    """Private acceleration for exact span lookups in an immutable source index."""
+    from jonex_wiki.domain.reading.article_links import MARKDOWN_LINK, resolve_link
+    owners = _source_owners(db, files)
+    seen = set()
+    widths, fact_ids = {}, {}
+    db.execute("CREATE TABLE seed.spans(source TEXT,start INTEGER,end INTEGER,record TEXT,fact TEXT)")
+    for article, _, body in articles:
+        for link in MARKDOWN_LINK.finditer(body):
+            span = re.search(r"[#&]span=(\d+)-(\d+)", link[2])
+            if not span:
+                continue
+            for source in owners.get(resolve_link(article, link[2]), ()):
+                key = source, int(span[1]), int(span[2])
+                if key in seen:
+                    continue
+                seen.add(key)
+                rows = []
+                for record, fact in _span_facts(db, *key, widths, fact_ids):
+                    if len(rows) >= limit:
+                        return  # no partial span may become a cache hit
+                    rows.append((*key, record, fact))
+                db.executemany("INSERT INTO seed.spans VALUES(?,?,?,?,?)", rows)
+                limit -= len(rows)
+
+
+def _move_article_blocks(db, article, previous, body, registered_files):
+    """Keep opaque block IDs and their edges when only prose/positions changed.
+
+    Applicable only inside a layer with the same immutable source index. Match
+    every citation-bearing paragraph in order, including its section, target
+    and exact fragment. A changed link or incomplete old index forces rebuild.
+    """
+    from jonex_wiki.domain.reading.article_links import MARKDOWN_LINK, resolve_link
+
+    def blocks(value):
+        section = ""
+        for n, text in enumerate(re.split(r"\n\s*\n", value)):
+            if text.startswith("#"):
+                section = text.splitlines()[0].lstrip("# ").strip()
+            targets = tuple(m[2] for m in MARKDOWN_LINK.finditer(text)
+                            if resolve_link(article, m[2]) in registered_files)
+            if targets:
+                yield section, targets, n, digest(text)
+
+    old = list(blocks(previous))
+    new = list(blocks(body))
+    if not old or len(old) != len(new) or any(a[:2] != b[:2] for a, b in zip(old, new)):
+        return False
+    rows = db.execute("SELECT id,section,ordinal,revision FROM prose_blocks WHERE id IN "
+                      "(SELECT block FROM block_placements WHERE article=?) ORDER BY ordinal",
+                      (article,)).fetchall()
+    if len(rows) != len(old) or any(row[1:] != (b[0], b[2], b[3]) for row, b in zip(rows, old)):
+        return False
+    db.executemany("UPDATE prose_blocks SET ordinal=?,revision=? WHERE id=?",
+                   ((b[2], b[3], row[0]) for row, b in zip(rows, new) if row[2:] != b[2:]))
+    return True
+
+
+def index_authored_articles(path, registered_files, overlays, *, rebuild=False, previous=None, vacant=None,
+                            cached_spans=None, source_catalog=None, tokenize_body=fts_text,
+                            same_bindings=False, base_offsets=None):
     """Index reachable authored prose without changing source and table ranking."""
     from jonex_wiki.domain.reading.authored_articles import (
         _MAX_ARTICLE_BYTES, authored_link_targets, iter_authored_articles,
@@ -682,42 +930,143 @@ def index_authored_articles(path, registered_files, overlays, *, rebuild=False):
     if first is None:
         return False
 
-    with closing(sqlite3.connect(path)) as db, db:
+    with closing(sqlite3.connect(path, uri=True)) as db, db:
+        if source_catalog is not None:
+            db.execute("ATTACH DATABASE ? AS source_base",
+                       (source_catalog.resolve().as_uri() + "?mode=ro&immutable=1",))
+        db.execute("PRAGMA secure_delete=ON")
         db.execute("BEGIN")
-        if rebuild:
+        relations = db.execute("SELECT 1 FROM sqlite_master WHERE name='block_placements'").fetchone()
+        partial = False
+        migrate = False
+        reachable = chain((first,), articles)
+        if rebuild and previous and relations and db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='authored_articles'").fetchone():
+            bound = db.execute("SELECT count(*) FROM collection_predicates WHERE article LIKE 'articles/authored/%'").fetchone()[0]
+            existing = dict(db.execute("SELECT path,ordinal FROM authored_articles"))
+            partial = bool(bound) and bound == len(existing) and previous.keys() <= existing.keys()
+            if not bound and vacant:
+                reachable = list(reachable)
+                migrate = _legacy_article_index(db, existing, previous, vacant, reachable)
+                partial = bool(migrate)
+        if source_catalog is not None and not partial:
+            raise ValueError("INCOMPLETE_LAYER_BINDINGS")
+        if relations:
+            db.execute("CREATE INDEX IF NOT EXISTS dependency_input ON dependencies(input_kind,input_id)")
+            db.execute("CREATE INDEX IF NOT EXISTS placement_material ON block_placements(kind,material)")
+            if rebuild and not partial:
+                db.execute("DELETE FROM prose_blocks WHERE id IN (SELECT block FROM block_placements WHERE article LIKE 'articles/authored/%')")
+                db.execute("DELETE FROM block_placements WHERE article LIKE 'articles/authored/%'")
+                db.execute("DELETE FROM dependencies WHERE consumer_kind='authored'")
+                db.execute("DELETE FROM collection_predicates WHERE article LIKE 'articles/authored/%'")
+        # A positional edit that keeps every evidence target preserves the
+        # old bindings. Only open the writer trace on a binding rebuild.
+        inputs = None
+        def article_inputs(target):
+            nonlocal inputs
+            if inputs is None:
+                info = path.parent / "compile_agent.json"
+                inputs = json.loads(info.read_bytes()).get("article_inputs", {}) if info.is_file() else {}
+            return inputs.get(target, ())
+
+        if rebuild and not partial:
             db.execute("DROP TABLE IF EXISTS authored_search")
             db.execute("DROP TABLE IF EXISTS authored_articles")
         db.execute(
-            "CREATE TABLE authored_articles(ordinal INTEGER PRIMARY KEY, "
+            "CREATE TABLE IF NOT EXISTS authored_articles(ordinal INTEGER PRIMARY KEY, "
             "path TEXT NOT NULL UNIQUE, title TEXT NOT NULL, source_ids TEXT NOT NULL)"
         )
         db.execute(
-            "CREATE VIRTUAL TABLE authored_search USING "
+            "CREATE VIRTUAL TABLE IF NOT EXISTS authored_search USING "
             "fts5(title,body,content='',tokenize='unicode61 remove_diacritics 2')"
         )
-        owners = {}
-        for target, sources in db.execute(
-            """SELECT CASE WHEN kind='table' THEN json_extract(payload,'$.page_path')
-                           ELSE path END,source_ids
-               FROM objects WHERE kind IN ('source','unit','table')"""
-        ):
-            if target in registered_files:
-                owners.setdefault(target, set()).update(json.loads(sources))
-        for target, title, body in chain((first,), articles):
-            sources = sorted({
+        owners = None if source_catalog is not None else _source_owners(db, registered_files)
+        missing = set(previous or ()) if source_catalog is not None else set()
+        links_unchanged = bool(same_bindings and source_catalog is not None and partial)
+        for target, title, body in reachable:
+            missing.discard(target)
+            moved = False
+            if target == vacant:
+                # This slot exists only in private editor storage. No old
+                # title, body or fallback filename belongs in its postings.
+                title = body = ""
+            if partial:
+                if target not in previous:
+                    if migrate:
+                        sources = sorted({sid for link in authored_link_targets(target, body)
+                                          for sid in owners.get(link, ())})
+                        _index_bindings(db, target, body, sources, owners, registered_files, article_inputs(target))
+                        db.execute("UPDATE authored_articles SET source_ids=? WHERE path=?", (encoded(sources), target))
+                    continue
+                oid = existing[target]
+                old_title, old_sources = db.execute(
+                    "SELECT title,source_ids FROM authored_articles WHERE ordinal=?", (oid,)).fetchone()
+                old_postings = migrate or (fts_text(old_title), tokenize_body(previous[target]))
+                db.execute("INSERT INTO authored_search(authored_search,rowid,title,body) VALUES('delete',?,?,?)",
+                           (oid, *old_postings))
+                moved = source_catalog is not None and _move_article_blocks(
+                    db, target, previous[target], body, registered_files)
+                if not moved:
+                    db.execute("DELETE FROM prose_blocks WHERE id IN (SELECT block FROM block_placements WHERE article=?)", (target,))
+                    db.execute("DELETE FROM block_placements WHERE article=?", (target,))
+                    db.execute("DELETE FROM dependencies WHERE consumer_kind='authored' AND consumer=?", (target,))
+            if not moved:
+                links_unchanged = False
+            if not moved and owners is None:
+                owners = _source_owners(db, registered_files)
+            sources = json.loads(old_sources) if moved else sorted({
                 sid
                 for link in authored_link_targets(target, body)
                 for sid in owners.get(link, ())
             })
+            if relations and not moved:
+                _index_bindings(db, target, body, sources, owners, registered_files, article_inputs(target),
+                                cached_spans=cached_spans, base_offsets=base_offsets)
             ordinal = db.execute(
-                "INSERT INTO authored_articles(path,title,source_ids) VALUES(?,?,?)",
-                (target, title, encoded(sources)),
+                "INSERT OR REPLACE INTO authored_articles(ordinal,path,title,source_ids) VALUES(?,?,?,?)",
+                (existing[target] if partial else None, target, title, encoded(sources)),
             ).lastrowid
             db.execute(
                 "INSERT INTO authored_search(rowid,title,body) VALUES(?,?,?)",
-                (ordinal, fts_text(title), fts_text(body)),
+                (ordinal, fts_text(title), tokenize_body(body)),
             )
+        if missing:
+            raise ValueError("MISSING_EDITED_ARTICLE")
+        if relations and not links_unchanged:
+            link_effective_facts(db, path.parent, article_only=source_catalog is not None)
     return True
+
+
+def link_effective_facts(db, bundle, *, article_only=False):
+    """A direct user decision is a dependency, independent of generated prose."""
+    from jonex_wiki.domain.reading.authored_edits import EDITS
+    state = bundle / EDITS
+    # The current immutable ledger is the complete set of active bindings.
+    # Reconstruct derived fact edges so a withdrawal or a moved binding
+    # cannot leave a stale reverse link in the effective catalog.
+    db.execute("DELETE FROM dependencies WHERE consumer_kind='fact' OR input_kind='fact'")
+    if not state.is_file():
+        return
+    for fid, item in json.loads(state.read_bytes()).get("bindings", {}).items():
+        target = item.get("source_path") or item.get("table_path")
+        if not target:
+            continue
+        # The row and column identify a position in this version only.
+        # The stable ID survives changes in that position on rebind.
+        revision = digest(item)
+        if not article_only:
+            db.execute("INSERT OR REPLACE INTO dependencies VALUES('fact',?,?,?,?,?)",
+                       (fid,item["kind"],target,revision,"binding"))
+        db.execute("INSERT OR REPLACE INTO dependencies SELECT 'authored',path,'fact',?,?,'decision' "
+                   "FROM authored_articles WHERE path=?", (fid,revision,item["path"]))
+        # Keep the reverse edges for other articles citing this field. These
+        # are candidates for propagation, never a license for text replacement.
+        db.execute("INSERT OR REPLACE INTO dependencies SELECT DISTINCT 'authored',article,'fact',?,?,'projection' "
+                   "FROM block_placements WHERE material=? AND kind IN ('source','table')",
+                   (fid,revision,target))
+        if not article_only and item.get("record_id"):
+            db.execute("INSERT OR REPLACE INTO dependencies VALUES('fact',?,'record',?,?,'claim')",
+                       (fid,item["record_id"],revision))
 
 
 def _native_calendar_alias(cell, epoch):
@@ -751,7 +1100,11 @@ def _native_calendar_alias(cell, epoch):
         return None
 
 
-def index_native_cells(db,publication):
+def _native_signature(revisions):
+    return digest(['native-common-search-v2-calendar-alias', revisions])
+
+
+def index_native_cells(db,publication, *, changed=None, remove=False):
     """Index saved native values in bounded parts, including zero-claim XLSX.
 
     No table is reconstructed or interpreted here. The native reader remains
@@ -759,15 +1112,16 @@ def index_native_cells(db,publication):
     """
     from jonex_wiki.domain.engine.query.table_reader import read_logical_table
     revisions=list(db.execute("SELECT id,revision FROM objects WHERE kind IN ('source','table') ORDER BY kind,id"))
-    signature=digest(['native-common-search-v2-calendar-alias',revisions])
+    signature=_native_signature(revisions)
     previous=db.execute("SELECT value FROM meta WHERE key='native_cells_index'").fetchone()
-    if previous:
+    if previous and changed is None:
         # Pre-existing native terms belong to a fixed catalog. Fresh
         # publications start with a new build_core catalog and no marker.
         if previous[0] in {signature, digest(['native-common-search-v1', revisions])}:
             return
         raise ValueError('CATALOG_NATIVE_INDEX_REQUIRES_FRESH_BUILD')
-    db.execute('DELETE FROM native_table_parts')
+    if changed is None:
+        db.execute('DELETE FROM native_table_parts')
     for source in db.execute("SELECT id,payload FROM objects WHERE kind='source' ORDER BY id").fetchall():
         sid,payload=source;path=json.loads(payload).get('tables')
         if not path:continue
@@ -775,12 +1129,23 @@ def index_native_cells(db,publication):
             grid.row_factory=sqlite3.Row
             epochs = {row["sheet_id"]: dict(row).get("date_epoch") for row in grid.execute("SELECT * FROM sheets")}
             for obj in db.execute("SELECT ordinal,id FROM objects WHERE kind='table' AND parent=? ORDER BY id",(sid,)).fetchall():
-                ordinal,tid=obj;table=read_logical_table(grid,tid);parts=[];size=0;first=None;last=None;count=0
+                ordinal,tid=obj
+                if changed is not None and (sid,tid) not in changed:
+                    continue
+                if remove:
+                    old_ids = iter(db.execute("SELECT id FROM catalog_search_objects WHERE object=? AND origin='native_cells' ORDER BY id", (ordinal,)).fetchall())
+                table=read_logical_table(grid,tid);parts=[];size=0;first=None;last=None;count=0
                 epoch = epochs.get(table["sheet_id"])
                 def flush():
                     nonlocal parts,size,first,last,count
                     if not parts:return
                     text='\n'.join(parts)
+                    if remove:
+                        if old := next(old_ids, None):
+                            db.execute("INSERT INTO catalog_search(catalog_search,rowid,title,body) VALUES('delete',?,?,?)",
+                                       (old[0], '', fts_text(text)))
+                        parts=[];size=0;first=last=None;count=0
+                        return
                     db.execute('INSERT INTO native_table_parts(object,first_row,first_column,last_row,last_column,cell_count,body_sha256) VALUES(?,?,?,?,?,?,?)',
                         (ordinal,*first,*last,count,hashlib.sha256(text.encode()).hexdigest()))
                     search_id=db.execute('INSERT INTO catalog_search_objects(object,origin) VALUES(?,?)',(ordinal,'native_cells')).lastrowid
@@ -807,7 +1172,11 @@ def index_native_cells(db,publication):
                         if first is None:first=point
                         last=point;parts.append(value);size+=len(value);count+=1
                 flush()
-    db.execute("INSERT INTO meta VALUES('native_cells_index',?)",(signature,))
+                if remove:
+                    db.execute("DELETE FROM native_table_parts WHERE object=?", (ordinal,))
+                    db.execute("DELETE FROM catalog_search_objects WHERE object=? AND origin='native_cells'", (ordinal,))
+    if not remove:
+        db.execute("INSERT OR REPLACE INTO meta VALUES('native_cells_index',?)",(signature,))
 
 
 def _bind_context_ranges(db, sid, resource, ranges, status):
@@ -857,3 +1226,62 @@ def bind_native_observations(db,publication):
                     for uid, in db.execute('SELECT id FROM units WHERE source_id=? AND start_char<? AND end_char>?',(sid,end,start)):
                         db.execute('INSERT OR IGNORE INTO resource_links VALUES(?,?,?,?)',(tid,uid,'located',encoded(basis)))
                     break
+
+
+def _index_bindings(db, article, body, sources, owners, files, inputs, *, cached_spans=None, base_offsets=None):
+    """Reconstruct the writer's exact source links, also for older/reused packets.
+
+    A placement means evidence for a block, never proof of field-level equivalence.
+    """
+    from jonex_wiki.domain.reading.article_links import MARKDOWN_LINK, resolve_link
+
+    predicate = encoded({"sources": sources})
+    db.execute("INSERT OR REPLACE INTO collection_predicates VALUES(?,?,?)",
+               (article, predicate, digest(predicate)))
+    edges = {("material", material, "", "writer") for material in inputs}
+    widths, fact_ids = {}, {}
+    spans = {}
+    section = ""
+    for ordinal, text in enumerate(re.split(r"\n\s*\n", body)):
+        if text.startswith("#"):
+            section = text.splitlines()[0].lstrip("# ").strip()
+        bindings = set()
+        for link in MARKDOWN_LINK.finditer(text):
+            target = resolve_link(article, link[2])
+            if not target or target not in files:
+                continue
+            span = re.search(r"[#&]span=(\d+)-(\d+)", link[2])
+            role = "table" if target.startswith("full-tables/") else "source"
+            location = span.group()[1:] if span else ""
+            bindings.add((role, target, location))
+            if span:
+                for source in owners.get(target, ()):
+                    key = source, int(span[1]), int(span[2])
+                    if base_offsets and source in base_offsets:
+                        inverse = base_offsets[source]
+                        key = source, inverse.move(key[1]), inverse.move(key[2], end=True)
+                    rows = spans.get(key)
+                    if rows is None:
+                        rows = (cached_spans or {}).get(key)
+                        if rows is None:
+                            found = _span_facts(db, *key, widths, fact_ids)
+                            prefix = tuple(islice(found, 65))
+                            rows = prefix if len(prefix) <= 64 else chain(prefix, found)
+                        if isinstance(rows, (list, tuple)) and len(spans) < 4096 and len(rows) <= 64:
+                            spans[key] = rows
+                    for record, fid in rows:
+                        bindings.add(("fact",fid or record,location))
+                        if fid and fid != record:
+                            edges.add(("record",record,"","evidence"))
+        if not bindings:
+            continue
+        block = object_id("authored-block", article, ordinal)
+        revision = digest(text)
+        db.execute("INSERT OR REPLACE INTO prose_blocks VALUES(?,?,?,?,?)",
+                   (block, section, ordinal, revision, encoded({"article": article})))
+        for kind, material, basis in sorted(bindings):
+            db.execute("INSERT OR IGNORE INTO block_placements VALUES(?,?,?,?,?,?,?,?)",
+                       (article, section, block, kind, material, "evidence", "authored_link", basis))
+            edges.add((kind, material, files.get(material, "") if isinstance(files, Mapping) else "", "evidence"))
+    db.executemany("INSERT OR IGNORE INTO dependencies VALUES('authored',?,?,?,?,?)",
+                   [(article, *row) for row in sorted(edges)])

@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+from pathlib import Path
 import sqlite3
 
 from jonex_wiki.kernel.errors import ConflictError, NotFoundError, ValidationError
@@ -11,8 +12,21 @@ _MAX_TEXT = 20000
 
 
 def _path(base, name):
-    target = (base / name).resolve()
-    if not target.is_relative_to(base.resolve()) or not target.is_file():
+    from .editor_layer import member
+    try:
+        from .fact_overlay import MARKER
+        if (base / MARKER).is_file():
+            from .bundle_view import DirectoryBundleView
+            view = DirectoryBundleView(tenant_id="", context_id="", revision_dir=base)
+            view.verify_manifest_identity()
+            if name not in view.list_entries(name):
+                raise ValueError("UNREGISTERED_PATH")
+            target = Path(view.verified_file_path(name))
+        else:
+            target = member(base, name)
+    except (OSError, ValueError, KeyError) as exc:
+        raise NotFoundError("引用对应的版本文件不可用") from exc
+    if not target.is_file():
         raise NotFoundError("引用对应的版本文件不可用")
     return target
 
@@ -132,6 +146,41 @@ def _legacy_snapshot(base, citation):
             "page_number": metadata.get("page_number"), "source_position": metadata.get("position")}
 
 
+def _authored_evidence(base, tenant_id, kb_id, bundle_sha, citation):
+    from jonex_wiki.adapters.authored_facts import CORRECTIONS
+    from jonex_wiki.adapters.bundle_view import DirectoryBundleView
+    from jonex_wiki.domain.source_visibility import bundle_document_ids
+
+    view = DirectoryBundleView(tenant_id=tenant_id, context_id=kb_id, revision_dir=base)
+    ref = citation["evidence_ref"]
+    revision = ref.get("authored_revision_id")
+    path = ref.get("path") or ""
+    if (not revision or citation["document_id"] != "authored_revision_" + revision
+            or ref.get("bundle_sha") != bundle_sha or view.manifest_hash != bundle_sha
+            or not path.startswith("articles/authored/") or not path.endswith(".md")
+            or path not in view.list_entries(path) or CORRECTIONS not in view.list_entries(CORRECTIONS)):
+        raise ConflictError("修订引用与发布版本不一致")
+    changes = json.loads(view.read_bytes(CORRECTIONS)).get("changes", [])
+    matches = [item for item in changes if item["revision_id"] == revision
+               and item["path"] == path and item["line"] == ref.get("line")]
+    if len(matches) != 1:
+        raise ConflictError("引用的人工修订已变化")
+    text = view.read_text(path)
+    spans = ref.get("spans") or []
+    segments, truncated = _segments(text, spans)
+    excerpt = "\n".join(text[a:b] for a, b in spans)
+    row = matches[0]
+    if (not excerpt or excerpt != citation.get("excerpt") or excerpt.strip() not in row["quote"]
+            or len(spans) != 1 or text.count("\n", 0, spans[0][0])+1 != row["line"]
+            or ref.get("body_sha256") and hashlib.sha256(excerpt.encode()).hexdigest() != ref["body_sha256"]):
+        raise ConflictError("修订引文与正文不匹配")
+    sources = set(row.get("source_ids") or bundle_document_ids(base))
+    if not sources or not sources.issubset(bundle_document_ids(base)):
+        raise NotFoundError("修订引用来源不可访问")
+    return {"kind": "authored_revision", "exact_location": True, "segments": segments,
+            "spans": spans, "truncated": truncated, "source_document_ids": sorted(sources)}
+
+
 def _read(base, citation):
     ref = citation.get("evidence_ref") or {}
     if ref.get("kind") in ("table_cell", "table_range", "table_note"):
@@ -184,17 +233,27 @@ async def _resolve_evidence(app, tenant_id, kb_id, query_id, handle):
         citation = next((c for c in (row.result or {}).get("citations", []) if c.get("handle") == handle), None)
         if citation is None:
             raise NotFoundError("查询中不存在此证据编号")
-        doc = await DocumentRepo().get(session, tenant_id, kb_id, citation["document_id"])
-        if doc is None or doc.deleted_at is not None:
-            raise NotFoundError("引用的来源已删除或不可访问")
         if not row.bundle_sha:
             raise NotFoundError("查询没有保留编译版本；请重新检索")
         base = app.layout.versions_dir(tenant_id, kb_id, row.bundle_sha)
         if not base.is_dir():
             raise NotFoundError("引用的历史版本已清理；请重新检索")
+        # A retained revision is not authority to show a superseded citation.
+        current = app.layout.resolve_published(tenant_id, kb_id)
+        if current is None or current.name != row.bundle_sha:
+            raise ConflictError("知识库已更新，请重新检索后打开引用")
+        from jonex_wiki.domain.source_visibility import ensure_sources_visible
+
+        await ensure_sources_visible(session, tenant_id, kb_id, base)
         bundle_sha = row.bundle_sha
-    ref = citation.get("evidence_ref") or {}
-    if ref.get("kind") == "visual_resource":
+        ref = citation.get("evidence_ref") or {}
+        if ref.get("kind") != "authored_revision":
+            doc = await DocumentRepo().get(session, tenant_id, kb_id, citation["document_id"])
+            if doc is None or doc.deleted_at is not None:
+                raise NotFoundError("引用的来源已删除或不可访问")
+    if ref.get("kind") == "authored_revision":
+        view = await asyncio.to_thread(_authored_evidence, base, tenant_id, kb_id, bundle_sha, citation)
+    elif ref.get("kind") == "visual_resource":
         from jonex_wiki.adapters.bundle_view import DirectoryBundleView
         from jonex_wiki.domain.reading.named_visual import reopen_visual_reference
 
