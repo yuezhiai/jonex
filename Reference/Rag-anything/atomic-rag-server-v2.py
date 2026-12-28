@@ -334,6 +334,7 @@ async def handle_get_task_status(params: dict, tenant_id: str, task_manager, **k
             "content_generation": getattr(task, "content_generation", 0),
             "schema_version": getattr(task, "schema_version", 0),
             "schema_hash": getattr(task, "schema_hash", ""),
+            "ontology_model": getattr(task, "ontology_model", ""),
             "current_step": task.current_step or "",
             # [jonex] 3-A：暴露 cleanup 进度，供 KB 对账按删除量算动态超时
             "cleanup_total": getattr(task, "cleanup_total", 0),
@@ -866,9 +867,33 @@ async def handle_retry_ontology_extract(params: dict, tenant_id: str, task_manag
         raise HTTPException(400, "ontology_only 缺少 ontology_schema（compiled schema）")
 
     # 版本兜底 hash（用于同版本号下内容变更的区分；schema_version 为主键组件）
+    # 库级动态本体开关 procedural_extract 属于派单闸门、不是 schema 内容：
+    # 算 hash 前摘掉，避免切开关被当成 schema 变更（退化闸门 core_profile_hash）。
+    # 列表按规范 JSON 排序，避免 DB 返回的 constraints 顺序漂移导致 fingerprint 变化。
     if not schema_hash:
+        hash_schema = dict(ontology_schema)
+        prompt_schema = hash_schema.get("prompt_schema")
+        if isinstance(prompt_schema, dict) and "procedural_extract" in prompt_schema:
+            prompt_schema = dict(prompt_schema)
+            prompt_schema.pop("procedural_extract", None)
+            hash_schema["prompt_schema"] = prompt_schema
+
+        def _canonicalize_for_hash(value):
+            if isinstance(value, dict):
+                return {k: _canonicalize_for_hash(v) for k, v in value.items()}
+            if isinstance(value, list):
+                items = [_canonicalize_for_hash(v) for v in value]
+                return sorted(
+                    items,
+                    key=lambda x: json.dumps(x, sort_keys=True, ensure_ascii=False),
+                )
+            return value
+
         schema_hash = hashlib.md5(
-            json.dumps(ontology_schema, sort_keys=True).encode()
+            json.dumps(
+                _canonicalize_for_hash(hash_schema),
+                sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+            ).encode("utf-8")
         ).hexdigest()[:12]
 
     # 幂等键：tenant + kb + document + schema_version（P0-A.5）

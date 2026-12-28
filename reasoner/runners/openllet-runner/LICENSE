@@ -30,15 +30,15 @@ Maven:       net.sourceforge.owlapi:owlapi-distribution:5.1.20
 
 Corresponding source and exact build steps for the delivered jar
 ---------------------------------------------------------------
-Repository:  tyyzbase/aicode/Jonex-platform (cnb.cool)
+Repository:  yuezhiai/jonex (github.com)
 Path:        reasoner/runners/openllet-runner/
 Upstream jar source: Openllet 2.6.5 release tag in the upstream repository
                      above, unmodified.
 
 Build (JDK 17+, Maven 3.9+, network access to Maven Central):
 
-    git clone https://cnb.cool/tyyzbase/aicode/Jonex-platform.git
-    cd Jonex-platform/reasoner/runners/openllet-runner
+    git clone https://github.com/yuezhiai/jonex.git
+    cd jonex/reasoner/runners/openllet-runner
     mvn -q -DskipTests package
     # delivered artifact: target/openllet-runner.jar
 

@@ -347,8 +347,9 @@ async def _poll(
         if state in _TERMINAL_STATES:
             return body
         if state in _FAILED_STATES:
+            error_text = str(body.get("error") or body)[:300]
             raise ExternalServiceError(
-                "MinerU 解析失败",
+                f"MinerU 解析失败：{error_text}" if error_text else "MinerU 解析失败",
                 detail={"task_id": task_id, "error": str(body.get("error") or body)[:500]},
             )
         if loop.time() >= deadline:

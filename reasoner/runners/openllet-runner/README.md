@@ -32,9 +32,9 @@ runner 输出与 HermiT runner 同形（全会话 IRI + direct-edge taxonomy）�
 前置：JDK 17+、Maven 3.9+、可访问 Maven Central。
 
 ```bash
-# 1. 取源码（仓库 tyyzbase/aicode/Jonex-platform，cnb.cool）
-git clone https://cnb.cool/tyyzbase/aicode/Jonex-platform.git
-cd Jonex-platform/reasoner/runners/openllet-runner
+# 1. 取源码（仓库 yuezhiai/jonex，github.com）
+git clone https://github.com/yuezhiai/jonex.git
+cd jonex/reasoner/runners/openllet-runner
 
 # 2. 构建 shaded jar
 mvn -q -DskipTests package
