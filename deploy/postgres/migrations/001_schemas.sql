@@ -6,6 +6,8 @@ CREATE SCHEMA IF NOT EXISTS business_domain;
 
 CREATE SCHEMA IF NOT EXISTS data_governance;
 
+CREATE SCHEMA IF NOT EXISTS ecosystem_management;
+
 CREATE SCHEMA IF NOT EXISTS knowledge_base;
 
 CREATE SCHEMA IF NOT EXISTS logic_engine;

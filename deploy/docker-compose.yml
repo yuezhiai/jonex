@@ -175,7 +175,7 @@ services:
   # 基础设施 - MinIO（Milvus 对象存储）
   # ============================================================
   minio:
-    image: minio/minio:RELEASE.2025-04-22T22-12-26Z
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
     container_name: jonex-minio
     hostname: minio
     networks:
@@ -308,8 +308,9 @@ services:
       # `/api/v1/knowledge-base/data-sources/ask`（与用户问答同一条 invoke 链路）；
       # 容器内固定走 gateway 服务名（不要直连 Jonex / router）。
       EVOLUTION_GATEWAY_BASE: http://gateway:8000
-      # [jonex] P5-var 退化闸门：reconcile 重写前对比本文档图中已有实体数，
-      # 跌幅超阈值（0.3 = 30%）告警并拒绝覆盖（方差下沿不吞旧数据；0 关闭）
+      # [jonex] 退化闸门（2.0 核心口径）：只比较 native LLM 核心实体（基线存文档
+      # extra_metadata，不再查 Neo4j before）；跌幅超阈值（0.3 = 30%）拒绝覆盖并保留
+      # 旧图/旧基线；0 关闭。核心配置画像变化需显式 allow_guard_rebaseline=true 才重建基线
       ONTOLOGY_RECONCILE_DEGRADE_GUARD_THRESHOLD: ${ONTOLOGY_RECONCILE_DEGRADE_GUARD_THRESHOLD:-0.3}
       # Ontology LLM (分流问答)
       ONTOLOGY_LLM_BINDING_HOST: ${ONTOLOGY_LLM_BINDING_HOST:-http://llm-gateway:8787/v1}
@@ -667,6 +668,9 @@ services:
       REDIS_URL: redis://redis:6379/0
       SIDECAR_URL: http://sidecar:8000
       AUDIT_INGEST_URL: ""   # platform 自身走本地直写，不走 HTTP 转发
+      # 开放 API Key 已迁到 business_domain 能力（business-domain 容器）：
+      # 用户停用/删除标记待复核、MCP 服务授权摘要经内部端点联动，必须指向容器服务名
+      BUSINESS_DOMAIN_URL: http://business-domain-service:8000
     env_file:
       - .env
     extra_hosts:
@@ -876,23 +880,20 @@ services:
       S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-}
       S3_ADDRESSING_STYLE: ${S3_ADDRESSING_STYLE:-auto}
       S3_PRESIGN_EXPIRES: ${S3_PRESIGN_EXPIRES:-900}
-      # 网关对外公开地址（用于构造文档下载等公开 URL），生产环境需覆盖为实际 IP/域名
-      GATEWAY_PUBLIC_BASE_URL: ${GATEWAY_PUBLIC_BASE_URL:-http://localhost:8000}
       # ── [jonex] 开放 API（/open/v1）────────────────────────────
-      # gateway 没有 env_file（见上），以下 4 个 OPEN_API_* 必须在此显式透传，
+      # gateway 没有 env_file（见上），以下 3 个 OPEN_API_* 必须在此显式透传，
       # 否则 deploy/.env 里的修改不会进入前门容器、始终使用代码默认值。
+      # OPEN_API_PUBLIC_BASE_URL 不在此列：gateway 不读取，由 platform-service /
+      # knowledge-base-service 通过各自的 env_file: .env 读取。
       # 默认值与代码读取点一致：
       # - MAX_UPLOAD_BYTES：api_gateway/routes/open_api.py，默认 50 MiB
       # - IP_RATE_LIMIT_PER_MINUTE：同上，默认 120（0=显式关闭，负值回落 120）
       # - SIDECAR_TIMEOUT：代码按动作区分（查询类 60s / 其余 300s），因此默认透传
       #   空串（未设置时 env_float 视同缺失，保留按动作默认）；显式配置单一值后
       #   两类动作统一使用该值
-      # - PUBLIC_BASE_URL：开放 API 对外公开基址，默认空串（回落
-      #   GATEWAY_PUBLIC_BASE_URL / 请求推导基址）
       OPEN_API_MAX_UPLOAD_BYTES: ${OPEN_API_MAX_UPLOAD_BYTES:-52428800}
       OPEN_API_IP_RATE_LIMIT_PER_MINUTE: ${OPEN_API_IP_RATE_LIMIT_PER_MINUTE:-120}
       OPEN_API_SIDECAR_TIMEOUT: ${OPEN_API_SIDECAR_TIMEOUT:-}
-      OPEN_API_PUBLIC_BASE_URL: ${OPEN_API_PUBLIC_BASE_URL:-}
       # ── [jonex] 以图问知识（图片转查询）──────────────────────────
       # 网关**只需要**这五个：三个上限用于在网关侧先挡一道（能力侧会按同一份配置再核），
       # 超时是识别 action 的单路由预算，票据 TTL 用于给历史条目补签 view_url。
@@ -1520,6 +1521,10 @@ services:
     container_name: jonex-wiki
     hostname: jonex-wiki
     image: jonex-wiki-server
+    # [perf] 大库读路径含 CPU 密集计算（outline/contents/图索引）；加资源上限，
+    # 避免单容器把同宿主机其他能力服务一起拖慢。
+    mem_limit: ${JONEX_WIKI_MEM_LIMIT:-8g}
+    cpus: ${JONEX_WIKI_CPUS:-4}
     networks:
       - jonex-network
     expose:
@@ -1531,6 +1536,10 @@ services:
       # 占位值，Sidecar 转发进来的 /invoke 一律 403 invalid token。
       # `.env.jonex_wiki` 里的同名项是注释占位，不能作为来源。
       JWT_SECRET: ${JWT_SECRET}
+      # 大库导航/claims 解析缓存的槽位上限（默认 4/2/4，调小可压内存峰值）。
+      JONEX_WIKI_READING_CACHE_SLOTS: ${JONEX_WIKI_READING_CACHE_SLOTS:-4}
+      JONEX_WIKI_PAGES_CACHE_SLOTS: ${JONEX_WIKI_PAGES_CACHE_SLOTS:-2}
+      JONEX_WIKI_PAGE_DOCS_CACHE_SLOTS: ${JONEX_WIKI_PAGE_DOCS_CACHE_SLOTS:-4}
     env_file:
       - .env.jonex_wiki             # 引擎专属环境变量（JONEX_WIKI_* / LLM_BINDING_* / DB_*）
     volumes:
@@ -1728,16 +1737,9 @@ services:
     networks:
       - jonex-network
     env_file:
-      - .env
       - .env.reasoner
     environment:
       TZ: Asia/Shanghai
-      DB_HOST: postgres
-      DB_PORT: 5432
-      DB_USERNAME: ${DB_USERNAME:-jonex}
-      DB_PASSWORD: ${DB_PASSWORD:-change-me}
-      DB_NAME: ${DB_NAME:-jonex}
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
     depends_on:
       postgres:
         condition: service_healthy
@@ -1768,16 +1770,9 @@ services:
     networks:
       - jonex-network
     env_file:
-      - .env
       - .env.reasoner
     environment:
       TZ: Asia/Shanghai
-      DB_HOST: postgres
-      DB_PORT: 5432
-      DB_USERNAME: ${DB_USERNAME:-jonex}
-      DB_PASSWORD: ${DB_PASSWORD:-change-me}
-      DB_NAME: ${DB_NAME:-jonex}
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
     depends_on:
       postgres:
         condition: service_healthy
@@ -1809,13 +1804,11 @@ services:
     networks:
       - jonex-network
     env_file:
-      - .env
       - .env.reasoner
     environment:
       TZ: Asia/Shanghai
       OPENLLET_RUNNER_JAR: /app/openllet-runner.jar
       OPENLLET_JAVA_BIN: java
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8021/health"]
       interval: 30s

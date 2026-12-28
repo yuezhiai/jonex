@@ -131,7 +131,7 @@ atomic-rag 轮询 GET /documents/track_status/{track_id} 拿 doc_id → 写回�
 | `sidecar` | `8001` | 认证、租户上下文、内部 JWT、计量、限流、熔断、能力代理。 |
 | `knowledge-base` | `8003` | 知识库、文档状态机、RAG 接入。 |
 | `atomic-rag` | `8004` | RAG 原子能力。 |
-| `business-domain` | `8005` | 领域空间、领域服务、引擎、适配器。 |
+| `business-domain` | `8005` | 领域空间、领域服务、引擎、适配器；生态管理与开放 API Key 管理/自省（`open_api_*` 表在 `ecosystem_management` schema）。 |
 | `platform` | `8006` | 登录、RBAC、菜单、应用注册、审计、任务调度。 |
 | `lightrag` | `9621` | 索引、检索、生成和 WebUI。 |
 

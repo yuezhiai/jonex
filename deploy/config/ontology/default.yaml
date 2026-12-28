@@ -110,26 +110,31 @@ entity_types:
 
 relation_types:
   - name: BELONGS_TO
+    display_name: 属于
     source: Person
     target: Organization
     description: "人员属于某个组织"
 
   - name: PRODUCES
+    display_name: 生产
     source: Organization
     target: Product
     description: "组织生产/提供产品"
 
   - name: LOCATED_AT
+    display_name: 位于
     source: Organization
     target: Location
     description: "组织位于某地"
 
   - name: WORKS_WITH
+    display_name: 协作
     source: Person
     target: Person
     description: "人员之间的协作关系"
 
   - name: USES
+    display_name: 使用
     source: Organization
     target: Method
     description: "组织使用某种方法"
@@ -138,6 +143,7 @@ relation_types:
     #    TBox 未约束但两端类型都在 TBox 内的关系落成此类型）——故端点声明为全类型，
     #    保证图谱里的 RELATES_TO 边始终能在编译 schema 中解析。
   - name: RELATES_TO
+    display_name: 关联
     source: Concept
     target: Concept
     source_types: [Organization, Person, Location, Product, Concept, Method, Event, Skill, Action]
@@ -145,11 +151,13 @@ relation_types:
     description: "通用关联（概念间关联 + 抽取兜底降级目标：无更精确关系时归此类型）"
 
   - name: PART_OF
+    display_name: 属于组成
     source: Concept
     target: Product
     description: "概念/功能属于某个产品/解决方案"
 
   - name: HAS_FEATURE
+    display_name: 包含特性
     source: Product
     target: Concept
     description: "产品/解决方案包含某概念/功能"
@@ -160,30 +168,35 @@ relation_types:
   # 实测大头即由此而来（no_constraint ~77/轮、endpoint_mismatch ~60/轮）。
   # 补白后 recompile 需 force=True（prompt_schema 不 force 不重编译）。
   - name: BASED_ON
+    display_name: 基于
     source: Method
     target: Method
     target_types: [Method, Concept]
     description: "方法基于/改进自另一方法或概念"
 
   - name: APPLIED_TO
+    display_name: 应用于
     source: Method
     target: Product
     target_types: [Product, Concept]
     description: "方法应用于产品/领域"
 
   - name: IMPLEMENTS
+    display_name: 实现
     source: Product
     target: Method
     target_types: [Method, Concept]
     description: "产品采用/实现某方法或技术"
 
   - name: COMPARED_WITH
+    display_name: 对比
     source: Product
     target: Product
     target_types: [Product, Method]
     description: "产品之间的对比/竞争关系"
 
   - name: REALIZED_BY
+    display_name: 由…实现
     source: Concept
     target: Method
     target_types: [Method, Product]
@@ -192,6 +205,7 @@ relation_types:
   # ── [jonex] P6：Skill/Action 规程关系（§2.2，物理只存 canonical 方向，inverse_of 为元数据）──
   # target 为主值（单值回落路径），target_types 为多态扩展集合（P1 已打通）
   - name: HAS_STEP
+    display_name: 包含步骤
     source: Skill
     target: Action
     target_types: [Action]
@@ -200,6 +214,7 @@ relation_types:
     description: "技能有哪些步骤"
 
   - name: NEXT_STEP
+    display_name: 下一步
     source: Action
     target: Action
     target_types: [Action]
@@ -208,6 +223,7 @@ relation_types:
     description: "下一步 / 上一步"
 
   - name: PERFORMED_BY
+    display_name: 由…执行
     source: Action
     target: Person
     target_types: [Person, Organization]
@@ -216,6 +232,7 @@ relation_types:
     description: "谁执行 / 某人负责哪些动作"
 
   - name: ACTS_ON
+    display_name: 作用于
     source: Action
     target: Product
     target_types: [Product, Concept, Location]
@@ -224,6 +241,7 @@ relation_types:
     description: "作用于什么 / 对某产品有哪些操作"
 
   - name: USES_TOOL
+    display_name: 使用工具
     source: Action
     target: Product
     target_types: [Product, Method]
@@ -232,6 +250,7 @@ relation_types:
     description: "用什么工具"
 
   - name: RESULTS_IN
+    display_name: 产出
     source: Action
     target: Event
     target_types: [Event, Concept]
@@ -240,6 +259,7 @@ relation_types:
     description: "产出什么"
 
   - name: REQUIRES
+    display_name: 需要
     source: Action
     target: Concept
     target_types: [Concept, Product]
@@ -248,6 +268,7 @@ relation_types:
     description: "前置条件"
 
   - name: HAS_SKILL
+    display_name: 具备技能
     source: Person
     target: Skill
     target_types: [Skill]
@@ -256,6 +277,7 @@ relation_types:
     description: "谁会做什么"
 
   - name: SKILL_FOR
+    display_name: 适用于产品
     source: Skill
     target: Product
     target_types: [Product, Concept]

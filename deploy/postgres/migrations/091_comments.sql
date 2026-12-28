@@ -516,7 +516,11 @@ COMMENT ON TABLE platform.login_tickets IS '一次性登录票据表（跨域 ti
 
 COMMENT ON TABLE platform.menus IS '菜单表';
 
-COMMENT ON COLUMN platform.open_api_keys.space_id IS '所属领域空间（创建必填、不可改）；读取侧按此列做空间可见性收敛';
+COMMENT ON COLUMN ecosystem_management.open_api_keys.space_id IS '所属领域空间（创建必填、不可改）；读取侧按此列做空间可见性收敛';
+
+COMMENT ON COLUMN ecosystem_management.open_api_keys.permissions_initialized IS '接口权限是否已初始化；false 表示历史未初始化行（按运行时兼容集合解析）';
+
+COMMENT ON COLUMN ecosystem_management.open_api_keys.create_request_hash IS '创建请求规范化指纹；用于 client_request_id 幂等重放判定（自动命名不影响）';
 
 COMMENT ON TABLE platform.permissions IS 'RBAC 权限表';
 
@@ -686,14 +690,30 @@ COMMENT ON INDEX platform.roles_tenant_id_name_key IS '活跃角色 (tenant_id, 
 
 COMMENT ON INDEX platform.users_tenant_id_upstream_subject_key IS '活跃且已回填 (tenant_id, upstream_subject) 唯一（partial，WHERE is_deleted = 0 AND upstream_subject IS NOT NULL）。支撑 UserRepository.get_by_upstream_subject 与「同一上游主体不会建重复号」的保证；未回填（NULL）与软删行不参与唯一性。';
 
-COMMENT ON TABLE platform.open_api_key_resource_permissions IS '开放 API Key 每资源权限表：每资源一行，permissions 为权限码字符串数组';
+COMMENT ON TABLE ecosystem_management.open_api_key_task_bindings IS '开放 API Key 与开放任务模板的授权绑定（无跨 schema 外键，应用层校验租户与空间）';
 
-COMMENT ON COLUMN platform.open_api_key_resource_permissions.api_key_id IS '关联的开放 API Key ID';
+COMMENT ON TABLE ecosystem_management.open_api_key_resource_permissions IS '开放 API Key 每资源权限表：每资源一行，permissions 为权限码字符串数组';
 
-COMMENT ON COLUMN platform.open_api_key_resource_permissions.resource_key IS '资源键：service:<service_id> / knowledge_base:<knowledge_base_id> / service_kb:<service_id>::<knowledge_base_id>';
+COMMENT ON COLUMN ecosystem_management.open_api_key_resource_permissions.api_key_id IS '关联的开放 API Key ID';
 
-COMMENT ON COLUMN platform.open_api_key_resource_permissions.permissions IS '该资源生效的权限码字符串数组（JSONB array）；沿用默认模式存空数组';
+COMMENT ON COLUMN ecosystem_management.open_api_key_resource_permissions.resource_key IS '资源键：service:<service_id> / knowledge_base:<knowledge_base_id>；两层资源模型不再使用 service_kb 组合键';
 
-COMMENT ON COLUMN platform.open_api_key_resource_permissions.is_custom IS '资源授权模式：true=自定义完整快照，false=沿用全局默认权限实时推导';
+COMMENT ON COLUMN ecosystem_management.open_api_key_resource_permissions.permissions IS '该资源生效的权限码字符串数组（JSONB array）；沿用默认模式存空数组';
 
-COMMENT ON COLUMN platform.open_api_keys.permission_model IS '资源授权模型：legacy=旧三字段语义，resource=每资源权限快照';
+COMMENT ON COLUMN ecosystem_management.open_api_key_resource_permissions.is_custom IS '资源授权模式：true=自定义完整快照，false=沿用全局默认权限实时推导';
+
+COMMENT ON COLUMN ecosystem_management.open_api_keys.permission_model IS '资源授权模型：legacy=旧三字段语义，resource=每资源权限快照';
+
+COMMENT ON COLUMN ecosystem_management.open_api_operations.action IS '产生该 operation 的运行时动作名；存量行回填 open_api_submit_document';
+
+COMMENT ON COLUMN ecosystem_management.open_api_operations.required_permission IS '创建时 Key 持有的接口权限码快照；为空时读取侧回退 document.write';
+
+COMMENT ON COLUMN ecosystem_management.open_api_operations.target_type IS '目标资源类型：document / knowledge_base / ontology / data_source / service / task';
+
+COMMENT ON COLUMN ecosystem_management.open_api_operations.target_id IS '目标资源 ID';
+
+COMMENT ON COLUMN ecosystem_management.open_api_operations.space_id IS 'Key 所属空间 / 目标空间（跨空间迁移后仍可判归属）';
+
+COMMENT ON COLUMN ecosystem_management.open_api_operations.state_version IS '乐观状态版本：每次状态推进 +1，终态不可逆';
+COMMENT ON TABLE ecosystem_management.open_api_tenant_super_keys IS '租户级超管 API Key（每租户最多一张未撤销；只存元数据，不存明文与哈希）';
+COMMENT ON TABLE ecosystem_management.open_api_tenant_super_key_secrets IS '租户超管 API Key 的 secret 版本（仅存 HMAC-SHA256 哈希与前 8 位前缀；最多 1 active + 1 retiring）';

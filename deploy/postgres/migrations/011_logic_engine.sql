@@ -293,17 +293,6 @@ CREATE TABLE IF NOT EXISTS logic_engine.logic_document_rule_plans (
     updated_at timestamp with time zone DEFAULT now() NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS logic_engine.logic_domain_packages (
-    id text NOT NULL,
-    scope text NOT NULL,
-    package_version integer DEFAULT 1 NOT NULL,
-    content_hash text DEFAULT ''::text NOT NULL,
-    constants_json jsonb DEFAULT '{}'::jsonb NOT NULL,
-    enabled boolean DEFAULT true NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS logic_engine.logic_domains (
     id text NOT NULL,
     tenant_id text NOT NULL,
@@ -593,6 +582,7 @@ CREATE TABLE IF NOT EXISTS logic_engine.logic_review_profiles (
     template_domain_id text,
     template_scenario_id text,
     scope text NOT NULL,
+    name text DEFAULT ''::text NOT NULL,
     profile_version integer DEFAULT 1 NOT NULL,
     content_hash text DEFAULT ''::text NOT NULL,
     constants_json jsonb DEFAULT '{}'::jsonb NOT NULL,
@@ -726,12 +716,6 @@ ALTER TABLE ONLY logic_engine.logic_document_classifications
 
 ALTER TABLE ONLY logic_engine.logic_document_rule_plans
     ADD CONSTRAINT logic_document_rule_plans_pkey PRIMARY KEY (id);
-
-ALTER TABLE ONLY logic_engine.logic_domain_packages
-    ADD CONSTRAINT logic_domain_packages_pkey PRIMARY KEY (id);
-
-ALTER TABLE ONLY logic_engine.logic_domain_packages
-    ADD CONSTRAINT logic_domain_packages_scope_version_uq UNIQUE (scope, package_version);
 
 ALTER TABLE ONLY logic_engine.logic_domains
     ADD CONSTRAINT logic_domains_pkey PRIMARY KEY (id);

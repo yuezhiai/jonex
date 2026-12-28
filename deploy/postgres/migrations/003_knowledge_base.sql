@@ -1116,7 +1116,6 @@ CREATE TABLE IF NOT EXISTS knowledge_base.ontology_object_defs (
     description text,
     category character varying(16) DEFAULT 'entity'::character varying NOT NULL,
     requirement text,
-    parent_codes jsonb DEFAULT '[]'::jsonb NOT NULL,
     is_builtin boolean DEFAULT false NOT NULL,
     sort_order integer DEFAULT 0 NOT NULL,
     extras jsonb DEFAULT '{}'::jsonb NOT NULL,
@@ -2294,3 +2293,71 @@ CREATE INDEX IF NOT EXISTS idx_open_api_compile_jobs_expires
 CREATE UNIQUE INDEX IF NOT EXISTS uq_open_api_compile_jobs_active_target
     ON knowledge_base.open_api_compile_jobs USING btree (tenant_id, knowledge_base_id, scope, target_id, engine)
     WHERE (status IN ('pending', 'running'));
+-- Personal prompts belong to the editor, never to the published Bundle.
+CREATE TABLE IF NOT EXISTS knowledge_base.wiki_review_guides (
+    tenant_id varchar(128) NOT NULL,
+    knowledge_base_id varchar(128) NOT NULL,
+    actor_id varchar(128) NOT NULL,
+    guide_id char(32) NOT NULL,
+    kind varchar(12) NOT NULL CHECK (kind IN ('review','question')),
+    prompt varchar(1000) NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, knowledge_base_id, actor_id, guide_id)
+);
+
+-- Immutable scope indexes. The engine alone stores evidence excerpts and switches the public head.
+CREATE TABLE IF NOT EXISTS knowledge_base.wiki_conflicts (
+    tenant_id varchar(128) NOT NULL,
+    knowledge_base_id varchar(128) NOT NULL,
+    bundle_sha char(64) NOT NULL,
+    issue_id varchar(160) NOT NULL,
+    evidence_digest char(64) NOT NULL,
+    state varchar(20) NOT NULL,
+    kind varchar(20) NOT NULL,
+    PRIMARY KEY (tenant_id, knowledge_base_id, bundle_sha, issue_id)
+);
+CREATE TABLE IF NOT EXISTS knowledge_base.wiki_conflict_evidence (
+    tenant_id varchar(128) NOT NULL,
+    knowledge_base_id varchar(128) NOT NULL,
+    bundle_sha char(64) NOT NULL,
+    issue_id varchar(160) NOT NULL,
+    ordinal integer NOT NULL,
+    document_id text NOT NULL,
+    location text NOT NULL,
+    PRIMARY KEY (tenant_id, knowledge_base_id, bundle_sha, issue_id, ordinal),
+    FOREIGN KEY (tenant_id, knowledge_base_id, bundle_sha, issue_id)
+      REFERENCES knowledge_base.wiki_conflicts(tenant_id, knowledge_base_id, bundle_sha, issue_id)
+      ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS knowledge_base.wiki_fact_decisions (
+    tenant_id varchar(128) NOT NULL,
+    knowledge_base_id varchar(128) NOT NULL,
+    request_id varchar(64) NOT NULL,
+    actor_id varchar(128) NOT NULL,
+    issue_id varchar(160) NOT NULL,
+    evidence_digest char(64) NOT NULL,
+    action varchar(24) NOT NULL,
+    previous_bundle_sha char(64) NOT NULL,
+    bundle_sha char(64) NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (tenant_id, knowledge_base_id, request_id),
+    FOREIGN KEY (tenant_id, knowledge_base_id, request_id)
+      REFERENCES knowledge_base.wiki_authored_publications(tenant_id, knowledge_base_id, request_id)
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_base.data_asset_overrides (
+    id bigserial PRIMARY KEY,
+    tenant_id varchar(64) NOT NULL,
+    space_id varchar(64) NOT NULL,
+    asset_id varchar(128) NOT NULL,
+    kind varchar(32) NOT NULL,
+    display_name varchar(255),
+    description text,
+    status varchar(32),
+    is_deleted bigint NOT NULL DEFAULT 0,
+    created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
+    updated_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_data_asset_override UNIQUE (tenant_id, space_id, asset_id)
+);
+CREATE INDEX IF NOT EXISTS idx_data_asset_overrides_tenant_space
+    ON knowledge_base.data_asset_overrides (tenant_id, space_id);

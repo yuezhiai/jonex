@@ -324,6 +324,7 @@ entity_types:
 
 relation_types:
   - name: RELATES_TO
+    display_name: 关联
     source: Concept
     target: Concept
     source_types: [Organization, Company, GovernmentAgency, ResearchInstitution, Person, Employee, Expert, Product, HardwareProduct, SoftwareProduct, ServiceOffering, Event, Meeting, Incident, Campaign, Location, Facility, Region, Document, Contract, Policy, Report, Concept, Metric, Standard, Method, Process, Technology, Skill, Action]
@@ -331,6 +332,7 @@ relation_types:
     description: "通用关联（无更精确关系时的兜底类型）"
 
   - name: BELONGS_TO
+    display_name: 属于
     source: Person
     target: Organization
     source_types: [Person, Employee, Expert]
@@ -338,6 +340,7 @@ relation_types:
     description: "人员隶属于某个组织"
 
   - name: EMPLOYS
+    display_name: 雇佣
     source: Organization
     target: Person
     source_types: [Organization, Company, GovernmentAgency, ResearchInstitution]
@@ -345,6 +348,7 @@ relation_types:
     description: "组织雇佣/任职人员"
 
   - name: WORKS_AT
+    display_name: 就职于
     source: Person
     target: Organization
     source_types: [Person, Employee, Expert]
@@ -352,6 +356,7 @@ relation_types:
     description: "人员在某组织工作"
 
   - name: WORKS_WITH
+    display_name: 协作
     source: Person
     target: Person
     source_types: [Person, Employee, Expert]
@@ -359,6 +364,7 @@ relation_types:
     description: "人员之间的协作关系"
 
   - name: SUBSIDIARY_OF
+    display_name: 是子公司
     source: Company
     target: Company
     source_types: [Company]
@@ -366,6 +372,7 @@ relation_types:
     description: "子公司/分支机构隶属于母公司"
 
   - name: PARTNER_OF
+    display_name: 合作伙伴
     source: Organization
     target: Organization
     source_types: [Organization, Company, GovernmentAgency, ResearchInstitution]
@@ -373,6 +380,7 @@ relation_types:
     description: "组织之间的合作关系"
 
   - name: CONTRACTS_WITH
+    display_name: 签约
     source: Organization
     target: Organization
     source_types: [Organization, Company, GovernmentAgency, ResearchInstitution]
@@ -380,6 +388,7 @@ relation_types:
     description: "组织之间的合同关系"
 
   - name: PART_OF
+    display_name: 属于
     source: Product
     target: Product
     source_types: [Organization, Product, HardwareProduct, SoftwareProduct, ServiceOffering, Facility, Document, Contract, Policy, Report, Concept, Metric, Standard]
@@ -387,6 +396,7 @@ relation_types:
     description: "部分-整体关系（部件属于整体）"
 
   - name: HAS_PART
+    display_name: 包含部件
     source: Product
     target: Product
     source_types: [Organization, Product, HardwareProduct, SoftwareProduct, ServiceOffering, Facility, Document, Contract, Policy, Report, Concept, Metric, Standard]
@@ -394,6 +404,7 @@ relation_types:
     description: "整体包含部分"
 
   - name: PRODUCES
+    display_name: 生产
     source: Organization
     target: Product
     source_types: [Organization, Company, GovernmentAgency, ResearchInstitution]
@@ -401,6 +412,7 @@ relation_types:
     description: "组织生产/提供产品"
 
   - name: PROVIDES
+    display_name: 提供
     source: Organization
     target: ServiceOffering
     source_types: [Organization, Company, GovernmentAgency, ResearchInstitution]
@@ -408,6 +420,7 @@ relation_types:
     description: "组织提供服务型产品"
 
   - name: MANUFACTURES
+    display_name: 制造
     source: Organization
     target: HardwareProduct
     source_types: [Organization, Company, GovernmentAgency, ResearchInstitution]
@@ -415,6 +428,7 @@ relation_types:
     description: "组织制造硬件产品"
 
   - name: HAS_PRODUCT_FEATURE
+    display_name: 产品特性
     source: Organization
     target: Concept
     source_types: [Organization, Company, GovernmentAgency, ResearchInstitution]
@@ -422,6 +436,7 @@ relation_types:
     description: "组织的产品具备某功能/特性（经产品间接推导）"
 
   - name: HAS_FEATURE
+    display_name: 包含特性
     source: Product
     target: Concept
     source_types: [Product, HardwareProduct, SoftwareProduct, ServiceOffering]
@@ -429,6 +444,7 @@ relation_types:
     description: "产品包含某功能/特性"
 
   - name: USES
+    display_name: 使用
     source: Organization
     target: Method
     source_types: [Organization, Company, GovernmentAgency, ResearchInstitution]
@@ -436,6 +452,7 @@ relation_types:
     description: "组织采用某方法/技术/流程"
 
   - name: USES_TOOL
+    display_name: 使用工具
     source: Organization
     target: Product
     source_types: [Organization, Company, GovernmentAgency, ResearchInstitution, Action]
@@ -444,6 +461,7 @@ relation_types:
     description: "组织/动作使用的工具或产品"
 
   - name: IMPLEMENTS
+    display_name: 实现
     source: Product
     target: Method
     source_types: [Product, HardwareProduct, SoftwareProduct, ServiceOffering]
@@ -451,6 +469,7 @@ relation_types:
     description: "产品实现/采用某方法或技术"
 
   - name: APPLIED_TO
+    display_name: 应用于
     source: Method
     target: Product
     source_types: [Method, Process, Technology]
@@ -458,6 +477,7 @@ relation_types:
     description: "方法应用于某产品/领域"
 
   - name: BASED_ON
+    display_name: 基于
     source: Method
     target: Method
     source_types: [Method, Process, Technology]
@@ -465,6 +485,7 @@ relation_types:
     description: "方法基于/改进自另一方法"
 
   - name: LOCATED_AT
+    display_name: 位于
     source: Organization
     target: Location
     source_types: [Organization, Company, GovernmentAgency, ResearchInstitution]
@@ -472,6 +493,7 @@ relation_types:
     description: "组织位于某地"
 
   - name: OPERATES
+    display_name: 运营
     source: Organization
     target: Facility
     source_types: [Organization, Company, GovernmentAgency, ResearchInstitution]
@@ -479,6 +501,7 @@ relation_types:
     description: "组织运营某设施"
 
   - name: OPERATED_BY
+    display_name: 由…运营
     source: Facility
     target: Organization
     source_types: [Facility]
@@ -486,6 +509,7 @@ relation_types:
     description: "设施由某组织运营（与 OPERATES 构成方向相反的一对关系）"
 
   - name: OCCURRED_AT
+    display_name: 发生于
     source: Event
     target: Location
     source_types: [Event, Meeting, Incident, Campaign]
@@ -493,6 +517,7 @@ relation_types:
     description: "事件发生地点"
 
   - name: PARTICIPATES_IN
+    display_name: 参与
     source: Organization
     target: Event
     source_types: [Organization, Company, GovernmentAgency, ResearchInstitution, Person, Employee, Expert]
@@ -501,6 +526,7 @@ relation_types:
     description: "组织/人员参与某事件"
 
   - name: PARTICIPATES_AT
+    display_name: 参加
     source: Organization
     target: Location
     source_types: [Organization, Company, GovernmentAgency, ResearchInstitution, Person, Employee, Expert]
@@ -508,6 +534,7 @@ relation_types:
     description: "组织/人员在某地参与事件（经事件地点推导）"
 
   - name: AUTHORED
+    display_name: 编写
     source: Person
     target: Document
     source_types: [Person, Employee, Expert]
@@ -516,6 +543,7 @@ relation_types:
     description: "人员编写/签发文档"
 
   - name: MENTIONS
+    display_name: 提及
     source: Document
     target: Concept
     source_types: [Document, Contract, Policy, Report]
@@ -523,6 +551,7 @@ relation_types:
     description: "文档提及某概念/指标/标准"
 
   - name: MENTIONS_SECTION
+    display_name: 提及章节
     source: Document
     target: Concept
     source_types: [Document, Contract, Policy, Report]
@@ -530,6 +559,7 @@ relation_types:
     description: "文档提及概念的部分/章节（经 PART_OF 推导）"
 
   - name: GOVERNS
+    display_name: 管理
     source: Policy
     target: Concept
     source_types: [Policy]
@@ -537,6 +567,7 @@ relation_types:
     description: "制度约束某概念/标准"
 
   - name: REGULATES
+    display_name: 监管
     source: GovernmentAgency
     target: Organization
     source_types: [GovernmentAgency]
@@ -544,6 +575,7 @@ relation_types:
     description: "监管机构监管某组织"
 
   - name: COMPLIES_WITH
+    display_name: 合规于
     source: Organization
     target: Standard
     source_types: [Organization, Company, GovernmentAgency, ResearchInstitution]
@@ -551,6 +583,7 @@ relation_types:
     description: "组织遵循某标准/制度"
 
   - name: SUBSIDIARY_COMPLIES_WITH
+    display_name: 子公司合规于
     source: Company
     target: Standard
     source_types: [Company]
@@ -558,6 +591,7 @@ relation_types:
     description: "子公司继承母公司的合规要求"
 
   - name: CONTRACT_PARTY
+    display_name: 合同方
     source: Contract
     target: Organization
     source_types: [Contract]
@@ -565,6 +599,7 @@ relation_types:
     description: "合同签约方"
 
   - name: CONTRACT_GOVERNED_BY
+    display_name: 合同受约束于
     source: Contract
     target: Standard
     source_types: [Contract]
@@ -572,6 +607,7 @@ relation_types:
     description: "合同受某标准/制度约束"
 
   - name: HAS_METRIC
+    display_name: 包含指标
     source: Organization
     target: Metric
     source_types: [Organization, Company, GovernmentAgency, ResearchInstitution, Product, HardwareProduct, SoftwareProduct, ServiceOffering]
@@ -579,6 +615,7 @@ relation_types:
     description: "组织/产品拥有某指标"
 
   - name: PRODUCT_HAS_METRIC
+    display_name: 产品指标
     source: Product
     target: Metric
     source_types: [Product, HardwareProduct, SoftwareProduct, ServiceOffering]
@@ -586,6 +623,7 @@ relation_types:
     description: "产品拥有某指标"
 
   - name: IMPACTS
+    display_name: 影响
     source: Incident
     target: Organization
     source_types: [Incident]
@@ -593,6 +631,7 @@ relation_types:
     description: "事故影响某组织/产品/地点"
 
   - name: MITIGATES
+    display_name: 缓解
     source: Policy
     target: Incident
     source_types: [Policy]
@@ -600,6 +639,7 @@ relation_types:
     description: "制度/措施缓解某事故风险"
 
   - name: REQUIRES
+    display_name: 需要
     source: Action
     target: Concept
     source_types: [Action]
@@ -608,6 +648,7 @@ relation_types:
     description: "动作的前置条件/依据"
 
   - name: RESULTS_IN
+    display_name: 产出
     source: Action
     target: Event
     source_types: [Action]
@@ -616,6 +657,7 @@ relation_types:
     description: "动作产出的事件/结果"
 
   - name: HAS_STEP
+    display_name: 包含步骤
     source: Skill
     target: Action
     source_types: [Skill]
@@ -625,6 +667,7 @@ relation_types:
     description: "技能包含的步骤"
 
   - name: NEXT_STEP
+    display_name: 下一步
     source: Action
     target: Action
     source_types: [Action]
@@ -634,6 +677,7 @@ relation_types:
     description: "动作的下一步"
 
   - name: PERFORMED_BY
+    display_name: 由…执行
     source: Action
     target: Person
     source_types: [Action]
@@ -642,6 +686,7 @@ relation_types:
     description: "动作由谁执行"
 
   - name: ACTS_ON
+    display_name: 作用于
     source: Action
     target: Product
     source_types: [Action]
@@ -650,6 +695,7 @@ relation_types:
     description: "动作作用于什么"
 
   - name: HAS_SKILL
+    display_name: 具备技能
     source: Person
     target: Skill
     source_types: [Person, Employee, Expert]
@@ -658,6 +704,7 @@ relation_types:
     description: "人员具备的技能"
 
   - name: SKILL_FOR
+    display_name: 适用于产品
     source: Skill
     target: Product
     source_types: [Skill]

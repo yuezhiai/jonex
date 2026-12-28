@@ -23,9 +23,9 @@
 
 | 文件 | 内容 |
 | --- | --- |
-| `001_schemas.sql` | 10 个 schema：platform / knowledge_base / business_domain / task_center / metering / monitor / data_governance / ontology_compile / logic_engine / reasoner |
-| `002_platform.sql` | `platform`：登录 / RBAC / 菜单 / 租户 / 审计 / 应用注册 / 身份同步 |
-| `003_knowledge_base.sql` | `knowledge_base`：KB / 文档 / 检索 / 数据源 / 结构化与本体 / 演化台 |
+| `001_schemas.sql` | 11 个 schema：platform / knowledge_base / business_domain / ecosystem_management / task_center / metering / monitor / data_governance / ontology_compile / logic_engine / reasoner |
+| `002_platform.sql` | `platform`：登录 / RBAC / 菜单 / 租户 / 审计（含冷表 `audit_logs_cold`） / 应用注册 / 身份同步 |
+| `003_knowledge_base.sql` | `knowledge_base`：KB / 文档 / 检索 / 数据源 / 结构化与本体 / 演化台 / 开放 API 数据资产治理覆盖层 |
 | `004_business_domain.sql` | `business_domain`：空间 / 服务 / 引擎 / 适配器 / 技能 / 模板 |
 | `005_task_center.sql` | `task_center`：任务定义 / 版本 / 触发 / 运行 / 子任务 / 运行器 |
 | `006_metering.sql` | `metering`：LLM 用量明细与日汇总（含 4 个视图） |
@@ -35,12 +35,13 @@
 | `010_ontology_compile.sql` | 本体编译（compiled schema）子系统，表同属 `ontology_compile` |
 | `011_logic_engine.sql` | `logic_engine`：规则引擎（审查方案/规制/规则/审查执行/快照/账本/审查方案工具） |
 | `012_reasoner.sql` | `reasoner`：外部推理服务的异步作业与产物索引 |
+| `013_ecosystem_management.sql` | `ecosystem_management`：开放 API Key 与授权（Key / 服务与知识库授权 / 接口权限 / 每资源权限 / operation / 任务模板绑定） |
 | `090_seed_data.sql` | 种子数据 + **种子之后的数据修正**（手写，不参与 dump 生成） |
 | `091_comments.sql` | 表 / 列 / schema 注释（由 dump 重新生成） |
 
 规则：
 
-- **013–089 留给以后的库**。新库文件按号段往后排，种子/注释固定停在 090/091。（2026-12-15 起 logic_engine/reasoner 也收敛为终态库文件 011/012，不再有 011–038 的增量补丁堆叠）
+- **014–089 留给以后的库**。新库文件按号段往后排，种子/注释固定停在 090/091。（2026-12-15 起 logic_engine/reasoner 也收敛为终态库文件 011/012，不再有 011–038 的增量补丁堆叠；2026-12-21 开放 API Key 的 7 张表从 `platform` 迁到 `ecosystem_management`，落 `013_ecosystem_management.sql`，存量库走同名迁移脚本 `update/20261221120000_move_open_api_keys_to_ecosystem_management.sql`）
 - **顺序即语义**：`090_seed_data.sql` 必须晚于全部 DDL。它除了种子 `INSERT`，还收着
   原本排在种子之后执行的数据修正（`structured_enabled` 置真、菜单收尾、任务中心预置层、
   `data_access_methods` 的 `dam_database` 等）—— 提到种子之前会静默失效（2026-11-12
@@ -52,7 +53,7 @@
 ## 重新生成（权威库变了的时候）
 
 生成器已入库：`deploy/postgres/tools/gen_terminal_ddl.py`（一次性维护脚本，不是运行期依赖）。
-它把 `pg_dump --schema-only` 的输出按 schema 拆成 `001–008/010`，外键集中到文件末尾，
+它把 `pg_dump --schema-only` 的输出按 schema 拆成 `001–013`，外键集中到文件末尾，
 `COMMENT ON` 归 `091`，并做三件事：加 `IF NOT EXISTS`、视图改 `DROP VIEW + CREATE`、
 应用下面的「漂移排除」清单。
 
@@ -90,7 +91,7 @@ bash deploy/postgres/verify_schema_parity.sh --keep     # 保留临时库便于�
   tests/unit/test_deploy_migration_mirror.py
 ```
 
-`verify_schema_parity.sh` 是**唯一权威判据**：它真建一个库、真跑这 12 份文件、再把
+`verify_schema_parity.sh` 是**唯一权威判据**：它真建一个库、真跑目录内全部 15 份文件、再把
 `information_schema.columns` / `pg_constraint` / `pg_index` / 视图定义逐条比对，差异非 0
 就退非 0（已跳过下文「生产库漂移」「环境独有对象」两节登记的对象）。历史教训：只靠「读文件」「起服务看崩溃」都不够 —— 曾连着三轮分别漏了 7 张表、
 28 个列、12 个索引 + 4 个 CHECK，都是真建库才发现的。
@@ -195,3 +196,8 @@ psql -U jonex -d jonex -f migrations/003_knowledge_base.sql
   按段标记 `-- >>> 并入 <旧文件名>` 在工作文件里截出该段（到下一个段标记或文件末尾）。
 
 新增合并段时，除了内容本身，还要保留 `-- >>> 并入 <旧文件名>` 标记行，否则旧名取不到内容。
+
+## 近期新增表与回滚
+
+- `platform.audit_logs_cold`（终态在 `002_platform.sql`，存量增量 `update/20261223130000_audit_cold_archive.sql`）：审计冷表。回滚需先确认调度器已关闭且冷表数据已评估归档去向，再 `DROP TABLE platform.audit_logs_cold`；直接删除会丢失已迁出的历史审计。
+- `knowledge_base.data_asset_overrides`（终态在 `003_knowledge_base.sql`，存量增量 `update/20261223140000_data_asset_governance_overlay.sql`）：开放 API 数据资产治理覆盖层。回滚 `DROP TABLE knowledge_base.data_asset_overrides` 只丢失手工设置的展示名/描述/发布归档删除状态，不影响底层派生资产。

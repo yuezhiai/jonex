@@ -93,33 +93,48 @@ ALTER TABLE knowledge_base.kb_tools
 --                            reference_id=kb_tool_refs.id（缺引用时按 (tenant,kb,tool) 幂等补建）
 -- 解析不到的旧行：停用并软删（enabled=false, is_deleted=1），身份占位为 knowledge_base + '' 以满足 CHECK。
 
-UPDATE knowledge_base.ontology_tool_bindings b
-   SET tool_provider = 'knowledge_base',
-       tool_id = (
-         SELECT t.id FROM knowledge_base.kb_tools t
-          WHERE t.tenant_id = b.tenant_id
-            AND t.knowledge_base_id = b.knowledge_base_id
-            AND t.tool_name = b.tool_name
-            AND t.is_deleted = 0
-          ORDER BY t.updated_at DESC NULLS LAST, t.id
-          LIMIT 1
-       )
- WHERE b.tool_provider IS NULL
-   AND b.tool_source = 'kb'
-   AND b.tool_name IS NOT NULL;
+-- 兼容：终态库（migrations/003 建出的表）的 ontology_tool_bindings 已经没有 tool_source/tool_name
+-- （统一身份列直接建在表体里），这段历史回填只在旧库需要 —— 按列是否存在决定跑不跑，
+-- 否则旧增量在终态库上会报 column b.tool_source does not exist。
+DO $do$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+     WHERE table_schema = 'knowledge_base'
+       AND table_name = 'ontology_tool_bindings'
+       AND column_name = 'tool_source'
+  ) THEN
+    EXECUTE $sql$
+  UPDATE knowledge_base.ontology_tool_bindings b
+     SET tool_provider = 'knowledge_base',
+         tool_id = (
+           SELECT t.id FROM knowledge_base.kb_tools t
+            WHERE t.tenant_id = b.tenant_id
+              AND t.knowledge_base_id = b.knowledge_base_id
+              AND t.tool_name = b.tool_name
+              AND t.is_deleted = 0
+            ORDER BY t.updated_at DESC NULLS LAST, t.id
+            LIMIT 1
+         )
+   WHERE b.tool_provider IS NULL
+     AND b.tool_source = 'kb'
+     AND b.tool_name IS NOT NULL;
 
-UPDATE knowledge_base.ontology_tool_bindings b
-   SET tool_provider = 'business_domain',
-       tool_id = (
-         SELECT c.id FROM business_domain.skill_catalog c
-          WHERE c.tool_name = b.tool_name
-            AND c.is_deleted = 0
-          ORDER BY (c.scope = 'platform') DESC, c.updated_at DESC NULLS LAST, c.id
-          LIMIT 1
-       )
- WHERE b.tool_provider IS NULL
-   AND b.tool_source = 'platform'
-   AND b.tool_name IS NOT NULL;
+  UPDATE knowledge_base.ontology_tool_bindings b
+     SET tool_provider = 'business_domain',
+         tool_id = (
+           SELECT c.id FROM business_domain.skill_catalog c
+            WHERE c.tool_name = b.tool_name
+              AND c.is_deleted = 0
+            ORDER BY (c.scope = 'platform') DESC, c.updated_at DESC NULLS LAST, c.id
+            LIMIT 1
+         )
+   WHERE b.tool_provider IS NULL
+     AND b.tool_source = 'platform'
+     AND b.tool_name IS NOT NULL;
+    $sql$;
+  END IF;
+END $do$;
 
 INSERT INTO knowledge_base.kb_tool_refs
     (id, tenant_id, knowledge_base_id, tool_provider, tool_id, params_override, enabled, created_by)

@@ -21,7 +21,7 @@
 分文件规则（沿用已批准的布局）：
   001 schemas ｜ 002 platform ｜ 003 knowledge_base ｜ 004 business_domain ｜ 005 task_center
   006 metering（含视图）｜ 007 monitor ｜ 008 data_governance ｜ 009 jonex_anything（保留手写）
-  010 ontology_compile ｜ 011 logic_engine ｜ 012 reasoner ｜ 090 seed（保留，不动）｜ 091 comments（由 dump 重新生成）
+  010 ontology_compile ｜ 011 logic_engine ｜ 012 reasoner ｜ 013 ecosystem_management ｜ 090 seed（保留，不动）｜ 091 comments（由 dump 重新生成）
 
 排除：`jonex_wiki` / `mes_demo` / `test_mcp01` / `test_mcp02` / `monitor123`（外部引擎或测试
 手工建的 schema）、`public`（lightrag 运行时表 + apply.sh 的 schema_migrations）、
@@ -45,6 +45,7 @@ LIB = {
     "ontology_compile": ("010_ontology_compile.sql", "本体编译库：编译任务与知识库级编译快照"),
     "logic_engine": ("011_logic_engine.sql", "规则引擎库：审查方案/规制/规则/审查执行/快照/账本 + 审查方案工具"),
     "reasoner": ("012_reasoner.sql", "推理任务库：异步作业与产物索引"),
+    "ecosystem_management": ("013_ecosystem_management.sql", "生态管理库：开放 API Key 与授权"),
 }
 SCHEMAS_FILE = ("001_schemas.sql", "建库：全部 schema")
 COMMENTS_FILE = ("091_comments.sql", "全部 COMMENT ON（表/列注释）")
