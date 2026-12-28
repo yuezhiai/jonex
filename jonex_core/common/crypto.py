@@ -124,6 +124,19 @@ def generate_open_api_key() -> str:
     return f"yxa_{body}"
 
 
+def generate_open_api_super_key() -> str:
+    """生成租户超管 API Key（``yxs_`` 前缀 + 32 字节 URL-safe 随机串）。
+
+    与普通开放 Key（``yxa_``）使用独立前缀，便于 Sidecar 认证分流、日志识别与
+    secret scanner 区分；哈希仍统一走 ``hash_mcp_key()``。随机串首字符避开 ``_``，
+    保证 ``key_prefix``（明文前 8 位）展示为 ``yxs_xxxx`` 而不是 ``yxs__xxx``。
+    """
+    body = secrets.token_urlsafe(32)
+    while body.startswith("_"):
+        body = secrets.token_urlsafe(32)
+    return f"yxs_{body}"
+
+
 def generate_write_key() -> str:
     """生成知识写入 Key（yxm_ 前缀 + 32 字节 URL-safe 随机串）。
 
@@ -186,6 +199,16 @@ def _legacy_hash_secret() -> bytes | None:
 
 def _hmac_hex(secret: bytes, data: str) -> str:
     return hmac.new(secret, data.encode(), hashlib.sha256).hexdigest()
+
+
+def hmac_reference_digest(value: str) -> str:
+    """对不可枚举的内部标识做带盐 HMAC 摘要（对外开放引用脱敏用）。
+
+    与纯 SHA-256 不同，摘要依赖 ``MCP_KEY_SECRET``/``JWT_SECRET`` 盐值，
+    外部拿到引用也无法通过穷举原始 ID 反推；盐值轮换会改变已有引用，
+    仅用于展示/关联，不用于持久化校验。
+    """
+    return _hmac_hex(_current_hash_secret(), value)
 
 
 def _sign_payload(data: str) -> str:

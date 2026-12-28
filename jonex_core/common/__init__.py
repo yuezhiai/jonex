@@ -91,6 +91,7 @@ from .response import (
     success_response,
     error_response,
     passthrough_upstream_response,
+    is_json_response_content_type,
 )
 from .audit import emit_audit, audit_action
 from .exception_handler import register_exception_handlers
@@ -202,6 +203,7 @@ __all__ = [
     "success_response",
     "error_response",
     "passthrough_upstream_response",
+    "is_json_response_content_type",
     # 异常处理器
     "register_exception_handlers",
     # 国际化

@@ -116,7 +116,37 @@ async def emit_audit(entry: Dict[str, Any], *, sync: bool = False):
         logger.warning("emit_audit 异常（已被吞）: action=%s", entry.get("action"))
 
 
-async def _emit_local(entry: Dict[str, Any], *, sync: bool = False):
+async def emit_audit_strict(entry: Dict[str, Any], *, sync: bool = True):
+    """高危管理动作专用审计：写入失败直接抛出，由调用方 fail-closed 回滚业务。
+
+    与 :func:`emit_audit` 的差异：不吞异常、远程 ingest 非 2xx 也视为失败。
+    超管 API Key 创建/编辑/重置/启停/撤销等管理动作必须使用本入口。
+    """
+    entry = _enrich_open_api_audit_entry(entry)
+    if AUDIT_INGEST_URL:
+        internal_auth = get_internal_auth()
+        token = internal_auth.generate_token("sidecar")
+        url = f"{AUDIT_INGEST_URL}/api/v1/platform/audit-logs:ingest"
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.post(
+                url,
+                json={"entries": [entry], "strict": True},
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "X-Request-ID": entry.get("trace_id", ""),
+                },
+            )
+        if resp.status_code >= 400:
+            raise RuntimeError(
+                f"审计转发 ingest 失败: status={resp.status_code}"
+            )
+        return
+    await _emit_local(entry, sync=sync, strict=True)
+
+
+async def _emit_local(
+    entry: Dict[str, Any], *, sync: bool = False, strict: bool = False
+):
     """本进程直写 — 调用 AuditLogService"""
     # 延迟导入，避免启动时循环依赖
     from capabilities.platform.services.audit_log_service import AuditLogService
@@ -130,7 +160,9 @@ async def _emit_local(entry: Dict[str, Any], *, sync: bool = False):
         async with get_db_session() as session:
             svc = AuditLogService(session)
             if tenant_id:
-                await svc.record(tenant_id=tenant_id, **data, sync=True)
+                await svc.record(
+                    tenant_id=tenant_id, **data, sync=True, strict=strict
+                )
             else:
                 await svc.record_system(**data, sync=True)
     else:

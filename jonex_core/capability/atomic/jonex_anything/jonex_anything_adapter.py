@@ -496,6 +496,26 @@ class JonexAnythingCapability(BaseCapability):
             tenant_id=request.tenant_id, kb_id=kb_id, doc_id=doc_id,
             chunk_indexes=indexes,
         )
+        # span 原文（ParsedSpan.text）：image/table 这类 span 没有 text_start/text_end，
+        # 调用方（规则引擎的标注）要靠 text 做「引文 → bbox」的匹配。
+        span_texts: dict[int, str] = {}
+        try:
+            from jonex_anything.infra.db import session_scope
+            from jonex_anything.storage.models import ParsedSpan
+            from sqlalchemy import select as _select
+
+            async with session_scope() as session:
+                rows = (await session.execute(
+                    _select(ParsedSpan.span_id, ParsedSpan.text).where(
+                        ParsedSpan.tenant_id == request.tenant_id,
+                        ParsedSpan.kb_id == kb_id,
+                        ParsedSpan.doc_id == doc_id,
+                    )
+                )).all()
+                span_texts = {int(row.span_id): (row.text or "") for row in rows}
+        except Exception:  # noqa: BLE001 —— 原文读不到就只回坐标（调用方按无 text 降级）
+            span_texts = {}
+
         # 原序组装：调用方按自己给的顺序渲染，别改成按 chunk_index 排 ——
         # 那会让「高亮第 2 片先于第 1 片」这类顺序信息静默消失。
         items = []
@@ -521,6 +541,7 @@ class JonexAnythingCapability(BaseCapability):
                         "text_end": s.text_end,
                         "time_start": s.time_start,
                         "time_end": s.time_end,
+                        "text": span_texts.get(s.span_id, ""),
                     }
                     for s in spans_by_key.get((doc_id, index), [])
                 ],

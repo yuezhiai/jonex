@@ -487,6 +487,75 @@ def _kb_procedural_gate(schema: Optional[dict]) -> bool:
     return bool(schema) and schema.get(PROCEDURAL_GATE_KEY) is True
 
 
+def _strip_procedural_types(schema: Optional[dict]) -> Optional[dict]:
+    """库级动态本体开关关闭时，从本次抽取 tbox 副本剔除 Skill / Action。
+
+    - 去掉实体类型 Skill / Action；
+    - 去掉 source / target 为 Skill / Action 的专属关系类型（HAS_STEP / NEXT_STEP 等）；
+    - 保留 RELATES_TO 这类多类型端点关系，但把端点列表里的 Skill / Action 摘掉；
+    - 其他类型的 super_types 与指向 Skill / Action 的 constraints 同步清理；
+    - 不修改入参（派单副本 / 缓存对象被多次复用），返回新 dict。
+    """
+    if not schema:
+        return schema
+    blocked = {str(t).strip().lower() for t in PROCEDURAL_PRIORITY_TYPES}
+
+    def _is_blocked(name: Any) -> bool:
+        return str(name or "").strip().lower() in blocked
+
+    out = dict(schema)
+
+    if isinstance(schema.get("entity_types"), list):
+        kept_entities = []
+        for et in schema["entity_types"]:
+            if not isinstance(et, dict) or _is_blocked(et.get("name")):
+                continue
+            item = dict(et)
+            if isinstance(item.get("super_types"), list):
+                supers = [s for s in item["super_types"] if not _is_blocked(s)]
+                if supers:
+                    item["super_types"] = supers
+                else:
+                    item.pop("super_types", None)
+            kept_entities.append(item)
+        out["entity_types"] = kept_entities
+
+    if isinstance(schema.get("relation_types"), list):
+        kept_relations = []
+        for rt in schema["relation_types"]:
+            if not isinstance(rt, dict):
+                continue
+            if _is_blocked(rt.get("source")) or _is_blocked(rt.get("target")):
+                continue
+            item = dict(rt)
+            for key in ("source_types", "target_types"):
+                if isinstance(item.get(key), list):
+                    trimmed = [t for t in item[key] if not _is_blocked(t)]
+                    if trimmed:
+                        item[key] = trimmed
+                    else:
+                        item.pop(key, None)
+            kept_relations.append(item)
+        out["relation_types"] = kept_relations
+
+    if isinstance(schema.get("constraints"), list):
+        kept_constraints = []
+        for c in schema["constraints"]:
+            if not isinstance(c, dict):
+                continue
+            if _is_blocked(c.get("target_type")) or _is_blocked(c.get("entity")):
+                continue
+            targets = c.get("targets") or c.get("target_codes") or (
+                [c.get("target_code")] if c.get("target_code") else []
+            )
+            if isinstance(targets, list) and targets and all(_is_blocked(t) for t in targets):
+                continue
+            kept_constraints.append(dict(c))
+        out["constraints"] = kept_constraints
+
+    return out
+
+
 def procedural_gate_open(procedural_opt: Any, schema: Optional[dict]) -> bool:
     """procedural 是否真正执行 = 每文档条件（schema 含 Action）AND 库级开关 AND 进程级总闸。"""
     return (
@@ -616,6 +685,10 @@ class NativeOntologyExtractor:
         if opts.get("json_mode") is None:
             opts["json_mode"] = _env_flag("ONTOLOGY_EXTRACT_JSON_MODE", True)
         schema = tbox if tbox is not None else self._tbox
+        # 库级动态本体开关未开 → 主抽取也不抽 Skill / Action（只改本次副本，
+        # 不动库里存的 compiled schema；procedural 子管线仍由三道 AND 单独控）
+        if schema and not _kb_procedural_gate(schema):
+            schema = _strip_procedural_types(schema)
         if not schema or not (schema.get("entity_types") or schema.get("relation_types")):
             return NativeExtractionResult(
                 ok=False, errors=["TBox 不可用，跳过独立本体抽取"],
@@ -1104,10 +1177,17 @@ class NativeOntologyExtractor:
                     parents.append(value)
             if parents:
                 notes.append("父属性:" + "/".join(parents[:5]))
-            line = desc_text[:NativeOntologyExtractor._ATTR_DESC_MAX]
-            if notes:
-                line = f"{line} [{'；'.join(notes)}]"
-            rendered[name] = line[:NativeOntologyExtractor._ATTR_LINE_MAX]
+            notes_text = f" [{'；'.join(notes)}]" if notes else ""
+            max_line = NativeOntologyExtractor._ATTR_LINE_MAX
+            if len(notes_text) > max_line:
+                notes_text = notes_text[: max_line - 2] + "…]"
+            # 先为类型/必填/枚举/父属性备注预留空间，避免长描述把约束备注截掉。
+            desc_budget = min(
+                NativeOntologyExtractor._ATTR_DESC_MAX,
+                max(0, max_line - len(notes_text)),
+            )
+            line = desc_text[:desc_budget] + notes_text
+            rendered[name] = line[:max_line]
         if rendered:
             item["attributes"] = rendered
         return item
@@ -1554,6 +1634,15 @@ class NativeOntologyExtractor:
         # 以便与 _post_validate 共用）：LLM 输出别名当 type 时归一为 canonical，
         # 否则 _post_validate 按 valid_etypes 整批丢弃。
         type_alias_map = _type_alias_map(schema)
+        # 库级动态本体关闭：解析期兜底丢弃残留的 Skill / Action 实体与端点关系
+        # （入口已把类型从 prompt_schema 副本剔除；模型仍可能按旧知识/别名输出）
+        blocked_types = (
+            frozenset() if _kb_procedural_gate(schema)
+            else frozenset(str(t).strip().lower() for t in PROCEDURAL_PRIORITY_TYPES)
+        )
+
+        def _blocked_type(value: Any) -> bool:
+            return str(value or "").strip().lower() in blocked_types
         # [jonex] P5：实体描述截断接 env（§6.2 保留变量；默认 2000 = P4 现状）
         desc_maxlen = _env_int("ONTOLOGY_ENTITY_DESC_MAXLEN", 2000)
         entities: List[ExtractedEntity] = []
@@ -1589,9 +1678,12 @@ class NativeOntologyExtractor:
                     # aliases 保留原词（检索召回用），仅剔除与 canonical 同名的项
                     aliases = [a for a in aliases if a != name]
                     etype = str(ent.get("type") or "").strip() or "unknown"
+                    canonical_type = type_alias_map.get(etype, etype)
+                    if _blocked_type(canonical_type):
+                        continue
                     entities.append(ExtractedEntity(
                         canonical_name=name,
-                        entity_type=type_alias_map.get(etype, etype),
+                        entity_type=canonical_type,
                         aliases=aliases,
                         attributes=ent.get("attributes") or {},
                         description=str(ent.get("description") or "")[:desc_maxlen],
@@ -1612,11 +1704,15 @@ class NativeOntologyExtractor:
                     # 关系端点用的就是实体类型词表，走同一套类型别名归一
                     stype = str(rel.get("source_type") or "").strip()
                     ttype = str(rel.get("target_type") or "").strip()
+                    canonical_stype = type_alias_map.get(stype, stype)
+                    canonical_ttype = type_alias_map.get(ttype, ttype)
+                    if _blocked_type(canonical_stype) or _blocked_type(canonical_ttype):
+                        continue
                     relations.append(ExtractedRelation(
                         source_name=src,
-                        source_type=type_alias_map.get(stype, stype),
+                        source_type=canonical_stype,
                         target_name=tgt,
-                        target_type=type_alias_map.get(ttype, ttype),
+                        target_type=canonical_ttype,
                         relation_type=str(rel.get("relation_type") or "").strip(),
                         keywords=str(rel.get("keywords") or "").strip(),
                         confidence=cls._to_float(rel.get("confidence"), 1.0),

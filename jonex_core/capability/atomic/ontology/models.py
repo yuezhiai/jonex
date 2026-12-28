@@ -61,6 +61,7 @@ class RelationTypeDef:
     """关系类型定义（TBox 中的角色/属性）。"""
 
     name: str
+    display_name: Optional[str] = None
     source: Optional[str] = None  # 源实体类型约束
     target: Optional[str] = None  # 目标实体类型约束
     description: Optional[str] = None
@@ -73,6 +74,7 @@ class RelationTypeDef:
     def from_dict(cls, data: dict) -> "RelationTypeDef":
         return cls(
             name=data["name"],
+            display_name=data.get("display_name"),
             source=data.get("source"),
             target=data.get("target"),
             description=data.get("description"),
@@ -193,6 +195,7 @@ class OntologySchema:
         for rt in data.get("relation_types", []):
             relation_types.append(RelationTypeDef(
                 name=rt.get("name", ""),
+                display_name=rt.get("display_name"),
                 source=rt.get("source"),
                 target=rt.get("target"),
                 description=rt.get("description") or rt.get("display_name"),

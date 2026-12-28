@@ -134,8 +134,31 @@ def error_response(
     return JSONResponse(status_code=status_code, content=response.to_dict())
 
 
+_PASSTHROUGH_RESPONSE_HEADERS = (
+    "location",
+    "content-type",
+    "content-disposition",
+    "cache-control",
+    "etag",
+    "content-range",
+    "accept-ranges",
+    "x-export-count",
+    "x-export-limit",
+)
+
+
+def is_json_response_content_type(content_type: Optional[str]) -> bool:
+    """判断上游响应是否为 JSON 媒体类型（含 ``application/*+json``）。
+
+    不能简单用 ``"json" in content_type``：``application/x-ndjson``（JSONL 流）
+    同样包含 ``json``，但它是逐行 JSON 而非单一 JSON 文档，解析会抛错。
+    """
+    media_type = (content_type or "").split(";", 1)[0].strip().lower()
+    return media_type == "application/json" or media_type.endswith("+json")
+
+
 def passthrough_upstream_response(resp) -> Response:
-    """把上游代理响应原样透传（保留状态码 + Location + Set-Cookie，不解析 JSON）。
+    """把上游代理响应原样透传（保留状态码、内容与常用响应头，不解析 JSON）。
 
     代理层（Gateway/Sidecar）对 capability 返回的 3xx 重定向必须透传而非
     ``resp.json()``：OIDC 授权码回调（platform ``oidc_callback``）返回
@@ -151,13 +174,10 @@ def passthrough_upstream_response(resp) -> Response:
         携带原状态码、Location 与全部 Set-Cookie 的 starlette Response。
     """
     headers = {}
-    location = resp.headers.get("location")
-    if location:
-        headers["location"] = location
-    # 2xx refresh 透传需保留 content-type（JSON body），否则前端按 text 解析失败。
-    content_type = resp.headers.get("content-type")
-    if content_type:
-        headers["content-type"] = content_type
+    for name in _PASSTHROUGH_RESPONSE_HEADERS:
+        value = resp.headers.get(name)
+        if value:
+            headers[name] = value
     response = Response(
         content=resp.content,
         status_code=resp.status_code,

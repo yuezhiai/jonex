@@ -549,6 +549,9 @@ class AppSettings(BaseSettings):
     AUDIT_FLUSH_INTERVAL_MS: int = 200
     AUDIT_HTTP_METHODS: str = "POST,PUT,PATCH,DELETE"
     AUDIT_RETENTION_DAYS: int = 90
+    # 审计冷存储保留期（天）。热保留期到期后先迁移到 platform.audit_logs_cold，
+    # 冷数据到期后再物理删除；<= 0 表示冷数据不自动清理。
+    AUDIT_COLD_RETENTION_DAYS: int = 365
     # 审计保留清理调度器的轮询间隔（秒）。**<= 0 = 显式关闭**（不启动后台任务）。
     # 默认一天一轮：审计日志淘汰是低频维护，没必要更密。
     AUDIT_RETENTION_SCHEDULER_INTERVAL_SECONDS: int = 86400
@@ -568,18 +571,15 @@ class AppSettings(BaseSettings):
     # 默认空串；生产由 deploy 环境变量注入 HTTPS，本地由 .env.local 显式填，无 localhost 兜底。
     MCP_SERVER_PUBLIC_URL: str = ""
 
-    # ── 开放 API 对外公开基址（服务详情 / 服务目录的接入信息）──
+    # ── 开放 API 对外公开基址（服务详情 / 服务目录 / 接入文档）──
     # 只填 origin（scheme://host[:port]），不要带 /open/v1 或尾斜杠；路径部分会被
     # `jonex_core.common.open_api_base_url.normalize_open_api_origin` 丢弃。
-    # 解析优先级：OPEN_API_PUBLIC_BASE_URL > GATEWAY_PUBLIC_BASE_URL > 请求推导基址
-    # （网关通过 X-Open-Api-Public-Base-Url 请求头传入）。
-    # 四态语义：缺失 / 显式空串 / 非法值（非 http(s)、无法解析、带凭据）一律跳过并
-    # 回落下一级；全部不可用时最终返回 None，由前端回落相对路径。
+    # 唯一来源：OPEN_API_PUBLIC_BASE_URL（os.getenv 优先，缺失时读本配置快照）。
+    # 四态语义：缺失 / 显式空串 / 纯空白 / 非法值（非 http(s)、无法解析、带凭据）
+    # 一律返回 None，不再回落任何请求推导值或备用变量，由前端展示相对路径。
     # 默认空串，**不写死 localhost 或任何占位域名**，避免把开发地址带进生产响应。
+    # 不做启动期拦截：未配置仍可正常启动。
     OPEN_API_PUBLIC_BASE_URL: str = ""
-    # 网关自身的公开访问地址（同 origin 规则与四态回落语义）；部署模板中已注入，
-    # 对外开放入口与网关同域时可只配它。
-    GATEWAY_PUBLIC_BASE_URL: str = ""
     # 开放 API operation 过期凭据物理清理调度器轮询间隔（秒）。
     # **<= 0 = 显式关闭**（不启动后台任务）；过期判据为 expires_at < now()。
     OPEN_API_OPERATION_RETENTION_INTERVAL_SECONDS: int = 3600
@@ -596,7 +596,7 @@ class AppSettings(BaseSettings):
 
     # 能力服务地址
     KNOWLEDGE_BASE_URL: str = "http://localhost:8003"
-    BUSINESS_DOMAIN_URL: str = "http://localhost:8005"
+    BUSINESS_DOMAIN_URL: str = "http://localhost:8005"  # 业务领域 + 生态管理（含开放 API Key 管理/自省）
     DATA_GOVERNANCE_URL: str = "http://localhost:8011"
     ATOMIC_RAG_URL: str = "http://localhost:8004"
     PLATFORM_URL: str = "http://localhost:8006"

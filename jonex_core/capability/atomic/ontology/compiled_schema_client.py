@@ -189,7 +189,7 @@ class CompiledSchemaClient:
                 "relation_types": [
                     {
                         "name": rt.name,
-                        "display_name": rt.name,
+                        "display_name": getattr(rt, "display_name", None) or rt.name,
                         "source": rt.source,
                         "target": rt.target,
                     }

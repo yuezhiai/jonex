@@ -442,6 +442,7 @@ class AuditForwarder:
         path: str,
         invoke_action: Optional[str] = None,
         is_invoke: bool = False,
+        force: bool = False,
     ) -> bool:
         """判断是否应采集该请求"""
         if not self.config.AUDIT_LOG_ENABLED:
@@ -450,6 +451,9 @@ class AuditForwarder:
         for prefix in self._EXCLUDED_PREFIXES:
             if normalized.startswith(prefix):
                 return False
+        # 超管 Key 读调用强制全量审计（元数据）；仍受开关与排除前缀约束。
+        if force:
+            return True
         # invoke 能力调用：按关键动作过滤（只记录创建/修改/删除等；无 action 不采）
         if is_invoke:
             return self._is_key_action(invoke_action)
@@ -479,6 +483,7 @@ class AuditForwarder:
         original_tenant_id: Optional[str] = None,
         key_id: Optional[str] = None,
         key_prefix: Optional[str] = None,
+        force_audit: bool = False,
     ):
         """采集一条审计条目
 
@@ -494,7 +499,9 @@ class AuditForwarder:
             resource_id: 被操作资源的唯一标识（仅 /invoke 采集点传入），
                 REST 代理不传。None 表示不关联具体资源实例。
         """
-        if not self._is_collectable(method, path, invoke_action, is_invoke):
+        if not self._is_collectable(
+            method, path, invoke_action, is_invoke, force_audit
+        ):
             return
 
         # invoke 调用以业务 action 作为审计动作，REST 以 http.{method}

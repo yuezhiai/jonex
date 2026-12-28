@@ -15,10 +15,13 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import time
+import unicodedata
 from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Any, Optional
+from urllib.parse import quote, unquote_to_bytes
 
 import httpx
 from fastapi import FastAPI, Depends, Request, Header
@@ -36,7 +39,11 @@ from jonex_core.sidecar.hooks import (
     get_audit_forwarder,
     get_open_api_key_cache,
 )
-from jonex_core.common.audit_enums import _ACTION_TO_RESOURCE, _RESOURCE_TO_ID_FIELD
+from jonex_core.common.audit_enums import (
+    _ACTION_TO_RESOURCE,
+    _RESOURCE_KB_CONTEXT_TYPES,
+    _RESOURCE_TO_ID_FIELD,
+)
 from jonex_core.common.monitor_collector import attempt_span, get_monitor_collector
 from jonex_core.common.monitor_identity import format_user_identity
 from jonex_core.common.monitor_models import (
@@ -46,8 +53,12 @@ from jonex_core.common.monitor_models import (
     CallTrigger,
     Protocol,
 )
-from jonex_core.common.open_api_base_url import OPEN_API_PUBLIC_BASE_URL_HEADER
-from jonex_core.common.open_api_contract import RUNTIME_ACTION_SPECS, RUNTIME_ACTIONS
+from jonex_core.common.open_api_contract import (
+    RUNTIME_ACTION_SPECS,
+    RUNTIME_ACTIONS,
+    SUPER_KEY_ALLOWED_ACTIONS,
+    SUPER_KEY_ONLY_ACTIONS,
+)
 from jonex_core.common.open_api_intent import extract_intent_jti
 from jonex_core.common import (
     BudgetContext,
@@ -56,6 +67,7 @@ from jonex_core.common import (
     install_locale_middleware,
     install_budget_middleware,
     passthrough_upstream_response,
+    is_json_response_content_type,
     MissingApiKeyError,
     CapabilityInvokeError,
     InvalidParameterError,
@@ -103,6 +115,12 @@ def _trusted_body_identity(auth: dict) -> bool:
 
 #: 外部 Key 明文前缀。Sidecar 只在 Authorization 里认这个前缀，不拿它解 JWT。
 OPEN_API_KEY_BEARER_PREFIX = "yxa_"
+#: 租户超管 Key 独立前缀（yxs_）；与普通开放 Key 走同一自省链、按 key_kind 分支。
+OPEN_API_SUPER_KEY_BEARER_PREFIX = "yxs_"
+OPEN_API_KEY_BEARER_PREFIXES = (
+    OPEN_API_KEY_BEARER_PREFIX,
+    OPEN_API_SUPER_KEY_BEARER_PREFIX,
+)
 
 #: 开放运行时允许的动作。开放 API Key **只能**调这些 —— 否则一个外部 Key
 #: 就成了能调任意 capability action 的超级令牌，绕过全站权限闸门。
@@ -112,7 +130,7 @@ OPEN_API_ALLOWED_ACTIONS = RUNTIME_ACTIONS
 
 def open_api_key_prefix(plaintext: Optional[str]) -> str:
     """日志/审计允许出现的 Key 标识：明文前 8 位（与库里 ``key_prefix`` 同口径）。"""
-    if not plaintext or not plaintext.startswith(OPEN_API_KEY_BEARER_PREFIX):
+    if not plaintext or not plaintext.startswith(OPEN_API_KEY_BEARER_PREFIXES):
         return ""
     return plaintext[:8]
 
@@ -129,21 +147,21 @@ def _first_client_ip(*values: Optional[str]) -> Optional[str]:
 
 
 async def _introspect_open_api_key(key_hash: str, client_ip: Optional[str]) -> dict:
-    """调 platform 自省端点，返回 ``{key_id, tenant_id, space_id, status, grants}``。
+    """调 business_domain 自省端点，返回 ``{key_id, tenant_id, space_id, status, grants}``。
 
     ``status`` 除 ``active`` 外还包括 Key 侧拒绝态（``KEY_MISSING`` / ``KEY_INVALID`` /
     ``KEY_REVOKED`` / ``KEY_EXPIRED`` / ``KEY_DISABLED``）与租户不可用态
     ``TENANT_DISABLED``（租户停用/软删，自省第 6 步）；调用方统一按「非 active 即 401」
     处理，不对外暴露具体原因。
 
-    platform 能力没有 invoke dispatch，自省与登录代理走同一通道：Sidecar →
-    platform 内部 REST（内部服务 JWT，短超时）。**任何失败都 fail-closed**：
+    开放 API Key 已归属 business_domain 能力（business-domain 容器），自省由 Sidecar 直连该能力的内部
+    REST 端点（内部服务 JWT + service=sidecar，短超时）。**任何失败都 fail-closed**：
     超时、连接失败、非 2xx、返回体不符合契约，一律 503，绝不放行业务请求。
     也不能走 Sidecar 自己的 ``/platform/{path}`` 代理 —— 那条路由挂的是
     ``verify_any_auth`` 且不转发 ``X-API-Key``，拿到的身份不对。
     """
     config = get_config()
-    url = f"{config.PLATFORM_URL}/api/v1/platform/open-api-keys:introspect"
+    url = f"{config.BUSINESS_DOMAIN_URL}/api/v1/business-domain/open-api-keys:introspect"
     # 超时非法/缺失回落默认 3s，不在导入期抛错；0/负值会让自省必然超时
     # （开放 API 全线 503），按非法处理，fail-closed 到默认值。
     timeout = env_float(
@@ -226,9 +244,29 @@ async def _resolve_open_api_auth(token: str, client_ip: Optional[str]) -> dict:
                 fallback="开放 API 认证暂时不可用，请稍后重试",
             )
         )
+    key_kind = data.get("key_kind") or "normal"
+    if key_kind not in ("normal", "tenant_super_admin"):
+        logger.error("开放 API Key 自省返回未知 key_kind，按 fail-closed 拒绝")
+        raise ServiceUnavailableError(
+            message=translate(
+                "err.open_api.introspect_unavailable",
+                fallback="开放 API 认证暂时不可用，请稍后重试",
+            )
+        )
     key_space_id = data.get("space_id")
-    if not isinstance(key_space_id, str) or not key_space_id.strip():
-        # 旧版 platform 不返回该字段 / 空串：不视为「不限空间」，一律拒绝。
+    if key_kind == "tenant_super_admin":
+        # 超管 Key 不绑定单一空间；若自省返回了非空 space_id 说明契约漂移，拒绝。
+        if key_space_id not in (None, ""):
+            logger.error("超管开放 API Key 自省返回了绑定空间，按 fail-closed 拒绝")
+            raise ServiceUnavailableError(
+                message=translate(
+                    "err.open_api.introspect_unavailable",
+                    fallback="开放 API 认证暂时不可用，请稍后重试",
+                )
+            )
+        key_space_id = None
+    elif not isinstance(key_space_id, str) or not key_space_id.strip():
+        # 普通 Key 缺 space_id：不视为「不限空间」，一律拒绝。
         logger.error("开放 API Key 自省结果缺少 space_id，按 fail-closed 拒绝")
         raise ServiceUnavailableError(
             message=translate(
@@ -240,7 +278,9 @@ async def _resolve_open_api_auth(token: str, client_ip: Optional[str]) -> dict:
         "auth_type": "open_api",
         "tenant_id": require_tenant(data.get("tenant_id")),
         "key_id": key_id,
-        # 能力侧运行时用它比对资源当前空间（缺失时上面已 fail-closed）。
+        "key_kind": key_kind,
+        # 能力侧运行时用它比对资源当前空间（普通 Key 缺失时上面已 fail-closed；
+        # 超管 Key 由请求路径/服务实时确定空间）。
         "open_api_key_space_id": key_space_id,
         "key_prefix": open_api_key_prefix(token),
         "grants": data.get("grants") or {},
@@ -254,6 +294,51 @@ def resolve_open_api_invoke_tenant(auth: dict) -> str:
     知道真实租户，报错也只会泄露判定逻辑，所以客户端传来的租户一律丢弃。
     """
     return require_tenant((auth or {}).get("tenant_id"))
+
+
+async def _audit_open_api_denied(
+    auth: Optional[dict],
+    action: Optional[str],
+    *,
+    reason: str,
+    method: str = "POST",
+    path: str = "",
+    request_id: str = "",
+    resource_id: Optional[str] = None,
+    request_params: Optional[dict] = None,
+    integration_name: Optional[str] = None,
+    audit_action: Optional[str] = None,
+) -> None:
+    """开放 API 越权/认证拒绝审计（尽力写入，不改变拒绝结果）。"""
+    try:
+        _auth = auth or {}
+        params = {
+            "reason": reason,
+            "action": action or "",
+            "key_kind": _auth.get("key_kind") or "normal",
+        }
+        if integration_name:
+            params["integration_name"] = integration_name
+        if request_params:
+            params.update(request_params)
+        await get_audit_forwarder().collect(
+            tenant_id=str(_auth.get("tenant_id") or ""),
+            method=method,
+            path=path or f"open_api/{action or 'denied'}",
+            status_code=403,
+            latency_ms=0.0,
+            trace_id=request_id or "",
+            service_name="sidecar",
+            invoke_action=audit_action or action or "open_api.access_denied",
+            is_invoke=True,
+            resource_id=resource_id,
+            request_params=params,
+            key_id=str(_auth.get("key_id") or "") or None,
+            key_prefix=str(_auth.get("key_prefix") or "") or None,
+            force_audit=True,
+        )
+    except Exception:  # noqa: BLE001 - 拒绝审计失败不改变拒绝语义
+        logger.warning("开放 API 拒绝审计写入失败 action=%s reason=%s", action, reason)
 
 
 def _assert_open_api_dispatch(
@@ -274,8 +359,37 @@ def _assert_open_api_dispatch(
                 message=translate(
                     "err.open_api.action_not_allowed",
                     fallback="该开放 API Key 无权调用此动作",
-                )
+                ),
+                details={"reason": "action_not_allowed"},
             )
+        if (
+            (auth or {}).get("key_kind") != "tenant_super_admin"
+            and action in SUPER_KEY_ONLY_ACTIONS
+        ):
+            logger.warning(
+                "普通开放 API Key 调用仅超管可用的动作被拒绝: action=%s",
+                action,
+            )
+            raise PermissionDeniedError(
+                message=translate(
+                    "err.open_api.data_assets_super_only",
+                    fallback="该开放 API Key 无权调用数据资产接口",
+                ),
+                details={"reason": "tenant_admin_required"},
+            )
+        if (auth or {}).get("key_kind") == "tenant_super_admin":
+            if action not in SUPER_KEY_ALLOWED_ACTIONS:
+                logger.warning(
+                    "超管开放 API Key 调用未在白名单内的动作被拒绝: action=%s",
+                    action,
+                )
+                raise PermissionDeniedError(
+                    message=translate(
+                        "err.open_api.action_not_allowed",
+                        fallback="该开放 API Key 无权调用此动作",
+                    ),
+                    details={"reason": "action_not_allowed"},
+                )
         return
     if action in OPEN_API_ALLOWED_ACTIONS:
         raise InvalidApiKeyError()
@@ -304,7 +418,8 @@ def _reject_open_api_platform(auth: dict) -> None:
             message=translate(
                 "err.open_api.platform_not_allowed",
                 fallback="该开放 API Key 无权调用平台管理接口",
-            )
+            ),
+            details={"reason": "platform_not_allowed"},
         )
 
 
@@ -418,6 +533,7 @@ _OPEN_API_AUDIT_SUMMARY_FIELDS = (
     "target",
     "name",
     "service_id",
+    "space_id",
     "knowledge_base_id",
     "knowledge_id",
     "kb_id",
@@ -425,7 +541,22 @@ _OPEN_API_AUDIT_SUMMARY_FIELDS = (
     "data_source_id",
     "template_id",
     "task_id",
+    "feedback_id",
+    "asset_id",
 )
+
+_INTEGRATION_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+def _sanitize_integration_name(raw: Optional[str]) -> Optional[str]:
+    """调用来源归因头（仅审计用，非授权依据）；非法/超长一律忽略。"""
+    if not raw or not isinstance(raw, str):
+        return None
+    candidate = raw.strip()
+    if not _INTEGRATION_NAME_PATTERN.fullmatch(candidate):
+        return None
+    return candidate
+
 
 _OPEN_API_RESOURCE_ID_FIELDS: dict[str, tuple[str, ...]] = {
     "document": ("document_id", "knowledge_base_id"),
@@ -440,6 +571,11 @@ _OPEN_API_RESOURCE_ID_FIELDS: dict[str, tuple[str, ...]] = {
     "compiled_schema": ("knowledge_base_id",),
     "skill": ("knowledge_base_id",),
     "search": ("knowledge_base_id", "service_id"),
+    "search_feedback": ("feedback_id",),
+    "table": ("asset_id",),
+    "column": ("asset_id", "column_id"),
+    "metric": ("asset_id", "metric_id"),
+    "lineage_edge": ("edge_id", "asset_id"),
 }
 
 
@@ -534,6 +670,150 @@ TENANT_REQUIRED_PLATFORM_PREFIXES = (
 
 def _normalize_proxy_path(path: str) -> str:
     return path.strip("/")
+
+
+#: 代理路径段解码后禁止出现的 URL 结构字符：``?``/``#`` 会改变上游 URL 的
+#: query/fragment 边界，``/``/``\\`` 会改变路径段结构（二者均 fail-closed）。
+_PROXY_PATH_FORBIDDEN_CHARS = frozenset("/\\?#")
+
+#: 需要做原始路径守卫的代理前缀（``/platform/**`` 与既有 ``/auth/**`` 透传链）。
+_PROXY_PATH_GUARD_PREFIXES = (b"/platform", b"/auth")
+
+#: 路径段解码后的 Unicode 行/段分隔符：虽不在 Cc 类，但同样会破坏路径语义。
+_PROXY_PATH_LINE_SEPARATORS = frozenset(("\u2028", "\u2029"))
+
+
+def _invalid_proxy_path(reason: str) -> InvalidParameterError:
+    return InvalidParameterError(
+        message=translate(
+            "err.common.invalid_parameter",
+            fallback=f"请求路径包含非法字符或路径结构：{reason}",
+        )
+    )
+
+
+def _get_request_raw_path(request) -> bytes | None:
+    """读取 ASGI ``raw_path``（原始百分号编码字节，不含 query）。
+
+    单元测试里常用 ``MagicMock(spec=Request)`` 且不设置 ``scope``，此时返回
+    ``None``，由调用方回落到对已解码路径的校验与逐段编码。
+    """
+    scope = getattr(request, "scope", None)
+    if not isinstance(scope, dict):
+        return None
+    raw = scope.get("raw_path")
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8", errors="surrogateescape")
+    if isinstance(raw, bytes) and raw:
+        return raw
+    return None
+
+
+def _validate_proxy_path_segment(decoded: bytes) -> None:
+    """校验单段解码后的路径字节；不合法直接抛 ``InvalidParameterError``（400）。
+
+    安全边界：
+    - 控制字符（C0/C1、DEL、Unicode 行分隔符）一律拒绝：``%0A``/``%0D``/``%00``
+      等会让 Starlette ``{path:path}`` 的 ``.*`` 静默丢字符或改变下游解析；
+    - ``.``/``..`` 整段拒绝：避免 httpx/上游触发 dot-segment 归一化绕过前缀；
+    - 解码后出现 ``/``、``\\``、``?``、``#`` 拒绝：编码后的结构字符不能改变上游
+      URL 的 path/query/fragment 边界；
+    - 普通字面字符（中文、空格、引号、字面 ``%``、``_`` 等）不拒绝，交由
+      :func:`quote` 按字面值安全编码。
+    """
+    if any(byte < 0x20 or byte == 0x7F for byte in decoded):
+        raise _invalid_proxy_path("control byte")
+    try:
+        text = decoded.decode("utf-8")
+    except UnicodeDecodeError:
+        raise _invalid_proxy_path("invalid utf-8")
+    if any(unicodedata.category(ch) == "Cc" for ch in text):
+        raise _invalid_proxy_path("control character")
+    if any(ch in _PROXY_PATH_LINE_SEPARATORS for ch in text):
+        raise _invalid_proxy_path("line separator")
+    if text in (".", ".."):
+        raise _invalid_proxy_path("dot segment")
+    if any(ch in _PROXY_PATH_FORBIDDEN_CHARS for ch in text):
+        raise _invalid_proxy_path("reserved path character")
+
+
+def _encode_validated_raw_path(raw_path: bytes) -> str:
+    """校验原始百分号编码路径并逐段重新 quote，返回以 ``/`` 开头的规范路径。"""
+    path_only = raw_path.split(b"?", 1)[0]
+    if path_only.startswith(b"/"):
+        path_only = path_only[1:]
+    encoded_segments = []
+    for raw_segment in path_only.split(b"/"):
+        decoded = unquote_to_bytes(raw_segment)
+        _validate_proxy_path_segment(decoded)
+        encoded_segments.append(quote(decoded, safe=""))
+    return "/" + "/".join(encoded_segments)
+
+
+def _encode_validated_decoded_path(path: str) -> str:
+    """校验已解码路径字符串并逐段 quote（无 ``raw_path`` 时的回落路径）。"""
+    encoded_segments = []
+    for segment in path.split("/"):
+        try:
+            encoded_bytes = segment.encode("utf-8")
+        except UnicodeEncodeError:
+            raise _invalid_proxy_path("invalid unicode")
+        _validate_proxy_path_segment(encoded_bytes)
+        encoded_segments.append(quote(encoded_bytes, safe=""))
+    return "/".join(encoded_segments)
+
+
+def _resolve_platform_target_path(request, path: str) -> str:
+    """返回发往 platform 的 ``/api/v1/`` 之后的路径（已逐段百分号编码）。
+
+    ``/platform/**`` 必须以 ``scope["raw_path"]`` 为准重建：Starlette
+    ``{path:path}`` 的 ``.*`` 不匹配换行且 ``$`` 允许末尾换行，``%0A`` 会在
+    路由捕获阶段被静默丢弃；直接拼接解码后的路径还会让 ``#`` 被 httpx 当作
+    fragment 剥离、``?`` 改写 query。
+    """
+    raw_path = _get_request_raw_path(request)
+    encoded_raw = (
+        _encode_validated_raw_path(raw_path) if raw_path is not None else None
+    )
+    if path == "platform" or path.startswith("platform/"):
+        if encoded_raw is not None:
+            if encoded_raw == "/platform":
+                return "platform"
+            if encoded_raw.startswith("/platform/"):
+                return encoded_raw[1:]
+            raise _invalid_proxy_path("unexpected platform raw path")
+        return _encode_validated_decoded_path(path)
+    return _encode_validated_decoded_path(path)
+
+
+def install_platform_path_guard_middleware(app) -> None:
+    """挂载代理原始路径守卫中间件（在路由匹配前 fail-closed 返回 400）。
+
+    覆盖 ``/platform/**`` 与 ``/auth/**`` 的 GET/POST/PUT/PATCH/DELETE：
+    路由正则可能静默吞掉尾部换行（``%0A``）或把结构字符交给后续解析，因此
+    直接校验 ``scope["raw_path"]``，任何控制字符/结构注入都在触达路由前拒绝。
+    正常路径（中文、空格、合法 key_id 等）不受影响。
+    """
+
+    @app.middleware("http")
+    async def _platform_path_guard(request: Request, call_next):
+        raw_path = _get_request_raw_path(request)
+        if raw_path is not None:
+            path_only = raw_path.split(b"?", 1)[0]
+            if any(
+                path_only == prefix or path_only.startswith(prefix + b"/")
+                for prefix in _PROXY_PATH_GUARD_PREFIXES
+            ):
+                try:
+                    _encode_validated_raw_path(path_only)
+                except InvalidParameterError as exc:
+                    return error_response(
+                        code=exc.code,
+                        message=exc.message,
+                        status_code=exc.status_code,
+                        details=exc.details,
+                    )
+        return await call_next(request)
 
 
 async def _read_json_body(request: Request) -> dict[str, Any] | None:
@@ -1211,6 +1491,10 @@ async def _proxy_to_platform(
     limiter = get_rate_limiter()
     metering = get_metering()
 
+    # 路径必须先通过校验并逐段编码后再进入下游转发：拒绝控制字符/结构注入，
+    # 避免 %0A 被路由正则丢弃、%23 被 httpx 当作 fragment 剥离后命中真实资源。
+    target_subpath = _resolve_platform_target_path(request, path)
+
     auth_header = request.headers.get("Authorization", "")
     content_type = request.headers.get("content-type", "")
     body = await _read_json_body(request)
@@ -1252,15 +1536,10 @@ async def _proxy_to_platform(
     cookie_header = request.headers.get("cookie")
     if cookie_header:
         headers["cookie"] = cookie_header
-    # 网关推导的公开基址用于服务接入信息与开放 API 文档的最低优先级回落。
-    public_base_url = request.headers.get(OPEN_API_PUBLIC_BASE_URL_HEADER)
-    if public_base_url:
-        headers[OPEN_API_PUBLIC_BASE_URL_HEADER] = public_base_url.strip()
-
     from jonex_core.common import transmit_locale_header
     transmit_locale_header(headers)
 
-    target = f"{platform_url}/api/v1/{path}"
+    target = f"{platform_url}/api/v1/{target_subpath}"
 
     start = time.time()
     status_code = 200
@@ -1302,6 +1581,14 @@ async def _proxy_to_platform(
             # 2xx 且带 Set-Cookie（refresh 旋转 / logout 删 cookie）→ 透传（含 content-type + body），
             # 否则解析 JSON；resp.json() 会丢弃 Set-Cookie。
             if resp.headers.get_list("set-cookie"):
+                await _record_platform_metrics(
+                    metering_tenant_id, path, request, status_code, start,
+                    audit_user_id, audit_username, client_ip,
+                    impersonated, original_tenant_id,
+                )
+                return passthrough_upstream_response(resp)
+            content_type = resp.headers.get("content-type", "")
+            if not is_json_response_content_type(content_type):
                 await _record_platform_metrics(
                     metering_tenant_id, path, request, status_code, start,
                     audit_user_id, audit_username, client_ip,
@@ -1360,6 +1647,8 @@ class SidecarApp:
         install_locale_middleware(self.app)
         # 请求级超时预算（X-Request-Budget-Ms 解析 + contextvars 上下文）
         install_budget_middleware(self.app)
+        # 代理原始路径守卫：路由匹配前拒绝控制字符/路径结构注入（fail-closed 400）
+        install_platform_path_guard_middleware(self.app)
 
     def _setup_lifecycle(self):
         """启动/关闭钩子：启停 AuditForwarder 定时 flush。
@@ -1444,11 +1733,23 @@ class SidecarApp:
                 token = extract_bearer_token(authorization)
                 if not token:
                     raise MissingApiKeyError()
-                if token.startswith(OPEN_API_KEY_BEARER_PREFIX):
-                    return await _resolve_open_api_auth(
-                        token,
-                        _first_client_ip(x_forwarded_for),
-                    )
+                if token.startswith(OPEN_API_KEY_BEARER_PREFIXES):
+                    try:
+                        return await _resolve_open_api_auth(
+                            token,
+                            _first_client_ip(x_forwarded_for),
+                        )
+                    except Exception as exc:
+                        await _audit_open_api_denied(
+                            None,
+                            "open_api.access_denied",
+                            reason="auth_failed",
+                            method="POST",
+                            path="open_api/authenticate",
+                            request_id="",
+                            audit_action="open_api.access_denied",
+                        )
+                        raise
                 if token.startswith("jonex_test_"):
                     require_test_token_allowed()
                     return {
@@ -1523,9 +1824,11 @@ class SidecarApp:
             service_name: str = Depends(verify_internal_service),
         ):
             """内部端点：管理侧写授权后主动失效开放 API Key 自省缓存。"""
-            if service_name != "platform":
+            # 过渡期兼容：Key 管理已迁到 business_domain（business-domain 容器），platform
+            # 在滚动升级期间仍可能调用；迁移收口后可收紧为仅 business_domain。
+            if service_name not in {"platform", "business_domain"}:
                 raise PermissionDeniedError(
-                    message="开放 API Key 缓存失活仅允许 platform 调用",
+                    message="开放 API Key 缓存失活仅允许 platform / business_domain 调用",
                     details={"service": service_name},
                 )
             try:
@@ -1566,6 +1869,15 @@ class SidecarApp:
         @self.app.post("/auth/refresh")
         async def auth_refresh(request: Request, auth: dict = Depends(verify_any_auth)):
             return await _proxy_to_platform(request, "auth/refresh", auth)
+
+        @self.app.post("/auth/step-up")
+        async def auth_step_up(request: Request, auth: dict = Depends(verify_any_auth)):
+            if auth.get("auth_type") not in ("user", "test"):
+                raise PermissionDeniedError(
+                    message="步进认证仅接受用户身份",
+                    details={"reason": "user_identity_required"},
+                )
+            return await _proxy_to_platform(request, "auth/step-up", auth)
 
         @self.app.post("/auth/login-ticket")
         async def auth_login_ticket(request: Request, auth: dict = Depends(verify_any_auth)):
@@ -1618,7 +1930,22 @@ class SidecarApp:
             auth: dict = Depends(verify_any_auth),
         ):
             # 平台管理面只接受用户身份：开放 Key 显式 403，不把 yxa_ 透传给 platform。
-            _reject_open_api_platform(auth)
+            try:
+                _reject_open_api_platform(auth)
+            except PermissionDeniedError as exc:
+                await _audit_open_api_denied(
+                    auth,
+                    "open_api.access_denied",
+                    reason="platform_not_allowed",
+                    method=request.method,
+                    path=f"platform/{path}",
+                    request_id=request.headers.get("X-Request-ID", ""),
+                    integration_name=_sanitize_integration_name(
+                        request.headers.get("X-Integration-Name")
+                    ),
+                    audit_action="open_api.access_denied",
+                )
+                raise
             return await _proxy_to_platform(request, f"platform/{path}", auth)
 
         # ==================== 能力调用端点 ====================
@@ -1636,9 +1963,34 @@ class SidecarApp:
             # 外部开放 API Key：只能调开放运行时的动作，租户只认 Key。
             # 反向同样生效：用户 JWT 打开放动作按 401 拒绝（见 _assert_open_api_dispatch）。
             _is_open_api = auth.get("auth_type") == "open_api"
-            _assert_open_api_dispatch(
-                auth, _action, invoke_request.capability_id
+            _is_super_key = _is_open_api and auth.get("key_kind") == "tenant_super_admin"
+            _integration_name = (
+                _sanitize_integration_name(
+                    request.headers.get("X-Integration-Name")
+                )
+                if _is_open_api
+                else None
             )
+            try:
+                _assert_open_api_dispatch(
+                    auth, _action, invoke_request.capability_id
+                )
+            except PermissionDeniedError as exc:
+                await _audit_open_api_denied(
+                    auth,
+                    _action,
+                    reason=(exc.details or {}).get("reason", "access_denied"),
+                    method="POST",
+                    path=f"invoke/{invoke_request.capability_id}",
+                    request_id=request.headers.get("X-Request-ID", ""),
+                    request_params=(
+                        _open_api_audit_request_params(_action, (invoke_request.payload or {}).get("data", {}))
+                        if isinstance((invoke_request.payload or {}).get("data", {}), dict)
+                        else None
+                    ),
+                    integration_name=_integration_name,
+                )
+                raise
             _assert_user_jwt_dispatch(auth, invoke_request.capability_id, _action)
             # 从 invoke payload 的 data 中提取 resource_id
             _resource = _ACTION_TO_RESOURCE.get(_action) if _ACTION_TO_RESOURCE else None
@@ -1661,12 +2013,30 @@ class SidecarApp:
             )
             if _audit_schema_action:
                 _resource_id = _payload_data.get("knowledge_base_id")
+            # 本体定义 / 公理 / 规则资源用非全局唯一 code / key 做 ID，审计必须带上
+            # knowledge_base_id 才能按租户 + KB 精确富化资源名称。
+            if _resource in _RESOURCE_KB_CONTEXT_TYPES:
+                _audit_kb_id = _payload_data.get("knowledge_base_id")
+                if isinstance(_audit_kb_id, str) and _audit_kb_id.strip():
+                    _audit_kb_id = _audit_kb_id.strip()
+                    if _audit_request_params is None:
+                        _audit_request_params = {"knowledge_base_id": _audit_kb_id}
+                    elif isinstance(_audit_request_params, dict):
+                        _audit_request_params.setdefault(
+                            "knowledge_base_id", _audit_kb_id,
+                        )
             if _is_open_api:
                 _resource_id = _open_api_resource_id(_resource, _payload_data)
                 if not _audit_schema_action:
                     _audit_request_params = _open_api_audit_request_params(
                         _action, _payload_data
                     )
+                _audit_request_params = dict(_audit_request_params or {})
+                _audit_request_params["key_kind"] = (
+                    "tenant_super_admin" if _is_super_key else "normal"
+                )
+                if _integration_name:
+                    _audit_request_params["integration_name"] = _integration_name
                 tenant_id = resolve_open_api_invoke_tenant(auth)
             elif _action in _SYSTEM_INVOKE_ACTIONS:
                 tenant_id = invoke_request.tenant_id or _resolve_invoke_tenant_optional(invoke_request, auth, x_tenant_id)
@@ -1723,6 +2093,8 @@ class SidecarApp:
             # 本次调用的身份 + 全链路追踪号，**两个不同的 ID**（见 _resolve_call_ids）：
             # 入站 X-Request-ID 是上游的追踪号，嵌套调用不再拿它当身份。
             request_id, trace_id = _resolve_call_ids(request.headers)
+            if _is_open_api and isinstance(_audit_request_params, dict):
+                _audit_request_params.setdefault("request_id", request_id)
             # call_attempt 归属：嵌套调用无人记账 ⇒ 由 Sidecar 补（见 _owns_inbound_attempt）。
             _own_attempt = _owns_inbound_attempt(request.headers)
             # 监控采集：真实调用方 + 触发方。「来源服务」列记发起方本人，
@@ -1811,6 +2183,7 @@ class SidecarApp:
                             {
                                 "source": "open_api",
                                 "open_api_key_id": auth.get("key_id"),
+                                "open_api_key_kind": auth.get("key_kind") or "normal",
                                 "open_api_key_space_id": auth.get(
                                     "open_api_key_space_id"
                                 ),
@@ -1869,6 +2242,7 @@ class SidecarApp:
                             str(auth.get("key_prefix") or "") or None
                             if _is_open_api else None
                         ),
+                        force_audit=_is_super_key,
                     )
 
                     # 监控采集（旁路，非阻塞）：逻辑调用主记录。失败恒不抛出。
@@ -1935,6 +2309,7 @@ class SidecarApp:
                             str(auth.get("key_prefix") or "") or None
                             if _is_open_api else None
                         ),
+                        force_audit=_is_super_key,
                     )
                     # 监控采集（旁路，非阻塞）：异常路径记 failed（status_code=500）。
                     # 异常可能是 JonexException（带 code）也可能是裸异常（无 code）。
@@ -1981,7 +2356,21 @@ class SidecarApp:
             from fastapi.responses import StreamingResponse
 
             start_time = time.time()
-            _reject_open_api_stream(auth)
+            try:
+                _reject_open_api_stream(auth)
+            except PermissionDeniedError:
+                await _audit_open_api_denied(
+                    auth,
+                    (invoke_request.payload or {}).get("action"),
+                    reason="stream_not_allowed",
+                    method="POST",
+                    path="invoke/stream",
+                    request_id=request.headers.get("X-Request-ID", ""),
+                    integration_name=_sanitize_integration_name(
+                        request.headers.get("X-Integration-Name")
+                    ),
+                )
+                raise
             _assert_user_jwt_dispatch(
                 auth, invoke_request.capability_id,
                 (invoke_request.payload or {}).get("action"),
@@ -2043,7 +2432,22 @@ class SidecarApp:
             from fastapi.responses import StreamingResponse
 
             start_time = time.time()
-            _reject_open_api_stream(auth)
+            try:
+                _reject_open_api_stream(auth)
+            except PermissionDeniedError:
+                await _audit_open_api_denied(
+                    auth,
+                    "open_api.access_denied",
+                    reason="stream_not_allowed",
+                    method="GET",
+                    path="invoke/stream/rag",
+                    request_id=request.headers.get("X-Request-ID", ""),
+                    integration_name=_sanitize_integration_name(
+                        request.headers.get("X-Integration-Name")
+                    ),
+                    audit_action="open_api.access_denied",
+                )
+                raise
             if (auth or {}).get("auth_type") == "user":
                 # 该端点直连 atomic RAG，不经过 KB 能力层的空间/密级守卫；
                 # 网关流式路由只带内部 API Key，用户 JWT 直连必须拒绝。

@@ -8,6 +8,8 @@
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import uuid
 
@@ -19,6 +21,41 @@ from .task_store import get_task_store
 from .worker import CompileWorker
 
 logger = logging.getLogger(__name__)
+
+
+def _canonicalize_for_hash(value):
+    """哈希用规范化：dict 键排序；list 递归后按规范 JSON 排序（消除 DB 返回顺序噪音）。"""
+    if isinstance(value, dict):
+        return {k: _canonicalize_for_hash(v) for k, v in value.items()}
+    if isinstance(value, list):
+        items = [_canonicalize_for_hash(v) for v in value]
+        return sorted(
+            items,
+            key=lambda x: json.dumps(x, sort_keys=True, ensure_ascii=False),
+        )
+    return value
+
+
+def _schema_hash_without_procedural_gate(schema) -> str:
+    """schema 内容指纹（算 hash 前摘掉 procedural_extract 派单闸门键）。
+
+    库级动态本体开关 toggle 会随派单写进 prompt_schema 副本，但它不是 schema
+    内容；不摘掉的话切开关会被退化闸门当成 schema 变更。列表按规范 JSON 排序，
+    避免 DB 返回的 constraints 顺序漂移导致 fingerprint 变化。
+    """
+    if not isinstance(schema, dict) or not schema:
+        return ""
+    target = dict(schema)
+    prompt_schema = target.get("prompt_schema")
+    if isinstance(prompt_schema, dict) and "procedural_extract" in prompt_schema:
+        prompt_schema = dict(prompt_schema)
+        prompt_schema.pop("procedural_extract", None)
+        target["prompt_schema"] = prompt_schema
+    raw = json.dumps(
+        _canonicalize_for_hash(target),
+        sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.md5(raw).hexdigest()[:12]
 
 #: 「待跑」状态 —— 与 worker 的取任务判据**必须同值**（见 Task 1 Step 3 的 ⚠️）
 QUEUED = TaskStatus.QUEUED.value
@@ -204,6 +241,8 @@ class OntologyCompileCapability(BaseCapability):
             # （与 `doc.content_generation` 比，小则判旧结果 ⇒ 接管行在途就 skip ⇒
             # 文档永不 READY）。缺键等于 0，故它不是「可选附带信息」而是承重字段。
             "content_generation": task.content_generation,
+            "ontology_model": task.ontology_model,
+            "schema_hash": _schema_hash_without_procedural_gate(task.ontology_schema),
         }
         if data.get("include_data"):
             out["ontology_data"] = task.ontology_data
