@@ -1,0 +1,154 @@
+.kb-tools-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.kb-tools-hint {
+  border-radius: 10px;
+}
+
+.kb-tools-hint.is-inline {
+  margin-bottom: 12px;
+}
+
+.kb-tools-alert {
+  margin-bottom: 12px;
+}
+
+.kb-tools-card {
+  background: var(--yx-bg-card, #fff);
+  border: 1px solid var(--yx-border-light, #eef2f6);
+  border-radius: 12px;
+  padding: 16px 18px 18px;
+}
+
+.kb-tools-card.is-secondary {
+  background: var(--yx-bg-subtle, #f8fafc);
+}
+
+.kb-tools-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.kb-tools-card-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.kb-tools-card-title h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--yx-brand-dark, #0f172a);
+}
+
+.kb-tools-title-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  color: var(--yx-accent, #2563eb);
+  background: var(--yx-info-bg, #eff6ff);
+  flex-shrink: 0;
+}
+
+.kb-tools-title-icon.is-secondary {
+  color: var(--yx-text-secondary, #64748b);
+  background: var(--yx-bg-muted, #f1f5f9);
+}
+
+.kb-tool-identity,
+.kb-platform-identity {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.kb-tool-name-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.kb-tool-name-row .ant-tag,
+.kb-tool-inputs .ant-tag,
+.kb-ref-controls .ant-tag {
+  margin-inline-end: 0;
+}
+
+.kb-tool-code-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  min-width: 0;
+}
+
+.kb-tool-code {
+  font-size: 12px;
+}
+
+.kb-tool-id {
+  font-size: 11px;
+}
+
+.kb-tool-runtime {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 320px;
+}
+
+.kb-tool-url {
+  font-size: 12px;
+  max-width: 320px;
+}
+
+.kb-tool-inputs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.kb-tool-actions {
+  white-space: nowrap;
+}
+
+.kb-tool-actions .ant-btn-link {
+  padding-inline: 4px;
+}
+
+.kb-platform-desc {
+  display: block;
+  max-width: 420px;
+}
+
+.kb-ref-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.kb-ref-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.kb-ref-controls .ant-btn-link {
+  padding-inline: 2px;
+}

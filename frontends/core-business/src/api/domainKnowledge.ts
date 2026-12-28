@@ -1,3 +1,4 @@
+import type { ApiError } from '@jonex/shared-lib';
 import type {
   DomainKnowledgeSpace,
   DomainKnowledgeListParams,
@@ -69,6 +70,8 @@ import type {
   UpdateOntologyRelationResponse,
   DeleteOntologyRelationResponse,
   YamlImportResult,
+  CompiledSchemaExportResult,
+  IdentityMigrationResult,
   CompiledSchemaStatus,
   RecompilePreview,
   RecompileResult,
@@ -1021,10 +1024,20 @@ export async function getModelUpdateStatus(
 export async function applyModelUpdate(
   knowledgeBaseId: string,
   jobId: string,
+  options?: {
+    confirmRemoved?: boolean;
+    confirmModified?: boolean;
+    approvedChanges?: string[];
+  },
 ): Promise<ModelUpdateApplyResult> {
   return getData<ModelUpdateApplyResult>(
     request.post(`/knowledge-base/model-update/${jobId}/apply`, {
       knowledge_base_id: knowledgeBaseId,
+      confirm_removed: options?.confirmRemoved === true,
+      confirm_modified: options?.confirmModified === true,
+      ...(options?.approvedChanges !== undefined
+        ? { approved_changes: options.approvedChanges }
+        : {}),
     }),
   );
 }
@@ -1369,8 +1382,8 @@ export async function fetchCompiledSchemaForEditing(kbId: string): Promise<Compi
         params: { knowledge_base_id: kbId },
       }),
     );
-  } catch (error: any) {
-    if (error?.response?.status === 405) {
+  } catch (error) {
+    if ((error as ApiError & { response?: { status?: number } })?.status === 405 || (error as ApiError & { response?: { status?: number } })?.response?.status === 405) {
       const editorState = await getOntologyEditorState(kbId);
       schema = editorState?.compiled_schema || null;
     } else {
@@ -2615,11 +2628,26 @@ export function setDocumentTags(
 
 export async function exportCompiledSchemaYaml(
   kbId: string,
-): Promise<{ filename: string; yaml_text: string; warnings: string[] }> {
-  return getData<{ filename: string; yaml_text: string; warnings: string[] }>(
+  profile: string = 'release',
+): Promise<CompiledSchemaExportResult> {
+  return getData<CompiledSchemaExportResult>(
     request.get('/knowledge-base/ontology/compiled-schema/yaml', {
-      params: { knowledge_base_id: kbId },
+      params: { knowledge_base_id: kbId, profile },
     }),
+  );
+}
+
+export async function migrateCompiledSchemaIdentity(
+  kbId: string,
+  expectedSchemaVersion: number,
+): Promise<IdentityMigrationResult> {
+  return postData<IdentityMigrationResult>(
+    '/knowledge-base/ontology/compiled-schema/identity-migrate',
+    {
+      knowledge_base_id: kbId,
+      expected_schema_version: expectedSchemaVersion,
+      dry_run: false,
+    },
   );
 }
 
@@ -3171,4 +3199,44 @@ export async function mergeSimilaritySuggestion(
     versionNo: data.version_no,
     reparseError: data.reparse_error,
   };
+}
+
+
+// ─── TBox（compiled schema）历史与回滚 ─────────────────────
+
+export interface CompiledSchemaSnapshotSummary {
+  id: string;
+  knowledge_base_id: string;
+  data_source_id: string | null;
+  schema_version: number;
+  saved_by: string | null;
+  source: string;
+  created_at: string | null;
+  entity_count: number;
+  relation_count: number;
+  constraint_count: number;
+}
+
+export async function listCompiledSchemaHistory(
+  kbId: string,
+  limit = 20,
+): Promise<{ items: CompiledSchemaSnapshotSummary[]; total: number }> {
+  return getData<{ items: CompiledSchemaSnapshotSummary[]; total: number }>(
+    request.get('/knowledge-base/ontology/compiled-schema/history', {
+      params: { knowledge_base_id: kbId, limit },
+    }),
+  );
+}
+
+export async function restoreCompiledSchemaHistorySnapshot(
+  kbId: string,
+  snapshotId: string,
+  expectedSchemaVersion: number,
+): Promise<{ schema_version?: number | null }> {
+  return getData<{ schema_version?: number | null }>(
+    request.post(
+      `/knowledge-base/ontology/compiled-schema/history/${snapshotId}/restore`,
+      { knowledge_base_id: kbId, expected_schema_version: expectedSchemaVersion },
+    ),
+  );
 }

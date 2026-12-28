@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import type { TFunction } from 'i18next';
 import {
-  Alert, Button, Divider, Drawer, Empty, Input, Modal, Popconfirm, Segmented,
+  Alert, AutoComplete, Button, Divider, Drawer, Empty, Input, Modal, Popconfirm, Segmented,
   Select, Space, Spin, Switch, Table, Tag, Tooltip, Upload, message,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
@@ -23,322 +25,62 @@ import {
   getDefinitionTree, listOntologyObjects, listOntologyRelationDefs,
 } from '@/api/ontologyDefinitions';
 import './reasoningRules.scss';
+import {
+  type DictObject,
+  type DictRelation,
+  validationLabel,
+  originLabel,
+  importActionLabel,
+  pickItems,
+  collectTreeObjects,
+  mergeObjects,
+  downloadText,
+  isForceError,
+  showRuleIssuesError,
+  cleanVar,
+  VARIABLE_IDENTIFIER_RE,
+  validateVariableName,
+  deriveValidationResult,
+  collectIssues,
+  normalizeStructured,
+  structuredToApi,
+  structuredToDsl,
+  defaultPremises,
+  defaultConclusion,
+  parseDslToStructured,
+  RULE_TAB_KEY,
+} from './reasoningRuleHelpers';
 
+
+import type { ApiError } from '@jonex/shared-lib';
+import { getErrorMessage } from '@jonex/shared-lib';
 interface Props {
   kbId: string;
   canWrite?: boolean;
-}
-
-interface DictObject {
-  code: string;
-  name?: string;
-}
-
-interface DictRelation {
-  code: string;
-  name?: string;
-  source_codes?: string[];
-  target_codes?: string[];
-  inverse_code?: string | null;
+  refreshKey?: number;
+  onChanged?: () => void;
 }
 
 const TYPE_PREDICATE_VALUE = '__type_judgement__';
-
-const ORIGIN_LABEL: Record<string, string> = {
-  platform: '平台',
-  studio: 'Studio',
-  imported: '导入',
-};
-
 const ORIGIN_COLOR: Record<string, string> = {
   platform: 'blue',
   studio: 'purple',
   imported: 'default',
 };
 
-const VALIDATION_META: Record<ValidationResult, { label: string; color: string }> = {
-  pass: { label: '通过', color: 'green' },
-  warning: { label: '警告', color: 'orange' },
-  error: { label: '失败', color: 'red' },
+const VALIDATION_COLOR: Record<ValidationResult, string> = {
+  pass: 'green',
+  warning: 'orange',
+  error: 'red',
 };
 
-function pickItems(res: any): any[] {
-  if (Array.isArray(res)) return res;
-  if (Array.isArray(res?.items)) return res.items;
-  return [];
-}
+// 非预期动作会被后端跳过或视为失败，需在预检与导入结果中显式提示。
+const SKIPPED_IMPORT_ACTIONS = new Set(['conflict', 'failed', 'skip', 'skipped']);
 
-function collectTreeObjects(res: any): any[] {
-  const groups = Array.isArray(res?.groups) ? res.groups : Array.isArray(res) ? res : [];
-  const out: any[] = [];
-  groups.forEach((group: any) => {
-    if (group?.kind === 'business_tree') {
-      const walk = (nodes: any[]) => {
-        (nodes || []).forEach((node) => {
-          out.push(node);
-          walk(node.children || []);
-        });
-      };
-      walk(group.nodes || []);
-    } else if (group?.kind === 'builtin_object' && group.object) {
-      out.push(group.object);
-    }
-  });
-  return out;
-}
-
-function mergeObjects(treeNodes: any[], listItems: any[]): DictObject[] {
-  const map = new Map<string, DictObject>();
-  const merge = (raw: any) => {
-    if (!raw?.code) return;
-    map.set(raw.code, {
-      code: raw.code,
-      name: raw.name || map.get(raw.code)?.name || raw.code,
-    });
-  };
-  treeNodes.forEach(merge);
-  listItems.forEach(merge);
-  return Array.from(map.values());
-}
-
-function downloadText(filename: string, text: string) {
-  const blob = new Blob([text], { type: 'text/yaml;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
-}
-
-function isForceError(err: any): boolean {
-  return err?.bizCode === 1003 || err?.code === 1003;
-}
-
-/** 后端变量可能带 `?`；单字母统一展示成 A/B/C/D，多字母保留原样 */
-function cleanVar(value?: string): string {
-  const raw = (value || '').replace(/^\?/, '');
-  return raw.length === 1 ? raw.toUpperCase() : raw;
-}
-
-function toApiVar(value?: string): string {
-  const raw = (value || '').trim();
-  if (!raw) return '';
-  return raw.startsWith('?') ? raw : `?${raw}`;
-}
-
-function deriveValidationResult(rule: Pick<ReasoningRule, 'validation_result' | 'issues'>): ValidationResult {
-  if (rule.validation_result) return rule.validation_result;
-  const issues = rule.issues || [];
-  if (issues.some((issue) => issue.severity === 'Violation')) return 'error';
-  if (issues.some((issue) => issue.severity === 'Warning')) return 'warning';
-  return 'pass';
-}
-
-function collectIssues(...groups: (RuleIssue[] | undefined)[]): RuleIssue[] {
-  const seen = new Set<string>();
-  const out: RuleIssue[] = [];
-  groups.forEach((group) => {
-    (group || []).forEach((issue) => {
-      const key = `${issue.code}|${issue.severity}|${issue.target?.field || ''}|${issue.target?.id || ''}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      out.push(issue);
-    });
-  });
-  return out;
-}
-
-function atomFromApi(atom: any): StructuredPremise {
-  if (atom?.kind === 'relation' || atom?.kind === 'rel') {
-    return {
-      kind: 'relation',
-      subject: cleanVar(atom.subject ?? atom.s),
-      relation: atom.relation ?? atom.p ?? '',
-      object: cleanVar(atom.object ?? atom.o),
-    };
-  }
-  return {
-    kind: 'type',
-    subject: cleanVar(atom?.subject ?? atom?.s),
-    type: atom?.type ?? atom?.cls ?? '',
-  };
-}
-
-/** 规范化规则为结构化形态：优先 structured_rule，历史行由 AST 派生 */
-function normalizeStructured(rule: ReasoningRule): { premises: StructuredPremise[]; conclusion: StructuredConclusion } | null {
-  const sr = rule.structured_rule;
-  if (sr && Array.isArray(sr.premises) && sr.premises.length > 0 && sr.conclusion) {
-    return {
-      premises: sr.premises.map(atomFromApi),
-      conclusion: atomFromApi(sr.conclusion),
-    };
-  }
-  if (Array.isArray(rule.premises) && rule.premises.length > 0 && rule.conclusion) {
-    return {
-      premises: rule.premises.map(atomFromApi),
-      conclusion: atomFromApi(rule.conclusion),
-    };
-  }
-  return null;
-}
-
-function structuredToApi(premises: StructuredPremise[], conclusion: StructuredConclusion): StructuredRule {
-  const mapAtom = (atom: StructuredPremise): StructuredPremise => (
-    atom.kind === 'relation'
-      ? {
-        kind: 'relation',
-        subject: toApiVar(atom.subject),
-        relation: atom.relation || '',
-        object: toApiVar(atom.object),
-      }
-      : {
-        kind: 'type',
-        subject: toApiVar(atom.subject),
-        type: atom.type || '',
-      }
-  );
-  return {
-    premises: premises.map(mapAtom),
-    conclusion: mapAtom(conclusion),
-  };
-}
-
-function statementToDsl(atom: StructuredPremise): string {
-  if (atom.kind === 'relation') {
-    return `${toApiVar(atom.subject)} ${atom.relation || ''} ${toApiVar(atom.object)}`.trim();
-  }
-  return `${toApiVar(atom.subject)} 是 ${atom.type || ''}`.trim();
-}
-
-function structuredToDsl(premises: StructuredPremise[], conclusion: StructuredConclusion): string {
-  const premiseText = premises.map(statementToDsl).filter(Boolean).join(' AND ');
-  const conclusionText = statementToDsl(conclusion);
-  if (!premiseText && !conclusionText) return '';
-  return `IF ${premiseText} THEN ${conclusionText}`.trim();
-}
-
-function defaultPremises(): StructuredPremise[] {
-  return [{ kind: 'relation', subject: '', relation: '', object: '' }];
-}
-
-function defaultConclusion(): StructuredConclusion {
-  return { kind: 'relation', subject: '', relation: '', object: '' };
-}
-
-interface DslToken {
-  kind: 'VAR' | 'NAME' | 'KW' | 'EOF';
-  value: string;
-}
-
-/** 将 DSL v1 文本直接解析为结构化配置（不依赖校验接口） */
-function parseDslToStructured(text: string): {
-  premises: StructuredPremise[];
-  conclusion: StructuredConclusion;
-} | null {
-  const tokens: DslToken[] = [];
-  let i = 0;
-  while (i < text.length) {
-    const ch = text[i];
-    if (/\s/.test(ch)) {
-      i += 1;
-      continue;
-    }
-    if (ch === '?') {
-      i += 1;
-      const match = /^[A-Za-z_][A-Za-z0-9_]*/.exec(text.slice(i));
-      if (!match) return null;
-      tokens.push({ kind: 'VAR', value: match[0] });
-      i += match[0].length;
-      continue;
-    }
-    if (ch === '"') {
-      i += 1;
-      let value = '';
-      let closed = false;
-      while (i < text.length) {
-        if (text[i] === '\\' && i + 1 < text.length) {
-          value += text[i + 1];
-          i += 2;
-          continue;
-        }
-        if (text[i] === '"') {
-          i += 1;
-          closed = true;
-          break;
-        }
-        value += text[i];
-        i += 1;
-      }
-      if (!closed) return null;
-      tokens.push({ kind: 'NAME', value });
-      continue;
-    }
-    let start = i;
-    while (i < text.length && !/\s/.test(text[i]) && text[i] !== '?' && text[i] !== '"') i += 1;
-    if (i === start) return null;
-    const word = text.slice(start, i);
-    if (word === 'IF' || word === 'AND' || word === 'THEN') {
-      tokens.push({ kind: 'KW', value: word });
-    } else {
-      tokens.push({ kind: 'NAME', value: word });
-    }
-  }
-  tokens.push({ kind: 'EOF', value: '' });
-  let pos = 0;
-  const peek = () => tokens[pos];
-  const take = () => tokens[pos++];
-  const isKw = (value: string) => peek().kind === 'KW' && peek().value === value;
-  const isTypeIs = () => peek().kind === 'NAME' && peek().value === '是';
-  const takeVar = () => {
-    const token = peek();
-    if (token.kind !== 'VAR' && token.kind !== 'NAME') return null;
-    take();
-    return cleanVar(token.value);
-  };
-  const takeName = () => {
-    const token = peek();
-    if (token.kind !== 'NAME') return null;
-    take();
-    return token.value;
-  };
-  const parseAtom = (): StructuredPremise | null => {
-    const subject = takeVar();
-    if (!subject) return null;
-    if (isTypeIs()) {
-      take();
-      const cls = takeName();
-      if (!cls) return null;
-      return { kind: 'type', subject, type: cls };
-    }
-    const relation = takeName();
-    if (!relation) return null;
-    const object = takeVar();
-    if (!object) return null;
-    return { kind: 'relation', subject, relation, object };
-  };
-  if (!isKw('IF')) return null;
-  take();
-  const premises: StructuredPremise[] = [];
-  const first = parseAtom();
-  if (!first) return null;
-  premises.push(first);
-  while (isKw('AND')) {
-    take();
-    const atom = parseAtom();
-    if (!atom || premises.length >= 4) return null;
-    premises.push(atom);
-  }
-  if (!isKw('THEN')) return null;
-  take();
-  const conclusion = parseAtom();
-  if (!conclusion || peek().kind !== 'EOF') return null;
-  return { premises, conclusion };
-}
-
-const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
+const ReasoningRulesTab: React.FC<Props> = ({
+  kbId, canWrite = false, refreshKey = 0, onChanged,
+}) => {
+  const { t } = useTranslation();
   // 列表状态
   const [items, setItems] = useState<ReasoningRule[]>([]);
   const [total, setTotal] = useState(0);
@@ -355,11 +97,16 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
 
   // 字典（对象 / 关系名称与下拉）
   const [dictObjects, setDictObjects] = useState<DictObject[]>([]);
+  // 变量下拉只使用扁平对象列表（不携带树形层级）。
+  const [flatObjects, setFlatObjects] = useState<DictObject[]>([]);
   const [dictRelations, setDictRelations] = useState<DictRelation[]>([]);
   const [dictError, setDictError] = useState<string | null>(null);
   const [dictLoading, setDictLoading] = useState(false);
+  const dictRequestSeq = useRef(0);
+  const ruleRequestSeq = useRef(0);
 
   const loadDictionaries = useCallback(async () => {
+    const seq = ++dictRequestSeq.current;
     setDictLoading(true);
     setDictError(null);
     try {
@@ -368,24 +115,34 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
         Promise.resolve().then(() => getDefinitionTree(kbId)),
         Promise.resolve().then(() => listOntologyRelationDefs(kbId)),
       ]);
+      if (seq !== dictRequestSeq.current) return;
       const listItems = objectsRes.status === 'fulfilled' ? pickItems(objectsRes.value) : [];
       const treeNodes = treeRes.status === 'fulfilled' ? collectTreeObjects(treeRes.value) : [];
       const relations = relationsRes.status === 'fulfilled'
         ? pickItems(relationsRes.value) as DictRelation[]
         : [];
       setDictObjects(mergeObjects(treeNodes, listItems));
+      setFlatObjects(listItems.filter((item: any) => item?.code).map((item: any) => ({
+        code: item.code,
+        name: item.name || item.code,
+      })));
+      // 名称解析需要停用关系，下拉选项在 relationOptionsFor 里单独过滤。
       setDictRelations(relations.filter((item) => item?.code));
       const failed = [objectsRes, treeRes, relationsRes].filter((r) => r.status === 'rejected');
-      if (failed.length === 3) {
+      if (failed.length > 0) {
         const first = failed[0] as PromiseRejectedResult;
-        setDictError(first.reason?.message || '加载对象 / 关系字典失败');
+        const base = getErrorMessage(first.reason, t(`${RULE_TAB_KEY}.dictLoadFailed`));
+        setDictError(failed.length === 3
+          ? base
+          : t(`${RULE_TAB_KEY}.dictPartialFailed`, { reason: base }));
       }
-    } catch (err: any) {
-      setDictError(err?.message || '加载对象 / 关系字典失败');
+    } catch (err) {
+      if (seq !== dictRequestSeq.current) return;
+      setDictError(getErrorMessage(err, t(`${RULE_TAB_KEY}.dictLoadFailed`)));
     } finally {
-      setDictLoading(false);
+      if (seq === dictRequestSeq.current) setDictLoading(false);
     }
-  }, [kbId]);
+  }, [kbId, refreshKey, t]);
 
   useEffect(() => {
     loadDictionaries();
@@ -403,20 +160,27 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
   const objectLabel = useCallback((code?: string) => {
     if (!code) return '—';
     const name = objectNameMap.get(code);
-    return name && name !== code ? `${name}（${code}）` : code;
-  }, [objectNameMap]);
+    return name && name !== code
+      ? t(`${RULE_TAB_KEY}.optionLabel`, { name, code })
+      : code;
+  }, [objectNameMap, t]);
   const relationLabel = useCallback((code?: string) => {
     if (!code) return '—';
     const name = relationNameMap.get(code);
-    return name && name !== code ? `${name}（${code}）` : code;
-  }, [relationNameMap]);
+    return name && name !== code
+      ? t(`${RULE_TAB_KEY}.optionLabel`, { name, code })
+      : code;
+  }, [relationNameMap, t]);
 
   const statementSentence = useCallback((atom: StructuredPremise): string => {
     if (atom.kind === 'relation') {
       return `${atom.subject || '?'} ${relationLabel(atom.relation)} ${atom.object || '?'}`;
     }
-    return `${atom.subject || '?'} 是 ${objectLabel(atom.type)}`;
-  }, [objectLabel, relationLabel]);
+    return t(`${RULE_TAB_KEY}.sentence.type`, {
+      subject: atom.subject || '?',
+      type: objectLabel(atom.type),
+    });
+  }, [objectLabel, relationLabel, t]);
 
   // 搜索防抖
   useEffect(() => {
@@ -428,8 +192,10 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
   }, [keywordInput]);
 
   const load = useCallback(async () => {
+    const seq = ++ruleRequestSeq.current;
     setLoading(true);
     setLoadError(null);
+    let refetching = false;
     try {
       const res = await listReasoningRules(kbId, {
         keyword: keyword || undefined,
@@ -438,14 +204,25 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
         page,
         page_size: PAGE_SIZE,
       });
-      setItems(res.items || []);
-      setTotal(res.total ?? (res.items || []).length);
-    } catch (err: any) {
-      setLoadError(err?.message || '加载推理规则失败');
+      if (seq !== ruleRequestSeq.current) return;
+      const nextItems = res.items || [];
+      const nextTotal = res.total ?? nextItems.length;
+      const maxPage = Math.max(1, Math.ceil(nextTotal / PAGE_SIZE));
+      // 删除/启停/编辑后当前页可能越界，回退到最后一页避免空表与总数矛盾。
+      if (page > maxPage) {
+        refetching = true;
+        setPage(maxPage);
+        return;
+      }
+      setItems(nextItems);
+      setTotal(nextTotal);
+    } catch (err) {
+      if (seq !== ruleRequestSeq.current) return;
+      setLoadError(getErrorMessage(err, t(`${RULE_TAB_KEY}.loadFailed`)));
     } finally {
-      setLoading(false);
+      if (seq === ruleRequestSeq.current && !refetching) setLoading(false);
     }
-  }, [kbId, keyword, statusFilter, validationFilter, page]);
+  }, [kbId, keyword, statusFilter, validationFilter, page, refreshKey, t]);
 
   useEffect(() => {
     load();
@@ -466,24 +243,25 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
     try {
       await setReasoningRuleStatus(kbId, rule.rule_key, status, { force: forceFlag });
       message.success(status === 'active'
-        ? (forceFlag ? '已强制启用规则' : '规则已启用')
-        : '规则已停用');
+        ? t(forceFlag ? `${RULE_TAB_KEY}.statusForcedEnabled` : `${RULE_TAB_KEY}.statusEnabled`)
+        : t(`${RULE_TAB_KEY}.statusDisabled`));
       await load();
-    } catch (err: any) {
+      onChanged?.();
+    } catch (err) {
       if (status === 'active' && !forceFlag && isForceError(err)) {
-        const issues = (err?.errorDetails?.issues || []) as RuleIssue[];
+        const issues = ((err as ApiError)?.errorDetails?.issues || []) as RuleIssue[];
         const desc = issues.length > 0
-          ? issues.map((issue) => `${issue.code}（${issue.severity}）`).join('、')
-          : (err?.message || '存在规则冲突');
+          ? issues.map((issue) => `${issue.code} (${issue.severity})`).join(', ')
+          : (getErrorMessage(err, t(`${RULE_TAB_KEY}.enableConflictConflict`)));
         Modal.confirm({
-          title: '启用规则会触发校验失败',
-          content: `存在以下问题：${desc}。是否确认强制启用？`,
-          okText: '强制启用',
-          cancelText: '取消',
+          title: t(`${RULE_TAB_KEY}.enableConflictTitle`),
+          content: t(`${RULE_TAB_KEY}.enableConflictContent`, { desc }),
+          okText: t(`${RULE_TAB_KEY}.forceEnable`),
+          cancelText: t('common.cancel'),
           onOk: () => applyStatus(rule, status, true),
         });
       } else {
-        message.error(err?.message || '切换规则状态失败');
+        message.error(getErrorMessage(err, t(`${RULE_TAB_KEY}.toggleFailed`)));
       }
     } finally {
       setTogglingKey(null);
@@ -497,10 +275,11 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
   const remove = async (rule: ReasoningRule) => {
     try {
       await deleteReasoningRule(kbId, rule.rule_key);
-      message.success('规则已删除');
+      message.success(t(`${RULE_TAB_KEY}.deleteSuccess`));
       await load();
-    } catch (err: any) {
-      message.error(err?.message || '删除规则失败');
+      onChanged?.();
+    } catch (err) {
+      message.error(getErrorMessage(err, t(`${RULE_TAB_KEY}.deleteFailed`)));
     }
   };
 
@@ -519,6 +298,7 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
   const [converting, setConverting] = useState(false);
   const [saving, setSaving] = useState(false);
   const validateTimer = useRef<ReturnType<typeof setTimeout>>();
+  const validateSeq = useRef(0);
   // 结构化 → DSL 自动生成文本的快照：未改动 DSL 时切回结构化直接还原草稿
   const lastStructuredDslRef = useRef<string | null>(null);
 
@@ -636,9 +416,11 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
   const entityOptions = useMemo(
     () => dictObjects.map((obj) => ({
       value: obj.code,
-      label: obj.name && obj.name !== obj.code ? `${obj.name}（${obj.code}）` : obj.code,
+      label: obj.name && obj.name !== obj.code
+        ? t(`${RULE_TAB_KEY}.optionLabel`, { name: obj.name, code: obj.code })
+        : obj.code,
     })),
-    [dictObjects],
+    [dictObjects, t],
   );
 
   const entityOptionMap = useMemo(
@@ -650,9 +432,10 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
     entityOptionMap.get(code) || { value: code, label: code }
   ), [entityOptionMap]);
 
-  const conclusionVariableOptions = useMemo(() => {
+  const knownVariableNames = useMemo(() => {
     const codes: string[] = [];
-    const push = (code?: string) => {
+    const push = (raw?: string) => {
+      const code = cleanVar(raw);
       if (code && !codes.includes(code)) codes.push(code);
     };
     premises.forEach((atom) => {
@@ -661,30 +444,109 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
     });
     push(conclusion.subject);
     if (conclusion.kind === 'relation') push(conclusion.object);
-    return codes.map((code) => objectOption(code));
-  }, [premises, conclusion, objectOption]);
+    return codes;
+  }, [premises, conclusion]);
 
-  const relationOptionsFor = useCallback((subjectObject?: string, objectObject?: string) => {
-    const base = dictRelations.map((rel) => ({
-      value: rel.code,
-      label: rel.name && rel.name !== rel.code ? `${rel.name}（${rel.code}）` : rel.code,
-    }));
-    if (!subjectObject && !objectObject) return base;
-    return dictRelations.filter((rel) => {
-      if (subjectObject) {
-        const sources = rel.source_codes || [];
-        if (sources.length > 0 && !sources.includes(subjectObject)) return false;
+  // 变量候选来自当前规则已有变量 + 本体对象（对象编码作为变量值），不再使用 mock 的 A/B/C/D。
+  const variableOptions = useMemo(() => {
+    const out: { value: string; label: string }[] = [];
+    const seen = new Set<string>();
+    knownVariableNames.forEach((name) => {
+      if (!seen.has(name)) {
+        seen.add(name);
+        out.push({ value: name, label: name });
       }
-      if (objectObject) {
+    });
+    flatObjects.forEach((obj) => {
+      const code = String(obj.code || '').trim();
+      if (!code || seen.has(code) || !VARIABLE_IDENTIFIER_RE.test(code)) return;
+      seen.add(code);
+      const name = obj.name && obj.name !== code ? obj.name : code;
+      out.push({
+        value: code,
+        label: t(`${RULE_TAB_KEY}.optionLabel`, { name, code }),
+      });
+    });
+    return out;
+  }, [flatObjects, knownVariableNames, t]);
+
+  const conclusionVariableOptions = variableOptions;
+
+  // 变量 ← 类型判断中声明的本体对象类型；用于关系端点过滤。
+  const variableTypes = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    premises.forEach((atom) => {
+      if (atom.kind !== 'type') return;
+      const variable = cleanVar(atom.subject);
+      if (!variable || !atom.type) return;
+      const set = map.get(variable) || new Set<string>();
+      set.add(atom.type);
+      map.set(variable, set);
+    });
+    return map;
+  }, [premises]);
+
+  const typeRelated = useMemo(() => {
+    const parentByCode = new Map(
+      dictObjects.map((obj) => [obj.code, obj.parentCodes || []]),
+    );
+    const ancestorCache = new Map<string, Set<string>>();
+    const ancestorsOf = (code: string, visiting: Set<string> = new Set()): Set<string> => {
+      const cached = ancestorCache.get(code);
+      if (cached) return cached;
+      const result = new Set<string>([code]);
+      if (!visiting.has(code)) {
+        visiting.add(code);
+        (parentByCode.get(code) || []).forEach((parent) => {
+          result.add(parent);
+          ancestorsOf(parent, visiting).forEach((item) => result.add(item));
+        });
+        visiting.delete(code);
+      }
+      ancestorCache.set(code, result);
+      return result;
+    };
+    return (left: string, right: string) => {
+      if (!left || !right) return false;
+      if (left === right) return true;
+      return ancestorsOf(left).has(right) || ancestorsOf(right).has(left);
+    };
+  }, [dictObjects]);
+
+  const relationOptionsFor = useCallback((subjectVar?: string, objectVar?: string) => {
+    const activeRelations = dictRelations.filter((rel) => rel.enabled !== false);
+    const base = activeRelations.map((rel) => ({
+      value: rel.code,
+      label: rel.name && rel.name !== rel.code
+        ? t(`${RULE_TAB_KEY}.optionLabel`, { name: rel.name, code: rel.code })
+        : rel.code,
+    }));
+    const subjectKey = cleanVar(subjectVar);
+    const objectKey = cleanVar(objectVar);
+    if (!subjectKey && !objectKey) return base;
+    const subjectTypes = subjectKey ? variableTypes.get(subjectKey) : undefined;
+    const objectTypes = objectKey ? variableTypes.get(objectKey) : undefined;
+    return activeRelations.filter((rel) => {
+      if (subjectTypes?.size) {
+        const sources = rel.source_codes || [];
+        if (sources.length > 0 && !sources.some(
+          (code) => [...subjectTypes].some((typeCode) => typeRelated(typeCode, code)),
+        )) return false;
+      }
+      if (objectTypes?.size) {
         const targets = rel.target_codes || [];
-        if (targets.length > 0 && !targets.includes(objectObject)) return false;
+        if (targets.length > 0 && !targets.some(
+          (code) => [...objectTypes].some((typeCode) => typeRelated(typeCode, code)),
+        )) return false;
       }
       return true;
     }).map((rel) => ({
       value: rel.code,
-      label: rel.name && rel.name !== rel.code ? `${rel.name}（${rel.code}）` : rel.code,
+      label: rel.name && rel.name !== rel.code
+        ? t(`${RULE_TAB_KEY}.optionLabel`, { name: rel.name, code: rel.code })
+        : rel.code,
     }));
-  }, [dictRelations]);
+  }, [dictRelations, typeRelated, variableTypes, t]);
 
   const predicateOptions = useCallback((
     subjectObject?: string, objectObject?: string,
@@ -692,34 +554,73 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
     const relations = relationOptionsFor(subjectObject, objectObject);
     const groups: Array<{ label: string; options: Array<{ value: string; label: string }> }> = [
       {
-        label: '类型判断（是）',
-        options: [{ value: TYPE_PREDICATE_VALUE, label: '是' }],
+        label: t(`${RULE_TAB_KEY}.editor.predicate.typeGroup`),
+        options: [{ value: TYPE_PREDICATE_VALUE, label: t(`${RULE_TAB_KEY}.editor.predicate.is`) }],
       },
     ];
     if (relations.length > 0) {
-      groups.push({ label: '本体关系', options: relations });
+      groups.push({ label: t(`${RULE_TAB_KEY}.editor.predicate.relations`), options: relations });
     }
     return groups;
-  }, [relationOptionsFor]);
+  }, [relationOptionsFor, t]);
 
   const buildStructuredPayload = (): { payload?: RuleSavePayload; error?: string } => {
-    if (!name.trim()) return { error: '请填写规则名称' };
-    if (premises.length === 0) return { error: '请至少添加一条前提' };
-    if (premises.length > 4) return { error: '前提最多 4 条' };
+    if (!name.trim()) return { error: t(`${RULE_TAB_KEY}.error.nameRequired`) };
+    if (premises.length === 0) return { error: t(`${RULE_TAB_KEY}.error.premiseAtLeastOne`) };
+    if (premises.length > 4) return { error: t(`${RULE_TAB_KEY}.error.premiseMaxFour`) };
+    const premiseVariables = new Set<string>();
     for (let index = 0; index < premises.length; index += 1) {
       const atom = premises[index];
-      if (!atom.subject) return { error: `第 ${index + 1} 条前提缺少源对象` };
+      const position = index + 1;
+      if (!atom.subject) return { error: t(`${RULE_TAB_KEY}.error.premiseMissingSubject`, { index: position }) };
+      const subjectError = validateVariableName(
+        atom.subject,
+        t(`${RULE_TAB_KEY}.label.premiseSubject`, { index: position }),
+        t,
+      );
+      if (subjectError) return { error: subjectError };
+      premiseVariables.add(cleanVar(atom.subject).trim());
       if (atom.kind === 'relation') {
-        if (!atom.relation || !atom.object) return { error: `第 ${index + 1} 条关系条件缺少关系或目标对象` };
+        if (!atom.relation || !atom.object) {
+          return { error: t(`${RULE_TAB_KEY}.error.premiseMissingRelationObject`, { index: position }) };
+        }
+        const objectError = validateVariableName(
+          atom.object,
+          t(`${RULE_TAB_KEY}.label.premiseObject`, { index: position }),
+          t,
+        );
+        if (objectError) return { error: objectError };
+        premiseVariables.add(cleanVar(atom.object).trim());
       } else if (!atom.type) {
-        return { error: `第 ${index + 1} 条类型判断缺少本体对象` };
+        return { error: t(`${RULE_TAB_KEY}.error.premiseMissingType`, { index: position }) };
       }
     }
-    if (!conclusion.subject) return { error: '结论缺少引用对象' };
+    if (premiseVariables.size > 4) return { error: t(`${RULE_TAB_KEY}.error.variablesMaxFour`) };
+    if (!conclusion.subject) return { error: t(`${RULE_TAB_KEY}.error.conclusionMissingSubject`) };
+    const conclusionSubjectError = validateVariableName(
+      conclusion.subject,
+      t(`${RULE_TAB_KEY}.label.conclusionSubject`),
+      t,
+    );
+    if (conclusionSubjectError) return { error: conclusionSubjectError };
+    if (!premiseVariables.has(cleanVar(conclusion.subject).trim())) {
+      return { error: t(`${RULE_TAB_KEY}.error.conclusionMissingVariable`) };
+    }
     if (conclusion.kind === 'relation') {
-      if (!conclusion.relation || !conclusion.object) return { error: '结论关系条件缺少关系或引用对象' };
+      if (!conclusion.relation || !conclusion.object) {
+        return { error: t(`${RULE_TAB_KEY}.error.conclusionMissingRelationObject`) };
+      }
+      const conclusionObjectError = validateVariableName(
+        conclusion.object,
+        t(`${RULE_TAB_KEY}.label.conclusionObject`),
+        t,
+      );
+      if (conclusionObjectError) return { error: conclusionObjectError };
+      if (!premiseVariables.has(cleanVar(conclusion.object).trim())) {
+        return { error: t(`${RULE_TAB_KEY}.error.conclusionMissingVariable`) };
+      }
     } else if (!conclusion.type) {
-      return { error: '结论缺少本体对象' };
+      return { error: t(`${RULE_TAB_KEY}.error.conclusionMissingType`) };
     }
     return {
       payload: {
@@ -733,8 +634,8 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
   };
 
   const buildDslPayload = (): { payload?: RuleSavePayload; error?: string } => {
-    if (!name.trim()) return { error: '请填写规则名称' };
-    if (!dslText.trim()) return { error: '请填写 DSL 规则表达式' };
+    if (!name.trim()) return { error: t(`${RULE_TAB_KEY}.error.nameRequired`) };
+    if (!dslText.trim()) return { error: t(`${RULE_TAB_KEY}.error.dslRequired`) };
     return {
       payload: {
         name: name.trim(),
@@ -752,33 +653,39 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
 
   // 实时校验（防抖）
   useEffect(() => {
-    if (!editorOpen) return undefined;
+    validateSeq.current += 1;
     if (validateTimer.current) clearTimeout(validateTimer.current);
+    // 关闭抽屉或表单变为不完整时也要复位校验态，避免 spinner 永久停留。
+    setValidating(false);
+    if (!editorOpen) return undefined;
     const { payload } = buildEditorPayload();
     if (!payload) {
       setEditorIssues([]);
       return undefined;
     }
     validateTimer.current = setTimeout(async () => {
+      const seq = ++validateSeq.current;
       setValidating(true);
       try {
         const res = await validateReasoningRules(kbId, [{
           ...payload,
           rule_key: editing?.rule_key || 'draft',
         }]);
+        if (seq !== validateSeq.current) return;
         const draft = res.rules?.[0];
         setEditorIssues(collectIssues(draft?.issues, res.issues));
-      } catch (err: any) {
-        const issues = err?.errorDetails?.issues;
+      } catch (err) {
+        if (seq !== validateSeq.current) return;
+        const issues = (err as ApiError)?.errorDetails?.issues;
         if (Array.isArray(issues)) setEditorIssues(issues);
       } finally {
-        setValidating(false);
+        if (seq === validateSeq.current) setValidating(false);
       }
     }, 400);
     return () => {
       if (validateTimer.current) clearTimeout(validateTimer.current);
     };
-  }, [editorOpen, editing?.rule_key, name, description, status, ruleMode, premises, conclusion, dslText, kbId]);
+  }, [editorOpen, editing?.rule_key, name, description, status, ruleMode, premises, conclusion, dslText, kbId, t]);
 
   /** 结构化 ↔ DSL 切换：未改动的自动 DSL 直接还原结构化草稿；手动 DSL 解析/校验通过才填入 */
   const switchMode = async (next: RuleMode) => {
@@ -794,8 +701,8 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
             const draft = res.rules?.[0];
             if (draft?.dsl || draft?.text) nextDsl = draft.dsl || draft.text || nextDsl;
             setEditorIssues(collectIssues(draft?.issues, res.issues));
-          } catch (err: any) {
-            const issues = err?.errorDetails?.issues;
+          } catch (err) {
+            const issues = (err as ApiError)?.errorDetails?.issues;
             if (Array.isArray(issues)) setEditorIssues(issues);
           }
         }
@@ -865,28 +772,27 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
           }
         }
         setEditorIssues(collectIssues(draft?.issues, res.issues));
-        message.warning('DSL 表达式无法转换为结构化配置，请检查表达式');
-      } catch (err: any) {
-        const issues = err?.errorDetails?.issues;
+        message.warning(t(`${RULE_TAB_KEY}.dslCannotConvert`));
+      } catch (err) {
+        const issues = (err as ApiError)?.errorDetails?.issues;
         if (Array.isArray(issues)) setEditorIssues(issues);
-        message.warning(err?.message || 'DSL 表达式格式无法识别，请检查 IF / AND / THEN 语法');
+        message.warning(getErrorMessage(err, t(`${RULE_TAB_KEY}.dslParseFailed`)));
       }
     } finally {
       setConverting(false);
     }
   };
 
-  const save = async (forceFlag = false) => {
+  const save = async () => {
     const { payload, error } = buildEditorPayload();
     if (error || !payload) {
-      message.error(error || '请补全规则信息');
+      message.error(error || t(`${RULE_TAB_KEY}.error.missingInfo`));
       return;
     }
     setSaving(true);
     try {
       const body: RuleSavePayload = {
         ...payload,
-        force: forceFlag,
         ...(editing?.content_revision != null ? { expected_content_revision: editing.content_revision } : {}),
       };
       if (editing) {
@@ -894,25 +800,15 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
       } else {
         await createReasoningRule(kbId, body);
       }
-      message.success(editing ? '规则已更新' : '规则已创建');
+      message.success(editing
+        ? t(`${RULE_TAB_KEY}.updated`)
+        : t(`${RULE_TAB_KEY}.created`));
       setEditorOpen(false);
       await load();
-    } catch (err: any) {
-      if (payload.status === 'active' && !forceFlag && isForceError(err)) {
-        const issues = (err?.errorDetails?.issues || []) as RuleIssue[];
-        const desc = issues.length > 0
-          ? issues.map((issue) => `${issue.code}（${issue.severity}）`).join('、')
-          : (err?.message || '存在规则冲突');
-        Modal.confirm({
-          title: '保存启用状态的规则将触发校验失败',
-          content: `存在以下问题：${desc}。是否确认强制保存？`,
-          okText: '强制保存',
-          cancelText: '取消',
-          onOk: () => save(true),
-        });
-      } else {
-        message.error(err?.message || '保存规则失败');
-      }
+      onChanged?.();
+    } catch (err) {
+      // create/update 不支持 force：1003 是名称重复/版本冲突，1001 是校验失败。
+      showRuleIssuesError(t(`${RULE_TAB_KEY}.error.saveFailed`), err, t);
     } finally {
       setSaving(false);
     }
@@ -935,8 +831,8 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
       setPreviewData(res);
       setPreviewActions(res.results || []);
       setPreviewOpen(true);
-    } catch (err: any) {
-      setPreviewError(err?.message || '规则试跑失败');
+    } catch (err) {
+      setPreviewError(getErrorMessage(err, t(`${RULE_TAB_KEY}.preview.failed`)));
       setPreviewOpen(true);
     } finally {
       setPreviewLoading(false);
@@ -951,8 +847,12 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
     const structured = normalizeStructured(rule);
     const useDsl = rule.rule_mode === 'dsl' || !structured;
     const payload: RuleSavePayload = useDsl
-      ? { name: rule.name, rule_mode: 'dsl', dsl: rule.dsl || rule.text || '', status: rule.status }
+      ? {
+        rule_key: rule.rule_key, name: rule.name, rule_mode: 'dsl',
+        dsl: rule.dsl || rule.text || '', status: rule.status,
+      }
       : {
+        rule_key: rule.rule_key,
         name: rule.name,
         rule_mode: 'structured',
         structured_rule: structuredToApi(structured!.premises, structured!.conclusion),
@@ -972,14 +872,18 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
   const runPreviewEditor = () => {
     const { payload, error } = buildEditorPayload();
     if (error || !payload) {
-      message.error(error || '请补全规则信息');
+      message.error(error || t(`${RULE_TAB_KEY}.error.missingInfo`));
       return;
     }
+    const previewRule = {
+      ...payload,
+      rule_key: editing?.rule_key || payload.rule_key || 'draft',
+    };
     return openPreview(() => previewReasoning(kbId, {
       ...(payload.rule_mode === 'structured'
         ? { ruleMode: 'structured' as RuleMode, structuredRule: payload.structured_rule || null }
         : { ruleMode: 'dsl' as RuleMode, dsl: payload.dsl || '' }),
-      rule: payload,
+      rule: previewRule,
     }));
   };
 
@@ -1000,24 +904,52 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
       const reason = result.reason || '';
       const unfinished = /timeout|deadline|neo4j_unavailable|unavailable/i.test(reason) || result.status === 'unresolved';
       return {
-        label: unfinished ? '推理未完成' : '执行失败',
+        label: t(unfinished ? `${RULE_TAB_KEY}.preview.unfinished` : `${RULE_TAB_KEY}.preview.failedStatus`),
         color: unfinished ? 'orange' : 'red',
         count: 0,
         fresh,
         asserted,
-        reason: reason || (unfinished ? '执行超时或推理图不可用' : '执行异常'),
+        reason: reason || t(unfinished ? `${RULE_TAB_KEY}.preview.unfinishedReason` : `${RULE_TAB_KEY}.preview.failedReason`),
       };
     }
     if (derived.length === 0) {
-      return { label: '无匹配', color: 'default', count: 0, fresh: 0, asserted: 0, reason: result.reason || '未匹配到可推导事实' };
+      return {
+        label: t(`${RULE_TAB_KEY}.preview.noMatch`),
+        color: 'default',
+        count: 0,
+        fresh: 0,
+        asserted: 0,
+        reason: result.reason || t(`${RULE_TAB_KEY}.preview.noMatchReason`),
+      };
     }
     if (fresh > 0 && asserted > 0) {
-      return { label: `新推导 ${fresh} · 已有事实 ${asserted}`, color: 'green', count: derived.length, fresh, asserted, reason: '—' };
+      return {
+        label: t(`${RULE_TAB_KEY}.preview.newAndExisting`, { fresh, asserted }),
+        color: 'green',
+        count: derived.length,
+        fresh,
+        asserted,
+        reason: '—',
+      };
     }
     if (fresh > 0) {
-      return { label: `新推导 ${fresh} 条`, color: 'green', count: derived.length, fresh, asserted, reason: '—' };
+      return {
+        label: t(`${RULE_TAB_KEY}.preview.newOnly`, { fresh }),
+        color: 'green',
+        count: derived.length,
+        fresh,
+        asserted,
+        reason: '—',
+      };
     }
-    return { label: `已有事实 ${asserted} 条`, color: 'blue', count: derived.length, fresh, asserted, reason: '—' };
+    return {
+      label: t(`${RULE_TAB_KEY}.preview.existingOnly`, { asserted }),
+      color: 'blue',
+      count: derived.length,
+      fresh,
+      asserted,
+      reason: '—',
+    };
   };
 
   // ── 冲突报告 ────────────────────────────────────────────
@@ -1032,14 +964,14 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
     try {
       const res = await getReasoningRuleConflicts(kbId);
       setConflictsData(res);
-    } catch (err: any) {
-      const msg = err?.message || '加载冲突报告失败';
+    } catch (err) {
+      const msg = getErrorMessage(err, t(`${RULE_TAB_KEY}.conflicts.loadFailed`));
       setConflictsError(msg);
       message.error(msg);
     } finally {
       setConflictsLoading(false);
     }
-  }, [kbId]);
+  }, [kbId, t]);
 
   const openConflicts = () => {
     setConflictsOpen(true);
@@ -1066,21 +998,29 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
   const [importText, setImportText] = useState('');
   const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge');
   const [importResult, setImportResult] = useState<RuleImportResult | null>(null);
+  const [importSkipped, setImportSkipped] = useState<{
+    keys: string[];
+    skipped: number;
+    conflict: number;
+    failed: number;
+  } | null>(null);
   const [importing, setImporting] = useState(false);
 
   const dryRunImport = async () => {
     if (!importText.trim()) {
-      message.error('请粘贴或上传 YAML 内容');
+      message.error(t(`${RULE_TAB_KEY}.import.empty`));
       return;
     }
     setImporting(true);
+    setImportSkipped(null);
     try {
       const res = await importReasoningRules(kbId, importText, {
         dryRun: true, mode: importMode,
       });
       setImportResult(res);
-    } catch (err: any) {
-      message.error(err?.message || '导入预检失败');
+    } catch (err) {
+      setImportResult(null);
+      showRuleIssuesError(t(`${RULE_TAB_KEY}.import.precheckFailed`), err, t);
     } finally {
       setImporting(false);
     }
@@ -1088,21 +1028,41 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
 
   const confirmImport = async () => {
     if (!importResult?.plan_hash) {
-      message.error('请先执行预检');
+      message.error(t(`${RULE_TAB_KEY}.import.needPrecheck`));
       return;
     }
     setImporting(true);
     try {
-      await importReasoningRules(kbId, importText, {
+      const skippedKeys = (importResult.plan || [])
+        .filter((item) => SKIPPED_IMPORT_ACTIONS.has(item.action))
+        .map((item) => item.rule_key);
+      const res = await importReasoningRules(kbId, importText, {
         dryRun: false, mode: importMode, planHash: importResult.plan_hash,
       });
-      message.success('规则导入成功');
+      const summary = res.summary || {};
+      const conflict = Number(summary.conflict || 0);
+      const failed = Number(summary.failed || 0);
+      const skipped = Math.max(
+        conflict + failed + Number(summary.skip || 0) + Number(summary.skipped || 0),
+        skippedKeys.length,
+      );
+      await load();
+      loadDictionaries();
+      onChanged?.();
+      if (skipped > 0) {
+        // 后端会跳过 plan.action=conflict 的条目，必须把跳过结果明确告知，不能报成功。
+        setImportSkipped({ keys: skippedKeys, skipped, conflict, failed });
+        setImportResult(res);
+        message.warning(t(`${RULE_TAB_KEY}.import.partial`, { count: skipped }));
+        return;
+      }
+      message.success(t(`${RULE_TAB_KEY}.import.success`));
       setImportOpen(false);
       setImportText('');
       setImportResult(null);
-      await load();
-    } catch (err: any) {
-      message.error(err?.message || '导入失败');
+      setImportSkipped(null);
+    } catch (err) {
+      message.error(getErrorMessage(err, t(`${RULE_TAB_KEY}.import.failed`)));
     } finally {
       setImporting(false);
     }
@@ -1112,8 +1072,8 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
     try {
       const res = await exportReasoningRules(kbId);
       downloadText(res.filename || `${kbId}_reasoning_rules.yaml`, res.yaml_text || '');
-    } catch (err: any) {
-      message.error(err?.message || '导出失败');
+    } catch (err) {
+      message.error(getErrorMessage(err, t(`${RULE_TAB_KEY}.exportFailed`)));
     }
   };
 
@@ -1129,7 +1089,7 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
     return (
       <div style={{ fontSize: 12 }}>
         <div style={{ fontWeight: 500 }}>
-          IF {structured.premises.length} 条前提
+          {t(`${RULE_TAB_KEY}.expression.premiseCount`, { count: structured.premises.length })}
         </div>
         <div>THEN {conclusionSentence}</div>
         {expanded && (
@@ -1151,7 +1111,7 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
           style={{ paddingInline: 0, height: 20 }}
           onClick={() => toggleExpand(rule.rule_key)}
         >
-          {expanded ? '收起' : '展开'}
+          {t(expanded ? `${RULE_TAB_KEY}.expression.collapse` : `${RULE_TAB_KEY}.expression.expand`)}
         </Button>
       </div>
     );
@@ -1159,7 +1119,7 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
 
   const columns: ColumnsType<ReasoningRule> = [
     {
-      title: '规则名称',
+      title: t(`${RULE_TAB_KEY}.columns.name`),
       dataIndex: 'name',
       width: 190,
       render: (value: string, record) => (
@@ -1172,26 +1132,28 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
       ),
     },
     {
-      title: '规则表达式',
+      title: t(`${RULE_TAB_KEY}.columns.expression`),
       dataIndex: 'dsl',
       render: (_: unknown, record) => renderExpression(record),
     },
     {
-      title: '校验结果',
+      title: t(`${RULE_TAB_KEY}.columns.validation`),
       width: 110,
       render: (_: unknown, record) => {
         const result = deriveValidationResult(record);
-        const meta = VALIDATION_META[result];
+        const color = VALIDATION_COLOR[result];
         const issues = record.issues || [];
-        const tag = <Tag color={meta.color}>{meta.label}</Tag>;
+        const tag = <Tag color={color}>{validationLabel(result, t)}</Tag>;
         if (issues.length === 0) return tag;
         return (
           <Tooltip title={(
             <div>
               {issues.map((issue, index) => (
                 <div key={`${issue.code}-${index}`}>
-                  {issue.code}（{issue.severity}）
-                  {issue.params?.reason ? `：${String(issue.params.reason)}` : ''}
+                  {issue.code} ({issue.severity})
+                  {issue.params?.reason
+                    ? t(`${RULE_TAB_KEY}.issueReason`, { reason: String(issue.params.reason) })
+                    : ''}
                 </div>
               ))}
             </div>
@@ -1202,7 +1164,7 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
       },
     },
     {
-      title: '状态',
+      title: t(`${RULE_TAB_KEY}.columns.status`),
       dataIndex: 'status',
       width: 90,
       render: (value: RuleStatus, record) => (
@@ -1216,17 +1178,17 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
       ),
     },
     {
-      title: '来源',
+      title: t(`${RULE_TAB_KEY}.columns.origin`),
       dataIndex: 'origin',
       width: 100,
       render: (value: string) => (
         <Tag color={ORIGIN_COLOR[value] || 'default'}>
-          {ORIGIN_LABEL[value] || value || '—'}
+          {originLabel(value, t)}
         </Tag>
       ),
     },
     {
-      title: '操作',
+      title: t(`${RULE_TAB_KEY}.columns.actions`),
       width: 190,
       render: (_: unknown, record) => (
         <Space size={2}>
@@ -1237,7 +1199,7 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
             loading={previewLoading}
             onClick={() => runPreviewSaved(record)}
           >
-            试跑
+            {t(`${RULE_TAB_KEY}.actions.preview`)}
           </Button>
           <Button
             type="link"
@@ -1246,18 +1208,18 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
             disabled={!canWrite}
             onClick={() => openEdit(record)}
           >
-            编辑
+            {t('common.edit')}
           </Button>
           <Popconfirm
-            title="确认删除该规则？"
-            description="删除后该规则不再参与推理。"
-            okText="删除"
-            cancelText="取消"
+            title={t(`${RULE_TAB_KEY}.deleteConfirmTitle`)}
+            description={t(`${RULE_TAB_KEY}.deleteConfirmDesc`)}
+            okText={t('common.delete')}
+            cancelText={t('common.cancel')}
             disabled={!canWrite}
             onConfirm={() => remove(record)}
           >
             <Button type="link" size="small" danger icon={<DeleteOutlined />} disabled={!canWrite}>
-              删除
+              {t('common.delete')}
             </Button>
           </Popconfirm>
         </Space>
@@ -1278,19 +1240,23 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
         <span className={`rule-predicate-label ${index === 0 ? 'is-if' : 'is-and'}`}>
           {index === 0 ? 'IF' : 'AND'}
         </span>
-        <Select
+        <AutoComplete
           style={{ flex: 1, minWidth: 0 }}
-          value={atom.subject || undefined}
-          placeholder="源对象"
-          options={entityOptions}
-          onChange={(value) => patchPremise(index, { subject: value })}
-        />
+          value={atom.subject || ''}
+          options={variableOptions}
+          filterOption={(input, option) => String(option?.label || '')
+            .toLowerCase()
+            .includes(input.toLowerCase())}
+          onChange={(value) => patchPremise(index, { subject: cleanVar(value) })}
+        >
+          <Input placeholder={t(`${RULE_TAB_KEY}.editor.subjectPlaceholder`)} />
+        </AutoComplete>
         <Select
           showSearch
           optionFilterProp="label"
           style={{ flex: 1.2, minWidth: 0 }}
           value={predicateValue}
-          placeholder="关系 / 类型判断"
+          placeholder={t(`${RULE_TAB_KEY}.editor.predicatePlaceholder`)}
           options={predicateOptions(
             atom.subject,
             atom.kind === 'relation' ? atom.object : undefined,
@@ -1298,20 +1264,24 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
           onChange={(value) => selectPremisePredicate(index, atom, value)}
         />
         {atom.kind === 'relation' ? (
-          <Select
+          <AutoComplete
             style={{ flex: 1, minWidth: 0 }}
-            value={atom.object || undefined}
-            placeholder="目标对象"
-            options={entityOptions}
-            onChange={(value) => patchPremise(index, { object: value })}
-          />
+            value={atom.object || ''}
+            options={variableOptions}
+            filterOption={(input, option) => String(option?.label || '')
+              .toLowerCase()
+              .includes(input.toLowerCase())}
+            onChange={(value) => patchPremise(index, { object: cleanVar(value) })}
+          >
+            <Input placeholder={t(`${RULE_TAB_KEY}.editor.objectPlaceholder`)} />
+          </AutoComplete>
         ) : (
           <Select
             showSearch
             optionFilterProp="label"
             style={{ flex: 1, minWidth: 0 }}
             value={atom.type || undefined}
-            placeholder="目标对象"
+            placeholder={t(`${RULE_TAB_KEY}.editor.objectTypePlaceholder`)}
             options={entityOptions}
             onChange={(value) => patchPremise(index, { type: value })}
           />
@@ -1335,9 +1305,11 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
       <div className="rule-predicate-row is-conclusion">
         <span className="rule-predicate-label is-then">THEN</span>
         <Select
+          showSearch
+          optionFilterProp="label"
           style={{ flex: 1, minWidth: 0 }}
           value={conclusion.subject || undefined}
-          placeholder="引用已有对象"
+          placeholder={t(`${RULE_TAB_KEY}.editor.conclusionVarPlaceholder`)}
           options={conclusionVariableOptions}
           onChange={(value) => patchConclusion({ subject: value })}
         />
@@ -1346,7 +1318,7 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
           optionFilterProp="label"
           style={{ flex: 1.2, minWidth: 0 }}
           value={predicateValue}
-          placeholder="关系 / 类型判断"
+          placeholder={t(`${RULE_TAB_KEY}.editor.predicatePlaceholder`)}
           options={predicateOptions(
             conclusion.subject,
             conclusion.kind === 'relation' ? conclusion.object : undefined,
@@ -1355,9 +1327,11 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
         />
         {conclusion.kind === 'relation' ? (
           <Select
+            showSearch
+            optionFilterProp="label"
             style={{ flex: 1, minWidth: 0 }}
             value={conclusion.object || undefined}
-            placeholder="引用已有对象"
+            placeholder={t(`${RULE_TAB_KEY}.editor.conclusionVarPlaceholder`)}
             options={conclusionVariableOptions}
             onChange={(value) => patchConclusion({ object: value })}
           />
@@ -1367,7 +1341,7 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
             optionFilterProp="label"
             style={{ flex: 1, minWidth: 0 }}
             value={conclusion.type || undefined}
-            placeholder="目标对象"
+            placeholder={t(`${RULE_TAB_KEY}.editor.objectTypePlaceholder`)}
             options={entityOptions}
             onChange={(value) => patchConclusion({ type: value })}
           />
@@ -1378,7 +1352,8 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
 
   // ── 冲突报告渲染 ────────────────────────────────────────
   const renderConflictItem = (item: RuleConflictItem) => {
-    const meta = VALIDATION_META[item.validation_result] || VALIDATION_META.warning;
+    const result = item.validation_result || 'warning';
+    const color = VALIDATION_COLOR[result] || VALIDATION_COLOR.warning;
     return (
       <div
         key={item.rule_key}
@@ -1392,17 +1367,19 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
         <Space style={{ marginBottom: 6 }} wrap>
           <span style={{ fontWeight: 600 }}>{item.name || item.rule_key}</span>
           <span style={{ color: 'var(--yx-text-muted)', fontSize: 12 }}>{item.rule_key}</span>
-          <Tag color={meta.color}>{meta.label}</Tag>
+          <Tag color={color}>{validationLabel(result, t)}</Tag>
         </Space>
         <div>{issueSummary(item.issues || [])}</div>
         {(item.issues || []).length > 0 && (
           <ul style={{ margin: '8px 0 0', paddingLeft: 18, fontSize: 12 }}>
             {(item.issues || []).map((issue, index) => (
               <li key={`${issue.code}-${index}`}>
-                <code>{issue.code}</code>（{issue.severity}）
+                <code>{issue.code}</code> ({issue.severity})
                 {issue.target?.field ? ` @ ${issue.target.field}` : ''}
                 {issue.target?.id ? ` · ${issue.target.id}` : ''}
-                {issue.params?.reason ? ` — ${String(issue.params.reason)}` : ''}
+                {issue.params?.reason
+                  ? t(`${RULE_TAB_KEY}.issueReason`, { reason: String(issue.params.reason) })
+                  : ''}
               </li>
             ))}
           </ul>
@@ -1410,6 +1387,16 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
       </div>
     );
   };
+
+  const plannedSkipKeys = (importResult?.plan || [])
+    .filter((item) => SKIPPED_IMPORT_ACTIONS.has(item.action))
+    .map((item) => item.rule_key);
+  const summarySkipCount = Number(importResult?.summary?.conflict || 0)
+    + Number(importResult?.summary?.failed || 0)
+    + Number(importResult?.summary?.skip || 0)
+    + Number(importResult?.summary?.skipped || 0);
+  const skipCount = importSkipped?.skipped ?? Math.max(summarySkipCount, plannedSkipKeys.length);
+  const skipKeys = importSkipped?.keys?.length ? importSkipped.keys : plannedSkipKeys;
 
   return (
     <div>
@@ -1427,7 +1414,7 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
             allowClear
             value={keywordInput}
             onChange={(event) => setKeywordInput(event.target.value)}
-            placeholder="搜索规则名称"
+            placeholder={t(`${RULE_TAB_KEY}.searchPlaceholder`)}
             style={{ width: 200 }}
           />
           <Select
@@ -1435,9 +1422,9 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
             onChange={(value) => { setStatusFilter(value); setPage(1); }}
             style={{ width: 130 }}
             options={[
-              { value: 'all', label: '全部状态' },
-              { value: 'active', label: '已启用' },
-              { value: 'inactive', label: '已停用' },
+              { value: 'all', label: t(`${RULE_TAB_KEY}.statusAll`) },
+              { value: 'active', label: t(`${RULE_TAB_KEY}.statusActive`) },
+              { value: 'inactive', label: t(`${RULE_TAB_KEY}.statusInactive`) },
             ]}
           />
           <Select
@@ -1445,14 +1432,14 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
             onChange={(value) => { setValidationFilter(value); setPage(1); }}
             style={{ width: 150 }}
             options={[
-              { value: 'all', label: '全部校验结果' },
-              { value: 'pass', label: '通过' },
-              { value: 'warning', label: '警告' },
-              { value: 'error', label: '失败' },
+              { value: 'all', label: t(`${RULE_TAB_KEY}.validationAll`) },
+              { value: 'pass', label: validationLabel('pass', t) },
+              { value: 'warning', label: validationLabel('warning', t) },
+              { value: 'error', label: validationLabel('error', t) },
             ]}
           />
           <Button icon={<ReloadOutlined />} loading={loading} onClick={load}>
-            刷新
+            {t(`${RULE_TAB_KEY}.refresh`)}
           </Button>
         </Space>
         <Space wrap>
@@ -1462,16 +1449,23 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
             disabled={!canWrite}
             onClick={openCreate}
           >
-            新增规则
+            {t(`${RULE_TAB_KEY}.createRule`)}
           </Button>
-          <Button icon={<ImportOutlined />} disabled={!canWrite} onClick={() => setImportOpen(true)}>
-            导入
+          <Button
+            icon={<ImportOutlined />}
+            disabled={!canWrite}
+            onClick={() => {
+              setImportSkipped(null);
+              setImportOpen(true);
+            }}
+          >
+            {t(`${RULE_TAB_KEY}.importButton`)}
           </Button>
           <Button icon={<ExportOutlined />} onClick={exportRules}>
-            导出
+            {t(`${RULE_TAB_KEY}.exportButton`)}
           </Button>
           <Button icon={<WarningOutlined />} onClick={openConflicts}>
-            冲突报告
+            {t(`${RULE_TAB_KEY}.conflictReport`)}
           </Button>
         </Space>
       </div>
@@ -1481,8 +1475,12 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
           type="warning"
           showIcon
           style={{ marginBottom: 12 }}
-          title="对象 / 关系字典加载失败，规则表达式可能只显示编码"
-          action={<Button size="small" loading={dictLoading} onClick={loadDictionaries}>重试</Button>}
+          title={t(`${RULE_TAB_KEY}.dictErrorAlert`)}
+          action={(
+            <Button size="small" loading={dictLoading} onClick={loadDictionaries}>
+              {t(`${RULE_TAB_KEY}.retry`)}
+            </Button>
+          )}
         />
       )}
 
@@ -1491,7 +1489,7 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
           type="error"
           showIcon
           title={loadError}
-          action={<Button size="small" onClick={load}>重试</Button>}
+          action={<Button size="small" onClick={load}>{t(`${RULE_TAB_KEY}.retry`)}</Button>}
         />
       ) : loading ? (
         <div style={{ padding: 48, textAlign: 'center' }}><Spin /></div>
@@ -1502,10 +1500,10 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
           columns={columns}
           dataSource={items}
           locale={{
-            emptyText: <Empty description="暂无推理规则" />,
+            emptyText: <Empty description={t(`${RULE_TAB_KEY}.empty`)} />,
           }}
           pagination={total > 0 ? {
-            current: page,
+            current: Math.min(page, Math.max(1, Math.ceil(total / PAGE_SIZE))),
             pageSize: PAGE_SIZE,
             total,
             showSizeChanger: false,
@@ -1515,58 +1513,61 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
       )}
       {!loadError && !loading && total > 0 && (
         <div style={{ marginTop: 8, color: 'var(--yx-text-muted)', fontSize: 12 }}>
-          共 {total} 条规则
+          {t(`${RULE_TAB_KEY}.total`, { count: total })}
         </div>
       )}
 
       {/* 新建 / 编辑抽屉 */}
       <Drawer
-        title={editing ? '编辑推理规则' : '新增推理规则'}
+        title={editing
+          ? t(`${RULE_TAB_KEY}.editor.editTitle`)
+          : t(`${RULE_TAB_KEY}.editor.createTitle`)}
         size="large"
         open={editorOpen}
         onClose={() => setEditorOpen(false)}
         destroyOnHidden
-        extra={(
-          <Space>
-            <Button loading={previewLoading} onClick={runPreviewEditor}>试跑</Button>
-            <Button onClick={() => setEditorOpen(false)}>取消</Button>
-            <Button type="primary" loading={saving} disabled={!canWrite} onClick={() => save(false)}>
-              保存
-            </Button>
-          </Space>
-        )}
+        styles={{
+          body: {
+            display: 'flex',
+            flexDirection: 'column',
+            paddingBottom: 0,
+          },
+        }}
       >
-        <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
+        <div className="rule-editor-scroll">
+          <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
           <div>
-            <div style={{ marginBottom: 4 }}>规则名称 <span style={{ color: '#ff4d4f' }}>*</span></div>
+            <div style={{ marginBottom: 4 }}>
+              {t(`${RULE_TAB_KEY}.editor.name`)} <span style={{ color: '#ff4d4f' }}>*</span>
+            </div>
             <Input
               value={name}
               maxLength={128}
-              placeholder="例如：隶属传递"
+              placeholder={t(`${RULE_TAB_KEY}.editor.namePlaceholder`)}
               onChange={(event) => setName(event.target.value)}
             />
           </div>
           <div>
-            <div style={{ marginBottom: 4 }}>说明</div>
+            <div style={{ marginBottom: 4 }}>{t(`${RULE_TAB_KEY}.editor.description`)}</div>
             <Input.TextArea
               rows={2}
               maxLength={500}
               value={description}
-              placeholder="选填，描述规则业务含义"
+              placeholder={t(`${RULE_TAB_KEY}.editor.descriptionPlaceholder`)}
               onChange={(event) => setDescription(event.target.value)}
             />
           </div>
           <div>
-            <div style={{ marginBottom: 4 }}>状态</div>
+            <div style={{ marginBottom: 4 }}>{t(`${RULE_TAB_KEY}.editor.status`)}</div>
             <Switch
               checked={status === 'active'}
-              checkedChildren="启用"
-              unCheckedChildren="停用"
+              checkedChildren={t(`${RULE_TAB_KEY}.editor.enabled`)}
+              unCheckedChildren={t(`${RULE_TAB_KEY}.editor.disabled`)}
               onChange={(checked) => setStatus(checked ? 'active' : 'inactive')}
             />
           </div>
           <div className="rule-editor-section">
-            <div className="rule-editor-label">规则</div>
+            <div className="rule-editor-label">{t(`${RULE_TAB_KEY}.editor.rule`)}</div>
             <div className="rule-editor-card">
               <div className="rule-editor-toolbar">
                 <Segmented
@@ -1574,8 +1575,8 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
                   disabled={converting}
                   onChange={(value) => switchMode(value as RuleMode)}
                   options={[
-                    { value: 'structured', label: '结构化配置' },
-                    { value: 'dsl', label: 'DSL 表达式' },
+                    { value: 'structured', label: t(`${RULE_TAB_KEY}.editor.structured`) },
+                    { value: 'dsl', label: t(`${RULE_TAB_KEY}.editor.dsl`) },
                   ]}
                 />
               </div>
@@ -1584,8 +1585,8 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
                 {ruleMode === 'structured' ? (
                   <>
                     <div className="rule-section-head">
-                      <span className="rule-section-title">条件</span>
-                      <span className="rule-section-hint">全部满足时推导</span>
+                      <span className="rule-section-title">{t(`${RULE_TAB_KEY}.editor.conditions`)}</span>
+                      <span className="rule-section-hint">{t(`${RULE_TAB_KEY}.editor.conditionsHint`)}</span>
                     </div>
                     <div className="rule-premise-list">
                       {premises.map((atom, index) => renderRelationPremise(atom, index))}
@@ -1597,15 +1598,15 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
                         disabled={premises.length >= 4}
                         onClick={addPremise}
                       >
-                        添加前提
+                        {t(`${RULE_TAB_KEY}.editor.addPremise`)}
                       </Button>
                     </div>
                     <div className="rule-limit-hint">
-                      最多 4 条前提、4 个本体对象。
+                      {t(`${RULE_TAB_KEY}.editor.limitHint`)}
                     </div>
                     <Divider className="rule-divider" />
                     <div className="rule-section-head">
-                      <span className="rule-section-title is-conclusion">结论</span>
+                      <span className="rule-section-title is-conclusion">{t(`${RULE_TAB_KEY}.editor.conclusion`)}</span>
                     </div>
                     {renderConclusion()}
                   </>
@@ -1616,18 +1617,18 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
                       value={dslText}
                       onChange={(event) => setDslText(event.target.value)}
                       autoSize={{ minRows: 5, maxRows: 12 }}
-                      placeholder="IF ?A belongs_to ?B AND ?B 是 Equipment THEN ?A 是 Equipment"
+                      placeholder={t(`${RULE_TAB_KEY}.editor.dslPlaceholder`)}
                       style={{ fontFamily: 'monospace' }}
                     />
                     <div className="rule-dsl-hint">
-                      语法：IF 条件1 AND 条件2 THEN 结论；变量以 ? 开头；关系条件写作「变量 关系 变量」，类型判断写作「变量 是 对象类型」。
+                      {t(`${RULE_TAB_KEY}.editor.dslHint`)}
                     </div>
                   </div>
                 )}
 
                 {validating && (
                   <div className="rule-validating">
-                    <Spin size="small" /> 正在校验规则…
+                    <Spin size="small" /> {t(`${RULE_TAB_KEY}.editor.validating`)}
                   </div>
                 )}
                 {editorIssues.length > 0 && (
@@ -1635,14 +1636,16 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
                     className="rule-editor-alert"
                     type={editorIssues.some((issue) => issue.severity === 'Violation') ? 'error' : 'warning'}
                     showIcon
-                    title="校验提示"
+                    title={t(`${RULE_TAB_KEY}.editor.validationTitle`)}
                     description={(
                       <ul style={{ margin: 0, paddingLeft: 18 }}>
                         {editorIssues.map((issue, index) => (
                           <li key={`${issue.code}-${index}`}>
-                            <code>{issue.code}</code>（{issue.severity}）
+                            <code>{issue.code}</code> ({issue.severity})
                             {issue.target?.field ? ` @ ${issue.target.field}` : ''}
-                            {issue.params?.reason ? `：${String(issue.params.reason)}` : ''}
+                            {issue.params?.reason
+                              ? t(`${RULE_TAB_KEY}.issueReason`, { reason: String(issue.params.reason) })
+                              : ''}
                           </li>
                         ))}
                       </ul>
@@ -1652,20 +1655,36 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
               </div>
             </div>
           </div>
-        </Space>
+          </Space>
+        </div>
+        <div className="rule-editor-actions">
+          <Space>
+            <Button loading={previewLoading} onClick={runPreviewEditor}>
+              {t(`${RULE_TAB_KEY}.actions.preview`)}
+            </Button>
+            <Button onClick={() => setEditorOpen(false)}>{t('common.cancel')}</Button>
+            <Button type="primary" loading={saving} disabled={!canWrite} onClick={() => save()}>
+              {t('common.save')}
+            </Button>
+          </Space>
+        </div>
       </Drawer>
 
       {/* 冲突报告 */}
       <Modal
-        title="规则冲突报告"
+        title={t(`${RULE_TAB_KEY}.conflicts.title`)}
         open={conflictsOpen}
         width={820}
         destroyOnHidden
         onCancel={() => setConflictsOpen(false)}
         footer={(
           <Space>
-            <Button onClick={loadConflicts} loading={conflictsLoading}>刷新</Button>
-            <Button type="primary" onClick={() => setConflictsOpen(false)}>关闭</Button>
+            <Button onClick={loadConflicts} loading={conflictsLoading}>
+              {t(`${RULE_TAB_KEY}.conflicts.refresh`)}
+            </Button>
+            <Button type="primary" onClick={() => setConflictsOpen(false)}>
+              {t(`${RULE_TAB_KEY}.conflicts.close`)}
+            </Button>
           </Space>
         )}
       >
@@ -1674,7 +1693,7 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
             type="error"
             showIcon
             title={conflictsError}
-            action={<Button size="small" onClick={loadConflicts}>重试</Button>}
+            action={<Button size="small" onClick={loadConflicts}>{t(`${RULE_TAB_KEY}.retry`)}</Button>}
           />
         ) : conflictsLoading ? (
           <div style={{ padding: 32, textAlign: 'center' }}><Spin /></div>
@@ -1682,14 +1701,20 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
           <>
             {conflictsData?.summary && (
               <Space wrap style={{ marginBottom: 12 }}>
-                <Tag color="red">失败 {conflictsData.summary.error}</Tag>
-                <Tag color="orange">警告 {conflictsData.summary.warning}</Tag>
-                <Tag color="green">通过 {conflictsData.summary.pass}</Tag>
-                <Tag>合计 {conflictsData.summary.total}</Tag>
+                <Tag color="red">
+                  {t(`${RULE_TAB_KEY}.conflicts.summaryError`, { count: conflictsData.summary.error })}
+                </Tag>
+                <Tag color="orange">
+                  {t(`${RULE_TAB_KEY}.conflicts.summaryWarning`, { count: conflictsData.summary.warning })}
+                </Tag>
+                <Tag color="green">
+                  {t(`${RULE_TAB_KEY}.conflicts.summaryPass`, { count: conflictsData.summary.pass })}
+                </Tag>
+                <Tag>{t(`${RULE_TAB_KEY}.conflicts.summaryTotal`, { count: conflictsData.summary.total })}</Tag>
               </Space>
             )}
             {(conflictsData?.items || []).length === 0 ? (
-              <Empty description="暂无规则冲突" />
+              <Empty description={t(`${RULE_TAB_KEY}.conflicts.empty`)} />
             ) : (
               (conflictsData?.items || []).map(renderConflictItem)
             )}
@@ -1699,38 +1724,45 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
 
       {/* 导入 */}
       <Modal
-        title="导入推理规则"
+        title={t(`${RULE_TAB_KEY}.import.title`)}
         open={importOpen}
         width={720}
         destroyOnHidden
         onCancel={() => setImportOpen(false)}
         footer={[
-          <Button key="cancel" onClick={() => setImportOpen(false)}>取消</Button>,
-          <Button key="dry" loading={importing} onClick={dryRunImport}>预检</Button>,
+          <Button key="cancel" onClick={() => setImportOpen(false)}>{t('common.cancel')}</Button>,
+          <Button key="dry" loading={importing} onClick={dryRunImport}>
+            {t(`${RULE_TAB_KEY}.import.precheck`)}
+          </Button>,
           <Button
             key="ok"
             type="primary"
             loading={importing}
             disabled={
               !importResult?.plan_hash
+              || !importResult?.dry_run
               || (importResult?.issues || []).some((issue) => issue.severity === 'Violation')
             }
             onClick={confirmImport}
           >
-            确认导入
+            {t(`${RULE_TAB_KEY}.import.confirm`)}
           </Button>,
         ]}
       >
         <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
           <Space>
-            <span>导入模式</span>
+            <span>{t(`${RULE_TAB_KEY}.import.mode`)}</span>
             <Select
               value={importMode}
-              onChange={setImportMode}
+              onChange={(value) => {
+                setImportMode(value);
+                setImportResult(null);
+                setImportSkipped(null);
+              }}
               style={{ width: 160 }}
               options={[
-                { value: 'merge', label: '合并 merge' },
-                { value: 'replace', label: '替换 replace' },
+                { value: 'merge', label: t(`${RULE_TAB_KEY}.import.modeMerge`) },
+                { value: 'replace', label: t(`${RULE_TAB_KEY}.import.modeReplace`) },
               ]}
             />
             <Upload
@@ -1738,12 +1770,16 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
               showUploadList={false}
               beforeUpload={(file) => {
                 const reader = new FileReader();
-                reader.onload = () => setImportText(String(reader.result || ''));
+                reader.onload = () => {
+                  setImportText(String(reader.result || ''));
+                  setImportResult(null);
+                  setImportSkipped(null);
+                };
                 reader.readAsText(file);
                 return false;
               }}
             >
-              <Button size="small">选择 YAML 文件</Button>
+              <Button size="small">{t(`${RULE_TAB_KEY}.import.chooseFile`)}</Button>
             </Upload>
           </Space>
           <Input.TextArea
@@ -1751,53 +1787,95 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
             onChange={(event) => {
               setImportText(event.target.value);
               setImportResult(null);
+              setImportSkipped(null);
             }}
             autoSize={{ minRows: 10, maxRows: 20 }}
-            placeholder="粘贴 YAML 内容"
+            placeholder={t(`${RULE_TAB_KEY}.import.placeholder`)}
             style={{ fontFamily: 'monospace' }}
           />
           {importResult && (
-            <Alert
-              type={(importResult.issues || []).some((issue) => issue.severity === 'Violation') ? 'error' : 'info'}
-              showIcon
-              title="预检结果"
-              description={(
-                <div>
+            <>
+              <Alert
+                type={(importResult.issues || []).some((issue) => issue.severity === 'Violation')
+                  ? 'error'
+                  : skipCount > 0 ? 'warning' : 'info'}
+                showIcon
+                title={t(importResult.dry_run
+                  ? `${RULE_TAB_KEY}.import.precheckResult`
+                  : `${RULE_TAB_KEY}.import.resultTitle`)}
+                description={(
                   <div>
-                    {Object.entries(importResult.summary || {})
-                      .map(([key, value]) => `${key}: ${value}`)
-                      .join(' · ')}
+                    <div>
+                      {Object.entries(importResult.summary || {})
+                        .map(([key, value]) => `${importActionLabel(key, t)}: ${value}`)
+                        .join(' · ')}
+                    </div>
+                    {(importResult.issues || []).length > 0 && (
+                      <ul style={{ margin: '8px 0 0', paddingLeft: 18 }}>
+                        {(importResult.issues || []).slice(0, 20).map((issue, index) => (
+                          <li key={`${issue.code}-${index}`}>
+                            <code>{issue.code}</code> ({issue.severity})
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {(importResult.warnings || []).length > 0 && (
+                      <ul style={{ margin: '8px 0 0', paddingLeft: 18 }}>
+                        {(importResult.warnings || []).slice(0, 20).map((warning, index) => (
+                          <li key={`warn-${index}`}>{warning}</li>
+                        ))}
+                      </ul>
+                    )}
                   </div>
-                  {(importResult.issues || []).length > 0 && (
-                    <ul style={{ margin: '8px 0 0', paddingLeft: 18 }}>
-                      {(importResult.issues || []).slice(0, 20).map((issue, index) => (
-                        <li key={`${issue.code}-${index}`}>
-                          <code>{issue.code}</code>（{issue.severity}）
-                        </li>
-                      ))}
-                    </ul>
+                )}
+              />
+              {(skipCount > 0 || skipKeys.length > 0) && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  title={t(importSkipped
+                    ? `${RULE_TAB_KEY}.import.skippedTitle`
+                    : `${RULE_TAB_KEY}.import.willSkipTitle`, { count: skipCount })}
+                  description={(
+                    <div>
+                      {importSkipped && (importSkipped.conflict > 0 || importSkipped.failed > 0) && (
+                        <div>
+                          {t(`${RULE_TAB_KEY}.import.skippedBreakdown`, {
+                            conflict: importSkipped.conflict,
+                            failed: importSkipped.failed,
+                          })}
+                        </div>
+                      )}
+                      {skipKeys.length > 0 && (
+                        <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+                          {skipKeys.map((key) => (
+                            <li key={key}><code>{key}</code></li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
                   )}
-                </div>
+                />
               )}
-            />
+            </>
           )}
         </Space>
       </Modal>
 
       {/* 试跑结果 */}
       <Modal
-        title="规则试跑结果"
+        title={t(`${RULE_TAB_KEY}.preview.title`)}
         open={previewOpen}
         width={900}
         destroyOnHidden
-        footer={<Button onClick={() => setPreviewOpen(false)}>关闭</Button>}
+        footer={<Button onClick={() => setPreviewOpen(false)}>{t(`${RULE_TAB_KEY}.preview.close`)}</Button>}
         onCancel={() => setPreviewOpen(false)}
       >
         <Alert
           type="info"
           showIcon
           style={{ marginBottom: 12 }}
-          title="试跑基于知识库当前已有事实，只读不写回图，不受推理总闸 / 库级开关限制。"
+          title={t(`${RULE_TAB_KEY}.preview.disclaimer`)}
         />
         {previewError ? (
           <Alert type="error" showIcon title={previewError} />
@@ -1806,7 +1884,7 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
         ) : (
           <>
             {previewActions.length === 0 ? (
-              <Empty description="没有可执行的规则" />
+              <Empty description={t(`${RULE_TAB_KEY}.preview.noExecutable`)} />
             ) : (
               <>
                 <Table
@@ -1816,16 +1894,16 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
                   dataSource={previewActions}
                   columns={[
                     {
-                      title: '规则',
+                      title: t(`${RULE_TAB_KEY}.preview.columnRule`),
                       dataIndex: 'rule_key',
                       width: 180,
                       render: (value: string) => {
                         const matched = items.find((item) => item.rule_key === value);
-                        return matched?.name || value || '草稿';
+                        return matched?.name || value || t(`${RULE_TAB_KEY}.editor.draft`);
                       },
                     },
                     {
-                      title: '结果状态',
+                      title: t(`${RULE_TAB_KEY}.preview.columnStatus`),
                       width: 190,
                       render: (_: unknown, row) => {
                         const outcome = previewOutcome(row);
@@ -1833,7 +1911,7 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
                       },
                     },
                     {
-                      title: '数量',
+                      title: t(`${RULE_TAB_KEY}.preview.columnCount`),
                       width: 80,
                       render: (_: unknown, row) => {
                         const outcome = previewOutcome(row);
@@ -1841,16 +1919,16 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
                       },
                     },
                     {
-                      title: '原因',
+                      title: t(`${RULE_TAB_KEY}.preview.columnReason`),
                       render: (_: unknown, row) => previewOutcome(row).reason || '—',
                     },
                   ]}
                 />
                 <div style={{ fontWeight: 600, margin: '16px 0 8px' }}>
-                  推导事实明细（{previewRows.length} 条）
+                  {t(`${RULE_TAB_KEY}.preview.derivedTitle`, { count: previewRows.length })}
                 </div>
                 {previewRows.length === 0 ? (
-                  <Empty description="没有匹配到可推导事实" />
+                  <Empty description={t(`${RULE_TAB_KEY}.preview.derivedEmpty`)} />
                 ) : (
                   <Table
                     rowKey={(row, index) => `${row.rule_key || 'r'}-${index}`}
@@ -1858,20 +1936,24 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
                     pagination={{ pageSize: 10 }}
                     dataSource={previewRows}
                     columns={[
-                      { title: '规则', dataIndex: 'rule_key', width: 140 },
-                      { title: '主语', dataIndex: 's' },
-                      { title: '关系 / 类型', dataIndex: 'p' },
-                      { title: '宾语', dataIndex: 'o' },
+                      { title: t(`${RULE_TAB_KEY}.preview.columnRule`), dataIndex: 'rule_key', width: 140 },
+                      { title: t(`${RULE_TAB_KEY}.preview.columnSubject`), dataIndex: 's' },
+                      { title: t(`${RULE_TAB_KEY}.preview.columnPredicate`), dataIndex: 'p' },
+                      { title: t(`${RULE_TAB_KEY}.preview.columnObject`), dataIndex: 'o' },
                       {
-                        title: '事实状态',
+                        title: t(`${RULE_TAB_KEY}.preview.columnFactStatus`),
                         dataIndex: 'already_asserted',
                         width: 110,
                         render: (value: boolean) => (
-                          <Tag color={value ? 'blue' : 'green'}>{value ? '已有事实' : '新推导'}</Tag>
+                          <Tag color={value ? 'blue' : 'green'}>
+                            {t(value
+                              ? `${RULE_TAB_KEY}.preview.alreadyAsserted`
+                              : `${RULE_TAB_KEY}.preview.fresh`)}
+                          </Tag>
                         ),
                       },
                       {
-                        title: '来源文档',
+                        title: t(`${RULE_TAB_KEY}.preview.columnSourceDocs`),
                         width: 180,
                         ellipsis: true,
                         render: (_: unknown, row) => (row.premise?.doc_ids || []).join(', ') || '—',
@@ -1886,12 +1968,14 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
                 type="warning"
                 showIcon
                 style={{ marginTop: 12 }}
-                title={`已跳过 ${previewData?.skipped?.length || 0} 条规则`}
+                title={t(`${RULE_TAB_KEY}.preview.skippedTitle`, {
+                  count: previewData?.skipped?.length || 0,
+                })}
                 description={(
                   <ul style={{ margin: 0, paddingLeft: 18 }}>
                     {(previewData?.skipped || []).map((item, index) => (
                       <li key={`${item.rule_key || 'r'}-${index}`}>
-                        {item.rule_key || '-'}：{item.reason || '未通过校验'}
+                        {item.rule_key || '-'}: {item.reason || t(`${RULE_TAB_KEY}.preview.skippedReason`)}
                       </li>
                     ))}
                   </ul>
@@ -1903,7 +1987,7 @@ const ReasoningRulesTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
                 type="error"
                 showIcon
                 style={{ marginTop: 12 }}
-                title="试跑校验问题"
+                title={t(`${RULE_TAB_KEY}.preview.issuesTitle`)}
                 description={issueSummary(previewData?.issues || [])}
               />
             )}

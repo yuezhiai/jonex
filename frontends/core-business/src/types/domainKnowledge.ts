@@ -1330,12 +1330,68 @@ export interface YamlImportCounts {
   constraints: number;
 }
 
+export interface YamlImportSummary {
+  entity_types_count?: number;
+  attributes_count?: number;
+  relation_types_count?: number;
+  constraints_count?: number;
+  constraints_mode?: string;
+  axioms_count?: number;
+  schema_version?: number;
+  domain?: string;
+  profile?: string;
+}
+
+export interface YamlImportIssue {
+  code?: string;
+  severity?: string;
+  params?: Record<string, unknown>;
+  target?: { kind?: string; id?: string; field?: string };
+}
+
+export interface YamlImportAxiomsResult {
+  issues?: YamlImportIssue[];
+  affected_rules?: unknown[];
+  summary?: Record<string, number>;
+}
+
 export interface YamlImportResult {
   dry_run?: boolean;
+  summary?: YamlImportSummary;
+  warnings?: string[];
   counts?: YamlImportCounts;
   errors?: string[];
+  axioms?: YamlImportAxiomsResult;
   schema_version?: number;
   status?: string;
+  lossless?: boolean;
+  excluded_items?: string[];
+  preserved_extensions?: string[];
+  blocking_unsupported_sections?: string[];
+  identity_mappings?: Array<{ kind?: string; name?: string | null; old_id?: string | null; new_id?: string }>;
+}
+
+export interface CompiledSchemaExportResult {
+  filename: string;
+  yaml_text: string | null;
+  warnings?: string[];
+  lossless?: boolean;
+  excluded_items?: string[];
+  preserved_extensions?: string[];
+  blocking_unsupported_sections?: string[];
+  identity_mappings?: Array<{ kind?: string; name?: string | null; old_id?: string | null; new_id?: string }>;
+  profile?: string;
+  format_version?: number;
+  identity_migration_required?: boolean;
+  missing_identity?: unknown[];
+  schema_fingerprint?: string;
+}
+
+export interface IdentityMigrationResult {
+  dry_run: boolean;
+  schema_version: number;
+  identity_mappings: Array<{ kind?: string; name?: string | null; old_id?: string | null; new_id?: string }>;
+  requires_migration: boolean;
 }
 
 // ── OpenKB Wiki 只读视图（parse-results/* 数据源）──
@@ -1430,6 +1486,8 @@ export interface WikiPageContent {
   scope?: Record<string, unknown>;
   /** 与当前发布版本绑定的表格阅读数据；旧发布物可不提供。 */
   tableData?: WikiTableData;
+  articleTables?: { page: string; label: string; document_id?: string }[];
+  protectedDocuments?: string[];
   /** 页面级 References：该页证据指向的源文档 */
   references?: WikiPageReference[];
   images?: WikiSourceImage[];
@@ -1486,6 +1544,7 @@ export interface WikiStats {
 /** 阅读侧页面条目（后端 pages[] 每项） */
 export interface WikiArticleReading {
   title: string;
+  subject?: string;
   heading?: string;
   topics?: { key: string; title: string }[];
   source?: string;
@@ -1646,9 +1705,46 @@ export interface LlmWikiEntityTypeItem {
 }
 
 /** active LLM-Wiki Schema（后端 get_schema 返回） */
+export interface WikiCompositionPlan {
+  field: string;
+  secondary: 'none' | 'topic' | 'workflow' | 'field' | 'source';
+  secondary_field: string;
+  object_field: string;
+  cross_source: boolean;
+  layout: 'auto' | 'encyclopedia' | 'comparison' | 'faq' | 'custom';
+  sections: string[];
+  multiple: boolean;
+  rules: Record<string, { include: string[]; exclude: string[] }>;
+  pins: Record<string, string[]>;
+}
+
+export interface WikiCompositionItem {
+  path: string;
+  title: string;
+  source: string;
+  subject: string;
+  excerpt: string;
+  truncated: boolean;
+  headings: string[];
+  manual: string[];
+  routes: {primary: string; secondary: string; reason: string}[];
+}
+
+export interface WikiCompositionPreview {
+  composition: WikiContentComposition;
+  mode: 'parsed' | 'published';
+  total: number;
+  offset: number;
+  page_size: number;
+  revision?: string | null;
+  trial?: { path: string; partial: boolean; sections: { heading: string; text: string; quote: string }[] } | null;
+  items: WikiCompositionItem[];
+}
+
 export interface WikiContentComposition {
-  directory: 'auto' | 'topic' | 'workflow' | 'custom';
-  articles: 'auto' | 'item' | 'topic';
+  directory: 'auto' | 'topic' | 'workflow' | 'custom' | 'source' | 'field';
+  articles: 'auto' | 'item' | 'topic' | 'source' | 'object';
+  plan?: WikiCompositionPlan;
   columns: string[];
   reader: string;
 }
@@ -1778,11 +1874,27 @@ export interface ModelUpdateDraftSummary {
   domain: string;
 }
 
+export interface ModelUpdateDiffBreakdown {
+  entities: string[];
+  attributes: string[];
+  relations: string[];
+  constraints: string[];
+}
+
+export interface ModelUpdateDiff {
+  added: ModelUpdateDiffBreakdown;
+  removed: ModelUpdateDiffBreakdown;
+  modified: { kind: string; name: string; changes: string[]; key?: string }[];
+  counts: { added: number; removed: number; modified: number };
+}
+
 export interface ModelUpdateDraft {
   yaml_text: string;
   summary: ModelUpdateDraftSummary | null;
   warnings: string[];
   errors: string[];
+  diff?: ModelUpdateDiff;
+  requires_confirmation?: boolean;
 }
 
 export type ModelUpdateStatus = 'running' | 'ready' | 'invalid' | 'failed' | 'applied';
@@ -1824,7 +1936,7 @@ export interface WikiTableModel {
   table_id: string; sheet_id: string; title: string; structure_status: string;
   bounds: { row_start: number; row_end: number; column_start: number; column_end: number };
   rows: { row: number; cells: { column: number; coordinate: string; value: string;
-    raw_value: string | null; formula?: string | null; cached_value?: string | null;
+    raw_value: string | null; read_only?: boolean; formula?: string | null; cached_value?: string | null;
     number_format?: string | null;
     anchor?: string | null; hidden: boolean; empty_kind?: string | null }[] }[];
   records: WikiTableRecord[];

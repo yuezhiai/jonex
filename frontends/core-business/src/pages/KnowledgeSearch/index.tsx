@@ -9,11 +9,6 @@ import {
   DatabaseOutlined,
   CaretDownOutlined,
   CaretRightOutlined,
-  LikeOutlined,
-  LikeFilled,
-  DislikeOutlined,
-  DislikeFilled,
-  LoadingOutlined,
   ArrowDownOutlined,
 } from '@ant-design/icons';
 import {
@@ -71,7 +66,7 @@ import type {
   PendingActionView,
   ActionExecutionRecord,
 } from '@/types/knowledgeSearch';
-import { PageContent } from '@jonex/shared-lib';
+import { PageContent, getErrorMessage } from '@jonex/shared-lib';
 import SearchPanel from './SearchPanel';
 import { getWikiFollowupSessionId } from './searchPanelUtils';
 import SearchHistorySidebar from './SearchHistorySidebar';
@@ -83,6 +78,8 @@ import WelcomeEmpty from './WelcomeEmpty';
 import WikiEvidenceDrawer from './WikiEvidenceDrawer';
 import { isWikiAuthoredCitation } from './WikiAuthoredCitation';
 import { preferredLocation } from './citationIndex';
+import FeedbackButtons from './KnowledgeSearchFeedbackButtons';
+import { parseReferences, parseThink } from './sessionCardUtils';
 import { resolveWikiEvidencePlayback } from './wikiEvidencePlayback';
 import styles from './PageLayout.module.scss';
 
@@ -145,90 +142,6 @@ function genUuid(): string {
   });
 }
 
-function parseThink(raw: string): { think: string; answer: string; thinking: boolean } {
-  const start = raw.indexOf('<think>');
-  if (start < 0) return { think: '', answer: raw.trim(), thinking: false };
-
-  const before = raw.slice(0, start);
-  const afterStart = raw.slice(start + '<think>'.length);
-  const end = afterStart.indexOf('</think>');
-
-  if (end < 0) {
-    return { think: afterStart.trim(), answer: before.trim(), thinking: true };
-  }
-
-  const think = afterStart.slice(0, end).trim();
-  const answer = `${before}${afterStart.slice(end + '</think>'.length)}`.trim();
-  return { think, answer, thinking: false };
-}
-
-function parseReferences(text: string): { refs: string[]; body: string } {
-  const refs: string[] = [];
-  const normalized = text.replace(/\r\n/g, '\n');
-  const sourcePathPattern = /(?:\/app\/inputs\/|\/app\/outputs\/|\/tmp\/rag_output\/)/;
-
-  const normalizeReferenceLine = (line: string) =>
-    line
-      .replace(/^\s*(?:#{1,6}\s*)?(?:References|参考文献|原文引用|引用来源)\s*[:：]?\s*/i, '')
-      .replace(/^\s*[-*+]\s*/, '')
-      .replace(/^\s*\d+[.)]\s*/, '')
-      .replace(/^\s*\[\d+\]\s*/, '')
-      .trim();
-
-  const collectRef = (line: string) => {
-    const cleaned = normalizeReferenceLine(line);
-    if (cleaned) refs.push(cleaned);
-  };
-
-  const isReferenceHeading = (line: string) =>
-    /^\s{0,3}(?:#{1,6}\s*)?(?:References|参考文献|原文引用|引用来源)\s*[:：]?\s*/i.test(line);
-  const hasReferencePayload = (line: string) => sourcePathPattern.test(normalizeReferenceLine(line));
-  const isSourcePathLine = (line: string) => sourcePathPattern.test(normalizeReferenceLine(line));
-
-  const bodyLines: string[] = [];
-  let inReferenceBlock = false;
-
-  normalized.split('\n').forEach((line) => {
-    if (isReferenceHeading(line)) {
-      inReferenceBlock = true;
-      if (hasReferencePayload(line)) collectRef(line);
-      return;
-    }
-
-    if (inReferenceBlock) {
-      if (line.trim()) collectRef(line);
-      return;
-    }
-
-    if (isSourcePathLine(line)) {
-      collectRef(line);
-      return;
-    }
-
-    bodyLines.push(line);
-  });
-
-  const body = bodyLines
-    .join('\n')
-    .replace(
-      /^\s*(?:[-*+]\s*)?(?:\d+[.)]\s*)?(?:\[\d+\]\s*)?(?:\/app\/inputs\/|\/app\/outputs\/|\/tmp\/rag_output\/)[^\n]*/gm,
-      (line) => {
-        collectRef(line);
-        return '';
-      },
-    )
-    .replace(
-      /^\s*(?:[-*+]\s*)?(?:\d+[.)]\s*)?(?:\[\d+\]\s*)?(?:References|参考文献|原文引用|引用来源)\s*[:：]\s*(?:\/app\/inputs\/|\/app\/outputs\/|\/tmp\/rag_output\/)[^\n]*/gim,
-      (line) => {
-        collectRef(line);
-        return '';
-      },
-    )
-    .trim();
-
-  return { refs: Array.from(new Set(refs)), body };
-}
-
 function buildAnswerPreview(raw: string, maxLen = 100): string {
   const { answer } = parseThink(raw);
   const { body } = parseReferences(answer);
@@ -256,133 +169,6 @@ function isSearchRunning(status?: KnowledgeSearchRunStatus): boolean {
   // [jonex] 以图问知识：识别阶段也算「跑着」—— 用户此时看到的是「识别图片中…」，
   // 「停止」按钮该在，且不该再让他点一次检索。
   return status === 'searching' || status === 'recognizing';
-}
-
-// ── 反馈按钮组件（三态设计：idle / loading / selected） ─────────
-
-function FeedbackButtons({
-  activeVote,
-  loading,
-  onVote,
-}: {
-  activeVote: SearchFeedbackType | null;
-  loading: SearchFeedbackType | null;
-  onVote: (type: SearchFeedbackType) => void;
-}) {
-  const { t } = useTranslation();
-  const isLikeLoading = loading === 'like';
-  const isDislikeLoading = loading === 'dislike';
-  const isLikeSelected = activeVote === 'like';
-  const isDislikeSelected = activeVote === 'dislike';
-
-  return (
-    <div
-      style={{
-        marginTop: 14,
-        paddingTop: 12,
-        borderTop: '1px solid #e8edf5',
-        display: 'flex',
-        alignItems: 'center',
-        gap: 10,
-        fontSize: 13,
-        color: 'var(--yx-text-muted)',
-      }}
-    >
-      {/* 有帮助：只保留图标，文案交给 title / aria-label */}
-      <Button
-        disabled={!!loading}
-        onClick={() => onVote('like')}
-        title={t('knowledgeSearch.helpful')}
-        aria-label={t('knowledgeSearch.helpful')}
-        style={{
-          display: 'inline-flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          border: 'none',
-          width: 28,
-          height: 28,
-          fontSize: 13,
-          borderRadius: '50%',
-          padding: 0,
-          cursor: loading ? 'default' : 'pointer',
-          lineHeight: '22px',
-          fontWeight: isLikeSelected ? 600 : 400,
-          color: isLikeSelected ? '#fff' : 'var(--yx-text-muted)',
-          background: isLikeLoading ? '#bbf7d0' : isLikeSelected ? '#22c55e' : 'var(--yx-bg-muted)',
-          boxShadow: isLikeSelected ? '0 1px 4px rgba(34,197,94,0.35)' : 'none',
-          transition: 'all 0.25s ease',
-          opacity: loading && !isLikeLoading ? 0.5 : 1,
-        }}
-        onMouseEnter={(e) => {
-          if (!loading && !isLikeSelected) {
-            e.currentTarget.style.background = '#dcfce7';
-            e.currentTarget.style.color = '#16a34a';
-          }
-        }}
-        onMouseLeave={(e) => {
-          if (!loading && !isLikeSelected) {
-            e.currentTarget.style.background = 'var(--yx-bg-muted)';
-            e.currentTarget.style.color = 'var(--yx-text-muted)';
-          }
-        }}
-      >
-        {isLikeLoading ? (
-          <LoadingOutlined style={{ fontSize: 14, color: '#16a34a' }} />
-        ) : isLikeSelected ? (
-          <LikeFilled style={{ fontSize: 14 }} />
-        ) : (
-          <LikeOutlined style={{ fontSize: 14 }} />
-        )}
-      </Button>
-
-      {/* 无帮助 */}
-      <Button
-        disabled={!!loading}
-        onClick={() => onVote('dislike')}
-        title={t('knowledgeSearch.unhelpful')}
-        aria-label={t('knowledgeSearch.unhelpful')}
-        style={{
-          display: 'inline-flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          border: 'none',
-          width: 28,
-          height: 28,
-          fontSize: 13,
-          borderRadius: '50%',
-          padding: 0,
-          cursor: loading ? 'default' : 'pointer',
-          lineHeight: '22px',
-          fontWeight: isDislikeSelected ? 600 : 400,
-          color: isDislikeSelected ? '#fff' : 'var(--yx-text-muted)',
-          background: isDislikeLoading ? '#fecaca' : isDislikeSelected ? '#ef4444' : 'var(--yx-bg-muted)',
-          boxShadow: isDislikeSelected ? '0 1px 4px rgba(239,68,68,0.35)' : 'none',
-          transition: 'all 0.25s ease',
-          opacity: loading && !isDislikeLoading ? 0.5 : 1,
-        }}
-        onMouseEnter={(e) => {
-          if (!loading && !isDislikeSelected) {
-            e.currentTarget.style.background = '#ffe4e6';
-            e.currentTarget.style.color = '#e11d48';
-          }
-        }}
-        onMouseLeave={(e) => {
-          if (!loading && !isDislikeSelected) {
-            e.currentTarget.style.background = 'var(--yx-bg-muted)';
-            e.currentTarget.style.color = 'var(--yx-text-muted)';
-          }
-        }}
-      >
-        {isDislikeLoading ? (
-          <LoadingOutlined style={{ fontSize: 14, color: '#e11d48' }} />
-        ) : isDislikeSelected ? (
-          <DislikeFilled style={{ fontSize: 14 }} />
-        ) : (
-          <DislikeOutlined style={{ fontSize: 14 }} />
-        )}
-      </Button>
-    </div>
-  );
 }
 
 const KnowledgeSearch = function KnowledgeSearch() {
@@ -916,9 +702,9 @@ const KnowledgeSearch = function KnowledgeSearch() {
           message.success(t('knowledgeSearch.feedbackThankYou'));
         }
         return true;
-      } catch (err: any) {
+      } catch (err) {
         // 失败保留 operation_id 供同一次弹框内重试复用（幂等），不污染本地版本号
-        message.error(err?.message || t('knowledgeSearch.operationFailed'));
+        message.error(getErrorMessage(err, t('knowledgeSearch.operationFailed')));
         return false;
       } finally {
         setFeedbackLoading(null);
@@ -1206,6 +992,9 @@ const KnowledgeSearch = function KnowledgeSearch() {
           && kbTypes.length > 0
           && kbTypes.length === scopedKbIds.length
           && kbTypes.every((kbType) => kbType === 'jonex_wiki'));
+      // The restore store is keyed by the server stream ID. The local card ID
+      // is a different value, so clearing it would replay a completed answer.
+      let pendingStreamId: string | undefined;
       const wikiKnowledgeBaseId = isWikiSession && scopedKbIds.length === 1 ? scopedKbIds[0] : undefined;
       const previousSearchSessionId = options?.previousSearchSessionId;
       if (previousSearchSessionId) {
@@ -1349,7 +1138,8 @@ const KnowledgeSearch = function KnowledgeSearch() {
             // [jonex] 拿到后端会话 id 立刻落盘：之后无论刷新还是路由切走，
             // 回来都能凭它重新订阅（浏览器关标签页时 sessionStorage 随之清除）。
             onSession: (id) => {
-              if (!isWikiSession) return;
+              if (!isWikiSession || controller.signal.aborted) return;
+              pendingStreamId = id;
               savePendingWikiSearch({
                 sessionId: id,
                 query: trimmedQuery,
@@ -1397,7 +1187,7 @@ const KnowledgeSearch = function KnowledgeSearch() {
             onError: (error) => {
               streamError = error;
               // 会话已经死了（超时 / 失败 / 过期）：留着只会让回来时白恢复一次
-              if (isWikiSession) clearPendingWikiSearch();
+              if (pendingStreamId) clearPendingWikiSearch(pendingStreamId);
               setActiveSearch((prev) =>
                 prev?.id === sessionId
                   ? {
@@ -1434,7 +1224,7 @@ const KnowledgeSearch = function KnowledgeSearch() {
         setActiveSearch((prev) => (prev?.id === sessionId ? { ...prev, status: 'done' as const } : prev));
         setThinkExpandedMap((prev) => ({ ...prev, [sessionId]: false }));
         // 已落终态：不再需要跨刷新恢复
-        if (isWikiSession) clearPendingWikiSearch(sessionId);
+        if (pendingStreamId) clearPendingWikiSearch(pendingStreamId);
 
         persistSearchResult({
           sessionId,
@@ -1453,7 +1243,7 @@ const KnowledgeSearch = function KnowledgeSearch() {
         });
       } catch (error) {
         if (controller.signal.aborted) return;
-        if (isWikiSession) clearPendingWikiSearch();
+        if (pendingStreamId) clearPendingWikiSearch(pendingStreamId);
         // 超限类错误带回了后端生效中的上限，顺手刷新前端缓存（下次就不会再撞）
         syncLimitsFromError(error);
         const msg = error instanceof Error ? error.message : t('knowledgeSearch.searchFailed');
@@ -1873,7 +1663,7 @@ const KnowledgeSearch = function KnowledgeSearch() {
           setHistory((prev) => prev.filter((h) => h.id !== id));
           if (activeHistoryIndex === index) setActiveHistoryIndex(null);
         })
-        .catch((err: any) => message.error(err?.message || t('knowledgeSearch.operationFailed')));
+        .catch((err: unknown) => message.error(getErrorMessage(err, t('knowledgeSearch.operationFailed'))));
     },
     [activeHistoryIndex, t],
   );
@@ -1893,7 +1683,7 @@ const KnowledgeSearch = function KnowledgeSearch() {
             setHistoryPage(1);
             setActiveHistoryIndex(null);
           })
-          .catch((err: any) => message.error(err?.message || t('knowledgeSearch.operationFailed')));
+          .catch((err: unknown) => message.error(getErrorMessage(err, t('knowledgeSearch.operationFailed'))));
       },
     });
   }, [t]);
@@ -1916,8 +1706,8 @@ const KnowledgeSearch = function KnowledgeSearch() {
       });
       setHistoryTotal(result.total);
       setHistoryPage(nextPage);
-    } catch (err: any) {
-      message.warning(err?.message || t('knowledgeSearch.operationFailed'));
+    } catch (err) {
+      message.warning(getErrorMessage(err, t('knowledgeSearch.operationFailed')));
     } finally {
       setHistoryLoadingMore(false);
     }

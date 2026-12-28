@@ -11,7 +11,7 @@ import {
   ExclamationCircleOutlined,
 } from '@ant-design/icons';
 import { useNavigate, useParams } from 'react-router-dom';
-import { PageContent, PageHeader } from '@jonex/shared-lib';
+import { PageContent, PageHeader, getErrorMessage } from '@jonex/shared-lib';
 import type { RelationInstanceRow } from '@/types/domainKnowledge';
 import {
   getOntologyRelationInstances,
@@ -91,9 +91,9 @@ export default function DomainKnowledgeRelationList() {
       });
       setInstances(result.items);
       setTotal(result.total);
-    } catch (err: any) {
-      setError(err?.message || t('common.loadFailed'));
-      message.error(err?.message || t('common.loadFailed'));
+    } catch (err) {
+      setError(getErrorMessage(err, t('common.loadFailed')));
+      message.error(getErrorMessage(err, t('common.loadFailed')));
     } finally {
       setLoading(false);
     }
@@ -137,8 +137,8 @@ export default function DomainKnowledgeRelationList() {
             );
             message.success(t('common.deleteSuccess'));
             fetchData();
-          } catch (err: any) {
-            message.error(err?.message || t('common.deleteFailed'));
+          } catch (err) {
+            message.error(getErrorMessage(err, t('common.deleteFailed')));
           }
         },
       });

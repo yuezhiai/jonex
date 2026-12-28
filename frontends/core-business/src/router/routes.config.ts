@@ -11,6 +11,9 @@ const DomainSpaceSettings = loadableComponent(() => import('@/pages/DomainSpaceS
 const DomainSpacePermission = loadableComponent(() => import('@/pages/DomainSpacePermission'));
 const DomainKnowledge = loadableComponent(() => import('@/pages/DomainKnowledge'));
 const DomainKnowledgeDetail = loadableComponent(() => import('@/pages/DomainKnowledgeDetail'));
+const LogicReleaseHistoryPage = loadableComponent(() => import('@/pages/DomainKnowledgeDetail/logic/LogicReleaseHistoryPage'));
+const LogicBatchReportPage = loadableComponent(() => import('@/pages/DomainKnowledgeDetail/logic/LogicBatchReportPage'));
+const LogicMaterialResultPage = loadableComponent(() => import('@/pages/DomainKnowledgeDetail/logic/LogicMaterialResultPage'));
 const DomainKnowledgeBlank = loadableComponent(() => import('@/pages/DomainKnowledgeBlank'));
 /** 本体图形编辑页（移植自 nexonto 的画布）：一个数据源一份 schema */
 const OntologyCanvas = loadableComponent(() => import('@/features/ontologyCanvas/OntologyCanvasPage'));
@@ -111,6 +114,21 @@ export function getRoutes(mode: 'standalone' | 'hosted' = 'standalone', t?: (key
           path: 'domain-knowledge/:id/detail',
           element: DomainKnowledgeDetail,
           title: T('route.domainKnowledgeSettings'),
+        },
+        {
+          path: 'domain-knowledge/:id/logic/release-history',
+          element: LogicReleaseHistoryPage,
+          title: T('route.logicReleaseHistory'),
+        },
+        {
+          path: 'domain-knowledge/:id/logic/batch-report',
+          element: LogicBatchReportPage,
+          title: T('route.logicBatchReport'),
+        },
+        {
+          path: 'domain-knowledge/:id/logic/material-result',
+          element: LogicMaterialResultPage,
+          title: T('route.logicMaterialResult'),
         },
         {
           path: 'domain-knowledge/:id/datasource/manual',

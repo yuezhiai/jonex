@@ -95,10 +95,14 @@ export default function CreateEditModal({ open, editingKb, submitting, onOk, onC
   const structuredEnabled = Form.useWatch('structured_enabled', form);
   const isEdit = !!editingKb;
   // 审查领域候选：平台已安装的领域包（同一领域只列一次，取最新启用版本）
-  const [domains, setDomains] = useState<string[]>([]);
+  const [domains, setDomains] = useState<{ scope: string; name: string }[]>([]);
   const [versions, setVersions] = useState<LogicDomainPackage[]>([]);
   const pickedType = Form.useWatch('kb_type', form) as KnowledgeBaseType | undefined;
   const pickedScope = Form.useWatch('domain_scope', form) as string | undefined;
+  // [jonex] 新建 Jonex Wiki 库时不开放「结构化数据支持」开关（固定关闭）
+  const isJonexWikiCreate = !isEdit && pickedType === 'jonex_wiki';
+  // 规则审查知识库（jonex_logic）没有「结构化数据支持」这个概念：开关整体隐藏、固定关闭
+  const hideStructured = isJonexWikiCreate || pickedType === 'jonex_logic';
 
   // [jonex] KB_ENABLED_TYPES 过滤：**只作用于创建时的单选组**。
   // 编辑态那个只读 Tag 仍从**未过滤**的 KB_TYPE_OPTIONS 查（见下面 editingOption）——
@@ -161,7 +165,15 @@ export default function CreateEditModal({ open, editingKb, submitting, onOk, onC
     void listLogicDomainPackages()
       .then((list: LogicDomainPackage[]) => {
         if (!alive) return;
-        setDomains(Array.from(new Set(list.map((item) => item.scope))).sort());
+        const byScope = new Map<string, string>();
+        for (const item of list) {
+          if (!byScope.has(item.scope)) byScope.set(item.scope, item.name || item.scope);
+        }
+        setDomains(
+          Array.from(byScope.entries())
+            .map(([scope, name]) => ({ scope, name }))
+            .sort((a, b) => a.scope.localeCompare(b.scope)),
+        );
       })
       .catch(() => {
         if (alive) setDomains([]);
@@ -171,14 +183,24 @@ export default function CreateEditModal({ open, editingKb, submitting, onOk, onC
     };
   }, [open, isEdit]);
 
+  // 开关不可见的类型（Jonex Wiki 新建 / 规则审查）：若从其他类型切过来残留了 true 也强制落回 false
+  useEffect(() => {
+    if (open && hideStructured) {
+      form.setFieldsValue({ structured_enabled: false });
+    }
+  }, [open, hideStructured, form]);
+
   const handleOk = async () => {
     try {
       const values = await form.validateFields();
       // [jonex] 编辑模式不回传 kb_type：类型创建后不可变，后端 update() 收到该字段会直接报错
+      const structuredEnabledSubmit = hideStructured
+        ? false
+        : values.structured_enabled === true;
       onOk({
         name: values.name,
         description: values.description,
-        structured_enabled: values.structured_enabled === true,
+        structured_enabled: structuredEnabledSubmit,
         auto_publish_verified_tables:
           values.auto_publish_verified_tables !== false,
         ...(isEdit ? {} : { kb_type: values.kb_type as KnowledgeBaseType }),
@@ -325,7 +347,10 @@ export default function CreateEditModal({ open, editingKb, submitting, onOk, onC
           >
             <Select
               placeholder={t('domainKnowledge.reviewDomainPlaceholder')}
-              options={domains.map((item) => ({ value: item, label: item }))}
+              options={domains.map((item) => ({
+                value: item.scope,
+                label: item.name && item.name !== item.scope ? `${item.name}（${item.scope}）` : item.scope,
+              }))}
               showSearch
               optionFilterProp="label"
               notFoundContent={t('domainKnowledge.reviewDomainEmpty')}
@@ -353,17 +378,20 @@ export default function CreateEditModal({ open, editingKb, submitting, onOk, onC
         ) : null}
 
         {/* [jonex] 结构化开关：关闭时详情页隐藏 Schema/血缘/ETL/治理等页签；
-            「数据源」页签不受它控制（接数据是基础能力），恒定展示。 */}
-        <Form.Item
-          name="structured_enabled"
-          label={t('domainKnowledge.structuredSupport')}
-          valuePropName="checked"
-          extra={t('domainKnowledge.structuredSupportDesc')}
-        >
-          <Switch />
-        </Form.Item>
+            「数据源」页签不受它控制（接数据是基础能力），恒定展示。
+            新建 Jonex Wiki 库时不显示该开关（固定关闭）。 */}
+        {!hideStructured && (
+          <Form.Item
+            name="structured_enabled"
+            label={t('domainKnowledge.structuredSupport')}
+            valuePropName="checked"
+            extra={t('domainKnowledge.structuredSupportDesc')}
+          >
+            <Switch />
+          </Form.Item>
+        )}
 
-        {structuredEnabled === true && (
+        {!hideStructured && structuredEnabled === true && (
           <Form.Item
             name="auto_publish_verified_tables"
             label={t('domainKnowledge.autoPublishVerifiedTables')}

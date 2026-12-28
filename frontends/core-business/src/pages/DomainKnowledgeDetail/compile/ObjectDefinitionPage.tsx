@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Alert,
   Button,
+  Dropdown,
   Empty,
   Form,
   Input,
@@ -17,11 +18,12 @@ import {
   message,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
+import { getErrorMessage } from '@jonex/shared-lib';
 import {
   DeleteOutlined,
   EditOutlined,
+  EllipsisOutlined,
   PlusOutlined,
-  ReloadOutlined,
 } from '@ant-design/icons';
 import {
   createOntologyAttribute,
@@ -38,6 +40,7 @@ import {
 } from '@/api/ontologyDefinitions';
 import type {
   AttributeDataType,
+  DefinitionBuiltinObject,
   DefinitionTreeGroup,
   DeleteImpactResponse,
   OntologyAttributeDefinition,
@@ -55,8 +58,13 @@ import {
   buildObjectNameMap,
   collectObjectOptions,
   dataTypeLabel,
+  objectDisplayName,
   type ObjectOption,
 } from './definitionsShared';
+import RelationGraph from './RelationGraph';
+import ObjectFormModal from './DefinitionObjectFormModal';
+import AttributeFormModal from './AttributeFormModal';
+import { firstTreeCode, orderAttributes, type AttrRow } from './objectDefinitionUtils';
 
 interface Props {
   kbId: string;
@@ -66,535 +74,6 @@ interface Props {
   /** 任何定义变更后通知外层刷新编译结果新鲜度 */
   onChanged?: () => void;
 }
-
-interface AttrRow extends OntologyAttributeDefinition {
-  _source: 'self' | 'inherited';
-  _depth: number;
-  _key: string;
-}
-
-function firstTreeCode(groups: DefinitionTreeGroup[]): string | null {
-  for (const group of groups) {
-    if (group.kind === 'business_tree') {
-      if (group.nodes?.length) return group.nodes[0].code;
-    } else if (group.key === 'skill' && group.object?.code) {
-      return group.object.code;
-    }
-  }
-  for (const group of groups) {
-    if (group.kind === 'builtin_object' && group.object?.code) return group.object.code;
-  }
-  return null;
-}
-
-/** 按 parent_attributes 计算缩进深度并在同一来源内做父子相邻排序。 */
-function orderAttributes(
-  own: OntologyAttributeDefinition[],
-  inherited: OntologyAttributeDefinition[],
-): AttrRow[] {
-  const all = [...own, ...inherited];
-  const codeToAttr = new Map<string, OntologyAttributeDefinition>();
-  all.forEach((attr) => {
-    if (!codeToAttr.has(attr.code)) codeToAttr.set(attr.code, attr);
-  });
-
-  const parentCodeOf = (attr: OntologyAttributeDefinition): string | null => {
-    const refs = attr.parent_attributes || [];
-    for (const raw of refs) {
-      const code = raw.includes('.') ? raw.slice(raw.lastIndexOf('.') + 1) : raw;
-      if (code !== attr.code && codeToAttr.has(code)) return code;
-    }
-    return null;
-  };
-
-  const depthCache = new Map<string, number>();
-  const depthOf = (attr: OntologyAttributeDefinition, seen: Set<string>): number => {
-    if (depthCache.has(attr.code)) return depthCache.get(attr.code) as number;
-    const parentCode = parentCodeOf(attr);
-    if (!parentCode || seen.has(attr.code)) {
-      depthCache.set(attr.code, 0);
-      return 0;
-    }
-    seen.add(attr.code);
-    const parent = codeToAttr.get(parentCode);
-    const depth = parent ? 1 + depthOf(parent, seen) : 0;
-    depthCache.set(attr.code, depth);
-    return depth;
-  };
-
-  const orderSource = (
-    list: OntologyAttributeDefinition[],
-    source: 'self' | 'inherited',
-  ): AttrRow[] => {
-    const sourceCodes = new Set(list.map((a) => a.code));
-    const children = new Map<string, OntologyAttributeDefinition[]>();
-    const roots: OntologyAttributeDefinition[] = [];
-    list.forEach((attr) => {
-      const parentCode = parentCodeOf(attr);
-      if (parentCode && sourceCodes.has(parentCode)) {
-        const arr = children.get(parentCode) || [];
-        arr.push(attr);
-        children.set(parentCode, arr);
-      } else {
-        roots.push(attr);
-      }
-    });
-    const rows: AttrRow[] = [];
-    const visited = new Set<string>();
-    const dfs = (attr: OntologyAttributeDefinition) => {
-      if (visited.has(attr.code)) return;
-      visited.add(attr.code);
-      rows.push({
-        ...attr,
-        _source: source,
-        _depth: depthOf(attr, new Set()),
-        _key: `${source}-${attr.code}`,
-      });
-      (children.get(attr.code) || []).forEach(dfs);
-    };
-    roots.forEach(dfs);
-    list.forEach((attr) => {
-      if (!visited.has(attr.code)) dfs(attr);
-    });
-    return rows;
-  };
-
-  return [...orderSource(own, 'self'), ...orderSource(inherited, 'inherited')];
-}
-
-// ─── 关系图 ────────────────────────────────────────────────────
-
-interface RelationGraphProps {
-  objectCode: string;
-  objectName: string;
-  relations: OntologyRelationDefinition[];
-  resolveName: (code: string) => string;
-  onSelectObject: (code: string) => void;
-}
-
-const RelationGraph: React.FC<RelationGraphProps> = ({
-  objectCode,
-  objectName,
-  relations,
-  resolveName,
-  onSelectObject,
-}) => {
-  const neighbors = useMemo(() => {
-    const set = new Set<string>();
-    relations.forEach((rel) => {
-      [...(rel.source_codes || []), ...(rel.target_codes || [])].forEach((code) => {
-        if (code && code !== objectCode) set.add(code);
-      });
-    });
-    return Array.from(set);
-  }, [objectCode, relations]);
-
-  const shownNeighbors = neighbors.slice(0, 8);
-  const cx = 300;
-  const cy = 115;
-  const rx = 200;
-  const ry = 78;
-
-  const positions = shownNeighbors.map((code, index) => {
-    if (shownNeighbors.length === 1) {
-      return { code, x: cx + rx, y: cy };
-    }
-    const angle = -Math.PI / 2 + (index * 2 * Math.PI) / shownNeighbors.length;
-    return {
-      code,
-      x: cx + rx * Math.cos(angle),
-      y: cy + ry * Math.sin(angle),
-    };
-  });
-
-  const truncated = (text: string, max: number) =>
-    text.length > max ? `${text.slice(0, max)}…` : text;
-
-  if (!relations.length) {
-    return <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无关联关系" />;
-  }
-
-  return (
-    <div>
-      <svg className="ontology-def-graph" viewBox="0 0 600 230" preserveAspectRatio="xMidYMid meet">
-        {positions.map((pos) => {
-          const relNames = relations
-            .filter(
-              (rel) =>
-                (rel.source_codes || []).includes(pos.code) ||
-                (rel.target_codes || []).includes(pos.code),
-            )
-            .map((rel) => rel.name || rel.code)
-            .join(' / ');
-          const midX = (cx + pos.x) / 2;
-          const midY = (cy + pos.y) / 2;
-          return (
-            <g key={pos.code}>
-              <line
-                className="ontology-def-graph-edge"
-                x1={cx}
-                y1={cy}
-                x2={pos.x}
-                y2={pos.y}
-              />
-              <text
-                className="ontology-def-graph-edge-label"
-                x={midX}
-                y={midY - 5}
-                textAnchor="middle"
-              >
-                {truncated(relNames, 16)}
-              </text>
-            </g>
-          );
-        })}
-        {positions.length === 0 ? (
-          <>
-            <path
-              className="ontology-def-graph-edge"
-              d={`M ${cx - 20} ${cy - 42} C ${cx - 70} ${cy - 95}, ${cx + 70} ${cy - 95}, ${cx + 20} ${cy - 42}`}
-              fill="none"
-            />
-            <text className="ontology-def-graph-edge-label" x={cx} y={cy - 78} textAnchor="middle">
-              {truncated(relations.map((r) => r.name || r.code).join(' / '), 24)}
-            </text>
-          </>
-        ) : null}
-        <circle className="ontology-def-graph-node-center" cx={cx} cy={cy} r={42} />
-        <text className="ontology-def-graph-node-text-center" x={cx} y={cy}>
-          {truncated(objectName || objectCode, 8)}
-        </text>
-        {positions.map((pos) => {
-          const label = resolveName(pos.code);
-          return (
-            <g key={`node-${pos.code}`} onClick={() => onSelectObject(pos.code)}>
-              <title>{`${label}（${pos.code}）`}</title>
-              <circle className="ontology-def-graph-node-neighbor" cx={pos.x} cy={pos.y} r={30} />
-              <text className="ontology-def-graph-node-text" x={pos.x} y={pos.y}>
-                {truncated(label, 7)}
-              </text>
-            </g>
-          );
-        })}
-      </svg>
-      {neighbors.length > shownNeighbors.length ? (
-        <div className="ontology-def-inline-muted">
-          图中仅展示前 {shownNeighbors.length} 个关联对象，共 {neighbors.length} 个；其余请查看全部关系。
-        </div>
-      ) : null}
-    </div>
-  );
-};
-
-// ─── 对象新增 / 编辑弹窗 ───────────────────────────────────────
-
-interface ObjectFormValues {
-  name: string;
-  code: string;
-  description?: string;
-  aliases?: string[];
-  parent_codes?: string[];
-  requirement?: string;
-}
-
-interface ObjectFormModalProps {
-  open: boolean;
-  editing: OntologyObjectDefinition | null;
-  objectOptions: ObjectOption[];
-  submitting: boolean;
-  onCancel: () => void;
-  onSubmit: (payload: OntologyObjectSavePayload) => void;
-}
-
-const ObjectFormModal: React.FC<ObjectFormModalProps> = ({
-  open,
-  editing,
-  objectOptions,
-  submitting,
-  onCancel,
-  onSubmit,
-}) => {
-  const [form] = Form.useForm<ObjectFormValues>();
-
-  useEffect(() => {
-    if (!open) return;
-    if (editing) {
-      form.setFieldsValue({
-        name: editing.name,
-        code: editing.code,
-        description: editing.description || '',
-        aliases: editing.aliases || [],
-        parent_codes: editing.parent_codes || [],
-        requirement: editing.requirement || '',
-      });
-    } else {
-      form.setFieldsValue({
-        name: '',
-        code: '',
-        description: '',
-        aliases: [],
-        parent_codes: [],
-        requirement: '',
-      });
-    }
-  }, [editing, form, open]);
-
-  const parentOptions = useMemo(
-    () =>
-      objectOptions
-        .filter(
-          (o) =>
-            o.category === 'entity' &&
-            !o.is_builtin &&
-            (!editing || o.code !== editing.code),
-        )
-        .map((o) => ({ value: o.code, label: `${o.name}（${o.code}）` })),
-    [editing, objectOptions],
-  );
-
-  const handleOk = async () => {
-    const values = await form.validateFields();
-    const payload: OntologyObjectSavePayload = {
-      name: values.name.trim(),
-      description: (values.description || '').trim(),
-      aliases: (values.aliases || []).map((item) => item.trim()).filter(Boolean),
-      parent_codes: values.parent_codes || [],
-      requirement: (values.requirement || '').trim(),
-    };
-    if (!editing) {
-      payload.code = values.code.trim();
-    }
-    onSubmit(payload);
-  };
-
-  return (
-    <Modal
-      open={open}
-      title={editing ? '编辑对象' : '新增对象'}
-      onCancel={onCancel}
-      onOk={handleOk}
-      okText={editing ? '保存' : '创建'}
-      cancelText="取消"
-      confirmLoading={submitting}
-      destroyOnHidden
-      width={560}
-    >
-      <Form form={form} layout="vertical">
-        <Form.Item
-          label="对象名称"
-          name="name"
-          rules={[{ required: true, whitespace: true, message: '请输入对象名称' }]}
-        >
-          <Input maxLength={128} placeholder="如 设备" />
-        </Form.Item>
-        <Form.Item
-          label="英文标识（编码）"
-          name="code"
-          extra={editing ? '编码创建后不可修改' : '创建后不可修改，建议使用英文驼峰或下划线'}
-          rules={[
-            { required: true, whitespace: true, message: '请输入对象编码' },
-            {
-              validator: (_, value: string) => {
-                if (value && value.includes('.')) {
-                  return Promise.reject(new Error('编码不能包含 "."'));
-                }
-                return Promise.resolve();
-              },
-            },
-          ]}
-        >
-          <Input maxLength={128} disabled={!!editing} placeholder="如 Equipment" />
-        </Form.Item>
-        <Form.Item label="描述" name="description">
-          <Input.TextArea rows={2} maxLength={500} showCount placeholder="简要说明对象的业务含义" />
-        </Form.Item>
-        <Form.Item
-          label="别名（选填）"
-          name="aliases"
-          extra="用于检索、规则与类型判断识别该对象的其他叫法；输入后回车添加多个"
-        >
-          <Select
-            mode="tags"
-            tokenSeparators={[',', '，']}
-            placeholder="如 设备 / 装置 / Equipment"
-          />
-        </Form.Item>
-        <Form.Item label="父类（多选）" name="parent_codes" extra="仅可选择业务实体；父类与子类不能成环">
-          <Select
-            mode="multiple"
-            allowClear
-            showSearch
-            optionFilterProp="label"
-            placeholder="选择父类（可多选）"
-            options={parentOptions}
-          />
-        </Form.Item>
-        <Form.Item label="更多要求" name="requirement">
-          <Input.TextArea rows={3} maxLength={1000} showCount placeholder="补充抽取要求或校验规则" />
-        </Form.Item>
-      </Form>
-    </Modal>
-  );
-};
-
-// ─── 属性新增 / 编辑弹窗 ───────────────────────────────────────
-
-interface AttributeFormValues {
-  name: string;
-  code: string;
-  description?: string;
-  data_type: AttributeDataType;
-  required?: boolean;
-  parent_attributes?: string[];
-  enum_values?: string[];
-}
-
-interface AttributeFormModalProps {
-  open: boolean;
-  editing: OntologyAttributeDefinition | null;
-  parentOptions: { value: string; label: string }[];
-  submitting: boolean;
-  onCancel: () => void;
-  onSubmit: (payload: OntologyAttributeSavePayload) => void;
-}
-
-const AttributeFormModal: React.FC<AttributeFormModalProps> = ({
-  open,
-  editing,
-  parentOptions,
-  submitting,
-  onCancel,
-  onSubmit,
-}) => {
-  const [form] = Form.useForm<AttributeFormValues>();
-  const dataType = Form.useWatch('data_type', form) as AttributeDataType | undefined;
-
-  useEffect(() => {
-    if (!open) return;
-    if (editing) {
-      form.setFieldsValue({
-        name: editing.name,
-        code: editing.code,
-        description: editing.description || '',
-        data_type: editing.data_type,
-        required: !!editing.required,
-        parent_attributes: editing.parent_attributes || [],
-        enum_values: editing.enum_values || [],
-      });
-    } else {
-      form.setFieldsValue({
-        name: '',
-        code: '',
-        description: '',
-        data_type: 'string',
-        required: false,
-        parent_attributes: [],
-        enum_values: [],
-      });
-    }
-  }, [editing, form, open]);
-
-  const handleOk = async () => {
-    const values = await form.validateFields();
-    const isEnum = values.data_type === 'enum';
-    const payload: OntologyAttributeSavePayload = {
-      name: values.name.trim(),
-      description: (values.description || '').trim(),
-      data_type: values.data_type,
-      required: !!values.required,
-      parent_attributes: values.parent_attributes || [],
-      enum_values: isEnum ? values.enum_values || [] : [],
-    };
-    if (!editing) payload.code = values.code.trim();
-    onSubmit(payload);
-  };
-
-  return (
-    <Modal
-      open={open}
-      title={editing ? '编辑属性' : '新增属性'}
-      onCancel={onCancel}
-      onOk={handleOk}
-      okText={editing ? '保存' : '创建'}
-      cancelText="取消"
-      confirmLoading={submitting}
-      destroyOnHidden
-      width={540}
-    >
-      <Form form={form} layout="vertical">
-        <Form.Item
-          label="属性名称"
-          name="name"
-          rules={[{ required: true, whitespace: true, message: '请输入属性名称' }]}
-        >
-          <Input maxLength={128} placeholder="如 额定功率" />
-        </Form.Item>
-        <Form.Item
-          label="属性编码"
-          name="code"
-          extra={editing ? '编码创建后不可修改' : '创建后不可修改，对象内唯一'}
-          rules={[
-            { required: true, whitespace: true, message: '请输入属性编码' },
-            {
-              validator: (_, value: string) => {
-                if (value && value.includes('.')) {
-                  return Promise.reject(new Error('编码不能包含 "."'));
-                }
-                return Promise.resolve();
-              },
-            },
-          ]}
-        >
-          <Input maxLength={128} disabled={!!editing} placeholder="如 rated_power" />
-        </Form.Item>
-        <Form.Item label="描述" name="description">
-          <Input.TextArea rows={2} maxLength={500} placeholder="属性含义 / 取值说明" />
-        </Form.Item>
-        <Form.Item
-          label="数据类型"
-          name="data_type"
-          rules={[{ required: true, message: '请选择数据类型' }]}
-        >
-          <Select
-            options={[
-              { value: 'string', label: '字符串' },
-              { value: 'text', label: '文本' },
-              { value: 'number', label: '数值' },
-              { value: 'date', label: '日期' },
-              { value: 'enum', label: '枚举' },
-              { value: 'boolean', label: '布尔' },
-            ]}
-          />
-        </Form.Item>
-        {dataType === 'enum' ? (
-          <Form.Item
-            label="枚举值"
-            name="enum_values"
-            extra="输入后回车添加多个枚举值"
-            rules={[{ required: true, message: '请至少添加一个枚举值' }]}
-          >
-            <Select mode="tags" tokenSeparators={[',', '，']} placeholder="如 operation / decision" />
-          </Form.Item>
-        ) : null}
-        <Form.Item label="父属性（多选）" name="parent_attributes" extra="可跨对象选择；同类型或字符串/文本之间可继承">
-          <Select
-            mode="multiple"
-            allowClear
-            showSearch
-            optionFilterProp="label"
-            placeholder="选择父属性（选填）"
-            options={parentOptions}
-          />
-        </Form.Item>
-        <Form.Item label="是否必填" name="required" valuePropName="checked">
-          <Switch />
-        </Form.Item>
-      </Form>
-    </Modal>
-  );
-};
-
-// ─── 主页面 ────────────────────────────────────────────────────
 
 const ObjectDefinitionPage: React.FC<Props> = ({
   kbId,
@@ -641,6 +120,10 @@ const ObjectDefinitionPage: React.FC<Props> = ({
   const [allConstraintsModalOpen, setAllConstraintsModalOpen] = useState(false);
 
   const initializedRef = useRef(false);
+  const kbIdRef = useRef(kbId);
+  kbIdRef.current = kbId;
+  // 删除影响面请求序号：关闭/改删其他目标后，旧响应必须丢弃。
+  const deleteImpactSeqRef = useRef(0);
 
   const loadTree = useCallback(
     async (keyword?: string) => {
@@ -649,8 +132,8 @@ const ObjectDefinitionPage: React.FC<Props> = ({
       try {
         const res = await getDefinitionTree(kbId, keyword);
         setTree(res?.groups || []);
-      } catch (e: any) {
-        const msg = e?.message || '加载对象层级失败';
+      } catch (e) {
+        const msg = getErrorMessage(e, '加载对象层级失败');
         setTreeError(msg);
         message.error(msg);
       } finally {
@@ -664,8 +147,8 @@ const ObjectDefinitionPage: React.FC<Props> = ({
     try {
       const res = await listOntologyObjects(kbId);
       setObjects(res?.items || []);
-    } catch (e: any) {
-      message.error(e?.message || '加载对象列表失败');
+    } catch (e) {
+      message.error(getErrorMessage(e, '加载对象列表失败'));
     }
   }, [kbId]);
 
@@ -704,9 +187,9 @@ const ObjectDefinitionPage: React.FC<Props> = ({
       .then((res) => {
         if (!cancelled) setDetail(res);
       })
-      .catch((e: any) => {
+      .catch((e: unknown) => {
         if (!cancelled) {
-          const msg = e?.message || '加载对象详情失败';
+          const msg = getErrorMessage(e, '加载对象详情失败');
           setDetail(null);
           setDetailError(msg);
           message.error(msg);
@@ -725,21 +208,24 @@ const ObjectDefinitionPage: React.FC<Props> = ({
     const map = new Map<string, ObjectOption>();
     fromTree.forEach((o) => map.set(o.code, o));
     objects.forEach((o) => {
+      const displayName = objectDisplayName({
+        code: o.code,
+        name: o.name,
+        category: o.category || (o.is_builtin ? (o.code.toLowerCase() === 'skill' ? 'skill' : 'action') : 'entity'),
+      });
       if (!map.has(o.code)) {
         map.set(o.code, {
           code: o.code,
-          name: o.name,
+          name: displayName,
           category: o.category || 'entity',
           is_builtin: !!o.is_builtin,
-          parent_codes: o.parent_codes || [],
         });
       } else {
         const existing = map.get(o.code) as ObjectOption;
         map.set(o.code, {
           ...existing,
-          name: o.name || existing.name,
+          name: displayName || existing.name,
           description: o.description ?? existing.description,
-          parent_codes: o.parent_codes?.length ? o.parent_codes : existing.parent_codes,
         });
       }
     });
@@ -762,10 +248,20 @@ const ObjectDefinitionPage: React.FC<Props> = ({
     : undefined;
 
   const detailObject = detail?.object;
-  const displayName = detailObject?.name || selectedOption?.name || selectedCode || '';
+  // 详情未加载/加载失败时只有占位对象（仅 code/name），不能拿来回填编辑表单，
+  // 否则保存会清空描述、别名、父类与更多要求。
+  const detailReady = !!detailObject && detailObject.code === selectedCode;
   const displayCode = detailObject?.code || selectedCode || '';
-  const displayDesc = detailObject?.description || selectedOption?.description || '';
   const isBuiltinObject = !!(detailObject?.is_builtin ?? selectedOption?.is_builtin);
+  const displayName = objectDisplayName({
+    code: displayCode,
+    name: detailObject?.name || selectedOption?.name || selectedCode || '',
+    category:
+      detailObject?.category ||
+      selectedOption?.category ||
+      (isBuiltinObject ? (displayCode.toLowerCase() === 'skill' ? 'skill' : 'action') : null),
+  });
+  const displayDesc = detailObject?.description || selectedOption?.description || '';
 
   const loadSelectedDetail = useCallback(() => {
     setDetailRefreshKey((k) => k + 1);
@@ -799,34 +295,103 @@ const ObjectDefinitionPage: React.FC<Props> = ({
       }
       setObjectModal({ open: false, editing: null });
       refreshAfterMutation(true);
-    } catch (e: any) {
-      message.error(e?.message || '保存对象失败');
+    } catch (e) {
+      message.error(getErrorMessage(e, '保存对象失败'));
     } finally {
       setSubmitting(false);
     }
   };
 
-  const openObjectDelete = async (obj: { code: string; name: string }) => {
-    setDeleteTarget({
-      type: 'object',
-      code: obj.code,
-      name: obj.name,
-      impact: null,
-      loading: true,
-      error: null,
-      deleting: false,
-    });
-    try {
-      const impact = await getObjectDeleteImpact(kbId, obj.code);
-      setDeleteTarget((prev) => (prev ? { ...prev, impact, loading: false } : prev));
-    } catch (e: any) {
-      const msg = e?.message || '查询关联内容失败';
-      message.error(msg);
-      setDeleteTarget((prev) =>
-        prev ? { ...prev, loading: false, error: msg } : prev,
+  const openObjectDelete = useCallback(
+    async (obj: { code: string; name: string }) => {
+      const requestedKbId = kbId;
+      const seq = ++deleteImpactSeqRef.current;
+      const isCurrent = () =>
+        seq === deleteImpactSeqRef.current && kbIdRef.current === requestedKbId;
+      setDeleteTarget({
+        type: 'object',
+        code: obj.code,
+        name: obj.name,
+        impact: null,
+        loading: true,
+        error: null,
+        deleting: false,
+      });
+      try {
+        const impact = await getObjectDeleteImpact(requestedKbId, obj.code);
+        if (!isCurrent()) return;
+        setDeleteTarget((prev) =>
+          prev && prev.type === 'object' && prev.code === obj.code
+            ? { ...prev, impact, loading: false }
+            : prev,
+        );
+      } catch (e) {
+        if (!isCurrent()) return;
+        const msg = getErrorMessage(e, '查询关联内容失败');
+        message.error(msg);
+        setDeleteTarget((prev) =>
+          prev && prev.type === 'object' && prev.code === obj.code
+            ? { ...prev, loading: false, error: msg }
+            : prev,
+        );
+      }
+    },
+    [kbId],
+  );
+
+  const renderObjectMoreMenu = useCallback(
+    (node: { code: string; name?: string; is_builtin?: boolean }) => {
+      const builtin = !!node.is_builtin;
+      const deleteDisabled = !canWrite || builtin;
+      return (
+        <Dropdown
+          trigger={['click']}
+          menu={{
+            items: [
+              {
+                key: 'delete',
+                label: '删除对象',
+                icon: <DeleteOutlined />,
+                danger: true,
+                disabled: deleteDisabled,
+              },
+            ],
+            onClick: ({ key, domEvent }) => {
+              domEvent.stopPropagation();
+              if (key === 'delete' && !deleteDisabled) {
+                void openObjectDelete({ code: node.code, name: node.name || node.code });
+              }
+            },
+          }}
+        >
+          <Button
+            type="text"
+            size="small"
+            icon={<EllipsisOutlined />}
+            className="ontology-def-tree-node-more"
+            aria-label={`对象操作：${node.name || node.code}`}
+            onClick={(e) => e.stopPropagation()}
+            onMouseDown={(e) => e.stopPropagation()}
+          />
+        </Dropdown>
       );
-    }
-  };
+    },
+    [canWrite, openObjectDelete],
+  );
+
+  const renderBuiltinNodeMore = useCallback(
+    (node: DefinitionBuiltinObject) =>
+      renderObjectMoreMenu({
+        code: node.code,
+        name: objectDisplayName({
+          code: node.code,
+          name: node.name,
+          category: node.category || (node.code.toLowerCase() === 'skill' ? 'skill' : 'action'),
+        }),
+        is_builtin: true,
+      }),
+    [renderObjectMoreMenu],
+  );
 
   // ─── 属性增删改 ─────────────────────────────────────────────
 
@@ -848,8 +413,8 @@ const ObjectDefinitionPage: React.FC<Props> = ({
       }
       setAttributeModal({ open: false, editing: null });
       refreshAfterMutation(true);
-    } catch (e: any) {
-      message.error(e?.message || '保存属性失败');
+    } catch (e) {
+      message.error(getErrorMessage(e, '保存属性失败'));
     } finally {
       setSubmitting(false);
     }
@@ -857,9 +422,14 @@ const ObjectDefinitionPage: React.FC<Props> = ({
 
   const openAttributeDelete = async (attr: OntologyAttributeDefinition) => {
     if (!selectedCode) return;
+    const requestedKbId = kbId;
+    const objectCode = selectedCode;
+    const seq = ++deleteImpactSeqRef.current;
+    const isCurrent = () =>
+      seq === deleteImpactSeqRef.current && kbIdRef.current === requestedKbId;
     setDeleteTarget({
       type: 'attribute',
-      code: selectedCode,
+      code: objectCode,
       attributeCode: attr.code,
       name: attr.name || attr.code,
       impact: null,
@@ -868,13 +438,27 @@ const ObjectDefinitionPage: React.FC<Props> = ({
       deleting: false,
     });
     try {
-      const impact = await getAttributeDeleteImpact(kbId, selectedCode, attr.code);
-      setDeleteTarget((prev) => (prev ? { ...prev, impact, loading: false } : prev));
-    } catch (e: any) {
-      const msg = e?.message || '查询关联内容失败';
+      const impact = await getAttributeDeleteImpact(requestedKbId, objectCode, attr.code);
+      if (!isCurrent()) return;
+      setDeleteTarget((prev) =>
+        prev &&
+        prev.type === 'attribute' &&
+        prev.code === objectCode &&
+        prev.attributeCode === attr.code
+          ? { ...prev, impact, loading: false }
+          : prev,
+      );
+    } catch (e) {
+      if (!isCurrent()) return;
+      const msg = getErrorMessage(e, '查询关联内容失败');
       message.error(msg);
       setDeleteTarget((prev) =>
-        prev ? { ...prev, loading: false, error: msg } : prev,
+        prev &&
+        prev.type === 'attribute' &&
+        prev.code === objectCode &&
+        prev.attributeCode === attr.code
+          ? { ...prev, loading: false, error: msg }
+          : prev,
       );
     }
   };
@@ -896,8 +480,8 @@ const ObjectDefinitionPage: React.FC<Props> = ({
         setDeleteTarget(null);
         refreshAfterMutation(true);
       }
-    } catch (e: any) {
-      message.error(e?.message || '删除失败');
+    } catch (e) {
+      message.error(getErrorMessage(e, '删除失败'));
       setDeleteTarget((prev) => (prev ? { ...prev, deleting: false } : prev));
     }
   };
@@ -940,8 +524,18 @@ const ObjectDefinitionPage: React.FC<Props> = ({
       const value = attr.source_attribute_ref || `${owner}.${attr.code}`;
       push(value, `${attr.name}（${value}，继承）`);
     });
+    // 后端允许父属性跨对象引用；补齐其它对象的属性选项。
+    objects.forEach((obj) => {
+      const rawAttrs = (obj as any).attributes;
+      if (!Array.isArray(rawAttrs)) return;
+      rawAttrs.forEach((attr: any) => {
+        if (!attr?.code) return;
+        const value = `${obj.code}.${attr.code}`;
+        push(value, `${obj.name || obj.code}.${attr.name || attr.code}（${value}）`);
+      });
+    });
     return options;
-  }, [attributeModal.editing, detail, selectedCode]);
+  }, [attributeModal.editing, detail, objects, selectedCode]);
 
   // ─── 表格列定义 ─────────────────────────────────────────────
 
@@ -1166,75 +760,34 @@ const ObjectDefinitionPage: React.FC<Props> = ({
         ) : null}
       </div>
       <Space wrap>
-        <Tooltip title={!canWrite ? '无写权限' : undefined}>
-          <span>
-            <Button
-              type="primary"
-              icon={<PlusOutlined />}
-              disabled={!canWrite}
-              onClick={() => setObjectModal({ open: true, editing: null })}
-            >
-              新增对象
-            </Button>
-          </span>
-        </Tooltip>
         {selectedCode ? (
-          <Tooltip title="刷新当前对象">
-            <Button
-              icon={<ReloadOutlined spin={detailLoading} />}
-              onClick={() => {
-                loadTree(treeKeyword || undefined);
-                loadObjects();
-                loadSelectedDetail();
-              }}
-            >
-              刷新
-            </Button>
-          </Tooltip>
-        ) : null}
-        {selectedCode ? (
-          <>
-            <Tooltip
-              title={
-                isBuiltinObject
-                  ? '内置对象字段不可修改'
-                  : !canWrite
-                    ? '无写权限'
+          <Tooltip
+            title={
+              isBuiltinObject
+                ? '内置对象字段不可修改'
+                : !canWrite
+                  ? '无写权限'
+                  : !detailReady || detailLoading
+                    ? '对象详情尚未加载完成'
                     : undefined
-              }
-            >
-              <span>
-                <Button
-                  icon={<EditOutlined />}
-                  disabled={!canWrite || isBuiltinObject}
-                  onClick={() =>
-                    setObjectModal({
-                      open: true,
-                      editing: detail?.object || ({ code: selectedCode, name: displayName } as OntologyObjectDefinition),
-                    })
-                  }
-                >
-                  编辑对象
-                </Button>
-              </span>
-            </Tooltip>
-            <Tooltip
-              title={
-                isBuiltinObject ? '内置对象不可删除' : !canWrite ? '无写权限' : undefined
-              }
-            >
-              <span>
-                <Button
-                  danger
-                  icon={<DeleteOutlined />}
-                  disabled={!canWrite || isBuiltinObject}
-                  onClick={() => openObjectDelete({ code: selectedCode, name: displayName })}
-                >
-                  删除对象
-                </Button>
-              </span>
-            </Tooltip>
-          </>
+            }
+          >
+            <span>
+              <Button
+                icon={<EditOutlined />}
+                disabled={!canWrite || isBuiltinObject || !detailReady || detailLoading}
+                onClick={() => {
+                  if (!detailReady || detailLoading || !detailObject) return;
+                  setObjectModal({
+                    open: true,
+                    editing: detailObject,
+                  });
+                }}
+              >
+                编辑对象
+              </Button>
+            </span>
+          </Tooltip>
         ) : null}
       </Space>
     </div>
@@ -1285,6 +838,21 @@ const ObjectDefinitionPage: React.FC<Props> = ({
       <Spin spinning={detailLoading}>
         <div className="ontology-def-grid">
           {/* 属性定义 */}
+          {detail.attribute_conflicts && detail.attribute_conflicts.length > 0 && (
+            <Alert
+              type="warning"
+              showIcon
+              style={{ gridColumn: '1 / -1' }}
+              message="继承属性存在类型冲突"
+              description={detail.attribute_conflicts.map((item) => (
+                `${item.code || '属性'}：${
+                  (item.sources || [])
+                    .map((src) => `${src.object_code || '父类'}(${src.data_type || '未知类型'})`)
+                    .join('、')
+                }`
+              )).join('；')}
+            />
+          )}
           <div className="ontology-def-panel">
             <div className="ontology-def-panel-header">
               <span className="ontology-def-panel-title">
@@ -1436,15 +1004,21 @@ const ObjectDefinitionPage: React.FC<Props> = ({
           loadTree(kw || undefined);
         }}
         onRefresh={() => loadTree(treeKeyword || undefined)}
-        extra={
+        showRefresh={false}
+        renderNodeMore={renderObjectMoreMenu}
+        renderBuiltinNodeMore={renderBuiltinNodeMore}
+        searchExtra={
           <Tooltip title={!canWrite ? '无写权限' : '新增对象'}>
             <span>
               <Button
                 type="text"
                 size="small"
                 icon={<PlusOutlined />}
+                aria-label="新增对象"
                 disabled={!canWrite}
-                onClick={() => setObjectModal({ open: true, editing: null })}
+                onClick={() =>
+                  setObjectModal({ open: true, editing: null })
+                }
               />
             </span>
           </Tooltip>
@@ -1459,7 +1033,6 @@ const ObjectDefinitionPage: React.FC<Props> = ({
       <ObjectFormModal
         open={objectModal.open}
         editing={objectModal.editing}
-        objectOptions={objectOptions}
         submitting={submitting}
         onCancel={() => setObjectModal({ open: false, editing: null })}
         onSubmit={submitObject}

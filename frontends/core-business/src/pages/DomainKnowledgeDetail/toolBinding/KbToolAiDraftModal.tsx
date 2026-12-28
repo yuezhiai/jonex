@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { Alert, Button, Input, Modal, Space, Tag, Typography, message } from 'antd';
 import { proposeKbToolDraft, type KbToolAiDraft, type KbToolAiProposal } from '@/api/kbTool';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 const { TextArea } = Input;
 
 interface Props {
@@ -39,8 +40,8 @@ export default function KbToolAiDraftModal({ open, kbId, onClose, onApply }: Pro
       const res = await proposeKbToolDraft(kbId, text.trim());
       setProposal(res);
       if (res.error) setError(res.error);
-    } catch (e: any) {
-      setError(e?.message || t('kbTool.ai.failed'));
+    } catch (e) {
+      setError(getErrorMessage(e, t('kbTool.ai.failed')));
     } finally {
       setLoading(false);
     }

@@ -88,8 +88,23 @@
   margin-bottom: 8px;
 }
 
-.ontology-def-tree-search {
+.ontology-def-tree-search-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   margin-bottom: 8px;
+}
+
+.ontology-def-tree-search-row .ontology-def-tree-search {
+  flex: 1;
+  min-width: 0;
+  margin-bottom: 0;
+}
+
+.ontology-def-tree-search-extra {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
 }
 
 .ontology-def-tree-state {
@@ -98,27 +113,79 @@
   padding: 24px 0;
 }
 
+.ontology-def-tree .ant-tree-treenode,
+.ontology-def-tree .ant-tree-node-content-wrapper {
+  min-width: 0;
+}
+
+.ontology-def-tree .ant-tree-title {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+}
+
 .ontology-def-tree-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.ontology-def-tree-title-content {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
+  flex: 1 1 0;
+  flex-wrap: nowrap;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 
-.ontology-def-tree-name {
-  font-size: 13px;
+.ontology-def-tree-node-more {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  min-width: 22px;
+  padding: 0;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s ease;
 }
 
-.ontology-def-tree-code {
-  font-size: 11px;
+.ant-tree-treenode:hover .ontology-def-tree-node-more,
+.ontology-def-tree-node-more:focus-visible,
+.ontology-def-tree-node-more.ant-dropdown-open {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.ontology-def-tree-node-icon {
+  flex: 0 0 auto;
+  font-size: 14px;
   color: var(--yx-text-muted, #8a94a6);
 }
 
+.ontology-def-tree-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
+
 .ontology-def-tree-tag {
+  flex: 0 0 auto;
   margin-inline-end: 0;
   font-size: 10px;
   line-height: 16px;
   padding-inline: 5px;
+  white-space: nowrap;
 }
 
 .ontology-def-tree-group {
@@ -127,12 +194,6 @@
   gap: 6px;
   font-weight: 600;
   font-size: 13px;
-}
-
-.ontology-def-tree-count {
-  font-size: 11px;
-  font-weight: 400;
-  color: var(--yx-text-muted, #8a94a6);
 }
 
 /* ── 通用工具条 / 头部 ── */

@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
-  Alert, Button, Descriptions, Empty, Modal, Popconfirm, Segmented, Select, Space, Spin, Switch,
+  Alert, Button, Collapse, Descriptions, Empty, Input, Modal, Popconfirm, Select, Space, Spin, Switch,
   Table, Tag, Tooltip, Typography, message,
 } from 'antd';
-import { ReloadOutlined, ThunderboltOutlined, UploadOutlined } from '@ant-design/icons';
+import { ReloadOutlined, SearchOutlined, ThunderboltOutlined, UploadOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
+import { useNavigate } from 'react-router-dom';
 
 import LogicConflictDrawer from './LogicConflictDrawer';
-import LogicReleaseContentDrawer from './LogicReleaseContentDrawer';
 import LogicRuleDetailDrawer from './LogicRuleDetailDrawer';
 import {
   getLogicCurrentRulesetState,
@@ -20,15 +20,16 @@ import {
   setLogicRuleSelection,
   previewLogicResolvedReleaseUpdate,
   publishLogicResolvedRelease,
+  getLogicResolvedRulesetRelease,
   rollbackLogicResolvedRelease,
   setLogicRuleSourceEnabled,
   switchLogicRuleSourceRelease,
   type LogicCurrentRulesetState,
   type LogicFlatRule,
   type LogicKbRuleset,
-  type LogicReleaseHistoryRow,
   type LogicReleaseUpdatePreview,
   type LogicRuleConflict,
+  type LogicRuleSource,
   type LogicRuleSourceRelease,
   type LogicRuleSources,
 } from '@/api/logicEngine';
@@ -50,6 +51,7 @@ const errorText = (err: unknown): string => (err instanceof Error ? err.message 
  */
 export default function LogicRulesTab({ kbId, scope, canWrite = false }: Props) {
   const { t } = useTranslation();
+  const navigate = useNavigate();
   const [rules, setRules] = useState<LogicFlatRule[]>([]);
   const [state, setState] = useState<LogicCurrentRulesetState | null>(null);
   const [sources, setSources] = useState<LogicRuleSources | null>(null);
@@ -57,8 +59,9 @@ export default function LogicRulesTab({ kbId, scope, canWrite = false }: Props) 
   const [preview, setPreview] = useState<LogicReleaseUpdatePreview | null>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
-  // 规则表的状态过滤：all（默认）/ published / draft
-  const [ruleStatusFilter, setRuleStatusFilter] = useState<'all' | 'published' | 'draft'>('all');
+  // 全库规则（折叠区）：只列当前生效解析版本里的规则，可按 ID / 名称 / 来源规制搜索
+  const [ruleKeyword, setRuleKeyword] = useState('');
+  const [effectiveRules, setEffectiveRules] = useState<{ id: string; title: string }[] | null>(null);
   // 规则详情抽屉：平铺清单只有摘要，明细（check/when/证据/样例/条款原文）按需拉
   const [ruleDetail, setRuleDetail] = useState<LogicRuleDetail | null>(null);
   const [ruleDetailOpen, setRuleDetailOpen] = useState(false);
@@ -67,8 +70,6 @@ export default function LogicRulesTab({ kbId, scope, canWrite = false }: Props) 
   // 冲突对比抽屉：裁决前要能看清各来源的实际定义差异
   const [conflictTarget, setConflictTarget] = useState<LogicRuleConflict | null>(null);
   // 历史解析版本的内容抽屉（点版本号打开）
-  const [releaseViewOpen, setReleaseViewOpen] = useState(false);
-  const [releaseViewId, setReleaseViewId] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -89,6 +90,17 @@ export default function LogicRulesTab({ kbId, scope, canWrite = false }: Props) 
       setSources(sourceList);
       setPreview(pending);
       setKbRuleset(kbRuleSet);
+      const releaseId = current?.resolvedRelease?.id || '';
+      if (releaseId) {
+        try {
+          const release = await getLogicResolvedRulesetRelease(releaseId);
+          setEffectiveRules(release.rules.map((item) => ({ id: item.id, title: item.title })));
+        } catch {
+          setEffectiveRules([]);
+        }
+      } else {
+        setEffectiveRules([]);
+      }
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -115,20 +127,43 @@ export default function LogicRulesTab({ kbId, scope, canWrite = false }: Props) 
     }
   };
 
-  const handleToggleSource = (regulationId: string, enabled: boolean) =>
-    withBusy(async () => {
-      await setLogicRuleSourceEnabled(kbId, { scope, regulationId, enabled });
-      message.success(t('logicRules.prepared'));
-    });
+  // 「发布解析版本」弹窗：来源启用 / 各来源取哪个 release 都是**下次发布**的输入，
+  // 收进弹窗里选完一起提交；规则页本身只展示当前生效版本的内容。
+  const [publishOpen, setPublishOpen] = useState(false);
+  const [publishBaseline, setPublishBaseline] = useState<LogicRuleSource[]>([]);
+  const [publishDraft, setPublishDraft] = useState<LogicRuleSource[]>([]);
+  const [publishBusy, setPublishBusy] = useState(false);
 
-  const handleSwitchRelease = (regulationId: string, releaseId: string) =>
-    withBusy(async () => {
-      await switchLogicRuleSourceRelease(kbId, { scope, regulationId, releaseId });
-      message.success(t('logicRules.prepared'));
-    });
+  const openPublishModal = async () => {
+    setError(null);
+    try {
+      const fresh = await listLogicRuleSources(kbId, scope);
+      const list = fresh.sources ?? [];
+      setSources(fresh);
+      setPublishBaseline(list.map((item) => ({ ...item, availableReleases: [...item.availableReleases] })));
+      setPublishDraft(list.map((item) => ({ ...item, availableReleases: [...item.availableReleases] })));
+    } catch (err) {
+      setError(errorText(err));
+      return;
+    }
+    setPublishOpen(true);
+  };
 
-  const handlePublish = () =>
-    withBusy(async () => {
+  const confirmPublish = async () => {
+    setPublishBusy(true);
+    setError(null);
+    try {
+      const original = new Map(publishBaseline.map((item) => [item.regulationId, item]));
+      for (const row of publishDraft) {
+        const before = original.get(row.regulationId);
+        if (!before) continue;
+        if (before.enabled !== row.enabled) {
+          await setLogicRuleSourceEnabled(kbId, { scope, regulationId: row.regulationId, enabled: row.enabled });
+        }
+        if (before.bindingReleaseId !== row.bindingReleaseId) {
+          await switchLogicRuleSourceRelease(kbId, { scope, regulationId: row.regulationId, releaseId: row.bindingReleaseId });
+        }
+      }
       const result = await publishLogicResolvedRelease(kbId, {
         scope, expectedReleaseId: currentReleaseId,
       });
@@ -137,7 +172,14 @@ export default function LogicRulesTab({ kbId, scope, canWrite = false }: Props) 
           ? t('logicRules.publishNoChange')
           : t('logicRules.published', { release: short(result.release.id) }),
       );
-    });
+      setPublishOpen(false);
+      await load();
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setPublishBusy(false);
+    }
+  };
 
   const handleRollback = (targetReleaseId: string) =>
     withBusy(async () => {
@@ -186,15 +228,23 @@ export default function LogicRulesTab({ kbId, scope, canWrite = false }: Props) 
     }
   };
 
-  // 草稿 / 已发布必须一眼分清：默认"全部"，但可一键只看其中一边。
-  // 之前两张表混排、状态是裸 draft，用户分不清哪条真的在跑。
-  const publishedRules = rules.filter((row) => row.published);
-  const draftRules = rules.filter((row) => !row.published);
-  const visibleRules = ruleStatusFilter === 'published'
-    ? publishedRules
-    : ruleStatusFilter === 'draft'
-      ? draftRules
-      : rules;
+  // 全库规则只列**当前生效解析版本**里的规则：草稿规制、未选中的来源都不在里面。
+  const effectiveRows = (() => {
+    if (!effectiveRules || !effectiveRules.length) return [] as LogicFlatRule[];
+    return effectiveRules
+      .map((eff) => {
+        const candidates = rules.filter((row) => row.ruleId === eff.id);
+        return candidates.find((row) => row.title === eff.title) ?? candidates[0] ?? null;
+      })
+      .filter((row): row is LogicFlatRule => row !== null);
+  })();
+  const ruleKeywordNorm = ruleKeyword.trim().toLowerCase();
+  const searchedRules = ruleKeywordNorm
+    ? effectiveRows.filter((row) =>
+      row.ruleId.toLowerCase().includes(ruleKeywordNorm)
+      || row.title.toLowerCase().includes(ruleKeywordNorm)
+      || row.regulationName.toLowerCase().includes(ruleKeywordNorm))
+    : effectiveRows;
 
   const ruleColumns = [
     {
@@ -274,7 +324,7 @@ export default function LogicRulesTab({ kbId, scope, canWrite = false }: Props) 
     {
       title: t('logicRules.column.sourceRegulation'),
       key: 'regulation',
-      render: (_: unknown, row: { regulationId: string }) => (
+      render: (_: unknown, row: LogicRuleSource) => (
         <Typography.Text code>{short(row.regulationId)}</Typography.Text>
       ),
     },
@@ -282,28 +332,32 @@ export default function LogicRulesTab({ kbId, scope, canWrite = false }: Props) 
       title: t('logicRules.column.enabled'),
       key: 'enabled',
       width: 100,
-      render: (_: unknown, row: { regulationId: string; enabled: boolean }) => (
+      render: (_: unknown, row: LogicRuleSource) => (
         <Switch
           size="small"
           checked={row.enabled}
-          disabled={!canWrite || busy}
-          onChange={(checked) => void handleToggleSource(row.regulationId, checked)}
+          disabled={!canWrite || publishBusy}
+          onChange={(checked) => setPublishDraft((prev) => prev.map((item) => (
+            item.regulationId === row.regulationId ? { ...item, enabled: checked } : item
+          )))}
         />
       ),
     },
     {
       title: t('logicRules.sourceRelease'),
       key: 'release',
-      width: 220,
-      render: (_: unknown, row: { regulationId: string; bindingReleaseId: string; availableReleases: LogicRuleSourceRelease[] }) => (
+      width: 240,
+      render: (_: unknown, row: LogicRuleSource) => (
         row.availableReleases.length > 1
           ? (
             <Select
               size="small"
-              style={{ width: 200 }}
+              style={{ width: 220 }}
               value={row.bindingReleaseId}
-              disabled={!canWrite || busy}
-              onChange={(value) => void handleSwitchRelease(row.regulationId, value)}
+              disabled={!canWrite || publishBusy}
+              onChange={(value) => setPublishDraft((prev) => prev.map((item) => (
+                item.regulationId === row.regulationId ? { ...item, bindingReleaseId: value } : item
+              )))}
               options={row.availableReleases.map((release) => ({
                 value: release.releaseId,
                 label: `v${release.releaseVersion} · ${short(release.releaseId)} · ${release.ruleCount}`,
@@ -316,53 +370,6 @@ export default function LogicRulesTab({ kbId, scope, canWrite = false }: Props) 
               <Tag>v{row.availableReleases[0]?.releaseVersion ?? 1}</Tag>
             </Space>
           )
-      ),
-    },
-  ];
-
-  const historyColumns = [
-    {
-      title: t('logicRules.field.release'),
-      key: 'id',
-      render: (_: unknown, row: LogicReleaseHistoryRow) => (
-        <Space size={4}>
-          <Typography.Link code onClick={() => { setReleaseViewId(row.id); setReleaseViewOpen(true); }}>
-            {short(row.id)}
-          </Typography.Link>
-          {row.id === currentReleaseId ? <Tag color="success">{t('logicRules.current')}</Tag> : null}
-        </Space>
-      ),
-    },
-    { title: t('logicRules.column.status'), dataIndex: 'status', key: 'status', width: 110 },
-    { title: t('logicRules.field.ruleCount'), dataIndex: 'ruleCount', key: 'ruleCount', width: 70 },
-    {
-      title: t('logicRules.field.publishedAt'),
-      key: 'publishedAt',
-      width: 170,
-      render: (_: unknown, row: LogicReleaseHistoryRow) => (
-        row.publishedAt ? row.publishedAt.slice(0, 19).replace('T', ' ') : '-'
-      ),
-    },
-    {
-      title: t('logicRules.column.action'),
-      key: 'action',
-      width: 120,
-      render: (_: unknown, row: LogicReleaseHistoryRow) => (
-        <Popconfirm
-          title={t('logicRules.rollbackConfirm')}
-          okButtonProps={{ danger: true }}
-          disabled={!canWrite || busy || row.id === currentReleaseId}
-          onConfirm={() => void handleRollback(row.id)}
-        >
-          <Button
-            type="link"
-            size="small"
-            danger
-            disabled={!canWrite || busy || row.id === currentReleaseId}
-          >
-            {t('logicRules.rollback')}
-          </Button>
-        </Popconfirm>
       ),
     },
   ];
@@ -388,10 +395,15 @@ export default function LogicRulesTab({ kbId, scope, canWrite = false }: Props) 
           icon={<UploadOutlined />}
           loading={busy}
           disabled={!canWrite || !scope}
-          onClick={() => void handlePublish()}
+          onClick={() => void openPublishModal()}
         >
           {t('logicRules.publish')}
         </Button>
+        <Typography.Link
+          onClick={() => navigate(`/domain-knowledge/${kbId}/logic/release-history${scope ? `?scope=${encodeURIComponent(scope)}` : ''}`)}
+        >
+          {t('logicRules.releaseHistory')}
+        </Typography.Link>
       </Space>
       {error ? <Alert type="error" showIcon message={error} style={{ marginBottom: 12 }} /> : null}
 
@@ -481,161 +493,187 @@ export default function LogicRulesTab({ kbId, scope, canWrite = false }: Props) 
         </Descriptions.Item>
       </Descriptions>
 
-      <Typography.Title level={5}>{t('logicRules.sourcesTitle')}</Typography.Title>
-      <Table<LogicRuleSources['sources'][number]>
+      <Collapse
         size="small"
-        rowKey="regulationId"
-        loading={loading}
-        dataSource={sources?.sources ?? []}
-        columns={sourceColumns}
-        pagination={false}
-        style={{ marginBottom: 8 }}
-        locale={{ emptyText: t('logicRules.empty') }}
-      />
-      <Typography.Text type="secondary" style={{ display: 'block', marginBottom: 16 }}>
-        {t('logicRules.prepareHint')}
-      </Typography.Text>
-
-      <Space style={{ marginBottom: 8 }} wrap>
-        <Typography.Title level={5} style={{ margin: 0 }}>
-          {t('logicRules.conflictsTitle')}
-        </Typography.Title>
-        {conflicts.length
-          ? <Tag color="error">{conflicts.length}</Tag>
-          : <Tag color="success">{t('logicRules.conflictNone')}</Tag>}
-      </Space>
-      {conflicts.length ? (
-        <>
-          <Table<LogicRuleConflict>
-            size="small"
-            rowKey="ruleId"
-            dataSource={conflicts}
-            pagination={false}
-            style={{ marginBottom: 4 }}
-            columns={[
-              {
-                title: t('logicRules.column.ruleId'),
-                key: 'rule',
-                width: 220,
-                render: (_: unknown, row: LogicRuleConflict) => (
-                  <Space direction="vertical" size={0}>
-                    <Typography.Text code>{row.ruleId}</Typography.Text>
-                    <Typography.Text type="secondary">{row.title}</Typography.Text>
-                  </Space>
-                ),
-              },
-              {
-                title: t('logicRules.column.candidates'),
-                key: 'candidates',
-                render: (_: unknown, row: LogicRuleConflict) => (
-                  <Space direction="vertical" size={4}>
-                    {row.candidates.map((candidate) => (
-                      <Space key={candidate.regulationId} size={6} wrap>
-                        <Typography.Link onClick={() => setConflictTarget(row)}>
-                          {candidate.regulationName}
-                        </Typography.Link>
-                        <Tag>{candidate.action}</Tag>
-                        <Typography.Text type="secondary">{candidate.predicate}</Typography.Text>
-                        {row.selectedRegulationId === candidate.regulationId
-                          ? <Tag color="success">{t('logicRules.chosen')}</Tag>
-                          : (
-                            <Button
-                              size="small"
-                              type="link"
-                              disabled={!canWrite || busy}
-                              onClick={() => void handleSelect(row.ruleId, candidate.regulationId)}
-                            >
-                              {t('logicRules.chooseThis')}
-                            </Button>
-                          )}
-                      </Space>
-                    ))}
-                  </Space>
-                ),
-              },
-              {
-                title: t('logicRules.column.status'),
-                key: 'status',
-                width: 150,
-                render: (_: unknown, row: LogicRuleConflict) => (
-                  row.resolved
-                    ? <Tag color="success">{t('logicRules.resolved')}</Tag>
-                    : (
-                      <Space direction="vertical" size={0}>
-                        <Tag color="warning">{t('logicRules.unresolved')}</Tag>
-                        {row.staleReason ? (
-                          <Typography.Text type="secondary">
-                            {t('logicRules.staleReason', { reason: row.staleReason })}
-                          </Typography.Text>
-                        ) : null}
-                      </Space>
-                    )
-                ),
-              },
-            ]}
-          />
-          <Typography.Text type="secondary" style={{ display: 'block', marginBottom: 16 }}>
-            {t('logicRules.selectionHint')}
-          </Typography.Text>
-        </>
-      ) : (
-        <Typography.Text type="secondary" style={{ display: 'block', marginBottom: 16 }}>
-          {t('logicRules.conflictNoneHint')}
-        </Typography.Text>
-      )}
-
-      <Typography.Title level={5}>{t('logicRules.releaseHistory')}</Typography.Title>
-      <Table<LogicReleaseHistoryRow>
-        size="small"
-        rowKey="id"
-        loading={loading}
-        dataSource={state?.releaseHistory ?? []}
-        columns={historyColumns}
-        pagination={false}
         style={{ marginBottom: 16 }}
-        locale={{ emptyText: t('logicRules.empty') }}
+        items={[{
+          key: 'conflicts',
+          label: (
+            <Space size={8} wrap>
+              <Typography.Text strong>{t('logicRules.conflictsTitle')}</Typography.Text>
+              {conflicts.length
+                ? <Tag color="error">{conflicts.length}</Tag>
+                : <Tag color="success">{t('logicRules.conflictNone')}</Tag>}
+            </Space>
+          ),
+          children: conflicts.length ? (
+            <>
+              <Table<LogicRuleConflict>
+                size="small"
+                rowKey="ruleId"
+                dataSource={conflicts}
+                pagination={false}
+                style={{ marginBottom: 4 }}
+                columns={[
+                  {
+                    title: t('logicRules.column.ruleId'),
+                    key: 'rule',
+                    width: 220,
+                    render: (_: unknown, row: LogicRuleConflict) => (
+                      <Space direction="vertical" size={0}>
+                        <Typography.Text code>{row.ruleId}</Typography.Text>
+                        <Typography.Text type="secondary">{row.title}</Typography.Text>
+                      </Space>
+                    ),
+                  },
+                  {
+                    title: t('logicRules.column.candidates'),
+                    key: 'candidates',
+                    render: (_: unknown, row: LogicRuleConflict) => (
+                      <Space direction="vertical" size={4}>
+                        {row.candidates.map((candidate) => (
+                          <Space key={candidate.regulationId} size={6} wrap>
+                            <Typography.Link onClick={() => setConflictTarget(row)}>
+                              {candidate.regulationName}
+                            </Typography.Link>
+                            <Tag>{candidate.action}</Tag>
+                            <Typography.Text type="secondary">{candidate.predicate}</Typography.Text>
+                            {row.selectedRegulationId === candidate.regulationId
+                              ? <Tag color="success">{t('logicRules.chosen')}</Tag>
+                              : (
+                                <Button
+                                  size="small"
+                                  type="link"
+                                  disabled={!canWrite || busy}
+                                  onClick={() => void handleSelect(row.ruleId, candidate.regulationId)}
+                                >
+                                  {t('logicRules.chooseThis')}
+                                </Button>
+                              )}
+                          </Space>
+                        ))}
+                      </Space>
+                    ),
+                  },
+                  {
+                    title: t('logicRules.column.status'),
+                    key: 'status',
+                    width: 150,
+                    render: (_: unknown, row: LogicRuleConflict) => (
+                      row.resolved
+                        ? <Tag color="success">{t('logicRules.resolved')}</Tag>
+                        : (
+                          <Space direction="vertical" size={0}>
+                            <Tag color="warning">{t('logicRules.unresolved')}</Tag>
+                            {row.staleReason ? (
+                              <Typography.Text type="secondary">
+                                {t('logicRules.staleReason', { reason: row.staleReason })}
+                              </Typography.Text>
+                            ) : null}
+                          </Space>
+                        )
+                    ),
+                  },
+                ]}
+              />
+              <Typography.Text type="secondary" style={{ display: 'block', marginBottom: 16 }}>
+                {t('logicRules.selectionHint')}
+              </Typography.Text>
+            </>
+          ) : (
+            <Typography.Text type="secondary" style={{ display: 'block', marginBottom: 16 }}>
+              {t('logicRules.conflictNoneHint')}
+            </Typography.Text>
+          ),
+        }]}
       />
 
-      <Space style={{ marginTop: 8, marginBottom: 8 }} wrap>
-        <Typography.Title level={5} style={{ margin: 0 }}>
-          {t('logicRules.rulesTitle')}
-        </Typography.Title>
-        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-          {t('logicRules.detailHint')}
-        </Typography.Text>
-        <Segmented
-          size="small"
-          value={ruleStatusFilter}
-          onChange={(value) => setRuleStatusFilter(value as 'all' | 'published' | 'draft')}
-          options={[
-            { value: 'all', label: t('logicRules.filterAll', { count: rules.length }) },
-            { value: 'published', label: t('logicRules.filterPublished', { count: publishedRules.length }) },
-            { value: 'draft', label: t('logicRules.filterDraft', { count: draftRules.length }) },
-          ]}
-        />
-      </Space>
-      <Table<LogicFlatRule>
+      <Collapse
         size="small"
-        rowKey={(row) => `${row.regulationId}:${row.ruleId}`}
-        loading={loading}
-        // 草稿行整行淡化：扫一眼就知道哪些还没进执行
-        onRow={(row) => (
-          row.published
-            ? {}
-            : { style: { background: 'rgba(0,0,0,0.02)', color: 'rgba(0,0,0,0.45)' } }
-        )}
-        dataSource={visibleRules}
-        columns={ruleColumns}
-        // 分页 + 可切换每页条数：43 条还好，几百条时一屏到底没法用（也没法定位到某条）
-        pagination={{
-          defaultPageSize: 20,
-          pageSizeOptions: [20, 50, 100],
-          showSizeChanger: true,
-          showTotal: (total) => t('logicRules.totalRules', { count: total }),
-        }}
-        scroll={{ x: 1400 }}
-        locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('logicRules.empty')} /> }}
+        style={{ marginTop: 16 }}
+        items={[{
+          key: 'effective-rules',
+          label: (
+            <Space size={8} wrap>
+              <Typography.Text strong>{t('logicRules.rulesTitle')}</Typography.Text>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                {t('logicRules.effectiveOnlyHint', { count: effectiveRows.length })}
+              </Typography.Text>
+            </Space>
+          ),
+          children: (
+            <Space direction="vertical" size={8} style={{ width: '100%' }}>
+              <Space wrap>
+                <Input
+                  allowClear
+                  prefix={<SearchOutlined />}
+                  style={{ width: 280 }}
+                  placeholder={t('logicRules.ruleSearchPlaceholder')}
+                  value={ruleKeyword}
+                  onChange={(event) => setRuleKeyword(event.target.value)}
+                />
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  {t('logicRules.detailHint')}
+                </Typography.Text>
+              </Space>
+              <Table<LogicFlatRule>
+                size="small"
+                rowKey={(row) => `${row.regulationId}:${row.ruleId}`}
+                loading={loading}
+                dataSource={searchedRules}
+                columns={ruleColumns}
+                pagination={{
+                  defaultPageSize: 20,
+                  pageSizeOptions: [20, 50, 100],
+                  showSizeChanger: true,
+                  showTotal: (total) => t('logicRules.totalRules', { count: total }),
+                }}
+                scroll={{ x: 1400 }}
+                locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('logicRules.empty')} /> }}
+              />
+            </Space>
+          ),
+        }]}
       />
+
+      <Modal
+        open={publishOpen}
+        onCancel={() => { if (!publishBusy) setPublishOpen(false); }}
+        width={760}
+        title={t('logicRules.publishModalTitle')}
+        okText={t('logicRules.publishConfirm')}
+        cancelText={t('common.cancel')}
+        confirmLoading={publishBusy}
+        okButtonProps={{ disabled: !canWrite || !scope }}
+        onOk={() => void confirmPublish()}
+      >
+        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+          <Alert type="info" showIcon message={t('logicRules.publishModalHint')} />
+          <Table<LogicRuleSource>
+            size="small"
+            rowKey="regulationId"
+            dataSource={publishDraft}
+            columns={sourceColumns}
+            pagination={false}
+            locale={{ emptyText: t('logicRules.empty') }}
+          />
+          {preview && !preview.unchanged ? (
+            <Typography.Text type="secondary">
+              {t('logicRules.publishModalPreview', {
+                current: preview.ruleCountCurrent,
+                next: preview.ruleCountNext,
+              })}
+            </Typography.Text>
+          ) : null}
+          {conflicts.length ? (
+            <Alert
+              type="warning"
+              showIcon
+              message={t('logicRules.publishModalConflict', { count: conflicts.length })}
+            />
+          ) : null}
+        </Space>
+      </Modal>
 
       <Modal
         open={previewOpen}
@@ -686,12 +724,6 @@ export default function LogicRulesTab({ kbId, scope, canWrite = false }: Props) 
           </Space>
         ) : null}
       </Modal>
-
-      <LogicReleaseContentDrawer
-        open={releaseViewOpen}
-        onClose={() => setReleaseViewOpen(false)}
-        releaseId={releaseViewId}
-      />
 
       <LogicConflictDrawer
         open={conflictTarget !== null}

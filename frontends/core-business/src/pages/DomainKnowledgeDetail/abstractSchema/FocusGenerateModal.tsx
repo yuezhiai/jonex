@@ -24,6 +24,7 @@ import {
 } from '@/api/abstractSchema';
 import { buildNeighborGroups } from './focusModel';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 const { Text, Paragraph } = Typography;
 
 interface Props {
@@ -85,12 +86,12 @@ export default function FocusGenerateModal({
       setPreview(data);
       setSeeds(data.seeds);
       setStep('confirm');
-    } catch (e: any) {
+    } catch (e) {
       // 留窗改词：一律优先透出服务端 message —— 文案按请求语言（X-Lang，共享请求层
       // 自动注入）在服务端渲染，比本地文案更精确。同为 1001 的两支（「没有解析出
       // 相关实体」focus_empty 与「没有任何已生成 schema 的数据源」no_source_schema）
       // 靠它区分；按 1001 特判会把后者误显示成前者。服务端没给 message 才回落地兜底。
-      setParseError(e?.message || t('abstractSchema.focus.parseFailed'));
+      setParseError(getErrorMessage(e, t('abstractSchema.focus.parseFailed')));
     } finally {
       setParsing(false);
     }

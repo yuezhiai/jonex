@@ -11,6 +11,7 @@ import {
 import { EFFECT_TAGS, LEVEL_TAGS, tagFor } from './governanceModel';
 import PolicyModal, { type GovernancePolicyForm } from './PolicyModal';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 interface Props {
   kbId: string;
   canWrite?: boolean;
@@ -37,8 +38,8 @@ export default function PoliciesView({ kbId, canWrite = false }: Props) {
     setError('');
     try {
       setItems((await listGovernancePolicies(kbId)).items);
-    } catch (e: any) {
-      setError(e?.message || t('domainKnowledge.governance.loadFailed'));
+    } catch (e) {
+      setError(getErrorMessage(e, t('domainKnowledge.governance.loadFailed')));
     } finally {
       setLoading(false);
     }
@@ -58,8 +59,8 @@ export default function PoliciesView({ kbId, canWrite = false }: Props) {
       }
       close();
       await load();
-    } catch (e: any) {
-      message.error(e?.message || t('domainKnowledge.governance.saveFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('domainKnowledge.governance.saveFailed')));
     } finally {
       setSubmitting(false);
     }
@@ -70,8 +71,8 @@ export default function PoliciesView({ kbId, canWrite = false }: Props) {
     try {
       await deleteGovernancePolicy(kbId, row.id);
       await load();
-    } catch (e: any) {
-      message.error(e?.message || t('domainKnowledge.governance.deleteFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('domainKnowledge.governance.deleteFailed')));
     } finally {
       setDeletingId(null);
     }

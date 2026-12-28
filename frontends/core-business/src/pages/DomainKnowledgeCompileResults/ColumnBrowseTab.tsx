@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button, message } from 'antd';
+import { getErrorMessage } from '@jonex/shared-lib';
 import type {
   OntologyInstanceSummary,
   OntologyInstanceRow,
@@ -225,8 +226,8 @@ function TypeColumn({
       .then((res) => {
         if (mounted) setItems(res.items);
       })
-      .catch((err: any) => {
-        if (mounted) setError(err?.message || t('common.loadFailed'));
+      .catch((err: unknown) => {
+        if (mounted) setError(getErrorMessage(err, t('common.loadFailed')));
       })
       .finally(() => {
         if (mounted) setLoading(false);
@@ -337,8 +338,8 @@ function InstancesColumn({
         pageRef.current = p;
         setItems((prev) => (append ? [...prev, ...res.items] : res.items));
         setTotal(res.total);
-      } catch (err: any) {
-        setError(err?.message || t('common.loadFailed'));
+      } catch (err) {
+        setError(getErrorMessage(err, t('common.loadFailed')));
       } finally {
         setLoading(false);
         setLoadingMore(false);
@@ -471,8 +472,8 @@ function NeighborsColumn({
         setNodes(res.nodes || []);
         setDegraded(!!res.degraded);
       })
-      .catch((err: any) => {
-        if (mounted) setError(err?.message || t('common.loadFailed'));
+      .catch((err: unknown) => {
+        if (mounted) setError(getErrorMessage(err, t('common.loadFailed')));
       })
       .finally(() => {
         if (mounted) setLoading(false);

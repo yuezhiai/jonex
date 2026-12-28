@@ -344,17 +344,23 @@ export function buildGraphOption(built: BuiltGraph, hiddenTypes: string[] = []):
     // 应用层拦不住（6.1.0 是当前最新版，无补丁可升）。好在那一击的终态——画布空、
     // 图例全灰——本来就是「一个类型都不显示」该有的样子，再点任一图例或刷新即恢复。
     // 若日后不愿留这条 console 报错，删掉整块 thumbnail 配置即可。
-    thumbnail: {
-      show: true,
-      width: '15%',
-      height: '15%',
-      right: 12,
-      bottom: 12,
-      windowStyle: {
-        color: 'rgba(140, 212, 250, 0.5)',
-        borderColor: 'rgba(30, 64, 175, 0.7)',
-        opacity: 1,
-      },
-    },
+    // 空图不给缩略图：空数据集上 ECharts 6.1 的 thumbnail 会走到
+    // matrixInvert → null → matrixCopy(null[0]) 崩溃（见上面那条注释）。
+    ...(built.nodes.length
+      ? {
+          thumbnail: {
+            show: true,
+            width: '15%',
+            height: '15%',
+            right: 12,
+            bottom: 12,
+            windowStyle: {
+              color: 'rgba(140, 212, 250, 0.5)',
+              borderColor: 'rgba(30, 64, 175, 0.7)',
+              opacity: 1,
+            },
+          },
+        }
+      : {}),
   };
 }

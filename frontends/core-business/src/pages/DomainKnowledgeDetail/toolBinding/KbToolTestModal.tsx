@@ -5,6 +5,7 @@ import { Alert, Button, Descriptions, Input, Modal, Tag, Typography } from 'antd
 import type { KbTool, KbToolRunResult } from '@/types/domainKnowledge';
 import { testKbTool } from '@/api/kbTool';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 interface Props {
   open: boolean;
   tool: KbTool | null;
@@ -58,9 +59,9 @@ export default function KbToolTestModal({ open, tool, onClose }: Props) {
     setRunning(true);
     try {
       setResult(await testKbTool(tool.id, args));
-    } catch (e: any) {
+    } catch (e) {
       setResult(null);
-      setRequestError(e?.message || t('common.operationFailed'));
+      setRequestError(getErrorMessage(e, t('common.operationFailed')));
     } finally {
       setRunning(false);
     }

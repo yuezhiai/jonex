@@ -2,7 +2,7 @@
  * KB 级 schema 生命周期面板的组件级回归（jsdom + RTL）。
  *
  * 钉住容易静默坏掉的三点：
- * - 新鲜度徽标与影响面必须显式（outdated / manual_edited 不能静默）；
+ * - 新鲜度徽标与影响面必须可查（outdated 显式展示，manual_edited 悬浮展示）；
  * - 「重新编译 / 确认重新编译」一律显式 `force: true`（默认 false 的短路会把
  *   outdated 标记留着不动），成功后刷新自身状态并回调 `onChanged`；
  * - `canWrite=false` 时两个动作都不可点。
@@ -216,12 +216,25 @@ describe('SchemaLifecyclePanel', () => {
     expect(recompile.getAttribute('title')).toBe('domainSpace.noManagePermission');
   });
 
-  it('manual_edited：显示人工编辑提示且禁用重新编译', async () => {
+  it('manual_edited：提示收进人工编辑标签后的信息图标，悬浮才展示且禁用重新编译', async () => {
     statusMock.mockResolvedValue({ ...STATUS, freshness: 'manual_edited', stale_doc_types: [] });
     render(<SchemaLifecyclePanel kbId="kb1" canWrite onChanged={() => {}} />);
 
     expect(await screen.findByText('compile.lifecycle.manualEdited')).toBeTruthy();
-    expect(screen.getByText('compile.lifecycle.manualHint')).toBeTruthy();
+    // 提示区域已移除，未悬浮时不直接铺在页面上。
+    expect(screen.queryByText('compile.lifecycle.manualHint')).toBeNull();
+
+    const info = screen.getByLabelText('manual-edit-info');
+    fireEvent.mouseEnter(info);
+    expect(await screen.findByText('compile.lifecycle.manualHint')).toBeTruthy();
+    const tip = document.querySelector('.compile-overview-manual-tip') as HTMLElement;
+    const metrics = tip.querySelector('.compile-overview-manual-tip-metrics') as HTMLElement;
+    expect(metrics).toBeTruthy();
+    expect(metrics.querySelectorAll('span')).toHaveLength(3);
+    expect(tip.textContent).toContain('compile.lifecycle.activeAlignments2');
+    expect(tip.textContent).toContain('compile.lifecycle.staleDocTypes1');
+    expect(tip.textContent).toContain('compile.lifecycle.affectedMapsTo2');
+
     const recompile = screen.getByRole('button', { name: 'compile.lifecycle.recompile' });
     expect((recompile as HTMLButtonElement).disabled).toBe(true);
     expect(recompile.getAttribute('title')).toBe('compile.lifecycle.manualHint');
@@ -433,7 +446,7 @@ describe('SchemaLifecyclePanel', () => {
     });
   });
 
-  it('状态接口 reject：组件不崩（无状态渲染）且留 console.warn 痕迹', async () => {
+  it('状态接口 reject：组件不崩（展示错误与重试）且留 console.warn 痕迹', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     statusMock.mockRejectedValue(new Error('boom'));
 
@@ -442,7 +455,28 @@ describe('SchemaLifecyclePanel', () => {
     );
 
     await waitFor(() => expect(warn).toHaveBeenCalled());
-    expect(container.querySelector('button')).toBeNull();
+    expect(await screen.findByText('加载编译状态失败')).toBeTruthy();
+    expect(container.querySelector('button')).toBeTruthy();
+  });
+
+  it('已有状态后刷新失败：保留旧状态并同时展示错误与重试', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { container, rerender } = render(
+      <SchemaLifecyclePanel kbId="kb1" canWrite onChanged={() => {}} />,
+    );
+    expect(await screen.findByText('compile.lifecycle.outdated')).toBeTruthy();
+
+    statusMock.mockRejectedValueOnce(new Error('refresh boom'));
+    rerender(<SchemaLifecyclePanel kbId="kb1" canWrite refreshKey={1} onChanged={() => {}} />);
+
+    await waitFor(() => expect(warn).toHaveBeenCalled());
+    expect(
+      await screen.findByText('刷新编译状态失败，当前展示的是上一次结果'),
+    ).toBeTruthy();
+    expect(screen.getByText('refresh boom')).toBeTruthy();
+    // 旧状态仍保留，不因抖动清空面板。
+    expect(screen.getByText('compile.lifecycle.outdated')).toBeTruthy();
+    expect(container.querySelector('button')).toBeTruthy();
   });
 
   it('running 期间重复点击只发一次重编译请求', async () => {
@@ -497,5 +531,148 @@ describe('SchemaLifecyclePanel', () => {
     const reseed = await screen.findByRole('button', { name: 'compile.lifecycle.reseed' });
     expect((reseed as HTMLButtonElement).disabled).toBe(true);
     expect(reseed.getAttribute('title')).toBe('compile.lifecycle.templateMissing');
+  });
+
+  it('切库后旧 KB 的重编译响应晚到：不重拉旧 KB、不回调 onChanged、不复位新 KB 运行态', async () => {
+    let resolveRecompile!: (v: unknown) => void;
+    const successSpy = vi.spyOn(message, 'success').mockImplementation((() => undefined) as never);
+    recompileMock.mockImplementation(
+      () => new Promise((resolve) => {
+        resolveRecompile = resolve;
+      }),
+    );
+    statusMock.mockImplementation((id: string) =>
+      Promise.resolve(
+        id === 'kb1'
+          ? STATUS
+          : { ...STATUS, freshness: 'seeded', template_scenario_id: null, stale_doc_types: [] },
+      ),
+    );
+    const onChanged = vi.fn();
+
+    const { rerender } = render(
+      <SchemaLifecyclePanel kbId="kb1" canWrite onChanged={onChanged} />,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: 'compile.lifecycle.recompile' }));
+    await waitFor(() =>
+      expect(recompileMock).toHaveBeenCalledWith('kb1', {
+        force: true,
+        applyToDocuments: false,
+      }),
+    );
+
+    rerender(<SchemaLifecyclePanel kbId="kb2" canWrite onChanged={onChanged} />);
+    expect(await screen.findByText('compile.lifecycle.seeded')).toBeTruthy();
+    expect(statusMock.mock.calls.map((c) => c[0])).toEqual(['kb1', 'kb2']);
+
+    await act(async () => {
+      resolveRecompile({
+        schema_saved: true,
+        schema_version: 4,
+        unchanged: false,
+        documents_matched: 0,
+        documents_queued: 0,
+      });
+    });
+
+    expect(successSpy).not.toHaveBeenCalled();
+    expect(onChanged).not.toHaveBeenCalled();
+    expect(statusMock.mock.calls.map((c) => c[0])).toEqual(['kb1', 'kb2']);
+    expect(screen.getByText('compile.lifecycle.seeded')).toBeTruthy();
+    // 切库时在途标记已复位：新 KB 的重编译按钮可再次点击。
+    const recompileBtn = screen.getByText('compile.lifecycle.recompile').closest('button')!;
+    expect(recompileBtn.className).not.toContain('ant-btn-loading');
+    expect((recompileBtn as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('切库后旧 KB 的重编译失败晚到：不弹错误提示、不污染新 KB', async () => {
+    let rejectRecompile!: (e: unknown) => void;
+    const errorSpy = vi.spyOn(message, 'error').mockImplementation((() => undefined) as never);
+    recompileMock.mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectRecompile = reject;
+        }),
+    );
+    statusMock.mockImplementation((id: string) =>
+      Promise.resolve(
+        id === 'kb1'
+          ? STATUS
+          : { ...STATUS, freshness: 'seeded', template_scenario_id: null, stale_doc_types: [] },
+      ),
+    );
+    const onChanged = vi.fn();
+
+    const { rerender } = render(
+      <SchemaLifecyclePanel kbId="kb1" canWrite onChanged={onChanged} />,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: 'compile.lifecycle.recompile' }));
+    await waitFor(() => expect(recompileMock).toHaveBeenCalledTimes(1));
+
+    rerender(<SchemaLifecyclePanel kbId="kb2" canWrite onChanged={onChanged} />);
+    expect(await screen.findByText('compile.lifecycle.seeded')).toBeTruthy();
+
+    await act(async () => {
+      rejectRecompile(new Error('旧 KB 失败'));
+    });
+
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(onChanged).not.toHaveBeenCalled();
+    expect(screen.getByText('compile.lifecycle.seeded')).toBeTruthy();
+  });
+
+  it('切库后旧 KB 的重置响应晚到：只按旧 KB/旧模板调用一次，新 KB 重置仍用新模板', async () => {
+    let resolveReseed!: (v: unknown) => void;
+    const successSpy = vi.spyOn(message, 'success').mockImplementation((() => undefined) as never);
+    reseedMock
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveReseed = resolve;
+        }),
+      )
+      .mockResolvedValue({});
+    statusMock.mockImplementation((id: string) =>
+      Promise.resolve(
+        id === 'kb1'
+          ? STATUS
+          : {
+              ...STATUS,
+              freshness: 'seeded',
+              template_scenario_id: 's2',
+              template_domain_id: 'd2',
+              stale_doc_types: [],
+            },
+      ),
+    );
+    const onChanged = vi.fn();
+
+    const { rerender } = render(
+      <SchemaLifecyclePanel kbId="kb1" canWrite onChanged={onChanged} />,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: 'compile.lifecycle.reseed' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'common.confirm' }));
+    await waitFor(() =>
+      expect(reseedMock).toHaveBeenCalledWith('kb1', 's1', 'd1', false),
+    );
+
+    rerender(<SchemaLifecyclePanel kbId="kb2" canWrite onChanged={onChanged} />);
+    expect(await screen.findByText('compile.lifecycle.seeded')).toBeTruthy();
+
+    await act(async () => {
+      resolveReseed({});
+    });
+
+    expect(reseedMock).toHaveBeenCalledTimes(1);
+    expect(successSpy).not.toHaveBeenCalled();
+    expect(onChanged).not.toHaveBeenCalled();
+    expect(statusMock.mock.calls.map((c) => c[0])).toEqual(['kb1', 'kb2']);
+    expect(screen.getByText('compile.lifecycle.seeded')).toBeTruthy();
+
+    // 新 KB 的重置必须使用新 KB 的模板，而不是旧 KB 的 s1。
+    fireEvent.click(screen.getByRole('button', { name: 'compile.lifecycle.reseed' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'common.confirm' }));
+    await waitFor(() =>
+      expect(reseedMock).toHaveBeenLastCalledWith('kb2', 's2', 'd2', false),
+    );
   });
 });

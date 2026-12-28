@@ -6,6 +6,7 @@ import DocumentQualityBadge from '@/components/DocumentQualityBadge';
 import { getDocumentQualityReport } from '@/api/domainKnowledge';
 import type { DocumentQualityReport, QualityVerdict } from '@/types/domainKnowledge';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 interface DocumentQualityCardProps {
   kbId: string;
   docId: string;
@@ -62,8 +63,8 @@ export default function DocumentQualityCard({
     setError(null);
     getDocumentQualityReport(kbId, docId)
       .then((result) => setData(result))
-      .catch((err: any) =>
-        setError(err?.message || t('domainKnowledge.quality.loadFailed')),
+      .catch((err: unknown) =>
+        setError(getErrorMessage(err, t('domainKnowledge.quality.loadFailed'))),
       )
       .finally(() => setLoading(false));
   }, [kbId, docId, t]);

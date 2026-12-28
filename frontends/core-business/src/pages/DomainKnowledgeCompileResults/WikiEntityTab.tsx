@@ -8,6 +8,7 @@ import type { WikiEntityRow } from '@/types/domainKnowledge';
 import { useTranslation } from 'react-i18next';
 import { getWikiEntities } from '@/api/domainKnowledge';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 const PAGE_SIZE = 10;
 
 interface WikiEntityTabProps {
@@ -38,8 +39,8 @@ export default function WikiEntityTab({ kbId, title: propTitle }: WikiEntityTabP
           });
           setRows(res.list);
           setTotal(res.pagination.total);
-        } catch (err: any) {
-          message.error(err?.message || t('common.loadFailed'));
+        } catch (err) {
+          message.error(getErrorMessage(err, t('common.loadFailed')));
         } finally {
           setLoading(false);
         }

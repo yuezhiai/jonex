@@ -202,3 +202,19 @@
 .rule-editor-alert {
   margin-top: 10px;
 }
+
+.rule-editor-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding-bottom: 16px;
+}
+
+.rule-editor-actions {
+  flex: 0 0 auto;
+  display: flex;
+  justify-content: flex-end;
+  padding: 12px 0;
+  border-top: 1px solid var(--yx-border-light, #e5e7eb);
+  background: var(--yx-bg-card, #fff);
+}

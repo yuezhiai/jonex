@@ -27,7 +27,7 @@ import {
   CheckCircleOutlined,
 } from '@ant-design/icons';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
-import { PageContent, PageHeader } from '@jonex/shared-lib';
+import { PageContent, PageHeader, getErrorMessage } from '@jonex/shared-lib';
 import { useStore } from '@/store';
 import type {
   DomainKnowledgeDetail as DomainKnowledgeDetailType,
@@ -52,7 +52,7 @@ import {
   getOntologyStatistics,
   getDomainKnowledgePermissions,
   saveDomainKnowledgePermissions,
-  getWikiContents,
+  getWikiContentsStats,
   type ParserConfigItem,
 } from '@/api/domainKnowledge';
 import { isLlmWikiType } from '@/utils/kbType';
@@ -200,7 +200,7 @@ const DomainKnowledgeDetail = function DomainKnowledgeDetail() {
   const location = useLocation();
   const { global } = useStore();
   const currentSpaceId = global.currentSpaceId;
-  const [activeTab, setActiveTab] = useState(() => new URLSearchParams(location.search).get('tab') === 'compile' ? 'compile' : 'datasource');
+  const [activeTab, setActiveTab] = useState(() => new URLSearchParams(location.search).get('tab') || 'datasource');
   /** 「编译 schema」页签内的视图档：知识库级（编辑）/ 全部数据源（只读多源） */
   const [schemaMode, setSchemaMode] = useState<'kb' | 'all'>('kb');
   const dsStatusLabel = (status: string) => {
@@ -261,7 +261,7 @@ const DomainKnowledgeDetail = function DomainKnowledgeDetail() {
     setDataSourcesLoading(true);
     getDomainKnowledgeDataSources(id, t)
       .then(setDataSources)
-      .catch((err: any) => message.error(err?.message || t('domainKnowledge.fetchDataSourcesFailed')))
+      .catch((err: unknown) => message.error(getErrorMessage(err, t('domainKnowledge.fetchDataSourcesFailed'))))
       .finally(() => setDataSourcesLoading(false));
   }, [id, t]);
 
@@ -287,7 +287,7 @@ const DomainKnowledgeDetail = function DomainKnowledgeDetail() {
     setPermissionLoading(true);
     getDomainKnowledgePermissions(id, permissionKeyword || undefined)
       .then((data) => setPermissionMembers(data.members))
-      .catch((err: any) => message.error(err?.message || t('domainKnowledge.fetchPermissionMembersFailed')))
+      .catch((err: unknown) => message.error(getErrorMessage(err, t('domainKnowledge.fetchPermissionMembersFailed'))))
       .finally(() => setPermissionLoading(false));
   }, [id, permissionKeyword, t]);
 
@@ -339,8 +339,8 @@ const DomainKnowledgeDetail = function DomainKnowledgeDetail() {
         })),
       });
       message.success(t('domainKnowledge.savePermissionSuccess'));
-    } catch (err: any) {
-      message.error(err?.message || t('domainKnowledge.savePermissionFailed'));
+    } catch (err) {
+      message.error(getErrorMessage(err, t('domainKnowledge.savePermissionFailed')));
     } finally {
       setPermissionSaving(false);
     }
@@ -355,7 +355,7 @@ const DomainKnowledgeDetail = function DomainKnowledgeDetail() {
     // [jonex] 设置页需要页头实体/关系徽标，带 with_stats 拉取跨容器全图统计（可接受多等 ~2.6s）。
     getDomainKnowledgeDetail(id, { withStats: true })
       .then(setDetail)
-      .catch((err: any) => message.error(err?.message || t('domainKnowledge.fetchDetailFailed')))
+      .catch((err: unknown) => message.error(getErrorMessage(err, t('domainKnowledge.fetchDetailFailed'))))
       .finally(() => setDetailLoading(false));
   }, [id, t]);
 
@@ -367,14 +367,9 @@ const DomainKnowledgeDetail = function DomainKnowledgeDetail() {
       setWikiStats(null);
       return;
     }
-    getWikiContents(id, '')
-      .then((res) =>
-        setWikiStats({
-          summaries: res.summaries?.length ?? 0,
-          concepts: res.concepts?.length ?? 0,
-          entities: res.entities?.length ?? 0,
-        }),
-      )
+    // [perf] 页头标签只要三个数字：走 view=counts，避免为计数拉整棵页面树。
+    getWikiContentsStats(id)
+      .then((stats) => setWikiStats(stats))
       .catch(() => setWikiStats(null));
   }, [id, detail?.kbType]);
 
@@ -389,7 +384,7 @@ const DomainKnowledgeDetail = function DomainKnowledgeDetail() {
           setDataSourcesLoading(true);
           getDomainKnowledgeDataSources(id, t)
             .then(setDataSources)
-            .catch((err: any) => message.error(err?.message || t('domainKnowledge.fetchDataSourcesFailed')))
+            .catch((err: unknown) => message.error(getErrorMessage(err, t('domainKnowledge.fetchDataSourcesFailed'))))
             .finally(() => setDataSourcesLoading(false));
           break;
 
@@ -401,7 +396,7 @@ const DomainKnowledgeDetail = function DomainKnowledgeDetail() {
               setOntologySummaries(entityTypes.items);
               setRelationSummaries(relationTypes.items);
             })
-            .catch((err: any) => message.error(err?.message || t('domainKnowledge.fetchResultDataFailed')))
+            .catch((err: unknown) => message.error(getErrorMessage(err, t('domainKnowledge.fetchResultDataFailed'))))
             .finally(() => setResultLoading(false));
           break;
 
@@ -409,7 +404,7 @@ const DomainKnowledgeDetail = function DomainKnowledgeDetail() {
           setActionLoading(true);
           getDomainKnowledgeActionRules(id)
             .then(setActionRules)
-            .catch((err: any) => message.error(err?.message || t('domainKnowledge.fetchActionRulesFailed')))
+            .catch((err: unknown) => message.error(getErrorMessage(err, t('domainKnowledge.fetchActionRulesFailed'))))
             .finally(() => setActionLoading(false));
           break;
 
@@ -417,7 +412,7 @@ const DomainKnowledgeDetail = function DomainKnowledgeDetail() {
           setPermissionLoading(true);
           getDomainKnowledgePermissions(id)
             .then((data) => setPermissionMembers(data.members))
-            .catch((err: any) => message.error(err?.message || t('domainKnowledge.fetchPermissionMembersFailed')))
+            .catch((err: unknown) => message.error(getErrorMessage(err, t('domainKnowledge.fetchPermissionMembersFailed'))))
             .finally(() => setPermissionLoading(false));
           break;
       }

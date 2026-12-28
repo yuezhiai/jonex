@@ -4,13 +4,14 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Alert, Button, Empty, Input, Space, Spin, Tag, Tooltip, Tree, Typography } from 'antd';
 import type { TreeDataNode } from 'antd';
-import { SearchOutlined, ReloadOutlined } from '@ant-design/icons';
+import { ApartmentOutlined, ReloadOutlined, SearchOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import type {
   AttributeDataType,
   ConstraintTargetType,
   ConstraintType,
   DefinitionAxiom,
   DefinitionAxiomRef,
+  DefinitionBuiltinObject,
   DefinitionTreeGroup,
   DefinitionTreeNode,
   DeleteImpactResponse,
@@ -43,9 +44,18 @@ export const CARDINALITY_LABELS: Record<RelationCardinality, string> = {
   custom: '自定义',
 };
 
-export const CARDINALITY_OPTIONS = (
-  Object.keys(CARDINALITY_LABELS) as RelationCardinality[]
-).map((value) => ({ value, label: CARDINALITY_LABELS[value] }));
+/** 可选择的基数不含 `custom`（仅保留历史数据的展示映射）。 */
+const CARDINALITY_OPTION_VALUES: RelationCardinality[] = [
+  'one_to_one',
+  'one_to_many',
+  'many_to_one',
+  'many_to_many',
+];
+
+export const CARDINALITY_OPTIONS = CARDINALITY_OPTION_VALUES.map((value) => ({
+  value,
+  label: CARDINALITY_LABELS[value],
+}));
 
 export const CONSTRAINT_TARGET_TYPE_LABELS: Record<ConstraintTargetType, string> = {
   object: '对象',
@@ -175,6 +185,17 @@ export function categoryLabel(value?: string | null): string {
   return '业务实体';
 }
 
+/** 内置技能 / 动作统一展示为 Skill / Action，其它对象用自身名称。 */
+export function objectDisplayName(obj: {
+  code?: string | null;
+  name?: string | null;
+  category?: string | null;
+}): string {
+  if (obj.category === 'skill') return 'Skill';
+  if (obj.category === 'action') return 'Action';
+  return obj.name || obj.code || '';
+}
+
 export function statusLabel(value?: string | null): string {
   if (value === 'active') return '已启用';
   if (value === 'inactive') return '已停用';
@@ -198,7 +219,6 @@ export interface ObjectOption {
   description?: string | null;
   category: ObjectCategory | 'entity';
   is_builtin: boolean;
-  parent_codes: string[];
 }
 
 /** 从树里收集全部对象（业务实体递归 + 内置 Skill / Action），按 code 去重。 */
@@ -213,7 +233,6 @@ export function collectObjectOptions(groups?: DefinitionTreeGroup[]): ObjectOpti
           description: node.description || '',
           category: 'entity',
           is_builtin: !!node.is_builtin,
-          parent_codes: node.parent_codes || [],
         });
       }
       if (node.children?.length) walk(node.children);
@@ -225,12 +244,12 @@ export function collectObjectOptions(groups?: DefinitionTreeGroup[]): ObjectOpti
     } else if (group.kind === 'builtin_object' && group.object) {
       const obj = group.object;
       if (!map.has(obj.code)) {
+        const category = obj.category || (group.key === 'skill' ? 'skill' : 'action');
         map.set(obj.code, {
           code: obj.code,
-          name: obj.name,
-          category: obj.category || (group.key === 'skill' ? 'skill' : 'action'),
+          name: objectDisplayName({ code: obj.code, name: obj.name, category }),
+          category,
           is_builtin: true,
-          parent_codes: obj.parent_codes || [],
         });
       }
     }
@@ -259,6 +278,14 @@ interface DefinitionTreePanelProps {
   onRefresh: () => void;
   title?: string;
   extra?: React.ReactNode;
+  /** 搜索框右侧的快捷操作（如新增对象） */
+  searchExtra?: React.ReactNode;
+  /** 是否在头部显示刷新按钮；对象定义页把刷新入口收掉后传 false */
+  showRefresh?: boolean;
+  /** 业务对象节点的悬浮操作区（如「…」菜单） */
+  renderNodeMore?: (node: DefinitionTreeNode) => React.ReactNode;
+  /** 内置对象节点（Skill / Action）的悬浮操作区 */
+  renderBuiltinNodeMore?: (node: DefinitionBuiltinObject) => React.ReactNode;
 }
 
 interface FlatTreeResult {
@@ -266,25 +293,34 @@ interface FlatTreeResult {
   keyToCode: Record<string, string>;
   allKeys: string[];
   groupKeys: string[];
+  expandableKeys: string[];
 }
 
-function buildTreeData(groups: DefinitionTreeGroup[]): FlatTreeResult {
+function buildTreeData(
+  groups: DefinitionTreeGroup[],
+  renderNodeMore?: (node: DefinitionTreeNode) => React.ReactNode,
+  renderBuiltinNodeMore?: (node: DefinitionBuiltinObject) => React.ReactNode,
+): FlatTreeResult {
   const keyToCode: Record<string, string> = {};
   const allKeys: string[] = [];
   const groupKeys: string[] = [];
+  const expandableKeys: string[] = [];
 
   const renderNodeTitle = (node: DefinitionTreeNode) => (
     <span className="ontology-def-tree-title">
-      <span className="ontology-def-tree-name">{node.name || node.code}</span>
-      <span className="ontology-def-tree-code">{node.code}</span>
-      {(node.parent_codes?.length || 0) > 1 ? (
-        <Tag color="purple" className="ontology-def-tree-tag">
-          多父类
-        </Tag>
-      ) : null}
-      {node.is_builtin ? (
-        <Tag className="ontology-def-tree-tag">内置</Tag>
-      ) : null}
+      <span className="ontology-def-tree-title-content">
+        <Tooltip
+          title={node.name || node.code}
+          placement="topLeft"
+          styles={{ container: { maxWidth: 420, wordBreak: 'break-all' } }}
+        >
+          <span className="ontology-def-tree-name">{node.name || node.code}</span>
+        </Tooltip>
+        {node.is_builtin ? (
+          <Tag className="ontology-def-tree-tag">内置</Tag>
+        ) : null}
+      </span>
+      {renderNodeMore?.(node)}
     </span>
   );
 
@@ -293,6 +329,7 @@ function buildTreeData(groups: DefinitionTreeGroup[]): FlatTreeResult {
       const key = `${parentPath}/${node.code}`;
       keyToCode[key] = node.code;
       allKeys.push(key);
+      if (node.children?.length) expandableKeys.push(key);
       return {
         key,
         title: renderNodeTitle(node),
@@ -300,43 +337,51 @@ function buildTreeData(groups: DefinitionTreeGroup[]): FlatTreeResult {
       };
     });
 
-  const nodes: TreeDataNode[] = groups.map((group) => {
+  const nodes: TreeDataNode[] = [];
+  groups.forEach((group) => {
     const groupKey = `group:${group.key}`;
+    if (group.kind === 'business_tree') {
+      // 业务实体不再包一层分组：顶层对象直接展示，子对象仍可按父类层级展开。
+      nodes.push(...walk(group.nodes || [], groupKey));
+      return;
+    }
     groupKeys.push(groupKey);
     allKeys.push(groupKey);
-    if (group.kind === 'business_tree') {
-      return {
-        key: groupKey,
-        title: (
-          <span className="ontology-def-tree-group">
-            <span>{group.label || '业务实体'}</span>
-            <span className="ontology-def-tree-count">{(group.nodes || []).length}</span>
-          </span>
-        ),
-        selectable: false,
-        children: walk(group.nodes || [], groupKey),
-      };
-    }
     // Skill / Action 本身即内置对象节点：直接可选中，不再包一层分组 + 子对象。
     const obj = group.object;
     const objectKey = groupKey;
+    const builtinCategory = obj.category || (group.key === 'skill' ? 'skill' : 'action');
+    const builtinName = objectDisplayName({
+      code: obj.code,
+      name: obj.name,
+      category: builtinCategory,
+    });
+    const BuiltinIcon = builtinCategory === 'action' ? ThunderboltOutlined : ApartmentOutlined;
     keyToCode[objectKey] = obj.code;
     allKeys.push(objectKey);
-    return {
+    nodes.push({
       key: objectKey,
       isLeaf: true,
       title: (
         <span className="ontology-def-tree-title">
-          <span className="ontology-def-tree-name">{obj.name || group.label || obj.code}</span>
-          <span className="ontology-def-tree-code">{obj.code}</span>
-          <Tag className="ontology-def-tree-tag">内置</Tag>
-          <span className="ontology-def-tree-count">{obj.attribute_count ?? 0} 属性</span>
+          <span className="ontology-def-tree-title-content">
+            <BuiltinIcon className="ontology-def-tree-node-icon" aria-hidden="true" />
+            <Tooltip
+              title={builtinName}
+              placement="topLeft"
+              styles={{ container: { maxWidth: 420, wordBreak: 'break-all' } }}
+            >
+              <span className="ontology-def-tree-name">{builtinName}</span>
+            </Tooltip>
+            <Tag className="ontology-def-tree-tag">内置</Tag>
+          </span>
+          {renderBuiltinNodeMore?.(obj)}
         </span>
       ),
-    };
+    });
   });
 
-  return { nodes, keyToCode, allKeys, groupKeys };
+  return { nodes, keyToCode, allKeys, groupKeys, expandableKeys };
 }
 
 export const DefinitionTreePanel: React.FC<DefinitionTreePanelProps> = ({
@@ -350,6 +395,10 @@ export const DefinitionTreePanel: React.FC<DefinitionTreePanelProps> = ({
   onRefresh,
   title = '对象层级',
   extra,
+  searchExtra,
+  showRefresh = true,
+  renderNodeMore,
+  renderBuiltinNodeMore,
 }) => {
   const [inputValue, setInputValue] = useState(keyword);
   const [expandedKeys, setExpandedKeys] = useState<React.Key[]>([]);
@@ -358,11 +407,15 @@ export const DefinitionTreePanel: React.FC<DefinitionTreePanelProps> = ({
     setInputValue(keyword);
   }, [keyword]);
 
-  const flat = useMemo(() => buildTreeData(tree || []), [tree]);
+  const flat = useMemo(
+    () => buildTreeData(tree || [], renderNodeMore, renderBuiltinNodeMore),
+    [tree, renderNodeMore, renderBuiltinNodeMore],
+  );
 
   useEffect(() => {
-    // 搜索时展开全部命中路径；否则默认展开一级分组
-    setExpandedKeys(keyword ? flat.allKeys : flat.groupKeys);
+    // 搜索时展开全部命中路径；否则默认展开所有带子对象的层级，
+    // 去掉「业务实体」分组后仍能直接看出树形父子关系。
+    setExpandedKeys(keyword ? flat.allKeys : [...flat.expandableKeys, ...flat.groupKeys]);
   }, [flat, keyword]);
 
   const selectedKey = useMemo(() => {
@@ -377,30 +430,35 @@ export const DefinitionTreePanel: React.FC<DefinitionTreePanelProps> = ({
         <Typography.Text strong>{title}</Typography.Text>
         <Space size={4}>
           {extra}
-          <Tooltip title="刷新">
-            <Button
-              type="text"
-              size="small"
-              icon={<ReloadOutlined spin={loading} />}
-              onClick={onRefresh}
-            />
-          </Tooltip>
+          {showRefresh ? (
+            <Tooltip title="刷新">
+              <Button
+                type="text"
+                size="small"
+                icon={<ReloadOutlined spin={loading} />}
+                onClick={onRefresh}
+              />
+            </Tooltip>
+          ) : null}
         </Space>
       </div>
-      <Input
-        allowClear
-        size="small"
-        value={inputValue}
-        prefix={<SearchOutlined />}
-        placeholder="搜索对象名称/编码"
-        onChange={(e) => {
-          const value = e.target.value;
-          setInputValue(value);
-          if (!value) onSearch('');
-        }}
-        onPressEnter={() => onSearch(inputValue.trim())}
-        className="ontology-def-tree-search"
-      />
+      <div className="ontology-def-tree-search-row">
+        <Input
+          allowClear
+          size="small"
+          value={inputValue}
+          prefix={<SearchOutlined />}
+          placeholder="搜索对象名称/编码"
+          onChange={(e) => {
+            const value = e.target.value;
+            setInputValue(value);
+            if (!value) onSearch('');
+          }}
+          onPressEnter={() => onSearch(inputValue.trim())}
+          className="ontology-def-tree-search"
+        />
+        {searchExtra ? <span className="ontology-def-tree-search-extra">{searchExtra}</span> : null}
+      </div>
       {error ? (
         <Alert
           type="error"
@@ -448,18 +506,18 @@ export const DefinitionTreePanel: React.FC<DefinitionTreePanelProps> = ({
 
 export const AXIOM_KIND_LABELS: Record<string, string> = {
   subClassOf: '子类',
-  subPropertyOf: '子属性',
+  disjointWith: '不相交',
   equivalentClass: '等价类',
-  disjointWith: '互斥类',
-  transitive: '传递性',
-  symmetric: '对称性',
-  functional: '单值性',
-  inverseFunctional: '逆单值性',
-  reflexive: '自反性',
-  irreflexive: '非自反性',
-  asymmetric: '非对称性',
+  subPropertyOf: '子属性',
+  transitive: '传递',
+  symmetric: '对称',
+  functional: '函数型',
+  inverseFunctional: '逆函数型',
+  reflexive: '自反',
+  irreflexive: '非自反',
+  asymmetric: '非对称',
   propertyChain: '属性链',
-  datatypeFacet: '数据取值限制',
+  datatypeFacet: '数据类型 facet',
 };
 
 export const AXIOM_FACET_LABELS: Record<string, string> = {
@@ -700,8 +758,14 @@ export const ImpactDetail: React.FC<ImpactDetailProps> = ({ impact, loading, err
         description="所有删除均在同一个事务内完成；确认后无法自动恢复。"
         style={{ marginBottom: 12 }}
       />
+      {impact.target ? (
+        <div style={{ marginBottom: 12 }}>
+          删除目标：{impact.target.name || impact.target.code || '—'}
+          {impact.target.code ? `（${impact.target.code}）` : ''}
+        </div>
+      ) : null}
       {isEmpty ? (
-        <Typography.Text type="secondary">无关联内容会被级联删除或更新。</Typography.Text>
+        <Typography.Text type="secondary">除目标本身外，无关联内容会被级联删除或更新。</Typography.Text>
       ) : (
         <>
           <div className="ontology-def-impact-grid">
@@ -742,7 +806,13 @@ export const ImpactDetail: React.FC<ImpactDetailProps> = ({ impact, loading, err
             )}
             {renderBlock(
               '将更新 · 父类/父属性引用',
-              parentRefs.map((p) => {
+              parentRefs.map((p: any) => {
+                if (p.parent_attribute || p.attribute_code) {
+                  const owner = p.object_code || '';
+                  const attr = p.attribute_code || '';
+                  const parentAttr = p.parent_attribute || p.parent_code || '';
+                  return `${owner}${attr ? `.${attr}` : ''}：父属性 ${parentAttr}`;
+                }
                 if (p.object_code) {
                   return `${p.object_code}${p.parent_code ? `：父类 ${p.parent_code}` : ''}`;
                 }

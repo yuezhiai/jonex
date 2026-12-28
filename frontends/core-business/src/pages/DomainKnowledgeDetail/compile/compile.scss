@@ -71,12 +71,6 @@
   font-size: 12px;
 }
 
-.compile-overview-notice.is-manual {
-  border-top-color: #dbeafe;
-  background: #f5f9ff;
-  color: #1e40af;
-}
-
 .compile-overview-notice-line {
   display: flex;
   align-items: center;
@@ -286,4 +280,49 @@
     border-left: none;
     border-top: 1px solid var(--yx-border-light, #eef2f6);
   }
+}
+
+.compile-overview-freshness {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.compile-overview-freshness .ant-tag {
+  margin-inline-end: 0;
+}
+
+.compile-overview-manual-info {
+  color: var(--yx-text-muted, #8c8c8c);
+  cursor: help;
+  font-size: 13px;
+}
+
+.compile-overview-manual-tip-metrics {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+.compile-overview-manual-tip-metrics strong {
+  margin-left: 2px;
+  font-weight: 600;
+}
+
+.axiom-attribute-option {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  line-height: 1.3;
+}
+
+.axiom-attribute-option-name {
+  font-size: 13px;
+}
+
+.axiom-attribute-option-code {
+  font-size: 11px;
+  color: var(--yx-text-muted, #8a94a6);
 }

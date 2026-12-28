@@ -7,6 +7,7 @@ import { candidateToPermMember, type MemberCandidate, type PermMember, type Spac
 import type { DomainSpace } from '../../types/domainSpace';
 import { getShellContext } from '@jonex/shell-sdk';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 export interface SpacePermissionModalHandle {
   open: (space: DomainSpace) => void;
 }
@@ -63,8 +64,8 @@ const SpacePermissionModal = forwardRef<SpacePermissionModalHandle, SpacePermiss
               };
             });
             setPermMembers(members);
-          } catch (err: any) {
-            message.error(err?.message || t('common.loadFailed'));
+          } catch (err) {
+            message.error(getErrorMessage(err, t('common.loadFailed')));
             setPermMembers([]);
           } finally {
             setPermLoading(false);
@@ -106,7 +107,7 @@ const SpacePermissionModal = forwardRef<SpacePermissionModalHandle, SpacePermiss
         message.success(t('common.saveSuccess'));
         setOpen(false);
         onSaved();
-      } catch (err: any) {
+      } catch (err) {
         message.error(err instanceof Error ? err.message : t('common.saveFailed'));
       } finally {
         setPermSaving(false);

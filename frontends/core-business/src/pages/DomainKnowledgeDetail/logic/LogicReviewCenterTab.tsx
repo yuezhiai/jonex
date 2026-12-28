@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
-  Alert, Button, Empty, Modal, Select, Space, Tabs, Tag, Tooltip, Typography, message,
+  Alert, Button, Empty, Input, Modal, Select, Space, Tabs, Tag, Tooltip, Typography, message,
 } from 'antd';
 import { useTranslation } from 'react-i18next';
 
 import {
   bindLogicDomainPackage,
   getLogicDomainBinding,
+  getLogicKbConstants,
+  saveLogicKbConstants,
   getLogicOntologyEnrichmentConfig,
   type LogicOntologyEnrichmentConfig,
   listLogicDomainPackageVersions,
@@ -56,6 +58,53 @@ export default function LogicReviewCenterTab({ kbId, canWrite = false }: Props) 
   // 不放单份材料的结果抽屉 —— 那里的动作会作用到全库所有批次。
   const [enrichment, setEnrichment] = useState<LogicOntologyEnrichmentConfig | null>(null);
   const [enrichmentOpen, setEnrichmentOpen] = useState(false);
+
+  // 审查常量（KB 自己那份，绑定后不再跟方案版本走）：弹窗里按 JSON 编辑
+  const [constantsOpen, setConstantsOpen] = useState(false);
+  const [constantsText, setConstantsText] = useState('');
+  const [constantsLoading, setConstantsLoading] = useState(false);
+  const [constantsBusy, setConstantsBusy] = useState(false);
+  const [constantsError, setConstantsError] = useState('');
+
+  const openKbConstants = async () => {
+    setConstantsOpen(true);
+    setConstantsLoading(true);
+    setConstantsError('');
+    try {
+      const data = await getLogicKbConstants(kbId);
+      setConstantsText(JSON.stringify(data.constants ?? {}, null, 2));
+    } catch (err) {
+      setConstantsError(errorText(err));
+      setConstantsText('');
+    } finally {
+      setConstantsLoading(false);
+    }
+  };
+
+  const saveKbConstants = async () => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(constantsText);
+    } catch {
+      setConstantsError(t('logicCenter.kbConstantsInvalidJson'));
+      return;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      setConstantsError(t('logicCenter.kbConstantsInvalidJson'));
+      return;
+    }
+    setConstantsBusy(true);
+    setConstantsError('');
+    try {
+      await saveLogicKbConstants(kbId, parsed as Record<string, unknown>);
+      message.success(t('logicCenter.kbConstantsSaved'));
+      setConstantsOpen(false);
+    } catch (err) {
+      setConstantsError(errorText(err));
+    } finally {
+      setConstantsBusy(false);
+    }
+  };
 
   const loadScopes = useCallback(async () => {
     setScopesLoading(true);
@@ -129,16 +178,20 @@ export default function LogicReviewCenterTab({ kbId, canWrite = false }: Props) 
       <Space style={{ marginBottom: 12 }} wrap>
         <Typography.Text type="secondary">{t('logicCenter.domainLabel')}</Typography.Text>
         {binding?.bound ? (
-          <Tag color="blue">{binding.scope}</Tag>
+          <>
+            <Tag color="blue">{binding.name || binding.scope}</Tag>
+            {binding.name && binding.name !== binding.scope ? (
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>{binding.scope}</Typography.Text>
+            ) : null}
+          </>
         ) : (
           <Tag color="red">{t('logicCenter.domainUnbound')}</Tag>
         )}
-        <Typography.Text type="secondary">{t('logicCenter.packageLabel')}</Typography.Text>
         {binding?.bound ? (
-          <Tag>v{binding.packageVersion ?? '-'}</Tag>
-        ) : (
-          <Tag>-</Tag>
-        )}
+          <Button size="small" disabled={!canWrite} onClick={() => void openKbConstants()}>
+            {t('logicCenter.kbConstants')}
+          </Button>
+        ) : null}
         {binding?.bound && binding.templateDomainId ? (
           <>
             <Typography.Text type="secondary">{t('logicCenter.templateLabel')}</Typography.Text>
@@ -204,6 +257,30 @@ export default function LogicReviewCenterTab({ kbId, canWrite = false }: Props) 
         items={items}
       />
       )}
+
+      <Modal
+        open={constantsOpen}
+        onCancel={() => { if (!constantsBusy) setConstantsOpen(false); }}
+        title={t('logicCenter.kbConstantsTitle')}
+        width={720}
+        onOk={() => void saveKbConstants()}
+        okText={t('common.save')}
+        cancelText={t('common.cancel')}
+        confirmLoading={constantsBusy}
+        okButtonProps={{ disabled: constantsLoading || !canWrite }}
+      >
+        <Space direction="vertical" size={8} style={{ width: '100%' }}>
+          <Alert type="info" showIcon message={t('logicCenter.kbConstantsHint')} />
+          {constantsError ? <Alert type="error" showIcon message={constantsError} /> : null}
+          <Input.TextArea
+            rows={18}
+            style={{ fontFamily: 'monospace' }}
+            value={constantsText}
+            onChange={(event) => setConstantsText(event.target.value)}
+            disabled={constantsLoading}
+          />
+        </Space>
+      </Modal>
     </div>
   );
 }

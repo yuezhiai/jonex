@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next';
 import { listGovernanceAudit, type GovernanceAudit } from '@/api/governance';
 import { DECISION_TAGS, LEVEL_TAGS, tagFor } from './governanceModel';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 interface Props { kbId: string }
 
 export default function AuditView({ kbId }: Props) {
@@ -21,8 +22,8 @@ export default function AuditView({ kbId }: Props) {
     setError('');
     try {
       setItems((await listGovernanceAudit(kbId, { decision, action, limit: 200 })).items);
-    } catch (e: any) {
-      setError(e?.message || t('domainKnowledge.governance.loadFailed'));
+    } catch (e) {
+      setError(getErrorMessage(e, t('domainKnowledge.governance.loadFailed')));
     } finally {
       setLoading(false);
     }

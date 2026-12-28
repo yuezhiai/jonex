@@ -23,6 +23,7 @@ import {
 } from '@/api/domainKnowledge';
 import { normalizeAttrType, normalizeRelationType } from './constants';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 interface Props {
   open: boolean;
   mode: 'object' | 'relation' | 'constraint';
@@ -89,7 +90,7 @@ export default function TemplateImportModal({ open, mode, kbId, onClose, onImpor
     setLoadingDomains(true);
     fetchTemplateDomains()
       .then((r) => setDomains(r.items || []))
-      .catch((e) => message.error(e?.message || t('compile.template.loadDomainFailed')))
+      .catch((e) => message.error(getErrorMessage(e, t('compile.template.loadDomainFailed'))))
       .finally(() => setLoadingDomains(false));
   }, [open]);
 
@@ -108,7 +109,7 @@ export default function TemplateImportModal({ open, mode, kbId, onClose, onImpor
     setLoadingScenarios(true);
     fetchTemplateScenarios(domainId)
       .then((r) => setScenarios(r.items || []))
-      .catch((e) => message.error(e?.message || t('compile.template.loadScenarioFailed')))
+      .catch((e) => message.error(getErrorMessage(e, t('compile.template.loadScenarioFailed'))))
       .finally(() => setLoadingScenarios(false));
   }, [open, domainId]);
 
@@ -132,7 +133,7 @@ export default function TemplateImportModal({ open, mode, kbId, onClose, onImpor
         ),
       )
         .then((lists) => setObjectRows(lists.flat()))
-        .catch((e) => message.error(e?.message || t('compile.template.loadObjectsFailed')))
+        .catch((e) => message.error(getErrorMessage(e, t('compile.template.loadObjectsFailed'))))
         .finally(() => setLoadingRows(false));
     } else if (mode === 'relation') {
       Promise.all(
@@ -143,7 +144,7 @@ export default function TemplateImportModal({ open, mode, kbId, onClose, onImpor
         ),
       )
         .then((lists) => setRelationRows(lists.flat()))
-        .catch((e) => message.error(e?.message || t('compile.template.loadRelationsFailed')))
+        .catch((e) => message.error(getErrorMessage(e, t('compile.template.loadRelationsFailed'))))
         .finally(() => setLoadingRows(false));
     } else {
       // constraint 模式：拉约束 + 对象（回填 attribute 约束的所属对象）
@@ -167,7 +168,7 @@ export default function TemplateImportModal({ open, mode, kbId, onClose, onImpor
           });
           setAttrOwnerById(owner);
         })
-        .catch((e) => message.error(e?.message || t('compile.template.loadConstraintsFailed')))
+        .catch((e) => message.error(getErrorMessage(e, t('compile.template.loadConstraintsFailed'))))
         .finally(() => setLoadingRows(false));
     }
   }, [open, mode, scenarioIds, scenarioNameMap]);
@@ -284,8 +285,8 @@ export default function TemplateImportModal({ open, mode, kbId, onClose, onImpor
       }
       onImported();
       onClose();
-    } catch (e: any) {
-      message.error(e?.message || t('compile.template.importFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('compile.template.importFailed')));
     } finally {
       setSubmitting(false);
     }

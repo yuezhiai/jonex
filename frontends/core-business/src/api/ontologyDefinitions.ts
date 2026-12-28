@@ -38,7 +38,6 @@ export interface DefinitionTreeNode {
   code: string;
   name: string;
   description?: string | null;
-  parent_codes: string[];
   aliases?: string[];
   attribute_count?: number;
   is_builtin?: boolean;
@@ -51,7 +50,6 @@ export interface DefinitionBuiltinObject {
   name: string;
   category?: ObjectCategory;
   is_builtin?: boolean;
-  parent_codes?: string[];
   attribute_count?: number;
 }
 
@@ -116,7 +114,6 @@ export interface OntologyObjectDefinition {
   description?: string | null;
   category?: ObjectCategory;
   is_builtin?: boolean;
-  parent_codes?: string[];
   aliases?: string[];
   requirement?: string | null;
   attribute_count?: number;
@@ -174,13 +171,17 @@ export interface OntologyObjectDetail {
   constraints?: OntologyConstraintDefinition[];
   constraint_summary?: ObjectConstraintSummary;
   hidden_axioms_count?: number;
+  attribute_conflicts?: {
+    code?: string;
+    sources?: { object_code?: string; data_type?: string }[];
+    reason?: string;
+  }[];
 }
 
 export interface OntologyObjectSavePayload {
   code?: string;
   name: string;
   description?: string;
-  parent_codes?: string[];
   aliases?: string[];
   requirement?: string;
   attributes?: OntologyAttributeSavePayload[];

@@ -59,6 +59,25 @@ export interface LogicRuleDecision {
   decision: LogicDecision;
   reason: string;
   usedFacts: string[];
+  /** 人工改判：机器原判（autoDecision）+ 改判信息 */
+  autoDecision?: string;
+  manualOverride?: { decidedBy?: string; reason?: string; decidedAt?: string } | null;
+  /** 报告补全：规则出处 / 来源定位 */
+  ruleTitle?: string;
+  ruleContent?: string;
+  ruleSourceQuote?: string;
+  ruleSourceLocator?: string;
+  regulationId?: string;
+  regulationName?: string;
+  regulationFileName?: string;
+  sourceLocator?: string;
+  sourceQuote?: string;
+}
+
+export interface LogicDocumentWarning {
+  kind?: string;
+  path?: string;
+  message?: string;
 }
 
 export interface LogicOntologyExplanation {
@@ -79,6 +98,10 @@ export interface LogicDocumentResult {
   overall: LogicDecision | string;
   decisions: LogicRuleDecision[];
   ontologyExplanation?: LogicOntologyExplanation;
+  classification?: { status?: string; codes?: string[]; names?: string[] };
+  categoryCodes?: string[];
+  categoryNames?: string[];
+  warnings?: LogicDocumentWarning[];
 }
 
 export interface LogicReviewReport {
@@ -125,6 +148,8 @@ export interface LogicRegulation {
 export interface LogicDomainPackage {
   id: string;
   scope: string;
+  /** 领域显示名称（scope 是标识，name 只用于展示；空则回落 scope） */
+  name?: string;
   packageVersion: number;
   contentHash: string;
   /** 平台侧是否启用（版本清单里停用的历史版本为 false） */
@@ -200,12 +225,51 @@ function mapDocument(raw: Raw): LogicDocumentResult {
     observations: num(raw.observations),
     overall: str(raw.overall, 'empty'),
     ontologyExplanation: mapExplanation(raw.ontology_explanation),
-    decisions: decisions.map((item) => ({
-      ruleId: str(item.rule_id),
-      decision: str(item.decision, 'manual_review') as LogicDecision,
-      reason: str(item.reason),
-      usedFacts: Array.isArray(item.used_facts) ? (item.used_facts as string[]) : [],
+    classification: (() => {
+      const cls = raw.classification && typeof raw.classification === 'object'
+        ? (raw.classification as Raw)
+        : {};
+      return {
+        status: str(cls.status),
+        codes: asArray<string>(cls.codes),
+        names: asArray<string>(cls.names),
+      };
+    })(),
+    categoryCodes: asArray<string>(raw.category_codes),
+    categoryNames: asArray<string>(raw.category_names),
+    warnings: asArray<Raw>(raw.warnings).map((item) => ({
+      kind: str(item.kind),
+      path: str(item.path),
+      message: str(item.message),
     })),
+    decisions: decisions.map((item) => {
+      const override = item.manual_override && typeof item.manual_override === 'object'
+        ? (item.manual_override as Raw)
+        : null;
+      return {
+        ruleId: str(item.rule_id),
+        decision: str(item.decision, 'manual_review') as LogicDecision,
+        reason: str(item.reason),
+        usedFacts: Array.isArray(item.used_facts) ? (item.used_facts as string[]) : [],
+        autoDecision: str(item.auto_decision) || undefined,
+        manualOverride: override
+          ? {
+              decidedBy: str(override.decided_by),
+              reason: str(override.reason),
+              decidedAt: str(override.decided_at),
+            }
+          : null,
+        ruleTitle: str(item.rule_title) || undefined,
+        ruleContent: str(item.rule_content) || undefined,
+        ruleSourceQuote: str(item.rule_source_quote) || undefined,
+        ruleSourceLocator: str(item.rule_source_locator) || undefined,
+        regulationId: str(item.regulation_id) || undefined,
+        regulationName: str(item.regulation_name) || undefined,
+        regulationFileName: str(item.regulation_file_name) || undefined,
+        sourceLocator: str(item.source_locator) || undefined,
+        sourceQuote: str(item.source_quote) || undefined,
+      };
+    }),
   };
 }
 
@@ -291,6 +355,30 @@ export async function deleteLogicDocument(documentId: string): Promise<void> {
 export async function listLogicBatches(knowledgeBaseId: string): Promise<LogicBatch[]> {
   const data = await postData<Raw[]>(`${BASE}/list_logic_batches`, { knowledge_base_id: knowledgeBaseId });
   return asArray(data).map(mapBatch);
+}
+
+/** 重命名批次（只改显示名） */
+export async function renameLogicBatch(batchId: string, name: string): Promise<LogicBatch> {
+  const data = await postData<Raw>(`${BASE}/rename_logic_batch`, { batch_id: batchId, name });
+  return mapBatch(data);
+}
+
+/** 删除批次（有在跑的 job 会被后端拒绝；历史运行/快照账本保留） */
+export async function deleteLogicBatch(batchId: string): Promise<{ deleted: boolean }> {
+  const data = await postData<Raw>(`${BASE}/delete_logic_batch`, { batch_id: batchId });
+  return { deleted: data?.deleted === true };
+}
+
+/** 强制刷新事实：重新入队一次审查（新快照下重新抽取事实） */
+export async function refreshLogicBatchFacts(batchId: string): Promise<{
+  batchId: string;
+  job: LogicReviewJob | null;
+}> {
+  const data = await postData<Raw>(`${BASE}/refresh_logic_batch_facts`, { batch_id: batchId });
+  return {
+    batchId: str(data?.batch_id, batchId),
+    job: data?.job ? mapJob(data.job as Raw) : null,
+  };
 }
 
 const ZERO_COUNTS: LogicMaterialCounts = {
@@ -383,10 +471,121 @@ export async function getLogicBatchReport(batchId: string): Promise<LogicReviewR
   };
 }
 
+export interface LogicReviewRunRow {
+  id: string;
+  batchId: string;
+  jobId: string;
+  snapshotId: string;
+  status: string;
+  overall: string;
+  createdAt: string | null;
+}
+
+/** 批次的审查运行历史（新 → 旧）：审核次数选择 / 回看历史用 */
+export async function listLogicReviewRuns(batchId: string): Promise<LogicReviewRunRow[]> {
+  const data = await postData<Raw[]>(`${BASE}/list_logic_review_runs`, { batch_id: batchId });
+  return asArray<Raw>(data).map((raw) => ({
+    id: str(raw.id),
+    batchId: str(raw.batch_id),
+    jobId: str(raw.job_id),
+    snapshotId: str(raw.snapshot_id),
+    status: str(raw.status),
+    overall: str(raw.overall),
+    createdAt: (raw.created_at as string | null) ?? null,
+  }));
+}
+
+/** 某一次运行的报告（改判已叠加）：审核结果页回看历史审核次数用 */
+export async function getLogicRunReport(runId: string): Promise<LogicReviewReport | null> {
+  const data = await postData<Raw>(`${BASE}/get_logic_run_report`, { run_id: runId });
+  const run = (data?.run as Raw) ?? null;
+  if (!run) return null;
+  const report = (data?.report as Raw) ?? {};
+  const documents = Array.isArray(report.documents) ? (report.documents as Raw[]) : [];
+  return {
+    id: str(run.id),
+    batchId: str(run.batch_id),
+    jobId: str(run.job_id),
+    snapshotId: str(run.snapshot_id),
+    overall: str(run.overall, 'empty'),
+    documents: documents.map(mapDocument),
+    stats: (report.stats as Record<string, unknown>) ?? {},
+    createdAt: (run.created_at as string | null) ?? null,
+  };
+}
+
+/** 文档正文（解析产物）：审核结果页的原文预览 + 引文高亮 */
+export interface LogicDocumentFile {
+  documentId: string;
+  fileName: string;
+  mimeType: string;
+  /** 图片原文的 data URL（非图片为空串） */
+  dataUrl: string;
+}
+
+/** 原文图片（内联 data URL）：审核结果页左栏展示图片用 */
+export async function getLogicDocumentFile(docId: string): Promise<LogicDocumentFile> {
+  const data = await postData<Raw>(`${BASE}/get_logic_document_file`, { doc_id: docId });
+  return {
+    documentId: str(data?.document_id),
+    fileName: str(data?.file_name),
+    mimeType: str(data?.mime_type),
+    dataUrl: str(data?.data_url),
+  };
+}
+
+export interface LogicDocumentSpan {
+  spanId?: string;
+  spanType?: string;
+  pageIdx?: number;
+  /** [x0, y0, x1, y1]，0–1000 千分坐标（top-left） */
+  bbox: number[];
+  origin?: string;
+  ordinal?: number;
+  textStart?: number;
+  textEnd?: number;
+  /** span 原文（image/table 类没有 text_start/text_end，用 text 做引文匹配） */
+  text?: string;
+}
+
+export interface LogicDocumentChunkSpans {
+  chunkIndex: number;
+  content: string;
+  spans: LogicDocumentSpan[];
+}
+
+/** 原文坐标（bbox）：用来在图片原文上把结论引文的位置框出来 */
+export async function getLogicDocumentSpans(docId: string): Promise<LogicDocumentChunkSpans[]> {
+  const data = await postData<Raw>(`${BASE}/get_logic_document_spans`, { doc_id: docId });
+  return asArray<Raw>(data?.chunks).map((chunk) => ({
+    chunkIndex: num(chunk.chunk_index),
+    content: str(chunk.content),
+    spans: asArray<Raw>(chunk.spans)
+      .map((sp) => ({
+        spanId: str(sp.span_id),
+        spanType: str(sp.span_type),
+        pageIdx: typeof sp.page_idx === 'number' ? (sp.page_idx as number) : undefined,
+        bbox: Array.isArray(sp.bbox) ? (sp.bbox as unknown[]).map((v) => Number(v)).filter((v) => Number.isFinite(v)) : [],
+        origin: str(sp.origin),
+        ordinal: typeof sp.ordinal === 'number' ? (sp.ordinal as number) : undefined,
+        textStart: typeof sp.text_start === 'number' ? (sp.text_start as number) : undefined,
+        textEnd: typeof sp.text_end === 'number' ? (sp.text_end as number) : undefined,
+        text: str(sp.text) || undefined,
+      }))
+      .filter((sp) => sp.bbox.length === 4),
+  }));
+}
+
+export async function getLogicDocumentText(docId: string): Promise<string> {
+  const data = await postData<Raw>(`${BASE}/get_logic_document_text`, { doc_id: docId });
+  return str(data?.text);
+}
+
 export interface LogicSnapshotDetail {
   id: string;
   manifestSha256: string;
-  semantic: Record<string, string>;
+  /** manifest.semantic_context：指纹多为字符串，但 counts 是对象 */
+  semantic: Record<string, unknown>;
   domainPackage: { packageId?: string | null; packageVersion?: number | null; contentHash?: string | null };
   ruleset: { rulesetId?: string | null; rulesetHash?: string | null };
   reviewProfileFingerprint: string;
@@ -563,7 +762,7 @@ function mapDecision(raw: Raw): LogicDecisionEvent {
 
 export async function recordLogicDecision(
   runId: string,
-  params: { targetType: "document" | "rule" | "fact"; targetKey: string; decision: string; reason?: string },
+  params: { targetType: "document" | "rule" | "fact" | "document_rule"; targetKey: string; decision: string; reason?: string },
 ): Promise<LogicDecisionEvent> {
   const data = await postData<Raw>(`${BASE}/record_logic_decision`, {
     run_id: runId,
@@ -626,6 +825,7 @@ export async function listLogicDomainPackageVersions(scope: string): Promise<Log
   return asArray(data).map((raw) => ({
     id: str(raw.id),
     scope: str(raw.scope),
+    name: str(raw.name) || str(raw.scope),
     packageVersion: num(raw.package_version, 1),
     contentHash: str(raw.content_hash),
   }));
@@ -1131,6 +1331,8 @@ export async function setLogicRuleSelection(
 export interface LogicDomainBinding {
   bound: boolean;
   scope: string;
+  /** 领域显示名称（来自绑定的审查方案） */
+  name?: string;
   packageId: string;
   packageVersion: number | null;
   packageEnabled: boolean;
@@ -1147,6 +1349,7 @@ export async function getLogicDomainBinding(knowledgeBaseId: string): Promise<Lo
   return {
     bound: data?.bound === true,
     scope: str(data?.scope),
+    name: str(data?.name),
     packageId: str(data?.package_id),
     packageVersion: typeof data?.package_version === 'number' ? (data.package_version as number) : null,
     packageEnabled: data?.package_enabled === true,
@@ -1155,11 +1358,43 @@ export async function getLogicDomainBinding(knowledgeBaseId: string): Promise<Lo
   };
 }
 
+export interface LogicKbConstants {
+  scope: string;
+  constants: Record<string, unknown>;
+}
+
+/** KB 自己的审查常量：绑定审查方案时复制的一份，归 KB 所有（不再跟方案版本走） */
+export async function getLogicKbConstants(knowledgeBaseId: string): Promise<LogicKbConstants> {
+  const data = await postData<Raw>(`${BASE}/get_logic_kb_constants`, {
+    knowledge_base_id: knowledgeBaseId,
+  });
+  return {
+    scope: str(data?.scope),
+    constants: (data?.constants as Raw) ?? {},
+  };
+}
+
+/** 保存 KB 自己的审查常量：只影响之后新捕获的快照/新批次 */
+export async function saveLogicKbConstants(
+  knowledgeBaseId: string,
+  constants: Record<string, unknown>,
+): Promise<LogicKbConstants> {
+  const data = await postData<Raw>(`${BASE}/save_logic_kb_constants`, {
+    knowledge_base_id: knowledgeBaseId,
+    constants,
+  });
+  return {
+    scope: str(data?.scope),
+    constants: (data?.constants as Raw) ?? {},
+  };
+}
+
 export async function listLogicDomainPackages(): Promise<LogicDomainPackage[]> {
   const data = await postData<Raw[]>(`${BASE}/list_logic_domain_packages`, {});
   return asArray(data).map((raw) => ({
     id: str(raw.id),
     scope: str(raw.scope),
+    name: str(raw.name) || str(raw.scope),
     packageVersion: num(raw.package_version, 1),
     contentHash: str(raw.content_hash),
   }));
@@ -1170,6 +1405,7 @@ export async function importLogicDomainPackage(yamlText: string): Promise<LogicD
   return {
     id: str(data.id),
     scope: str(data.scope),
+    name: str(data.name) || str(data.scope),
     packageVersion: num(data.package_version, 1),
     contentHash: str(data.content_hash),
   };
@@ -1531,6 +1767,27 @@ export async function updateLogicRuleSettings(
   return mapRegulation(data);
 }
 
+/** 删除一条规则（草稿）：规则集至少保留一条，删完后端重算 hash 与规则元数据 */
+export async function deleteLogicRule(regulationId: string, ruleId: string): Promise<LogicRegulation> {
+  const data = await postData<Raw>(`${BASE}/delete_logic_rule`, {
+    regulation_id: regulationId,
+    rule_id: ruleId,
+  });
+  return mapRegulation(data);
+}
+
+/** 草稿规制新增规则：rule 是原始规则 payload（id/title/action/missing_fact/check/evidence…） */
+export async function createLogicRule(
+  regulationId: string,
+  rule: Record<string, unknown>,
+): Promise<LogicRegulation> {
+  const data = await postData<Raw>(`${BASE}/create_logic_rule`, {
+    regulation_id: regulationId,
+    rule,
+  });
+  return mapRegulation(data);
+}
+
 export async function setLogicRuleSamples(
   regulationId: string,
   ruleId: string,
@@ -1572,6 +1829,8 @@ export interface LogicDocumentRunRef {
   kind: string;
   status: string;
   overall: string;
+  /** 这次运行的规则结论计数（通过/不通过/待复核/不适用）：材料列表「异常 N 项」用它 */
+  counts?: Record<string, number>;
   /** 这次运行的事实抽取口径：底盘确定性档 + 缺口补抽计数 */
   reader: string;
   readers: LogicReaderBreakdown;
@@ -1640,6 +1899,9 @@ export interface LogicPlanDecision {
   reason: string;
   usedFacts: string[];
   evidence: LogicPlanEvidence[];
+  /** 人工改判：机器原判（autoDecision）+ 谁/何时/为什么改的 */
+  autoDecision?: string;
+  manualOverride?: { decidedBy?: string; reason?: string; decidedAt?: string } | null;
 }
 
 export interface LogicDocumentFrozenState {
@@ -1823,6 +2085,7 @@ function mapRunRef(raw: unknown): LogicDocumentRunRef | null {
     kind: str(data.kind, 'review'),
     status: str(data.status),
     overall: str(data.overall),
+    counts: (data.counts as Record<string, number> | undefined) ?? {},
     reader: str(data.reader),
     readers: {
       deterministic: str(readers.deterministic),
@@ -1928,19 +2191,32 @@ export async function getLogicDocumentPlanState(
       : null,
     entries: asArray<Raw>(data?.entries).map(mapPlanEntry),
     lastRun: mapRunRef(data?.last_run),
-    decisions: asArray<Raw>(data?.decisions).map((raw) => ({
-      ruleId: str(raw.rule_id),
-      decision: str(raw.decision),
-      reason: str(raw.reason),
-      usedFacts: asArray<string>(raw.used_facts),
-      evidence: asArray<Raw>(raw.evidence).map((ev) => ({
-        factPath: str(ev.fact_path),
-        quote: str(ev.quote),
-        value: str(ev.value),
-        eligibility: str(ev.eligibility),
-        eligibilityReason: str(ev.eligibility_reason),
-      })),
-    })),
+    decisions: asArray<Raw>(data?.decisions).map((raw) => {
+      const override = raw.manual_override && typeof raw.manual_override === 'object'
+        ? (raw.manual_override as Raw)
+        : null;
+      return {
+        ruleId: str(raw.rule_id),
+        decision: str(raw.decision),
+        reason: str(raw.reason),
+        usedFacts: asArray<string>(raw.used_facts),
+        evidence: asArray<Raw>(raw.evidence).map((ev) => ({
+          factPath: str(ev.fact_path),
+          quote: str(ev.quote),
+          value: str(ev.value),
+          eligibility: str(ev.eligibility),
+          eligibilityReason: str(ev.eligibility_reason),
+        })),
+        autoDecision: str(raw.auto_decision) || undefined,
+        manualOverride: override
+          ? {
+              decidedBy: str(override.decided_by),
+              reason: str(override.reason),
+              decidedAt: str(override.decided_at),
+            }
+          : null,
+      };
+    }),
     planState: str(data?.plan_state, 'never_reviewed') as LogicPlanState,
     planStale: data?.plan_stale === true,
     staleReasons: mapStaleReasons(data?.stale_reasons),

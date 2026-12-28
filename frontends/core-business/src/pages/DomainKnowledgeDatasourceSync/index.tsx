@@ -9,7 +9,7 @@ import { formatLocalDateTime } from '@/utils/dateTime';
 import type { DataSourceInstance } from '@/types/dataSource';
 import type { ManualDocItem } from '@/types/domainKnowledge';
 import DataSourceDocTable from '@/components/datasource/DataSourceDocTable';
-import { PageContent, PageHeader } from '@jonex/shared-lib';
+import { PageContent, PageHeader, getErrorMessage } from '@jonex/shared-lib';
 
 export default function DomainKnowledgeDatasourceSync() {
   const { t } = useTranslation();
@@ -30,7 +30,7 @@ export default function DomainKnowledgeDatasourceSync() {
         setDs(d);
         setDocs(list);
       })
-      .catch((e: any) => message.error(e?.message || t('common.loadFailed')))
+      .catch((e: unknown) => message.error(getErrorMessage(e, t('common.loadFailed'))))
       .finally(() => setLoading(false));
   }, [id, dsId]);
 
@@ -49,8 +49,8 @@ export default function DomainKnowledgeDatasourceSync() {
           : t('domainKnowledge.sync.completed', { created: r.created }),
       );
       reload();
-    } catch (e: any) {
-      message.error(e?.message || t('domainKnowledge.sync.failed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('domainKnowledge.sync.failed')));
     } finally {
       setSyncing(false);
     }

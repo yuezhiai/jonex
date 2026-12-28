@@ -33,6 +33,8 @@ import FocusGenerateModal from './FocusGenerateModal';
 import JoinProposalSection from './JoinProposalSection';
 import MetricProposalSection from './MetricProposalSection';
 
+import type { ApiError } from '@jonex/shared-lib';
+import { getErrorMessage } from '@jonex/shared-lib';
 const { Text, Paragraph } = Typography;
 
 /**
@@ -111,8 +113,8 @@ export default function AbstractSchemaTab({ kbId, canWrite }: Props) {
       setSelected([]);
       // 差异摘要描述的是「上一次生成」；手动刷新后不再展示，避免看过期数字。
       setLastDiff(null);
-    } catch (e: any) {
-      setError(e?.message || t('abstractSchema.loadFailed'));
+    } catch (e) {
+      setError(getErrorMessage(e, t('abstractSchema.loadFailed')));
     } finally {
       setLoading(false);
     }
@@ -196,15 +198,15 @@ export default function AbstractSchemaTab({ kbId, canWrite }: Props) {
         message.warning(t('abstractSchema.refreshAfterGenerateFailed'));
       }
       return true;
-    } catch (e: any) {
+    } catch (e) {
       // 已有已确认的对齐时后端回 409：显式二次确认后才带 force 重试
-      if (e?.status === 409 || e?.bizCode === 1003) {
+      if ((e as ApiError)?.status === 409 || (e as ApiError)?.bizCode === 1003) {
         if (window.confirm(t('abstractSchema.overwriteConfirm'))) {
           return await doGenerate(true, focusSeeds, options);
         }
         return false;
       }
-      message.error(e?.message || t('abstractSchema.generateFailed'));
+      message.error(getErrorMessage(e, t('abstractSchema.generateFailed')));
       return false;
     } finally {
       setGenerating(false);
@@ -251,9 +253,9 @@ export default function AbstractSchemaTab({ kbId, canWrite }: Props) {
       if (stale > 0) {
         message.warning(t('abstractSchema.staleWarning', { count: stale }));
       }
-    } catch (e: any) {
+    } catch (e) {
       // 版本冲突：别人改过，必须刷新后重来（与本体画布同一口径）
-      message.error(e?.message || t('abstractSchema.conflict'));
+      message.error(getErrorMessage(e, t('abstractSchema.conflict')));
     } finally {
       setSaving(false);
     }

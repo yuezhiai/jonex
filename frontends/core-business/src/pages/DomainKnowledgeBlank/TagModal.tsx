@@ -6,6 +6,7 @@ import { getKnowledgeBaseTags, createKnowledgeBaseTag, getDocumentTags, setDocum
 import type { TagItem } from '@/api/domainKnowledge';
 import './index.scss';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 const TAG_COLORS = ['var(--yx-accent)', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899', '#06b6d4', '#f97316'];
 
 interface TagModalProps {
@@ -33,8 +34,8 @@ export default function TagModal({ open, kbId, docId, docName, onClose }: TagMod
           setSelectedTags(docTags);
           setCommonTags(kbTags);
         })
-        .catch((err: any) => {
-          message.error(err?.message || t('common.loadFailed'));
+        .catch((err: unknown) => {
+          message.error(getErrorMessage(err, t('common.loadFailed')));
         })
         .finally(() => setLoading(false));
     }
@@ -61,8 +62,8 @@ export default function TagModal({ open, kbId, docId, docName, onClose }: TagMod
       setCommonTags((prev) => [...prev, newTag]);
       setInputValue('');
       message.success(t('common.tagAdded'));
-    } catch (err: any) {
-      message.error(err?.message || t('common.tagCreateFailed'));
+    } catch (err) {
+      message.error(getErrorMessage(err, t('common.tagCreateFailed')));
     }
   };
 
@@ -94,8 +95,8 @@ export default function TagModal({ open, kbId, docId, docName, onClose }: TagMod
       });
       message.success(t('common.saveSuccess'));
       onClose();
-    } catch (err: any) {
-      message.error(err?.message || t('common.saveFailed'));
+    } catch (err) {
+      message.error(getErrorMessage(err, t('common.saveFailed')));
     } finally {
       setSaving(false);
     }

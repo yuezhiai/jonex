@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Button,
@@ -17,6 +17,7 @@ import {
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { DeleteOutlined, EditOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons';
+import { getErrorMessage } from '@jonex/shared-lib';
 import {
   createOntologyRelationDef,
   deleteOntologyRelationDef,
@@ -47,6 +48,7 @@ import {
   buildObjectNameMap,
   cardinalityLabel,
   collectObjectOptions,
+  objectDisplayName,
   type ObjectOption,
 } from './definitionsShared';
 
@@ -143,7 +145,8 @@ const RelationFormModal: React.FC<RelationFormModalProps> = ({
   );
 
   const handleOk = async () => {
-    const values = await form.validateFields();
+    const values = await form.validateFields().catch(() => null);
+    if (!values) return;
     const payload: OntologyRelationSavePayload = {
       name: values.name.trim(),
       description: (values.description || '').trim(),
@@ -309,40 +312,66 @@ const RelationDefinitionPage: React.FC<Props> = ({
     deleting: boolean;
   } | null>(null);
 
+  // 旧响应丢弃：切库/快速切换筛选或对象时，只认最新一次请求的结果。
+  const kbIdRef = useRef(kbId);
+  kbIdRef.current = kbId;
+  const treeSeqRef = useRef(0);
+  const objectsSeqRef = useRef(0);
+  const relationsSeqRef = useRef(0);
+  const inverseSeqRef = useRef(0);
+  const relatedSeqRef = useRef(0);
+  const deleteImpactSeqRef = useRef(0);
+
   const loadTree = useCallback(
     async (kw?: string) => {
+      const requestedKbId = kbId;
+      const seq = ++treeSeqRef.current;
+      const isCurrent = () =>
+        seq === treeSeqRef.current && kbIdRef.current === requestedKbId;
       setTreeLoading(true);
       setTreeError(null);
       try {
-        const res = await getDefinitionTree(kbId, kw);
+        const res = await getDefinitionTree(requestedKbId, kw);
+        if (!isCurrent()) return;
         setTree(res?.groups || []);
-      } catch (e: any) {
-        const msg = e?.message || '加载对象层级失败';
+      } catch (e) {
+        if (!isCurrent()) return;
+        const msg = getErrorMessage(e, '加载对象层级失败');
         setTreeError(msg);
         message.error(msg);
       } finally {
-        setTreeLoading(false);
+        if (isCurrent()) setTreeLoading(false);
       }
     },
     [kbId],
   );
 
   const loadObjects = useCallback(async () => {
+    const requestedKbId = kbId;
+    const seq = ++objectsSeqRef.current;
+    const isCurrent = () =>
+      seq === objectsSeqRef.current && kbIdRef.current === requestedKbId;
     try {
-      const res = await listOntologyObjects(kbId);
+      const res = await listOntologyObjects(requestedKbId);
+      if (!isCurrent()) return;
       setObjects(res?.items || []);
-    } catch (e: any) {
+    } catch (e) {
+      if (!isCurrent()) return;
       // 对象列表仅用于名称映射与下拉选项；失败时退回树上的名称
       setObjects([]);
-      message.error(e?.message || '加载对象列表失败');
+      message.error(getErrorMessage(e, '加载对象列表失败'));
     }
   }, [kbId]);
 
   const loadRelations = useCallback(async () => {
+    const requestedKbId = kbId;
+    const seq = ++relationsSeqRef.current;
+    const isCurrent = () =>
+      seq === relationsSeqRef.current && kbIdRef.current === requestedKbId;
     setLoading(true);
     setLoadError(null);
     try {
-      const res = await listOntologyRelationDefs(kbId, {
+      const res = await listOntologyRelationDefs(requestedKbId, {
         keyword: appliedKeyword || undefined,
         object_code: selectedObjectCode || undefined,
         object_role: selectedObjectCode ? direction : undefined,
@@ -353,17 +382,19 @@ const RelationDefinitionPage: React.FC<Props> = ({
               ? false
               : undefined,
       });
+      if (!isCurrent()) return;
       const items = res?.items || [];
       setRelations(items);
       setTotal(res?.total ?? items.length);
-    } catch (e: any) {
-      const msg = e?.message || '加载关系定义失败';
+    } catch (e) {
+      if (!isCurrent()) return;
+      const msg = getErrorMessage(e, '加载关系定义失败');
       setLoadError(msg);
       message.error(msg);
       setRelations([]);
       setTotal(0);
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
   }, [appliedKeyword, direction, kbId, selectedObjectCode, statusFilter]);
 
@@ -384,17 +415,21 @@ const RelationDefinitionPage: React.FC<Props> = ({
     const map = new Map<string, ObjectOption>();
     fromTree.forEach((o) => map.set(o.code, o));
     objects.forEach((o) => {
+      const displayName = objectDisplayName({
+        code: o.code,
+        name: o.name,
+        category: o.category || (o.is_builtin ? (o.code.toLowerCase() === 'skill' ? 'skill' : 'action') : 'entity'),
+      });
       if (!map.has(o.code)) {
         map.set(o.code, {
           code: o.code,
-          name: o.name,
+          name: displayName,
           category: o.category || 'entity',
           is_builtin: !!o.is_builtin,
-          parent_codes: o.parent_codes || [],
         });
       } else {
         const existing = map.get(o.code) as ObjectOption;
-        map.set(o.code, { ...existing, name: o.name || existing.name });
+        map.set(o.code, { ...existing, name: displayName || existing.name });
       }
     });
     return Array.from(map.values());
@@ -414,13 +449,22 @@ const RelationDefinitionPage: React.FC<Props> = ({
   );
 
   const loadInverseOptions = useCallback(async () => {
+    const requestedKbId = kbId;
+    const seq = ++inverseSeqRef.current;
+    const isCurrent = () =>
+      seq === inverseSeqRef.current && kbIdRef.current === requestedKbId;
     try {
-      const res = await listOntologyRelationDefs(kbId);
+      const res = await listOntologyRelationDefs(requestedKbId);
+      if (!isCurrent()) return;
       setInverseOptions(res?.items || []);
     } catch {
-      setInverseOptions(relations);
+      // 逆关系字典失败时不影响主列表与名称回退。
     }
-  }, [kbId, relations]);
+  }, [kbId]);
+
+  useEffect(() => {
+    loadInverseOptions();
+  }, [loadInverseOptions, refreshKey]);
 
   const openCreateModal = () => {
     setRelationModal({ open: true, editing: null });
@@ -432,12 +476,23 @@ const RelationDefinitionPage: React.FC<Props> = ({
     loadInverseOptions();
   };
 
+  const showDisableWarnings = (res: any) => {
+    if (!res?.warnings?.length) return;
+    const names = res.warnings
+      .flatMap((w: { constraint_names?: string[] }) => w.constraint_names || [])
+      .filter(Boolean);
+    if (names.length) {
+      message.warning(`以下约束因目标关系停用而暂不生效：${names.join('、')}`);
+    }
+  };
+
   const submitRelation = async (payload: OntologyRelationSavePayload) => {
     setSubmitting(true);
     try {
       if (relationModal.editing) {
-        await updateOntologyRelationDef(kbId, relationModal.editing.code, payload);
+        const res = await updateOntologyRelationDef(kbId, relationModal.editing.code, payload);
         message.success('关系已更新');
+        showDisableWarnings(res);
       } else {
         await createOntologyRelationDef(kbId, payload);
         message.success('关系已创建');
@@ -445,8 +500,8 @@ const RelationDefinitionPage: React.FC<Props> = ({
       setRelationModal({ open: false, editing: null });
       loadRelations();
       onChanged?.();
-    } catch (e: any) {
-      message.error(e?.message || '保存关系失败');
+    } catch (e) {
+      message.error(getErrorMessage(e, '保存关系失败'));
     } finally {
       setSubmitting(false);
     }
@@ -457,24 +512,21 @@ const RelationDefinitionPage: React.FC<Props> = ({
     try {
       const res = await setOntologyRelationEnabled(kbId, record.code, enabled);
       message.success(enabled ? '关系已启用' : '关系已停用');
-      if (res?.warnings?.length) {
-        const names = res.warnings
-          .flatMap((w) => w.constraint_names || [])
-          .filter(Boolean);
-        if (names.length) {
-          message.warning(`以下约束因目标关系停用而暂不生效：${names.join('、')}`);
-        }
-      }
+      showDisableWarnings(res);
       loadRelations();
       onChanged?.();
-    } catch (e: any) {
-      message.error(e?.message || '切换关系状态失败');
+    } catch (e) {
+      message.error(getErrorMessage(e, '切换关系状态失败'));
     } finally {
       setTogglingCode(null);
     }
   };
 
   const openRelated = async (record: OntologyRelationDefinition) => {
+    const requestedKbId = kbId;
+    const seq = ++relatedSeqRef.current;
+    const isCurrent = () =>
+      seq === relatedSeqRef.current && kbIdRef.current === requestedKbId;
     setRelatedModal({
       open: true,
       code: record.code,
@@ -484,14 +536,16 @@ const RelationDefinitionPage: React.FC<Props> = ({
       detail: null,
     });
     try {
-      const detail = await getOntologyRelationDef(kbId, record.code);
+      const detail = await getOntologyRelationDef(requestedKbId, record.code);
+      if (!isCurrent()) return;
       setRelatedModal((prev) =>
         prev && prev.code === record.code
           ? { ...prev, loading: false, detail }
           : prev,
       );
-    } catch (e: any) {
-      const msg = e?.message || '加载关联定义失败';
+    } catch (e) {
+      if (!isCurrent()) return;
+      const msg = getErrorMessage(e, '加载关联定义失败');
       message.error(msg);
       setRelatedModal((prev) =>
         prev && prev.code === record.code
@@ -502,6 +556,10 @@ const RelationDefinitionPage: React.FC<Props> = ({
   };
 
   const openDelete = async (record: OntologyRelationDefinition) => {
+    const requestedKbId = kbId;
+    const seq = ++deleteImpactSeqRef.current;
+    const isCurrent = () =>
+      seq === deleteImpactSeqRef.current && kbIdRef.current === requestedKbId;
     setDeleteTarget({
       code: record.code,
       name: record.name,
@@ -511,13 +569,17 @@ const RelationDefinitionPage: React.FC<Props> = ({
       deleting: false,
     });
     try {
-      const impact = await getRelationDeleteImpact(kbId, record.code);
-      setDeleteTarget((prev) => (prev ? { ...prev, impact, loading: false } : prev));
-    } catch (e: any) {
-      const msg = e?.message || '查询关联内容失败';
+      const impact = await getRelationDeleteImpact(requestedKbId, record.code);
+      if (!isCurrent()) return;
+      setDeleteTarget((prev) =>
+        prev && prev.code === record.code ? { ...prev, impact, loading: false } : prev,
+      );
+    } catch (e) {
+      if (!isCurrent()) return;
+      const msg = getErrorMessage(e, '查询关联内容失败');
       message.error(msg);
       setDeleteTarget((prev) =>
-        prev ? { ...prev, loading: false, error: msg } : prev,
+        prev && prev.code === record.code ? { ...prev, loading: false, error: msg } : prev,
       );
     }
   };
@@ -531,8 +593,8 @@ const RelationDefinitionPage: React.FC<Props> = ({
       setDeleteTarget(null);
       loadRelations();
       onChanged?.();
-    } catch (e: any) {
-      message.error(e?.message || '删除关系失败');
+    } catch (e) {
+      message.error(getErrorMessage(e, '删除关系失败'));
       setDeleteTarget((prev) => (prev ? { ...prev, deleting: false } : prev));
     }
   };
@@ -604,8 +666,8 @@ const RelationDefinitionPage: React.FC<Props> = ({
       title: '逆关系',
       dataIndex: 'inverse_code',
       key: 'inverse_code',
-      width: 90,
-      render: (value: string) => value || '—',
+      width: 100,
+      render: (value: string) => (value ? resolveName(value) : '—'),
     },
     {
       title: '关联定义',
@@ -695,7 +757,11 @@ const RelationDefinitionPage: React.FC<Props> = ({
           setTreeKeyword(kw);
           loadTree(kw || undefined);
         }}
-        onRefresh={() => loadTree(treeKeyword || undefined)}
+        onRefresh={() => {
+          loadTree(treeKeyword || undefined);
+          loadObjects();
+          loadRelations();
+        }}
       />
 
       <div className="ontology-def-main">

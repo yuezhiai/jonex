@@ -9,6 +9,7 @@ import {
   Alert, Button, Empty, Input, List, Modal, Space, Spin, Tag, Typography, message,
 } from 'antd';
 import { useTranslation } from 'react-i18next';
+import { getErrorMessage } from '@jonex/shared-lib';
 import {
   decideJoinProposal,
   listJoinProposals,
@@ -53,8 +54,8 @@ export default function JoinProposalSection({ kbId, canWrite }: Props) {
     setError('');
     try {
       setProposals(await listJoinProposals(kbId));
-    } catch (e: any) {
-      setError(e?.message || t('joinProposal.loadFailed'));
+    } catch (e) {
+      setError(getErrorMessage(e, t('joinProposal.loadFailed')));
     } finally {
       setLoading(false);
     }
@@ -74,8 +75,8 @@ export default function JoinProposalSection({ kbId, canWrite }: Props) {
         message.success(t('joinProposal.proposed', { count: out.proposals.length }));
       }
       await load();
-    } catch (e: any) {
-      message.error(e?.message || t('joinProposal.runFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('joinProposal.runFailed')));
     } finally {
       setRunning(false);
     }
@@ -96,8 +97,8 @@ export default function JoinProposalSection({ kbId, canWrite }: Props) {
       setDeciding(null);
       setNote('');
       await load();
-    } catch (e: any) {
-      message.error(e?.message || t('joinProposal.decideFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('joinProposal.decideFailed')));
     } finally {
       setSubmitting(false);
     }

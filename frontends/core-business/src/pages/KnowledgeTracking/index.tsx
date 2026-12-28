@@ -21,6 +21,7 @@ import type { AnswerFeedbackSource } from '@/api/knowledgeSearch';
 import FeedbackViewModal from './FeedbackViewModal';
 import { getFeedbackSource, getMcpKeyLabel, getQuerySnapshot } from './feedbackSource';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 type TabKey = 'all' | 'like' | 'dislike';
 type SourceFilter = 'all' | AnswerFeedbackSource;
 
@@ -97,8 +98,8 @@ export default function KnowledgeTracking({ embedded = false }: KnowledgeTrackin
         };
       });
       message.success(t(item.adopted ? 'compile.cancelAdopted' : 'compile.adopted'));
-    } catch (err: any) {
-      message.error(err?.message || t('common.operationFailed'));
+    } catch (err) {
+      message.error(getErrorMessage(err, t('common.operationFailed')));
     }
   }, []);
 
@@ -139,8 +140,8 @@ export default function KnowledgeTracking({ embedded = false }: KnowledgeTrackin
             };
           });
           message.success(t('tracking.feedbackDeleted'));
-        } catch (err: any) {
-          message.error(err?.message || t('common.deleteFailed'));
+        } catch (err) {
+          message.error(getErrorMessage(err, t('common.deleteFailed')));
         }
       },
     });

@@ -12,8 +12,8 @@
  * 不锁中文文案。antd message 渲染在 document.body，用例间 `message.destroy()` 防串扰。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { message } from 'antd';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { Modal, message } from 'antd';
 
 import AbstractSchemaTab from './AbstractSchemaTab';
 import {
@@ -153,6 +153,8 @@ beforeEach(async () => {
 
 afterEach(() => {
   cleanup();
+  // Modal.confirm 挂在独立 React root，必须显式销毁，否则下一条用例会命中文案/弹窗重复。
+  Modal.destroyAll();
   message.destroy();
 });
 
@@ -352,8 +354,11 @@ describe('AbstractSchemaTab', () => {
       name: 'abstractSchema.orphanCleanup({"count":1})',
     }));
 
-    await screen.findByText('abstractSchema.orphanCleanupTitle');
-    fireEvent.click(screen.getByRole('button', { name: 'common.delete' }));
+    // antd v6 的 Modal.confirm 同时在 modal-title 与 confirm-title 渲染标题；
+    // 用 dialog 作用域定位，避免把同文案的两个节点当成重复弹窗。
+    const orphanDialog = await screen.findByRole('dialog');
+    expect(orphanDialog.textContent).toContain('abstractSchema.orphanCleanupTitle');
+    fireEvent.click(within(orphanDialog).getByRole('button', { name: 'common.delete' }));
 
     await waitFor(() => expect(screen.queryByDisplayValue('Orphan')).toBeNull());
     expect(screen.getByDisplayValue('Alpha')).toBeTruthy();

@@ -9,6 +9,7 @@ import {
 } from '@/api/governance';
 import { LEVEL_ORDER, LEVEL_TAGS, tagFor } from './governanceModel';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 interface Props {
   kbId: string;
   canWrite?: boolean;
@@ -26,8 +27,8 @@ export default function ClearanceView({ kbId, canWrite = false }: Props) {
     setError('');
     try {
       setItems((await listGovernanceClearance(kbId)).items);
-    } catch (e: any) {
-      setError(e?.message || t('domainKnowledge.governance.loadFailed'));
+    } catch (e) {
+      setError(getErrorMessage(e, t('domainKnowledge.governance.loadFailed')));
     } finally {
       setLoading(false);
     }
@@ -43,8 +44,8 @@ export default function ClearanceView({ kbId, canWrite = false }: Props) {
         level: level as GovernanceClearance['level'],
       });
       await load();
-    } catch (e: any) {
-      message.error(e?.message || t('domainKnowledge.governance.saveFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('domainKnowledge.governance.saveFailed')));
     } finally {
       setBusy(null);
     }

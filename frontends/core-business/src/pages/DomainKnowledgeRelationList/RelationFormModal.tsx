@@ -4,6 +4,7 @@ import { Form, message, Modal, Select } from 'antd';
 import { createOntologyRelation, updateOntologyRelation, searchOntologyInstances } from '@/api/domainKnowledge';
 import type { RelationInstanceRow } from '@/types/domainKnowledge';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 const ENTITY_SEP = '|';
 
 export interface RelationFormModalHandle {
@@ -148,9 +149,9 @@ const RelationFormModal = forwardRef<RelationFormModalHandle, RelationFormModalP
       }
       setModalOpen(false);
       onSaved();
-    } catch (err: any) {
+    } catch (err) {
       if (err && typeof err === 'object' && 'errorFields' in err) return;
-      message.error(err?.message || t('common.saveFailed'));
+      message.error(getErrorMessage(err, t('common.saveFailed')));
     } finally {
       setSaving(false);
     }

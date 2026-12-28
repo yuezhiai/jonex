@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import type { ToolBinding } from '@/types/domainKnowledge';
 import { listToolBindings } from '@/api/ontologyToolBinding';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 export interface UseToolBindingsResult {
   data: ToolBinding[];
   total: number;
@@ -31,7 +32,7 @@ export function useToolBindings(kbId: string, pageSize = 20): UseToolBindingsRes
         setData(res.items);
         setTotal(res.total);
       })
-      .catch((e: any) => setError(e?.message || t('toolBinding.fetchFailed')))
+      .catch((e: unknown) => setError(getErrorMessage(e, t('toolBinding.fetchFailed'))))
       .finally(() => setLoading(false));
   }, [kbId, page, pageSize, t]);
 

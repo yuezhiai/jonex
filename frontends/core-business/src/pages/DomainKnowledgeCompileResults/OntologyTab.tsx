@@ -17,6 +17,7 @@ import {
 } from '@/api/domainKnowledge';
 import './index.scss';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 const PAGE_SIZE = 10;
 
 interface OntologyTabProps {
@@ -57,8 +58,8 @@ export default function OntologyTab({ kbId, docId, data, title: propTitle }: Ont
           setInstances(res.items);
           setTotal(res.total);
           setDegraded(res.degraded === true);
-        } catch (err: any) {
-          message.error(err?.message || t('common.loadFailed'));
+        } catch (err) {
+          message.error(getErrorMessage(err, t('common.loadFailed')));
         } finally {
           setLoading(false);
         }

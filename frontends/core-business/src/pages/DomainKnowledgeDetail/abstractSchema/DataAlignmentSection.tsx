@@ -23,6 +23,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Alert, Button, Card, Empty, Select, Space, Spin, Tag, Typography, message } from 'antd';
 import { useTranslation } from 'react-i18next';
 import { getDomainKnowledgeDataSources } from '@/api/domainKnowledge';
+import { getErrorMessage } from '@jonex/shared-lib';
 import {
   listAlignments,
   setAlignmentStatus,
@@ -105,9 +106,9 @@ export default function DataAlignmentSection({ kbId, readOnly, suggestDisabled }
       const { items: rows, freshness: nextFreshness } = await listAlignments(kbId);
       setItems(rows ?? []);
       setFreshness(nextFreshness);
-    } catch (e: any) {
+    } catch (e) {
       // 后端 message 原文优先（「KB 不存在」这类原因本地文案说不出来）
-      setError(e?.message || t('domainKnowledge.dataAlignment.loadError'));
+      setError(getErrorMessage(e, t('domainKnowledge.dataAlignment.loadError')));
     } finally {
       setLoading(false);
     }
@@ -128,8 +129,8 @@ export default function DataAlignmentSection({ kbId, readOnly, suggestDisabled }
       const result = await suggestAlignments(kbId);
       setSummary(suggestionSummary(result));
       await load();
-    } catch (e: any) {
-      message.error(e?.message || t('domainKnowledge.dataAlignment.suggestFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('domainKnowledge.dataAlignment.suggestFailed')));
     } finally {
       setSuggesting(false);
     }
@@ -145,8 +146,8 @@ export default function DataAlignmentSection({ kbId, readOnly, suggestDisabled }
         prev.map((x) => (x.id === row.id ? { ...x, ...updated, id: x.id } : x)),
       );
       message.success(t('domainKnowledge.dataAlignment.updated'));
-    } catch (e: any) {
-      message.error(e?.message || t('domainKnowledge.dataAlignment.updateFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('domainKnowledge.dataAlignment.updateFailed')));
     } finally {
       // 只摘掉这一行：别的行可能仍在 PATCH 中
       setUpdatingIds((prev) => {

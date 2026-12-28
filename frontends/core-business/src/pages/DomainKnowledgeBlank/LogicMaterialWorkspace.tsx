@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Alert, Button, Empty, Input, List, Modal, Select, Space, Table, Tag, Tooltip, Typography, Upload,
+  Alert, Button, Dropdown, Empty, Input, List, Modal, Select, Space, Table, Tag, Tooltip, Typography, Upload,
   message,
 } from 'antd';
 import {
@@ -8,6 +8,7 @@ import {
   PlusOutlined, ReloadOutlined, UploadOutlined,
 } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
+import { useNavigate } from 'react-router-dom';
 
 import { uploadManualDocument } from '@/api/domainKnowledge';
 import {
@@ -18,6 +19,8 @@ import {
   recordLogicDecision,
   listLogicBatches,
   listLogicDocumentPlanStates,
+  renameLogicBatch,
+  deleteLogicBatch,
   listLogicReviewJobs,
   listLogicSourceScopes,
   runLogicBatch,
@@ -26,9 +29,6 @@ import {
   type LogicMaterialCounts,
   type LogicMaterialsSummary,
 } from '@/api/logicEngine';
-import LogicFileDetailTab from '@/pages/DomainKnowledgeDetail/logic/LogicFileDetailTab';
-import LogicReviewTab from '@/pages/DomainKnowledgeDetail/logic/LogicReviewTab';
-
 interface Props {
   kbId: string;
   canWrite: boolean;
@@ -74,6 +74,7 @@ export default function LogicMaterialWorkspace({
   kbId, canWrite, refreshToken = 0, onRefreshStats,
 }: Props) {
   const { t } = useTranslation();
+  const navigate = useNavigate();
   const [batches, setBatches] = useState<LogicBatch[]>([]);
   const [activeBatchId, setActiveBatchId] = useState<string>('');
   const [rows, setRows] = useState<LogicDocumentPlanRow[]>([]);
@@ -87,8 +88,10 @@ export default function LogicMaterialWorkspace({
   const [newName, setNewName] = useState('');
   const [newScope, setNewScope] = useState('');
   const [scopes, setScopes] = useState<string[]>([]);
-  const [detailId, setDetailId] = useState<string | null>(null);
-  const [reportBatchId, setReportBatchId] = useState<string | null>(null);
+  // 批次重命名弹窗
+  const [renameBatchId, setRenameBatchId] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [renameBusy, setRenameBusy] = useState(false);
   const [running, setRunning] = useState(false);
   const [summary, setSummary] = useState<LogicMaterialsSummary | null>(null);
   // 材料表筛选：搜索 / 审核状态 / 审查分类
@@ -174,6 +177,54 @@ export default function LogicMaterialWorkspace({
         setScopes([]);
       }
     }
+  };
+
+  // 批次报告 / 审核结果是独立路由（URL 可分享、浏览器返回可用）
+  const openBatchReport = (batchId: string) => {
+    navigate(`/domain-knowledge/${kbId}/logic/batch-report?batch=${encodeURIComponent(batchId)}`);
+  };
+  const openMaterial = (documentId: string) => {
+    const batchQuery = activeBatchId ? `&batch=${encodeURIComponent(activeBatchId)}` : '';
+    navigate(`/domain-knowledge/${kbId}/logic/material-result?material=${encodeURIComponent(documentId)}${batchQuery}`);
+  };
+
+  const handleRenameBatch = async () => {
+    if (!renameBatchId) return;
+    const name = renameValue.trim();
+    if (!name) {
+      message.warning(t('logicMaterials.renameRequired'));
+      return;
+    }
+    setRenameBusy(true);
+    try {
+      await renameLogicBatch(renameBatchId, name);
+      message.success(t('logicMaterials.renamed'));
+      setRenameBatchId(null);
+      await loadBatches();
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setRenameBusy(false);
+    }
+  };
+
+  const handleDeleteBatch = (batchId: string) => {
+    Modal.confirm({
+      title: t('logicMaterials.deleteBatchTitle'),
+      content: t('logicMaterials.deleteBatchHint'),
+      okButtonProps: { danger: true },
+      okText: t('logicMaterials.deleteBatch'),
+      cancelText: t('common.cancel'),
+      onOk: async () => {
+        try {
+          await deleteLogicBatch(batchId);
+          message.success(t('logicMaterials.batchDeleted'));
+          await loadBatches();
+        } catch (err) {
+          setError(errorText(err));
+        }
+      },
+    });
   };
 
   const handleCreate = async () => {
@@ -274,8 +325,9 @@ export default function LogicMaterialWorkspace({
     setDecisionBusy(true);
     try {
       await recordLogicDecision(runId, {
-        targetType: 'rule',
-        targetKey: ruleId,
+        // 「材料 + 规则」级：只改这一份材料的这条规则
+        targetType: 'document_rule',
+        targetKey: `${decisionRow?.documentId || ''}:${ruleId}`,
         decision,
         reason: decisionReasons[ruleId] || '',
       });
@@ -289,7 +341,7 @@ export default function LogicMaterialWorkspace({
     }
   };
 
-  /** 整份材料结论：apply_decisions 只认 document 级改判才会改 overall，单条改判只改那一行 */
+  /** 整份材料结论：document 级改判直接把这份材料的 overall 定成 pass/reject（覆盖由规则重算出来的值） */
   const submitDocumentDecision = async (decision: 'pass' | 'reject') => {
     const runId = decisionRow?.lastRun?.runId || '';
     const documentId = decisionRow?.documentId || '';
@@ -346,31 +398,28 @@ export default function LogicMaterialWorkspace({
     if (row.planState === 'stale') {
       return tone('#faad14', t('logicMaterials.state.reviewedStale'));
     }
+    if (row.lastRun?.overall === 'manual_review') {
+      return tone('#d46b08', t('logicMaterials.state.manual'));
+    }
     return tone('#52c41a', t('logicMaterials.state.reviewed'));
   };
 
   const resultTag = (row: LogicDocumentPlanRow) => {
-    const overall = row.lastRun?.overall ?? '';
-    if (!overall) return <Typography.Text type="secondary">—</Typography.Text>;
+    const run = row.lastRun;
+    if (!run || run.status === 'failed' || run.status === 'cancelled') {
+      return <Typography.Text type="secondary">—</Typography.Text>;
+    }
     const tone = (color: string, label: string) => (
       <span style={{ whiteSpace: 'nowrap' }}>{dot(color)}{label}</span>
     );
-    if (overall === 'pass') return tone('#52c41a', t('logicMaterials.result.pass'));
-    if (overall === 'reject') return tone('#ff4d4f', t('logicMaterials.result.reject'));
-    if (overall === 'manual_review') {
-      // 待复核 = 有规则判不了（缺事实）。直接在这里改判，别让人绕去报告页再翻。
-      return (
-        <Tooltip title={t('logicMaterials.manualHint')}>
-          <span
-            style={{ cursor: row.lastRun?.runId ? 'pointer' : undefined, whiteSpace: 'nowrap' }}
-            onClick={() => row.lastRun?.runId && void openDecision(row)}
-          >
-            {dot('#faad14')}{t('logicMaterials.result.manual')}
-          </span>
-        </Tooltip>
-      );
+    const counts = run.counts ?? {};
+    const abnormal = (counts.reject ?? 0) + (counts.manual_review ?? 0);
+    if (abnormal > 0) return tone('#ff4d4f', t('logicMaterials.resultAbnormal', { count: abnormal }));
+    if (run.overall === 'pass') return tone('#52c41a', t('logicMaterials.resultNone'));
+    if (run.overall === 'reject' || run.overall === 'manual_review') {
+      return tone('#ff4d4f', t('logicMaterials.result.reject'));
     }
-    return tone('#8c8c8c', overall);
+    return <Typography.Text type="secondary">—</Typography.Text>;
   };
 
   const columns = [
@@ -379,7 +428,7 @@ export default function LogicMaterialWorkspace({
       key: 'file',
       render: (_: unknown, row: LogicDocumentPlanRow) => (
         <Space direction="vertical" size={0}>
-          <Typography.Link onClick={() => setDetailId(row.documentId)}>
+          <Typography.Link onClick={() => openMaterial(row.documentId)}>
             {displayName(row.fileName)}
           </Typography.Link>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
@@ -402,6 +451,20 @@ export default function LogicMaterialWorkspace({
           : <Typography.Text type="secondary">{t('logicMaterials.classificationMissing')}</Typography.Text>,
     },
     {
+      title: t('logicMaterials.column.createdAt'),
+      key: 'createdAt',
+      width: 170,
+      sorter: (a: LogicDocumentPlanRow, b: LogicDocumentPlanRow) => {
+        const ta = String(a.planCreatedAt || a.lastRun?.createdAt || '');
+        const tb = String(b.planCreatedAt || b.lastRun?.createdAt || '');
+        return ta.localeCompare(tb);
+      },
+      render: (_: unknown, row: LogicDocumentPlanRow) => {
+        const raw = row.planCreatedAt || row.lastRun?.createdAt || '';
+        return raw ? raw.replace('T', ' ').slice(0, 19) : '—';
+      },
+    },
+    {
       title: t('logicMaterials.column.state'),
       key: 'state',
       render: (_: unknown, row: LogicDocumentPlanRow) => stateTag(row),
@@ -417,9 +480,16 @@ export default function LogicMaterialWorkspace({
       width: 160,
       render: (_: unknown, row: LogicDocumentPlanRow) => (
         <Space wrap={false} style={{ whiteSpace: 'nowrap' }}>
-          <Typography.Link onClick={() => setDetailId(row.documentId)}>
+          <Typography.Link onClick={() => openMaterial(row.documentId)}>
             {t('logicMaterials.viewResult')}
           </Typography.Link>
+          {canWrite && stateOf(row) === 'failed' ? (
+            <Tooltip title={t('logicMaterials.rerunHint')}>
+              <Typography.Link onClick={() => void handleRunBatch()}>
+                {t('logicMaterials.rerun')}
+              </Typography.Link>
+            </Tooltip>
+          ) : null}
           {canWrite ? (
             <Button
               size="small"
@@ -472,37 +542,44 @@ export default function LogicMaterialWorkspace({
       background: color, marginRight: 6, verticalAlign: 'middle',
     }} />
   );
-  const stateTone: Record<string, string> = {
-    pending: '#8c8c8c', reviewing: '#1677ff', completed: '#52c41a', failed: '#ff4d4f',
-  };
 
   return (
     <div className="logic-material-workspace" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-      {/* 统计条：大数字 + 单位，项间竖线分隔（对齐原型的六个计数） */}
+      {/* 统计条：与原型一致的单行文本计数（可点击筛选，无大数字/竖线分格/右侧按钮） */}
       <div style={{
-        display: 'flex', alignItems: 'flex-start', paddingBottom: 16,
-        borderBottom: '1px solid rgba(0,0,0,0.06)',
+        display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '4px 24px',
+        paddingBottom: 12, borderBottom: '1px solid rgba(0,0,0,0.06)',
       }}>
-        {statItems.map((item, index) => (
-          <div
-            key={item.key}
-            style={{
-              display: 'flex', flexDirection: 'column', gap: 6,
-              paddingInline: index === 0 ? 0 : 32,
-              borderLeft: index === 0 ? undefined : '1px solid rgba(0,0,0,0.06)',
-            }}
-          >
-            <span style={{ fontSize: 12, color: 'var(--yx-text-muted)' }}>{item.label}</span>
-            <span>
-              <b style={{ fontSize: 24, fontWeight: 600, color: item.color || 'var(--yx-brand-dark)' }}>
+        {statItems.map((item) => {
+          const filterValue = item.key === 'total' ? 'all' : item.key;
+          const active = stateFilter === filterValue;
+          return (
+            <button
+              key={item.key}
+              type="button"
+              title={t('logicMaterials.statFilterHint')}
+              onClick={() => setStateFilter(active && filterValue !== 'all' ? 'all' : filterValue)}
+              style={{
+                display: 'inline-flex', alignItems: 'baseline', gap: 6,
+                border: 'none', background: 'transparent', padding: 0, cursor: 'pointer',
+                fontSize: 13, lineHeight: '20px', color: 'inherit',
+                opacity: stateFilter === 'all' || active ? 1 : 0.55,
+              }}
+            >
+              <span style={{ fontSize: 13, color: 'var(--yx-text-muted)' }}>{item.label}</span>
+              <b
+                style={{
+                  fontSize: 13,
+                  fontWeight: 600,
+                  color: active && filterValue !== 'all' ? 'var(--yx-accent)' : 'inherit',
+                }}
+              >
                 {totals[item.key]}
               </b>
-              <span style={{ fontSize: 12, color: 'var(--yx-text-muted)', marginLeft: 6 }}>
-                {t('logicMaterials.statUnit')}
-              </span>
-            </span>
-          </div>
-        ))}
+              <span style={{ fontSize: 12, color: 'var(--yx-text-muted)' }}>{t('logicMaterials.statUnit')}</span>
+            </button>
+          );
+        })}
       </div>
 
       <div style={{ display: 'flex', gap: 16, alignItems: 'flex-start' }}>
@@ -533,9 +610,34 @@ export default function LogicMaterialWorkspace({
                     cursor: 'pointer',
                   }}
                 >
-                  <Typography.Text strong style={{ display: 'block', marginBottom: 4 }}>
-                    {batch.name || batch.folderId}
-                  </Typography.Text>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4, marginBottom: 4 }}>
+                    <Typography.Text
+                      strong
+                      style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                    >
+                      {batch.name || batch.folderId}
+                    </Typography.Text>
+                    <Dropdown
+                      trigger={['click']}
+                      menu={{
+                        items: [
+                          { key: 'rename', label: t('logicMaterials.renameBatch') },
+                          { key: 'delete', label: t('logicMaterials.deleteBatch'), danger: true },
+                        ],
+                        onClick: ({ key, domEvent }) => {
+                          domEvent.stopPropagation();
+                          if (key === 'rename') {
+                            setRenameBatchId(batch.id);
+                            setRenameValue(batch.name || batch.folderId);
+                          } else if (key === 'delete') {
+                            handleDeleteBatch(batch.id);
+                          }
+                        },
+                      }}
+                    >
+                      <Button size="small" type="text" onClick={(event) => event.stopPropagation()}>⋯</Button>
+                    </Dropdown>
+                  </div>
                   <div style={{ fontSize: 12, color: 'var(--yx-text-muted)' }}>
                     <ClockCircleOutlined style={{ marginRight: 4 }} />
                     {t('logicMaterials.batchCreatedAt', {
@@ -564,7 +666,7 @@ export default function LogicMaterialWorkspace({
                     onClick={(event) => {
                       event.stopPropagation();
                       setActiveBatchId(batch.id);
-                      setReportBatchId(batch.id);
+                      openBatchReport(batch.id);
                     }}
                   >
                     {t('logicMaterials.batchReport')}
@@ -631,7 +733,7 @@ export default function LogicMaterialWorkspace({
               <Button
                 icon={<FileSearchOutlined />}
                 disabled={!activeBatch}
-                onClick={() => setReportBatchId(activeBatch?.id ?? null)}
+                onClick={() => { if (activeBatch) openBatchReport(activeBatch.id); }}
               >
                 {t('logicMaterials.viewReport')}
               </Button>
@@ -675,31 +777,54 @@ export default function LogicMaterialWorkspace({
         okText={t('common.confirm')}
         cancelText={t('common.cancel')}
       >
-        <Space direction="vertical" style={{ width: '100%' }}>
-          <Input
-            placeholder={t('logicMaterials.folderPlaceholder')}
-            value={newFolder}
-            onChange={(event) => setNewFolder(event.target.value)}
-          />
-          <Input
-            placeholder={t('logicMaterials.namePlaceholder')}
-            value={newName}
-            onChange={(event) => setNewName(event.target.value)}
-          />
-          <Input
-            placeholder={t('logicMaterials.scopePlaceholder')}
-            value={newScope}
-            onChange={(event) => setNewScope(event.target.value)}
-          />
-          {scopes.length ? (
-            <Space wrap>
-              {scopes.map((scope) => (
-                <Tag key={scope} style={{ cursor: 'pointer' }} onClick={() => setNewScope(scope)}>
-                  {scope}
-                </Tag>
-              ))}
-            </Space>
-          ) : null}
+        <Space direction="vertical" style={{ width: '100%' }} size={12}>
+          <div>
+            <Typography.Text strong style={{ display: 'block', marginBottom: 4 }}>
+              {t('logicMaterials.folderLabel')}
+            </Typography.Text>
+            <Input
+              placeholder={t('logicMaterials.folderPlaceholder')}
+              value={newFolder}
+              onChange={(event) => setNewFolder(event.target.value)}
+            />
+          </div>
+          <div>
+            <Typography.Text strong style={{ display: 'block', marginBottom: 4 }}>
+              {t('logicMaterials.nameLabel')}
+            </Typography.Text>
+            <Input
+              placeholder={t('logicMaterials.namePlaceholder')}
+              value={newName}
+              onChange={(event) => setNewName(event.target.value)}
+            />
+          </div>
+          <div>
+            <Typography.Text strong style={{ display: 'block', marginBottom: 4 }}>
+              {t('logicMaterials.scopeLabel')}
+            </Typography.Text>
+            {scopes.length > 1 ? (
+              <Select
+                style={{ width: '100%' }}
+                value={newScope || undefined}
+                onChange={setNewScope}
+                placeholder={t('logicMaterials.scopeSelectPlaceholder')}
+                options={scopes.map((scope) => ({ value: scope, label: scope }))}
+              />
+            ) : scopes.length === 1 ? (
+              <>
+                <Input value={newScope || scopes[0]} disabled />
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  {t('logicMaterials.scopeFixedHint')}
+                </Typography.Text>
+              </>
+            ) : (
+              <Input
+                placeholder={t('logicMaterials.scopePlaceholder')}
+                value={newScope}
+                onChange={(event) => setNewScope(event.target.value)}
+              />
+            )}
+          </div>
         </Space>
       </Modal>
 
@@ -778,34 +903,20 @@ export default function LogicMaterialWorkspace({
       </Modal>
 
       <Modal
-        open={Boolean(reportBatchId)}
-        onCancel={() => setReportBatchId(null)}
-        footer={null}
-        width={1100}
-        title={t('logicMaterials.reportTitle')}
-        destroyOnClose
+        open={renameBatchId !== null}
+        title={t('logicMaterials.renameBatch')}
+        onCancel={() => { if (!renameBusy) setRenameBatchId(null); }}
+        onOk={() => void handleRenameBatch()}
+        okText={t('common.ok')}
+        cancelText={t('common.cancel')}
+        confirmLoading={renameBusy}
       >
-        {reportBatchId ? (
-          <LogicReviewTab kbId={kbId} canWrite={canWrite} fixedBatchId={reportBatchId} />
-        ) : null}
-      </Modal>
-
-      <Modal
-        open={Boolean(detailId)}
-        onCancel={() => setDetailId(null)}
-        footer={null}
-        width={980}
-        title={t('logicMaterials.resultTitle')}
-        destroyOnClose
-      >
-        {detailId && activeBatch ? (
-          <LogicFileDetailTab
-            kbId={kbId}
-            scope={activeBatch.scope || ''}
-            documentId={detailId}
-            canWrite={canWrite}
-          />
-        ) : null}
+        <Input
+          value={renameValue}
+          onChange={(event) => setRenameValue(event.target.value)}
+          placeholder={t('logicMaterials.renamePlaceholder')}
+          onPressEnter={() => void handleRenameBatch()}
+        />
       </Modal>
     </div>
   );

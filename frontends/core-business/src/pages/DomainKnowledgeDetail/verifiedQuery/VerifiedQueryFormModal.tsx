@@ -5,6 +5,7 @@ import {
 } from 'antd';
 import { MinusCircleOutlined, PlusOutlined } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
+import { getErrorMessage } from '@jonex/shared-lib';
 import {
   captureVerifiedSummary,
   type VerifiedExpectedSummary, type VerifiedParamType,
@@ -73,8 +74,8 @@ export default function VerifiedQueryFormModal({
         JSON.stringify(result.summary, null, 2),
       );
       message.success(t('domainKnowledge.verifiedQuery.captureOk'));
-    } catch (e: any) {
-      message.error(e?.message || t('domainKnowledge.verifiedQuery.captureFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('domainKnowledge.verifiedQuery.captureFailed')));
     } finally {
       setCapturing(false);
     }

@@ -16,6 +16,7 @@ import { createSynonym, updateSynonym, deleteSynonym, importSynonyms, exportAllS
 import SynonymFormModal from './SynonymFormModal';
 import SynonymImportModal from './SynonymImportModal';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 /** 生成 CSV 单元格（含逗号/引号/换行时用双引号包裹并转义）。 */
 function csvCell(value: string): string {
   if (/[",\n\r，]/.test(value)) {
@@ -53,8 +54,8 @@ export default function SynonymTab({ kbId, canWrite = false }: Props) {
       }
       setFormModal({ open: false, editing: null });
       refresh();
-    } catch (e: any) {
-      message.error(e?.message || t('common.saveFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('common.saveFailed')));
     } finally {
       setSubmitting(false);
     }
@@ -65,8 +66,8 @@ export default function SynonymTab({ kbId, canWrite = false }: Props) {
       await deleteSynonym(record.id);
       message.success(t('common.deleteSuccess'));
       refresh();
-    } catch (e: any) {
-      message.error(e?.message || t('common.deleteFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('common.deleteFailed')));
     }
   };
 
@@ -76,8 +77,8 @@ export default function SynonymTab({ kbId, canWrite = false }: Props) {
       const res = await importSynonyms(kbId, groups);
       if (res.created > 0) refresh();
       return res;
-    } catch (e: any) {
-      message.error(e?.message || t('common.operationFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('common.operationFailed')));
       return null;
     } finally {
       setSubmitting(false);
@@ -96,8 +97,8 @@ export default function SynonymTab({ kbId, canWrite = false }: Props) {
       a.download = `synonyms_${kbId}.csv`;
       a.click();
       URL.revokeObjectURL(url);
-    } catch (e: any) {
-      message.error(e?.message || t('common.operationFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('common.operationFailed')));
     } finally {
       setExporting(false);
     }

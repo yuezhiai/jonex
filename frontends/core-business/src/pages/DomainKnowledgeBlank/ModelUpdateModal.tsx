@@ -1,15 +1,38 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, Button, Modal, Space, Spin, Steps, Tag, Typography, message } from 'antd';
+import { Alert, Button, Checkbox, Modal, Space, Spin, Steps, Tag, Typography, message } from 'antd';
 import { useTranslation } from 'react-i18next';
 import {
   applyModelUpdate,
   getModelUpdateStatus,
   startModelUpdate,
 } from '@/api/domainKnowledge';
-import type { ModelUpdateJob } from '@/types/domainKnowledge';
+import type { ModelUpdateDiff, ModelUpdateJob } from '@/types/domainKnowledge';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 const POLL_INTERVAL_MS = 2000;
 const YAML_PREVIEW_LIMIT = 8000;
+
+function collectDiffKeys(diff: ModelUpdateDiff | null): string[] {
+  if (!diff) return [];
+  const keys: string[] = [];
+  for (const action of ['added', 'removed'] as const) {
+    const bucket = diff[action];
+    if (!bucket) continue;
+    const singularByKind: Record<string, string> = {
+      entities: 'entity', attributes: 'attribute', relations: 'relation', constraints: 'constraint',
+    };
+    for (const kind of ['entities', 'attributes', 'relations', 'constraints'] as const) {
+      const singular = singularByKind[kind];
+      for (const name of (bucket[kind] ?? []) as string[]) {
+        keys.push(`${action}:${singular}:${name}`);
+      }
+    }
+  }
+  for (const item of (diff.modified ?? []) as Array<{ kind: string; name: string; key?: string }>) {
+    keys.push(item.key ?? `modified:${item.kind}:${item.name}`);
+  }
+  return keys;
+}
 
 const STAGE_KEYS: Record<string, string> = {
   queued: 'stageQueued',
@@ -52,6 +75,7 @@ export default function ModelUpdateModal({
   const [started, setStarted] = useState(false);
   const [starting, setStarting] = useState(false);
   const [applying, setApplying] = useState(false);
+  const [approved, setApproved] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
   const pollTimer = useRef<number | null>(null);
   const cancelled = useRef(false);
@@ -74,6 +98,7 @@ export default function ModelUpdateModal({
     setStarted(false);
     setStarting(false);
     setApplying(false);
+    setApproved({});
     setError(null);
     return () => {
       cancelled.current = true;
@@ -91,9 +116,9 @@ export default function ModelUpdateModal({
       setJobId(startedJob.job_id);
       setStarted(true);
       startedAtRef.current = Date.now();
-    } catch (err: any) {
+    } catch (err) {
       if (!cancelled.current) {
-        setError(err?.message || t('domainKnowledge.modelUpdate.startFailed'));
+        setError(getErrorMessage(err, t('domainKnowledge.modelUpdate.startFailed')));
       }
     } finally {
       if (!cancelled.current) setStarting(false);
@@ -112,9 +137,9 @@ export default function ModelUpdateModal({
         if (next.status === 'running') {
           pollTimer.current = window.setTimeout(poll, POLL_INTERVAL_MS);
         }
-      } catch (err: any) {
+      } catch (err) {
         if (active) {
-          setError(err?.message || t('domainKnowledge.modelUpdate.pollFailed'));
+          setError(getErrorMessage(err, t('domainKnowledge.modelUpdate.pollFailed')));
         }
       }
     };
@@ -130,7 +155,13 @@ export default function ModelUpdateModal({
     if (!job || job.status !== 'ready') return;
     setApplying(true);
     try {
-      const applied = await applyModelUpdate(kbId, job.job_id);
+      const diffKeys = collectDiffKeys(job.draft?.diff ?? null);
+      // 始终把勾选结果（哪怕是空数组）传给后端，让后端基于旧 TBox 做增量合并，
+      // 而不是回落到整份草稿覆盖。
+      const approvedChanges = diffKeys.filter((key) => approved[key] === true);
+      const applied = await applyModelUpdate(kbId, job.job_id, {
+        approvedChanges,
+      });
       message.success(
         t('domainKnowledge.modelUpdate.applySuccess', {
           version: applied.schema_version ?? '',
@@ -138,15 +169,69 @@ export default function ModelUpdateModal({
       );
       onApplied();
       onClose();
-    } catch (err: any) {
-      message.error(err?.message || t('domainKnowledge.modelUpdate.applyFailed'));
+    } catch (err) {
+      message.error(getErrorMessage(err, t('domainKnowledge.modelUpdate.applyFailed')));
     } finally {
       setApplying(false);
     }
   };
 
   const status = job?.status ?? 'running';
+  const stageIndex = STAGE_ORDER.indexOf(
+    (job?.stage as (typeof STAGE_ORDER)[number]) ?? 'queued',
+  );
+  // 终态（ready/invalid/applied）时所有阶段已执行完；只认运行态阶段值，
+  // 避免 "done" 之类非阶段值让 current 回落成 0（显示成「排队中」）。
+  const allStagesDone = status === 'ready' || status === 'invalid' || status === 'applied';
+  const currentStage = allStagesDone || stageIndex < 0
+    ? (allStagesDone ? STAGE_ORDER.length : 0)
+    : stageIndex;
   const draft = job?.draft ?? null;
+  const diff = draft?.diff ?? null;
+  const allDiffKeys = collectDiffKeys(diff);
+  const approvedCount = allDiffKeys.filter((key) => approved[key] === true).length;
+  const confirmationReady = allDiffKeys.length === 0 || approvedCount > 0;
+
+  const setKeys = (keys: string[], value: boolean) => {
+    setApproved((prev) => {
+      const next = { ...prev };
+      for (const key of keys) next[key] = value;
+      return next;
+    });
+  };
+
+  const renderDiffSection = (
+    action: 'added' | 'modified' | 'removed',
+    title: string,
+    items: Array<{ key: string; label: string }>,
+  ) => {
+    if (items.length === 0) return null;
+    return (
+      <div style={{ marginTop: 10 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <strong style={{ fontSize: 13 }}>{title} ({items.length})</strong>
+          <Button size="small" onClick={() => setKeys(items.map((i) => i.key), true)}>
+            {t('domainKnowledge.modelUpdate.confirmAllGroup')}
+          </Button>
+          <Button size="small" onClick={() => setKeys(items.map((i) => i.key), false)}>
+            {t('domainKnowledge.modelUpdate.rejectAllGroup')}
+          </Button>
+        </div>
+        <div style={{ marginTop: 4, maxHeight: 140, overflow: 'auto' }}>
+          {items.map((item) => (
+            <div key={item.key} style={{ fontSize: 12, padding: '2px 0' }}>
+              <Checkbox
+                checked={approved[item.key] === true}
+                onChange={(e) => setApproved((prev) => ({ ...prev, [item.key]: e.target.checked }))}
+              >
+                {item.label}
+              </Checkbox>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  };
   const yamlPreview =
     draft?.yaml_text && draft.yaml_text.length > YAML_PREVIEW_LIMIT
       ? `${draft.yaml_text.slice(0, YAML_PREVIEW_LIMIT)}\n…`
@@ -169,7 +254,7 @@ export default function ModelUpdateModal({
           {started ? (
             <Button
               type="primary"
-              disabled={status !== 'ready'}
+              disabled={status !== 'ready' || !confirmationReady}
               loading={applying}
               onClick={handleApply}
             >
@@ -212,7 +297,7 @@ export default function ModelUpdateModal({
             size="small"
             style={{ marginBottom: 12 }}
             status={status === 'failed' ? 'error' : status === 'running' ? 'process' : 'finish'}
-            current={Math.max(0, STAGE_ORDER.indexOf((job.stage as (typeof STAGE_ORDER)[number]) ?? 'queued'))}
+            current={currentStage}
             items={STAGE_ORDER.map((stage) => ({
               title: t(`domainKnowledge.modelUpdate.${STAGE_KEYS[stage]}`),
             }))}
@@ -283,6 +368,65 @@ export default function ModelUpdateModal({
                 </ul>
               }
             />
+          )}
+
+          {draft && diff && (
+            <div style={{ marginBottom: 12 }}>
+              <Typography.Text strong>
+                {t('domainKnowledge.modelUpdate.diffTitle')}
+              </Typography.Text>
+              <div style={{ fontSize: 13, marginTop: 6 }}>
+                {t('domainKnowledge.modelUpdate.diffCounts', {
+                  added: diff.counts.added,
+                  modified: diff.counts.modified,
+                  removed: diff.counts.removed,
+                })}
+              </div>
+              <div style={{ marginTop: 8, display: 'flex', gap: 8 }}>
+                <Button size="small" onClick={() => setKeys(allDiffKeys, true)}>
+                  {t('domainKnowledge.modelUpdate.confirmAll')}
+                </Button>
+                <Button size="small" onClick={() => setKeys(allDiffKeys, false)}>
+                  {t('domainKnowledge.modelUpdate.rejectAll')}
+                </Button>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  {t('domainKnowledge.modelUpdate.selectedCount', {
+                    selected: approvedCount,
+                    total: allDiffKeys.length,
+                  })}
+                </Typography.Text>
+              </div>
+              {renderDiffSection('added',
+                t('domainKnowledge.modelUpdate.diffAdded'),
+                [
+                  ...diff.added.entities.map((n) => ({ key: `added:entity:${n}`, label: `entity:${n}` })),
+                  ...diff.added.attributes.map((n) => ({ key: `added:attribute:${n}`, label: `attribute:${n}` })),
+                  ...diff.added.relations.map((n) => ({ key: `added:relation:${n}`, label: `relation:${n}` })),
+                  ...diff.added.constraints.map((n) => ({ key: `added:constraint:${n}`, label: `constraint:${n}` })),
+                ],
+              )}
+              {renderDiffSection('modified',
+                t('domainKnowledge.modelUpdate.diffModified'),
+                diff.modified.map((m) => ({
+                  key: m.key ?? `modified:${m.kind}:${m.name}`,
+                  label: `${m.kind}:${m.name} (${m.changes.join(',')})`,
+                })),
+              )}
+              {renderDiffSection('removed',
+                t('domainKnowledge.modelUpdate.diffRemoved'),
+                [
+                  ...diff.removed.entities.map((n) => ({ key: `removed:entity:${n}`, label: `entity:${n}` })),
+                  ...diff.removed.attributes.map((n) => ({ key: `removed:attribute:${n}`, label: `attribute:${n}` })),
+                  ...diff.removed.relations.map((n) => ({ key: `removed:relation:${n}`, label: `relation:${n}` })),
+                  ...diff.removed.constraints.map((n) => ({ key: `removed:constraint:${n}`, label: `constraint:${n}` })),
+                ],
+              )}
+              {allDiffKeys.length > 0 && approvedCount === 0 && (
+                <Typography.Text type="warning" style={{ fontSize: 12, display: 'block', marginTop: 6 }}>
+                  {t('domainKnowledge.modelUpdate.noChangesSelected')}
+                </Typography.Text>
+              )}
+            </div>
           )}
 
           {draft && (

@@ -1,5 +1,5 @@
 // 「本库工具」页签：本库登记的 API 工具（增删改、启停、试运行）+ 本租户已启用的平台工具（只读）。
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Alert,
@@ -15,13 +15,15 @@ import {
   message,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { DeleteOutlined, EditOutlined, PlayCircleOutlined, PlusOutlined, ReloadOutlined, ToolOutlined } from '@ant-design/icons';
+import { ApiOutlined, DeleteOutlined, EditOutlined, PlayCircleOutlined, PlusOutlined, ReloadOutlined, ToolOutlined } from '@ant-design/icons';
 import type { BindableTool, KbTool, KbToolRef } from '@/types/domainKnowledge';
+import { getErrorMessage, useAsyncList } from '@jonex/shared-lib';
 import { createKbToolRef, deleteKbToolRef, listKbToolRefs, updateKbToolRef } from '@/api/kbToolRef';
 import { createKbTool, deleteKbTool, listKbTools, updateKbTool, type SaveKbToolPayload } from '@/api/kbTool';
 import { listBindableTools } from '@/api/ontologyToolBinding';
 import KbToolFormModal from './KbToolFormModal';
 import KbToolTestModal from './KbToolTestModal';
+import './kbToolsPanel.scss';
 
 const { Text } = Typography;
 
@@ -52,48 +54,55 @@ export function runStateTags(r: { kind?: string; runState?: { runner_available: 
 
 export default function KbToolsPanel({ kbId, canWrite }: Props) {
   const { t } = useTranslation();
-  const [tools, setTools] = useState<KbTool[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [platformTools, setPlatformTools] = useState<BindableTool[]>([]);
-  const [refs, setRefs] = useState<KbToolRef[]>([]);
   const [refBusy, setRefBusy] = useState<string | null>(null);
-  const [platformLoading, setPlatformLoading] = useState(true);
-  const [platformError, setPlatformError] = useState<string | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [editing, setEditing] = useState<KbTool | null>(null);
   const [formOpen, setFormOpen] = useState(false);
   const [testing, setTesting] = useState<KbTool | null>(null);
 
-  const load = useCallback(() => {
-    setLoading(true);
-    setError(null);
-    listKbTools(kbId)
-      .then((res) => setTools(res.items))
-      .catch((e: any) => setError(e?.message || t('kbTool.loadFailed')))
-      .finally(() => setLoading(false));
-  }, [kbId, t]);
+  const loadTools = useCallback(
+    () => listKbTools(kbId).then((res) => res.items),
+    [kbId],
+  );
+  const {
+    items: tools,
+    loading,
+    error: toolsError,
+    reload: load,
+  } = useAsyncList<KbTool>(loadTools);
 
-  const loadRefs = useCallback(() => {
-    listKbToolRefs(kbId)
-      .then(setRefs)
-      .catch(() => setRefs([]));
-  }, [kbId]);
+  const loadRefs = useCallback(() => listKbToolRefs(kbId), [kbId]);
+  const {
+    items: refs,
+    error: refsError,
+    reload: reloadRefs,
+  } = useAsyncList<KbToolRef>(loadRefs);
 
-  const loadPlatform = useCallback(() => {
-    setPlatformLoading(true);
-    setPlatformError(null);
-    listBindableTools(kbId)
-      .then((items) => setPlatformTools(items.filter((x) => x.source === 'platform')))
-      .catch((e: any) => setPlatformError(e?.message || t('kbTool.loadFailed')))
-      .finally(() => setPlatformLoading(false));
-    loadRefs();
-  }, [kbId, t, loadRefs]);
+  const loadPlatformTools = useCallback(
+    () => listBindableTools(kbId).then((items) => items.filter((x) => x.source === 'platform')),
+    [kbId],
+  );
+  const {
+    items: platformTools,
+    loading: platformLoading,
+    error: platformError,
+    reload: reloadPlatform,
+  } = useAsyncList<BindableTool>(loadPlatformTools);
 
-  useEffect(() => {
+  const error = toolsError ? getErrorMessage(toolsError, t('kbTool.loadFailed')) : null;
+  const platformErrorMsg = platformError ? getErrorMessage(platformError, t('kbTool.loadFailed')) : null;
+  const refError = refsError ? getErrorMessage(refsError, t('kbTool.refLoadFailed')) : null;
+
+  const refreshAll = useCallback(() => {
     load();
-    loadPlatform();
-  }, [load, loadPlatform]);
+    reloadPlatform();
+    reloadRefs();
+  }, [load, reloadPlatform, reloadRefs]);
+
+  const retryPlatform = useCallback(() => {
+    reloadPlatform();
+    reloadRefs();
+  }, [reloadPlatform, reloadRefs]);
 
   const handleAddRef = async (tool: BindableTool) => {
     if (!tool.id) return;
@@ -101,9 +110,9 @@ export default function KbToolsPanel({ kbId, canWrite }: Props) {
     try {
       await createKbToolRef(kbId, tool.id);
       message.success(t('kbTool.refAdded'));
-      loadRefs();
-    } catch (e: any) {
-      message.error(e?.message || t('kbTool.refAddFailed'));
+      reloadRefs();
+    } catch (e) {
+      message.error(getErrorMessage(e, t('kbTool.refAddFailed')));
     } finally {
       setRefBusy(null);
     }
@@ -113,9 +122,9 @@ export default function KbToolsPanel({ kbId, canWrite }: Props) {
     setRefBusy(ref.id);
     try {
       await updateKbToolRef(ref.id, kbId, { enabled });
-      loadRefs();
-    } catch (e: any) {
-      message.error(e?.message || t('kbTool.refToggleFailed'));
+      reloadRefs();
+    } catch (e) {
+      message.error(getErrorMessage(e, t('kbTool.refToggleFailed')));
     } finally {
       setRefBusy(null);
     }
@@ -126,9 +135,9 @@ export default function KbToolsPanel({ kbId, canWrite }: Props) {
     try {
       await deleteKbToolRef(ref.id, kbId);
       message.success(t('kbTool.refRemoved'));
-      loadRefs();
-    } catch (e: any) {
-      message.error(e?.message || t('kbTool.refRemoveFailed'));
+      reloadRefs();
+    } catch (e) {
+      message.error(getErrorMessage(e, t('kbTool.refRemoveFailed')));
     } finally {
       setRefBusy(null);
     }
@@ -150,8 +159,8 @@ export default function KbToolsPanel({ kbId, canWrite }: Props) {
       await updateKbTool(tool.id, { enabled });
       message.success(t('common.saveSuccess'));
       load();
-    } catch (e: any) {
-      message.error(e?.message || t('common.saveFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('common.saveFailed')));
     } finally {
       setTogglingId(null);
     }
@@ -162,8 +171,8 @@ export default function KbToolsPanel({ kbId, canWrite }: Props) {
       await deleteKbTool(tool.id);
       message.success(t('common.deleteSuccess'));
       load();
-    } catch (e: any) {
-      message.error(e?.message || t('common.deleteFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('common.deleteFailed')));
     }
   };
 
@@ -174,19 +183,19 @@ export default function KbToolsPanel({ kbId, canWrite }: Props) {
       title: t('kbTool.colName'),
       key: 'name',
       render: (_, r) => (
-        <Space direction="vertical" size={0}>
-          <Space size={4} wrap>
+        <div className="kb-tool-identity">
+          <div className="kb-tool-name-row">
             <Text strong>{r.name}</Text>
             <Tag>{r.kind || 'http'}</Tag>
             {runStateTags(r, t)}
-          </Space>
-          <Text code style={{ fontSize: 12 }}>
-            {r.toolName}
-          </Text>
-          <Text code copyable={{ text: r.id }} style={{ fontSize: 11 }} type="secondary">
-            ID: {r.id}
-          </Text>
-        </Space>
+          </div>
+          <div className="kb-tool-code-row">
+            <Text code className="kb-tool-code">{r.toolName}</Text>
+            <Text code copyable={{ text: r.id }} className="kb-tool-id" type="secondary">
+              ID: {r.id}
+            </Text>
+          </div>
+        </div>
       ),
     },
     {
@@ -200,8 +209,8 @@ export default function KbToolsPanel({ kbId, canWrite }: Props) {
         if (!b) return <Space size={4}><Tag>{t('kbTool.noRuntime')}</Tag>{modeTag}</Space>;
         if (b.type === 'echo') return <Space size={4}><Tag color="purple">echo</Tag>{modeTag}</Space>;
         return (
-          <Space direction="vertical" size={2} style={{ maxWidth: 320 }}>
-            <Space size={4}>
+          <div className="kb-tool-runtime">
+            <Space size={[4, 4]} wrap>
               <Tag color="geekblue">{b.method}</Tag>
               {modeTag}
               {b.authType && b.authType !== 'none' && (
@@ -210,10 +219,10 @@ export default function KbToolsPanel({ kbId, canWrite }: Props) {
                 </Tag>
               )}
             </Space>
-            <Text type="secondary" ellipsis={{ tooltip: b.url }} style={{ fontSize: 12, maxWidth: 320 }}>
+            <Text type="secondary" ellipsis={{ tooltip: b.url }} className="kb-tool-url">
               {b.url}
             </Text>
-          </Space>
+          </div>
         );
       },
     },
@@ -225,18 +234,19 @@ export default function KbToolsPanel({ kbId, canWrite }: Props) {
         const required = new Set<string>((r.inputSchema?.required || []) as string[]);
         if (!props.length) return <Text type="secondary">-</Text>;
         return (
-          <Space size={[4, 4]} wrap>
+          <div className="kb-tool-inputs">
             {props.map((p) => (
               <Tag key={p}>{required.has(p) ? `${p}*` : p}</Tag>
             ))}
-          </Space>
+          </div>
         );
       },
     },
     {
       title: t('kbTool.colEnabled'),
       key: 'enabled',
-      width: 90,
+      width: 84,
+      align: 'center',
       render: (_, r) => (
         <Switch
           size="small"
@@ -250,27 +260,30 @@ export default function KbToolsPanel({ kbId, canWrite }: Props) {
     {
       title: t('common.actions'),
       key: 'actions',
-      width: 220,
+      width: 210,
       render: (_, r) => (
-        <Space size={12}>
-          <a
-            className="yx-table-action"
-            style={canWrite ? undefined : disabledStyle}
-            onClick={() => canWrite && setTesting(r)}
+        <Space size={4} className="kb-tool-actions">
+          <Button
+            type="link"
+            size="small"
+            icon={<PlayCircleOutlined />}
+            disabled={!canWrite}
+            onClick={() => setTesting(r)}
           >
-            <PlayCircleOutlined /> {t('kbTool.test')}
-          </a>
-          <a
-            className="yx-table-action"
-            style={canWrite ? undefined : disabledStyle}
+            {t('kbTool.test')}
+          </Button>
+          <Button
+            type="link"
+            size="small"
+            icon={<EditOutlined />}
+            disabled={!canWrite}
             onClick={() => {
-              if (!canWrite) return;
               setEditing(r);
               setFormOpen(true);
             }}
           >
-            <EditOutlined /> {t('common.edit')}
-          </a>
+            {t('common.edit')}
+          </Button>
           <Popconfirm
             title={t('kbTool.deleteTitle')}
             description={t('kbTool.deleteDesc')}
@@ -280,9 +293,15 @@ export default function KbToolsPanel({ kbId, canWrite }: Props) {
             disabled={!canWrite}
             onConfirm={() => handleDelete(r)}
           >
-            <a className="yx-table-action" style={canWrite ? { color: '#ef4444' } : { color: '#ef4444', ...disabledStyle }}>
-              <DeleteOutlined /> {t('common.delete')}
-            </a>
+            <Button
+              type="link"
+              size="small"
+              danger
+              icon={<DeleteOutlined />}
+              disabled={!canWrite}
+            >
+              {t('common.delete')}
+            </Button>
           </Popconfirm>
         </Space>
       ),
@@ -293,33 +312,56 @@ export default function KbToolsPanel({ kbId, canWrite }: Props) {
     {
       title: t('kbTool.colName'),
       key: 'name',
+      width: 300,
       render: (_, r) => (
-        <Space direction="vertical" size={0}>
-          <Text strong>{r.name}</Text>
-          <Text code style={{ fontSize: 12 }}>
-            {r.toolName}
-          </Text>
-          {r.id ? (
-            <Text code copyable={{ text: r.id }} style={{ fontSize: 11 }} type="secondary">
-              ID: {r.id}
-            </Text>
-          ) : null}
-        </Space>
+        <div className="kb-platform-identity">
+          <div className="kb-tool-name-row">
+            <Text strong>{r.name}</Text>
+            <Tag color={r.readOnly ? 'cyan' : 'volcano'}>
+              {r.readOnly ? t('toolRuntime.readOnlyTag') : t('toolRuntime.writeTag')}
+            </Tag>
+          </div>
+          <div className="kb-tool-code-row">
+            <Text code className="kb-tool-code">{r.toolName}</Text>
+            {r.id ? (
+              <Text code copyable={{ text: r.id }} className="kb-tool-id" type="secondary">
+                ID: {r.id}
+              </Text>
+            ) : null}
+          </div>
+        </div>
       ),
     },
     {
       title: t('kbTool.colDescription'),
       dataIndex: 'description',
       render: (v: string) => (
-        <Text type="secondary" ellipsis={{ tooltip: v }} style={{ maxWidth: 420 }}>
+        <Text type="secondary" ellipsis={{ tooltip: v }} className="kb-platform-desc">
           {v || '-'}
         </Text>
       ),
     },
     {
+      title: t('kbTool.colInputs'),
+      key: 'inputs',
+      width: 200,
+      render: (_, r) => {
+        const props = Object.keys((r.inputSchema?.properties || {}) as Record<string, unknown>);
+        const required = new Set<string>((r.inputSchema?.required || []) as string[]);
+        if (!props.length) return <Text type="secondary">-</Text>;
+        return (
+          <div className="kb-tool-inputs">
+            {props.map((p) => (
+              <Tag key={p}>{required.has(p) ? `${p}*` : p}</Tag>
+            ))}
+          </div>
+        );
+      },
+    },
+    {
       title: t('kbTool.colRef'),
       key: 'ref',
-      width: 200,
+      width: 230,
       render: (_, r) => {
         const ref = refs.find((x) => x.toolId === r.id);
         if (!ref) {
@@ -338,107 +380,132 @@ export default function KbToolsPanel({ kbId, canWrite }: Props) {
           );
         }
         return (
-          <Space direction="vertical" size={2}>
-            <Text code copyable={{ text: ref.id }} style={{ fontSize: 11 }} type="secondary">
+          <div className="kb-ref-cell">
+            <div className="kb-ref-controls">
+              <Tag color={ref.enabled ? 'green' : 'default'}>
+                {ref.enabled ? t('kbTool.refEnabled') : t('kbTool.refDisabled')}
+              </Tag>
+              <Switch
+                size="small"
+                checked={ref.enabled}
+                disabled={!canWrite}
+                loading={refBusy === ref.id}
+                onChange={(checked) => void handleToggleRef(ref, checked)}
+              />
+              <Popconfirm
+                title={t('kbTool.refRemoveTitle')}
+                okText={t('common.delete')}
+                cancelText={t('common.cancel')}
+                okButtonProps={{ danger: true }}
+                disabled={!canWrite}
+                onConfirm={() => void handleRemoveRef(ref)}
+              >
+                <Button type="link" size="small" danger disabled={!canWrite}>
+                  {t('common.delete')}
+                </Button>
+              </Popconfirm>
+            </div>
+            <Text code copyable={{ text: ref.id }} className="kb-tool-id" type="secondary">
               {ref.id}
             </Text>
-            <Space size={4}>
-            <Tag color={ref.enabled ? 'green' : 'default'}>
-              {ref.enabled ? t('kbTool.refEnabled') : t('kbTool.refDisabled')}
-            </Tag>
-            <Switch
-              size="small"
-              checked={ref.enabled}
-              disabled={!canWrite}
-              loading={refBusy === ref.id}
-              onChange={(checked) => void handleToggleRef(ref, checked)}
-            />
-            <Popconfirm
-              title={t('kbTool.refRemoveTitle')}
-              okText={t('common.delete')}
-              cancelText={t('common.cancel')}
-              okButtonProps={{ danger: true }}
-              disabled={!canWrite}
-              onConfirm={() => void handleRemoveRef(ref)}
-            >
-              <a className="yx-table-action" style={canWrite ? { color: '#ef4444' } : { color: '#ef4444', ...disabledStyle }}>
-                {t('common.delete')}
-              </a>
-            </Popconfirm>
-            </Space>
-          </Space>
+          </div>
         );
       },
     },
   ];
 
   return (
-    <div>
-      <div className="yx-kb-flex-header">
-        <h3 className="yx-kb-section-title">
-          <ToolOutlined className="yx-kb-icon-blue" /> {t('kbTool.title')}
-        </h3>
-        <Space>
-          <Button icon={<ReloadOutlined />} onClick={load}>
-            {t('common.refresh')}
-          </Button>
-          <Tooltip title={canWrite ? undefined : t('domainSpace.noManagePermission')}>
-            <Button
-              type="primary"
-              icon={<PlusOutlined />}
-              disabled={!canWrite}
-              onClick={() => {
-                setEditing(null);
-                setFormOpen(true);
-              }}
-            >
-              {t('kbTool.create')}
-            </Button>
-          </Tooltip>
-        </Space>
-      </div>
-      <Alert type="info" showIcon style={{ marginBottom: 12 }} message={t('kbTool.hint')} />
-      {error && (
-        <Alert
-          type="error"
-          showIcon
-          style={{ marginBottom: 12 }}
-          message={error}
-          action={<a onClick={load}>{t('common.retry')}</a>}
-        />
-      )}
-      <Table<KbTool>
-        rowKey="id"
-        size="middle"
-        columns={columns}
-        dataSource={tools}
-        loading={loading}
-        pagination={false}
-        locale={{ emptyText: <Empty description={t('kbTool.empty')} /> }}
-      />
+    <div className="kb-tools-panel">
+      <Alert type="info" showIcon className="kb-tools-hint" message={t('kbTool.hint')} />
 
-      <h3 className="yx-kb-section-title" style={{ marginTop: 28 }}>
-        {t('kbTool.platformTitle')}
-      </h3>
-      <Alert type="info" showIcon style={{ marginBottom: 12 }} message={t('kbTool.platformHint')} />
-      {platformError && (
-        <Alert
-          type="error"
-          showIcon
-          style={{ marginBottom: 12 }}
-          message={platformError}
-          action={<a onClick={loadPlatform}>{t('common.retry')}</a>}
+      <section className="kb-tools-card">
+        <div className="kb-tools-card-head">
+          <div className="kb-tools-card-title">
+            <span className="kb-tools-title-icon"><ToolOutlined /></span>
+            <h3>{t('kbTool.title')}</h3>
+          </div>
+          <Space>
+            <Button
+              icon={<ReloadOutlined />}
+              loading={loading || platformLoading}
+              onClick={refreshAll}
+            >
+              {t('common.refresh')}
+            </Button>
+            <Tooltip title={canWrite ? undefined : t('domainSpace.noManagePermission')}>
+              <Button
+                type="primary"
+                icon={<PlusOutlined />}
+                disabled={!canWrite}
+                onClick={() => {
+                  setEditing(null);
+                  setFormOpen(true);
+                }}
+              >
+                {t('kbTool.create')}
+              </Button>
+            </Tooltip>
+          </Space>
+        </div>
+        {error && (
+          <Alert
+            type="error"
+            showIcon
+            className="kb-tools-alert"
+            message={error}
+            action={<Button type="link" size="small" onClick={load}>{t('common.retry')}</Button>}
+          />
+        )}
+        <Table<KbTool>
+          rowKey="id"
+          size="middle"
+          className="kb-tools-table"
+          columns={columns}
+          dataSource={tools}
+          loading={loading}
+          pagination={false}
+          locale={{ emptyText: <Empty description={t('kbTool.empty')} /> }}
         />
-      )}
-      <Table<BindableTool>
-        rowKey={(r) => r.id || (r.source + ':' + r.toolName)}
-        size="small"
-        columns={platformColumns}
-        dataSource={platformTools}
-        loading={platformLoading}
-        pagination={false}
-        locale={{ emptyText: <Empty description={t('kbTool.platformEmpty')} /> }}
-      />
+      </section>
+
+      <section className="kb-tools-card is-secondary">
+        <div className="kb-tools-card-head">
+          <div className="kb-tools-card-title">
+            <span className="kb-tools-title-icon is-secondary"><ApiOutlined /></span>
+            <h3>{t('kbTool.platformTitle')}</h3>
+          </div>
+        </div>
+        <Alert type="info" showIcon className="kb-tools-hint is-inline" message={t('kbTool.platformHint')} />
+        {platformError && (
+          <Alert
+            type="error"
+            showIcon
+            className="kb-tools-alert"
+            message={platformErrorMsg}
+            action={<Button type="link" size="small" onClick={retryPlatform}>{t('common.retry')}</Button>}
+          />
+        )}
+        {refError && (
+          <Alert
+            type="error"
+            showIcon
+            className="kb-tools-alert"
+            message={refError}
+            action={<Button type="link" size="small" onClick={reloadRefs}>{t('common.retry')}</Button>}
+          />
+        )}
+        <Table<BindableTool>
+          rowKey={(r) => r.id || (r.source + ':' + r.toolName)}
+          size="small"
+          className="kb-tools-table"
+          columns={platformColumns}
+          dataSource={platformTools}
+          loading={platformLoading}
+          pagination={false}
+          scroll={{ x: 900 }}
+          locale={{ emptyText: <Empty description={t('kbTool.platformEmpty')} /> }}
+        />
+      </section>
 
       <KbToolFormModal
         open={formOpen}

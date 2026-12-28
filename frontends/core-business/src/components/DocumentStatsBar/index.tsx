@@ -21,7 +21,7 @@ const METRICS: Metric[] = [
   { key: 'total', labelKey: 'docPhase.total', color: 'var(--yx-brand-dark)' },
   { key: 'processing', labelKey: 'docPhase.processing', color: 'var(--yx-accent)' },
   { key: 'completed', labelKey: 'docPhase.completedStat', color: '#10b981' },
-  { key: 'compileFailed', labelKey: 'docPhase.compileFailedStat', color: '#f59e0b' },
+  { key: 'compileFailed', labelKey: 'docPhase.compileFailedStat', color: '#ef4444' },
   { key: 'parseFailed', labelKey: 'docPhase.parseFailedStat', color: '#ef4444' },
 ];
 

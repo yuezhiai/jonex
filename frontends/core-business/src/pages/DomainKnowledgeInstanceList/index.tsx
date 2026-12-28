@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { Input, Table, Breadcrumb, message, Pagination } from 'antd';
 import { SearchOutlined, BlockOutlined } from '@ant-design/icons';
 import { useNavigate, useParams } from 'react-router-dom';
-import { PageContent, PageHeader } from '@jonex/shared-lib';
+import { PageContent, PageHeader, getErrorMessage } from '@jonex/shared-lib';
 import type { OntologyInstanceRow } from '@/types/domainKnowledge';
 import { getOntologyInstances, getOntologyEntityTypes } from '@/api/domainKnowledge';
 
@@ -51,9 +51,9 @@ export default function DomainKnowledgeInstanceList() {
       });
       setInstances(result.items);
       setTotal(result.total);
-    } catch (err: any) {
-      setError(err?.message || t('common.loadFailed'));
-      message.error(err?.message || t('common.loadFailed'));
+    } catch (err) {
+      setError(getErrorMessage(err, t('common.loadFailed')));
+      message.error(getErrorMessage(err, t('common.loadFailed')));
     } finally {
       setLoading(false);
     }

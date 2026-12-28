@@ -16,6 +16,7 @@ import {
 import debounce from 'lodash/debounce';
 import './index.scss';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 const PAGE_SIZE = 10;
 
 interface RelationTabProps {
@@ -56,8 +57,8 @@ export default function RelationTab({ kbId, docId, data, title: propTitle }: Rel
           setInstances(res.items);
           setTotal(res.total);
           setDegraded(res.degraded === true);
-        } catch (err: any) {
-          message.error(err?.message || t('common.loadFailed'));
+        } catch (err) {
+          message.error(getErrorMessage(err, t('common.loadFailed')));
         } finally {
           setLoading(false);
         }

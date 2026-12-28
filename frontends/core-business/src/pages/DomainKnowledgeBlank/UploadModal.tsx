@@ -19,6 +19,7 @@ import type { VersionPreviewResult, WikiSourceChangeRequest } from '@/api/domain
 import { ACCEPT_EXTENSIONS } from '@/constants/upload';
 import type { FolderItem } from '@/types/domainKnowledge';
 import { useQuota, fileSizeLimitBytes, formatMiB } from '@/hooks/useQuota';
+import { getErrorMessage } from '@jonex/shared-lib';
 import {
   runWithByteBudget,
   fingerprint,
@@ -386,7 +387,7 @@ const UploadModal: React.FC<UploadModalProps> = ({
         if (replacement) stagedSources.current.set(item.uid, uploaded.id);
       }
       patchItem(item.uid, { status: 'success', progress: 100 }, true);
-    } catch (err: any) {
+    } catch (err) {
       const mode = modesRef.current.get(item.uid);
       if (mode?.kind === 'version' && mode.hint) {
         // 建版本失败：临时对象没有归属，顺手清掉
@@ -396,16 +397,16 @@ const UploadModal: React.FC<UploadModalProps> = ({
       if (controller.signal.aborted) {
         patchItem(item.uid, { status: 'canceled', progress: 0 }, true);
       } else if (
-        /内容相同|同一文档/.test(String(err?.message || '')) &&
+        /内容相同|同一文档/.test(String(getErrorMessage(err, ''))) &&
         modesRef.current.get(item.uid)?.kind === 'version'
       ) {
         // 版本上传的同内容拦截：保留后端更准确的文案（当前版 / 历史版 vN）
-        patchItem(item.uid, { status: 'duplicate', error: err.message }, true);
+        patchItem(item.uid, { status: 'duplicate', error: getErrorMessage(err, t('common.batchUploadDupInKb')) }, true);
       } else if (isDuplicateError(err)) {
         patchItem(item.uid, { status: 'duplicate', error: t('common.batchUploadDupInKb') }, true);
       } else {
         // 限流（HTTP 500 + code=1000，与服务器错误无法区分）也落这里
-        patchItem(item.uid, { status: 'error', error: err?.message || t('common.uploadFailed') }, true);
+        patchItem(item.uid, { status: 'error', error: getErrorMessage(err, t('common.uploadFailed')) }, true);
       }
     } finally {
       abortMapRef.current.delete(item.uid);

@@ -9,7 +9,6 @@ import {
   ClockCircleOutlined,
   CheckCircleOutlined,
   CloseCircleOutlined,
-  BuildOutlined,
   SettingOutlined,
   ReloadOutlined,
 } from '@ant-design/icons';
@@ -18,7 +17,7 @@ import type { DomainKnowledgeDetail, DocumentStatsResult, WikiStats } from '@/ty
 import {
   getDomainKnowledgeDetail,
   getDocumentStats,
-  getWikiContents,
+  getWikiContentsStats,
   updateKnowledgeInfo,
 } from '@/api/domainKnowledge';
 import { listDataSources } from '@/api/dataSource';
@@ -62,6 +61,8 @@ export default function DomainKnowledgeBlank() {
   // Wiki 主题/概念不在 KB 详情里，得单独取全库 Wiki 内容（document_id 空 = KB 级）。
   // null 表示「还没拿到」而不是「没有」——页头标签据此决定要不要成组出现。
   const [wikiStats, setWikiStats] = useState<WikiStats | null>(null);
+  // jonex_wiki「编译资产 → Wiki 界面」走页面级滚动：PageContent 改为内容撑开，页头/tab 一起滚走。
+  const [assetsPageScrollRequested, setAssetsPageScrollRequested] = useState(false);
 
   // 文档配额（knowledgeBaseDocumentLimit，传 kb_id 取该 KB 真实 used；加载失败展示 '—'）
   // 提升在父级：DocumentLibrary 刷新列表时经 onRefreshQuota 同步刷新，统计栏与上传按钮共用同一份数据
@@ -79,11 +80,16 @@ export default function DomainKnowledgeBlank() {
     TAB_KEYS.includes(tabParam)
     && (tabParam !== TAB_DATA_ASSETS || structuredEnabled)
   ) ? tabParam : TAB_DOCUMENTS;
+  const assetsPageScroll = detail?.kbType === 'jonex_wiki' && activeTab === TAB_ASSETS && assetsPageScrollRequested;
+  const handleAssetsPageScrollChange = useCallback((active: boolean) => {
+    setAssetsPageScrollRequested(active);
+  }, []);
 
   const handleTabChange = useCallback(
     (key: string) => {
       if (key === TAB_DATA_ASSETS && !structuredEnabled) return;
       if (key === TAB_ASSETS) setAssetsMountKey((n) => n + 1);
+      else setAssetsPageScrollRequested(false);
       if (key === TAB_DOCUMENTS) setDocumentsMountKey((n) => n + 1);
       setSearchParams(
         (prev) => {
@@ -165,14 +171,10 @@ export default function DomainKnowledgeBlank() {
       setWikiStats(null);
       return;
     }
-    getWikiContents(id, '')
-      .then((res) =>
-        setWikiStats({
-          summaries: res.summaries?.length ?? 0,
-          concepts: res.concepts?.length ?? 0,
-          entities: res.entities?.length ?? 0,
-        }),
-      )
+    // [perf] 只要三类页数就走 view=counts，别把整棵页面树（大库上千/上万页）
+    // 搬回来再在浏览器里 .length —— 那会让 jonex-wiki 每次重跑 list_pages。
+    getWikiContentsStats(id)
+      .then((stats) => setWikiStats(stats))
       .catch(() => setWikiStats(null));
   }, [id, detail?.kbType, assetsMountKey]);
 
@@ -186,7 +188,7 @@ export default function DomainKnowledgeBlank() {
     value: string;
     icon: JSX.Element;
     suffixKey?: string;
-  }[] = isLogicKb ? [] : [
+  }[] = detail == null || isLogicKb ? [] : [
     {
       labelKey: 'docPhase.total',
       value: (docStats?.total ?? detail?.documentCount ?? 0).toLocaleString(),
@@ -206,7 +208,7 @@ export default function DomainKnowledgeBlank() {
     {
       labelKey: 'docPhase.compileFailedStat',
       value: docStats ? docStats.compileFailed.toLocaleString() : '—',
-      icon: <BuildOutlined style={{ color: '#f59e0b' }} />,
+      icon: <CloseCircleOutlined style={{ color: '#ef4444' }} />,
     },
     {
       labelKey: 'docPhase.parseFailedStat',
@@ -243,7 +245,10 @@ export default function DomainKnowledgeBlank() {
         }
       />
 
-      <PageContent>
+      <PageContent
+        height={assetsPageScroll ? 'content' : 'fill'}
+        className={assetsPageScroll ? 'kb-page-scroll' : undefined}
+      >
         {detail == null && detailError ? (
           // 详情一次都没拉到时整页报错：文档库 / 编译资产 / 追踪三个页签全部依赖它，
           // 继续渲染只会得到空列表和一个永不结束的骨架屏。
@@ -313,7 +318,7 @@ export default function DomainKnowledgeBlank() {
                       ))}
                     </Space>
                     {/* 规则库的数据源恒为文件上传、配额由平台管：这行对审查没有意义 */}
-                    {isLogicKb ? null : (
+                    {detail == null || isLogicKb ? null : (
                       <Space align="center" size={6} style={{ color: 'var(--yx-text-secondary)', fontSize: 14 }}>
                         <CloudServerOutlined style={{ color: '#8b5cf6' }} />
                         <span>
@@ -326,7 +331,11 @@ export default function DomainKnowledgeBlank() {
                   <div style={{ flex: 1, minHeight: 0 }}>
                     {/* 规则引擎的知识库按批次审查：文档页换成「批次目录 + 材料列表」，
                         列表读的是 logic_engine 自己的文件表（不是通用文档库） */}
-                    {detail?.kbType === 'jonex_logic' ? (
+                    {/* 详情未返回前 kbType 未知：先骨架 —— 否则 jonex_logic 库会先渲染一次
+                        通用文档库（本体知识库的界面），再闪切成材料工作台 */}
+                    {detail == null ? (
+                      <Skeleton active paragraph={{ rows: 6 }} />
+                    ) : detail.kbType === 'jonex_logic' ? (
                       <LogicMaterialWorkspace
                         kbId={id}
                         canWrite={canWrite}
@@ -372,7 +381,8 @@ export default function DomainKnowledgeBlank() {
                     // 默认按 lightrag 渲染 Ontology，jonex_wiki 库会闪一下「先 Ontology 后 Wiki」。
                     <Skeleton active paragraph={{ rows: 6 }} />
                   ) : (
-                    <CompileAssetsPanel key={assetsMountKey} kbId={id} kbType={detail.kbType} wikiStats={wikiStats} />
+                    <CompileAssetsPanel key={assetsMountKey} kbId={id} kbType={detail.kbType} wikiStats={wikiStats}
+                      onPageScrollChange={handleAssetsPageScrollChange} />
                   )}
                 </div>
               ),

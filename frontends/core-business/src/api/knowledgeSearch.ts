@@ -372,10 +372,13 @@ export async function resolveKnowledgeReferences(
 ): Promise<KnowledgeReference[]> {
   if (!refs.length) return [];
   const parsed: Array<Record<string, unknown>> = [];
+  // Wiki evidence opens through its query handle. Generic enrichment must not
+  // reattach the original upload after publication of a correction.
   for (const r of refs) {
     if (!r.doc_id) continue;
     const locs = r.locations?.length ? r.locations : [undefined];
     for (const loc of locs) {
+      if (r.query_id && r.evidence_handle && !loc?.asset_id) continue;
       const row = loc as { row_start?: number; row_end?: number; table_idx?: number } | undefined;
       parsed.push({
         doc_id: r.doc_id,
@@ -434,7 +437,7 @@ function mergeResolvedUrls(
     );
     return {
       ...ref,
-      raw_url: hit.raw_url ?? ref.raw_url,
+      raw_url: ref.query_id && ref.evidence_handle ? ref.raw_url : (hit.raw_url ?? ref.raw_url),
       locations: (ref.locations ?? []).map((loc) => {
         const assetUrl = loc.asset_id || loc.image_idx != null ? assetByIdx.get(loc.asset_id ? `${loc.bundle_sha}:${loc.asset_id}` : String(loc.image_idx)) : undefined;
         return assetUrl ? { ...loc, asset_url: assetUrl } : loc;

@@ -27,6 +27,7 @@ import {
 } from '@/api/lineageImpact';
 import { originLabel } from './lineageOriginLabels';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 const { Text } = Typography;
 
 const ORIGINS = ['declared', 'manual', 'comment', 'platform', 'value', 'derived'];
@@ -107,10 +108,10 @@ export default function LineageImpactView({ kbId, dsId, tables, columnsByTable }
         min_origin: minOrigin || undefined,
       });
       if (reqRef.current === req) setResult(data);
-    } catch (e: any) {
+    } catch (e) {
       if (reqRef.current === req) {
         setResult(null);
-        setError(e?.message || t('domainKnowledge.lineage.impact.error'));
+        setError(getErrorMessage(e, t('domainKnowledge.lineage.impact.error')));
       }
     } finally {
       if (reqRef.current === req) setLoading(false);

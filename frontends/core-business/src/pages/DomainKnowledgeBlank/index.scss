@@ -280,3 +280,28 @@
     }
   }
 }
+
+/* Wiki 阅读界面页面级滚动：PageContent 改为内容撑开，页头/tab/工具栏随 .yx-content 滚走。 */
+.kb-page-scroll {
+  .kb-detail-tabs {
+    height: auto;
+    display: block;
+  }
+
+  .kb-detail-tabs > .ant-tabs-nav {
+    margin-bottom: 12px;
+  }
+
+  .kb-detail-tabs > .ant-tabs-content-holder {
+    display: block;
+  }
+
+  .kb-detail-tabs > .ant-tabs-content-holder > .ant-tabs-content > .ant-tabs-tabpane {
+    height: auto;
+  }
+
+  .kb-assets-tab-pane {
+    height: auto;
+    overflow: visible;
+  }
+}

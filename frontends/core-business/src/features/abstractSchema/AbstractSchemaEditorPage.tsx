@@ -51,6 +51,8 @@ import { ImportTboxModal } from './ImportTboxModal.js';
 import '../ontologyCanvas/styles.scss';
 import './styles.scss';
 
+import type { ApiError } from '@jonex/shared-lib';
+import { getErrorMessage } from '@jonex/shared-lib';
 const { Text } = Typography;
 
 function formatHistoryTime(value: string | null, locale?: string): string {
@@ -288,8 +290,8 @@ export function AbstractSchemaEditorPage({ kbId, canWrite }: Props): ReactNode {
     setPreviewingId(row.id);
     try {
       setPreviewDetail(await getAbstractSchemaHistoryDetail(row.id, kbId));
-    } catch (e: any) {
-      if (e?.status === 404 || e?.bizCode === 1002) {
+    } catch (e) {
+      if ((e as ApiError)?.status === 404 || (e as ApiError)?.bizCode === 1002) {
         message.error(t('abstractEditor.history.snapshotExpired'));
         await loadHistory();
       } else {
@@ -311,17 +313,17 @@ export function AbstractSchemaEditorPage({ kbId, canWrite }: Props): ReactNode {
       setPreviewDetail(null);
       await load();
       await loadHistory();
-    } catch (e: any) {
-      if (e?.status === 409 || e?.bizCode === 1003) {
+    } catch (e) {
+      if ((e as ApiError)?.status === 409 || (e as ApiError)?.bizCode === 1003) {
         message.error(t('abstractEditor.history.restoreConflict'));
         // 冲突说明本地版本已过期：刷新列表让用户看到最新快照；
         // 当前 schema 不自动重拉，避免静默丢弃画布上未保存的编辑。
         await loadHistory();
-      } else if (e?.status === 404 || e?.bizCode === 1002) {
+      } else if ((e as ApiError)?.status === 404 || (e as ApiError)?.bizCode === 1002) {
         message.error(t('abstractEditor.history.snapshotExpired'));
         await loadHistory();
       } else {
-        message.error(e?.message || t('abstractEditor.history.restoreFailed'));
+        message.error(getErrorMessage(e, t('abstractEditor.history.restoreFailed')));
       }
     } finally {
       setRestoring(false);
@@ -524,15 +526,15 @@ export function AbstractSchemaEditorPage({ kbId, canWrite }: Props): ReactNode {
         t('abstractSchema.generated', { count: data?.schema?.entities?.length ?? 0 }),
       );
       await load();
-    } catch (e: any) {
+    } catch (e) {
       // 已有已确认的抽象 schema：显式确认后才 force 覆盖（与抽象 Schema 页签同口径）
-      if (!force && (e?.status === 409 || e?.bizCode === 1003)) {
+      if (!force && ((e as ApiError)?.status === 409 || (e as ApiError)?.bizCode === 1003)) {
         if (window.confirm(t('abstractSchema.overwriteConfirm'))) {
           await runLegacyGenerate(true, hints);
         }
         return;
       }
-      message.error(e?.message || t('abstractSchema.generateFailed'));
+      message.error(getErrorMessage(e, t('abstractSchema.generateFailed')));
     }
   }, [kbId, load, t]);
 
@@ -562,7 +564,7 @@ export function AbstractSchemaEditorPage({ kbId, canWrite }: Props): ReactNode {
       }).catch(async (e: any) => {
         // 已有已确认（active）的抽象 schema：没带 force 时后端回 1003。
         // 与旧同步生成同口径，先让用户确认覆盖，再带 force 重试一次。
-        if (!force && (e?.status === 409 || e?.bizCode === 1003)) {
+        if (!force && ((e as ApiError)?.status === 409 || (e as ApiError)?.bizCode === 1003)) {
           if (!window.confirm(t('abstractSchema.overwriteConfirm'))) return null;
           return startLandingRun(kbId, runMode, { aliasHints: hints, force: true });
         }
@@ -614,16 +616,16 @@ export function AbstractSchemaEditorPage({ kbId, canWrite }: Props): ReactNode {
           } else {
             schedule();
           }
-        } catch (e: any) {
+        } catch (e) {
           if (stopped || token !== runTokenRef.current) return;
           // run 不见了（1002）是终态；其它错误（网络抖动）留到下一拍重试。
-          if (e?.status === 404 || e?.bizCode === 1002) {
+          if ((e as ApiError)?.status === 404 || (e as ApiError)?.bizCode === 1002) {
             stopped = true;
             stopPolling();
             setRunProgress(null);
             setProgressOpen(false);
             setGenerating(false);
-            message.error(e?.message || t('abstractSchema.generateFailed'));
+            message.error(getErrorMessage(e, t('abstractSchema.generateFailed')));
           } else {
             schedule();
           }
@@ -631,19 +633,19 @@ export function AbstractSchemaEditorPage({ kbId, canWrite }: Props): ReactNode {
       }
       // 立即拉一次：queued/running 的第一帧进度不必等满 2s。
       void tick();
-    } catch (e: any) {
+    } catch (e) {
       if (token !== runTokenRef.current) return;
-      if (e?.bizCode === 1001) {
+      if ((e as ApiError)?.bizCode === 1001) {
         // 开关关闭 / 参数无效：后台入口不可用时旧同步生成仍然可用。
         message.info(t('abstractSchema.landingAgent.fallbackHint'));
         await runLegacyGenerate(false, hints);
         return;
       }
-      if (e?.status === 429 || e?.bizCode === 3007) {
+      if ((e as ApiError)?.status === 429 || (e as ApiError)?.bizCode === 3007) {
         message.error(t('abstractSchema.landingAgent.busy'));
         return;
       }
-      message.error(e?.message || t('abstractSchema.generateFailed'));
+      message.error(getErrorMessage(e, t('abstractSchema.generateFailed')));
     } finally {
       // 成功建单后由轮询收口；这里只负责「没进轮询」的分支复位按钮态。
       // 代次变了说明已被重新生成/卸载接管，不能再改当前状态。

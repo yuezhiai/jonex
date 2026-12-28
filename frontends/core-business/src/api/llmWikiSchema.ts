@@ -8,6 +8,8 @@ import type {
   ImportLlmWikiSchemaPayload,
   LlmWikiSchema,
   RecompileOutdatedResult,
+  WikiCompositionPreview,
+  WikiContentComposition,
   SaveLlmWikiSchemaPayload,
 } from '@/types/domainKnowledge';
 
@@ -18,6 +20,18 @@ export function getLlmWikiSchema(kbId: string): Promise<LlmWikiSchema> {
       params: { knowledge_base_id: kbId },
     }),
   );
+}
+
+export function previewWikiComposition(payload: {
+  knowledge_base_id: string;
+  composition: WikiContentComposition;
+  sample?: string;
+  trial_path?: string;
+  revision?: string;
+  instruction?: string;
+  offset?: number;
+}): Promise<WikiCompositionPreview> {
+  return getData(request.post('/knowledge-base/llm-wiki/schema/preview', payload));
 }
 
 /** 保存（CAS：必须带 expected_schema_version）。 */

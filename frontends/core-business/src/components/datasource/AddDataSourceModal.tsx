@@ -6,6 +6,7 @@ import type { AccessMethodItem, ConnectionItem, DataSourceInstance } from '@/typ
 import { EXTENSIONS_NO_DOT } from '@/constants/upload';
 import { accessMethodDisplayName } from '@/utils/dataSourceDisplay';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 interface Props {
   open: boolean;
   kbId: string;
@@ -43,7 +44,7 @@ export default function AddDataSourceModal({
     setLoading(true);
     listAccessMethods()
       .then(setMethods)
-      .catch((e: any) => message.error(e?.message || t('dataSource.loadMethodsFailed')))
+      .catch((e: unknown) => message.error(getErrorMessage(e, t('dataSource.loadMethodsFailed'))))
       .finally(() => setLoading(false));
     // 连接池并行拉，失败不挡别的接入类型；但也不能降级成「空下拉」——那会让用户看到
     // 「还没有可用的连接，请先到平台管理创建」，而连接可能好好地在那儿。单独记错误态。
@@ -57,9 +58,9 @@ export default function AddDataSourceModal({
     setConnectionsLoading(true);
     listConnections(spaceId)
       .then(setConnections)
-      .catch((e: any) => {
+      .catch((e: unknown) => {
         setConnectionsError(true);
-        message.error(e?.message || t('dataSource.loadConnectionsFailed'));
+        message.error(getErrorMessage(e, t('dataSource.loadConnectionsFailed')));
       })
       .finally(() => setConnectionsLoading(false));
   }, [open, form, t, spaceId]);
@@ -171,8 +172,8 @@ export default function AddDataSourceModal({
         onCreated(ds);
         onClose();
       }
-    } catch (e: any) {
-      message.error(e?.message || t('dataSource.createFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('dataSource.createFailed')));
     } finally {
       setSubmitting(false);
     }

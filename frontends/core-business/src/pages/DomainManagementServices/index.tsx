@@ -32,7 +32,7 @@ const DomainManagementServices = function DomainManagementServices() {
   const { t } = useTranslation();
   const { global } = useStore();
 
-  // 空间管理权限（owner/租户管理员）：服务增删改、启停、配置、API key 均为管理动作
+  // 空间管理权限（owner/租户管理员）：服务增删改、启停为管理动作；「配置」弹窗只读，不在此列
   const canManageServices = global.currentSpace?.can_write_space ?? false;
   useSpaceUrlSync();
 
@@ -275,11 +275,10 @@ const DomainManagementServices = function DomainManagementServices() {
             >
               {isActive ? t('domainManagement.disable') : t('domainManagement.enable')}
             </a>
+            {/* 服务配置是只读接入信息弹窗，弹窗内再按权限码逐块控制；不应被空间写权限挡住 */}
             <a
               className="yx-table-action"
-              style={canManageServices ? undefined : { opacity: 0.4, cursor: 'not-allowed' }}
-              title={canManageServices ? undefined : t('domainSpace.noManagePermission')}
-              onClick={() => canManageServices && openSrvConfig(r)}
+              onClick={() => openSrvConfig(r)}
             >
               <KeyOutlined style={{ fontSize: 11 }} /> {t('domainManagement.config')}
             </a>

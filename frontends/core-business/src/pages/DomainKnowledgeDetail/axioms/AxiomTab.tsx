@@ -1,11 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import type { TFunction } from 'i18next';
 import {
   Alert, Button, Checkbox, Empty, Input, Modal, Popconfirm, Select, Space, Spin,
   Switch, Table, Tag, Tooltip, message,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
+import type { ApiError } from '@jonex/shared-lib';
+import { getErrorMessage } from '@jonex/shared-lib';
 import {
-  DeleteOutlined, EditOutlined, PlusOutlined, ReloadOutlined, WarningOutlined,
+  ArrowDownOutlined, ArrowUpOutlined, DeleteOutlined, EditOutlined, PlusOutlined,
+  ReloadOutlined, WarningOutlined,
 } from '@ant-design/icons';
 import {
   createOntologyAxiom, deleteOntologyAxiom, listOntologyAxioms,
@@ -24,478 +29,56 @@ import {
 interface Props {
   kbId: string;
   canWrite?: boolean;
+  refreshKey?: number;
+  onChanged?: () => void;
 }
 
-interface DictAttribute {
-  code: string;
-  name?: string;
-  data_type?: string;
-}
-
-interface DictObject {
-  code: string;
-  name?: string;
-  category?: string;
-  attributes?: DictAttribute[];
-}
-
-interface DictRelation {
-  code: string;
-  name?: string;
-  source_codes?: string[];
-  target_codes?: string[];
-  inverse_code?: string | null;
-  enabled?: boolean;
-}
-
-interface KindMeta {
-  kind: AxiomKind;
-  label: string;
-  /** 左侧导航副标题里的英文/OWL 标识 */
-  code: string;
-  target:
-    | 'entity-entity'
-    | 'subProperty'
-    | 'relation-only'
-    | 'relation-chain'
-    | 'attribute-facet';
-}
-
-const KINDS: KindMeta[] = [
-  { kind: 'subClassOf', label: '子类', code: 'subClassOf', target: 'entity-entity' },
-  { kind: 'subPropertyOf', label: '子属性', code: 'subPropertyOf', target: 'subProperty' },
-  { kind: 'equivalentClass', label: '等价类', code: 'EquivalentClasses', target: 'entity-entity' },
-  { kind: 'disjointWith', label: '互斥类', code: 'DisjointWith', target: 'entity-entity' },
-  { kind: 'transitive', label: '传递性', code: 'Transitive', target: 'relation-only' },
-  { kind: 'symmetric', label: '对称性', code: 'Symmetric', target: 'relation-only' },
-  { kind: 'functional', label: '单值性', code: 'Functional', target: 'relation-only' },
-  {
-    kind: 'inverseFunctional',
-    label: '逆单值性',
-    code: 'InverseFunctional',
-    target: 'relation-only',
-  },
-  { kind: 'reflexive', label: '自反性', code: 'Reflexive', target: 'relation-only' },
-  { kind: 'irreflexive', label: '非自反性', code: 'Irreflexive', target: 'relation-only' },
-  { kind: 'asymmetric', label: '非对称性', code: 'Asymmetric', target: 'relation-only' },
-  { kind: 'propertyChain', label: '属性链', code: 'ObjectPropertyChain', target: 'relation-chain' },
-  {
-    kind: 'datatypeFacet',
-    label: '数据取值限制',
-    code: 'DatatypeRestriction',
-    target: 'attribute-facet',
-  },
-];
-
-const KIND_META: Record<string, KindMeta> = KINDS.reduce<Record<string, KindMeta>>(
-  (acc, item) => { acc[item.kind] = item; return acc; },
-  {},
-);
-
-const FACET_OPTIONS: { value: string; label: string }[] = [
-  { value: 'pattern', label: '正则模式 pattern' },
-  { value: 'minLength', label: '最小长度 minLength' },
-  { value: 'maxLength', label: '最大长度 maxLength' },
-  { value: 'totalDigits', label: '最大总位数 totalDigits' },
-  { value: 'fractionDigits', label: '最大小数位 fractionDigits' },
-  { value: 'minInclusive', label: '最小值（含）minInclusive' },
-  { value: 'maxInclusive', label: '最大值（含）maxInclusive' },
-];
-
-const FACET_LABEL: Record<string, string> = FACET_OPTIONS.reduce<Record<string, string>>(
-  (acc, item) => { acc[item.value] = item.label; return acc; },
-  {},
-);
-
-const NUMERIC_FACETS = new Set(['minLength', 'maxLength', 'totalDigits', 'fractionDigits', 'minInclusive', 'maxInclusive']);
-
-const SEVERITY_COLOR: Record<string, string> = {
-  Violation: 'red',
-  Warning: 'gold',
-  Info: 'blue',
-};
-
-// ── 数据归一化 ────────────────────────────────────────────────
-
-function pickItems(res: any): any[] {
-  if (Array.isArray(res)) return res;
-  if (Array.isArray(res?.items)) return res.items;
-  return [];
-}
-
-/** 从左侧树响应中展平对象节点（多父节点会重复出现，后续按 code 去重合并） */
-function collectTreeObjects(res: any): any[] {
-  const groups = Array.isArray(res?.groups) ? res.groups : Array.isArray(res) ? res : [];
-  const out: any[] = [];
-  groups.forEach((group: any) => {
-    if (group?.kind === 'business_tree') {
-      const walk = (nodes: any[]) => {
-        (nodes || []).forEach((node) => {
-          out.push(node);
-          walk(node.children || []);
-        });
-      };
-      walk(group.nodes || []);
-    } else if (group?.kind === 'builtin_object' && group.object) {
-      out.push(group.object);
-    }
-  });
-  return out;
-}
-
-function mergeObjects(treeNodes: any[], listItems: any[]): DictObject[] {
-  const map = new Map<string, DictObject>();
-  const merge = (raw: any) => {
-    if (!raw?.code) return;
-    const exist = map.get(raw.code);
-    const attrs = Array.isArray(raw.attributes) ? raw.attributes : exist?.attributes;
-    map.set(raw.code, {
-      code: raw.code,
-      name: raw.name || exist?.name || raw.code,
-      category: raw.category || exist?.category,
-      attributes: attrs,
-    });
-  };
-  treeNodes.forEach(merge);
-  listItems.forEach(merge);
-  return Array.from(map.values());
-}
-
-function optionLabel(name: string | undefined, code: string): string {
-  if (!name || name === code) return code;
-  return `${name}（${code}）`;
-}
-
-// ── 中文句式 / Manchester 表达式 ─────────────────────────────
-
-function facetText(facet: { kind: string; value: string | number }): string {
-  const label = FACET_LABEL[facet.kind] || facet.kind;
-  return `${label} ${facet.value}`;
-}
-
-function xsdTypeOf(dataType?: string): string {
-  if (dataType === 'number') return 'xsd:decimal';
-  if (dataType === 'date') return 'xsd:date';
-  if (dataType === 'boolean') return 'xsd:boolean';
-  return 'xsd:string';
-}
-
-/** 合并字典后创建名称解析器，供表格与弹窗共享 */
-function createNameResolver(
-  objects: DictObject[],
-  relations: DictRelation[],
-  attrsByOwner: Record<string, DictAttribute[]>,
-) {
-  const objMap = new Map(objects.map((item) => [item.code, item]));
-  const relMap = new Map(relations.map((item) => [item.code, item]));
-
-  const objectName = (code: string) => objMap.get(code)?.name || code;
-  const relationName = (code: string) => relMap.get(code)?.name || code;
-  const attributeName = (owner: string, attr: string) => {
-    const list = attrsByOwner[owner] || objMap.get(owner)?.attributes || [];
-    const found = list.find((item) => item.code === attr);
-    return found?.name || attr;
-  };
-  const attributeDataType = (owner: string, attr: string) => {
-    const list = attrsByOwner[owner] || objMap.get(owner)?.attributes || [];
-    return list.find((item) => item.code === attr)?.data_type;
-  };
-
-  const refLabel = (ref?: AxiomRef | null): string => {
-    if (!ref) return '—';
-    if (ref.kind === 'entity') return objectName(ref.ref);
-    if (ref.kind === 'relation') return relationName(ref.ref);
-    const owner = ref.owner || '';
-    return `${objectName(owner)}.${attributeName(owner, ref.ref)}`;
-  };
-
-  return { objectName, relationName, attributeName, attributeDataType, refLabel };
-}
-
-type NameResolver = ReturnType<typeof createNameResolver>;
-
-/** 表格中文句式：由同一批 kind/subject/object/chain/facets + 名称映射渲染 */
-function chineseSentence(axiom: Pick<OntologyAxiom, 'kind' | 'subject' | 'object' | 'chain' | 'facets'>, names: NameResolver): string {
-  const s = names.refLabel(axiom.subject);
-  const o = names.refLabel(axiom.object);
-  switch (axiom.kind) {
-    case 'subClassOf':
-      return `${s} 是 ${o} 的子类`;
-    case 'subPropertyOf':
-      return `${s} 是 ${o} 的子属性`;
-    case 'equivalentClass':
-      return `${s} 与 ${o} 等价`;
-    case 'disjointWith':
-      return `${s} 与 ${o} 互斥`;
-    case 'transitive':
-      return `${s} 具有传递性`;
-    case 'symmetric':
-      return `${s} 具有对称性`;
-    case 'functional':
-      return `${s} 具有单值性`;
-    case 'inverseFunctional':
-      return `${s} 具有逆单值性`;
-    case 'reflexive':
-      return `${s} 具有自反性`;
-    case 'irreflexive':
-      return `${s} 具有非自反性`;
-    case 'asymmetric':
-      return `${s} 具有非对称性`;
-    case 'propertyChain': {
-      const chain = (axiom.chain || []).map((item) => names.refLabel(item));
-      return `${s} 由关系链 ${chain.join(' → ') || '—'} 推导`;
-    }
-    case 'datatypeFacet': {
-      const facets = (axiom.facets || []).map(facetText);
-      return `${s} 的取值范围：${facets.join('，') || '—'}`;
-    }
-    default:
-      return axiom.kind;
-  }
-}
-
-function quoteIfNeeded(code: string): string {
-  if (!code) return code;
-  if (/[\s()',]|^o$/.test(code)) {
-    return `'${code.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
-  }
-  return code;
-}
-
-/** 本地兜底 Manchester 表达式：validate 接口不可用或未返回 expression 时展示 */
-function localManchester(payload: AxiomSavePayload, names: NameResolver): string {
-  const s = payload.subject;
-  const o = payload.object;
-  const entity = (ref?: AxiomRef | null) => quoteIfNeeded(ref?.ref || '');
-  const relation = (ref?: AxiomRef | null) => quoteIfNeeded(ref?.ref || '');
-  const dataProp = (ref?: AxiomRef | null) => `'${ref?.owner || ''}.${ref?.ref || ''}'`;
-  switch (payload.kind) {
-    case 'subClassOf':
-      return `Class: ${entity(s)} SubClassOf: ${entity(o)}`;
-    case 'equivalentClass':
-      return `Class: ${entity(s)} EquivalentTo: ${entity(o)}`;
-    case 'disjointWith':
-      return `Class: ${entity(s)} DisjointWith: ${entity(o)}`;
-    case 'subPropertyOf':
-      if (s?.kind === 'attribute') {
-        return `DataProperty: ${dataProp(s)} SubPropertyOf: ${dataProp(o)}`;
-      }
-      return `ObjectProperty: ${relation(s)} SubPropertyOf: ${relation(o)}`;
-    case 'transitive':
-    case 'symmetric':
-    case 'functional':
-    case 'inverseFunctional':
-    case 'reflexive':
-    case 'irreflexive':
-    case 'asymmetric': {
-      const characteristic: Record<string, string> = {
-        transitive: 'Transitive',
-        symmetric: 'Symmetric',
-        functional: 'Functional',
-        inverseFunctional: 'InverseFunctional',
-        reflexive: 'Reflexive',
-        irreflexive: 'Irreflexive',
-        asymmetric: 'Asymmetric',
-      };
-      return `ObjectProperty: ${relation(s)} Characteristics: ${characteristic[payload.kind]}`;
-    }
-    case 'propertyChain': {
-      const chain = (payload.chain || []).map((item) => quoteIfNeeded(item.ref)).join(' o ');
-      return `ObjectProperty: ${relation(s)} SubPropertyOf: ${chain}`;
-    }
-    case 'datatypeFacet': {
-      const xsd = xsdTypeOf(names.attributeDataType(s.owner || '', s.ref));
-      const facets = (payload.facets || []).map((f) => `${f.kind} ${f.value}`).join(', ');
-      return `DataProperty: ${dataProp(s)} Range: ${xsd}[${facets}]`;
-    }
-    default:
-      return '';
-  }
-}
-
-// ── 表单状态 ─────────────────────────────────────────────────
-
-interface FormFacet {
-  kind: string;
-  value: string;
-}
-
-interface AxiomFormState {
-  kind: AxiomKind;
-  /** subPropertyOf 时区分关系 / 属性 */
-  scope: 'relation' | 'attribute';
-  subjectEntity: string;
-  objectEntity: string;
-  subjectRelation: string;
-  objectRelation: string;
-  subjectOwner: string;
-  subjectAttr: string;
-  objectOwner: string;
-  objectAttr: string;
-  chain: string[];
-  facets: FormFacet[];
-  description: string;
-  status: AxiomStatus;
-}
-
-function emptyForm(kind: AxiomKind): AxiomFormState {
-  return {
-    kind,
-    scope: 'relation',
-    subjectEntity: '',
-    objectEntity: '',
-    subjectRelation: '',
-    objectRelation: '',
-    subjectOwner: '',
-    subjectAttr: '',
-    objectOwner: '',
-    objectAttr: '',
-    chain: [],
-    facets: kind === 'datatypeFacet' ? [{ kind: 'minInclusive', value: '' }] : [],
-    description: '',
-    status: 'active',
-  };
-}
-
-function formFromAxiom(axiom: OntologyAxiom): AxiomFormState {
-  const kind = (KIND_META[axiom.kind]?.kind || 'subClassOf') as AxiomKind;
-  const base = emptyForm(kind);
-  base.description = axiom.description || '';
-  base.status = axiom.status === 'inactive' ? 'inactive' : 'active';
-  const s = axiom.subject;
-  const o = axiom.object;
-  const meta = KIND_META[kind];
-  if (meta.target === 'entity-entity') {
-    base.subjectEntity = s?.ref || '';
-    base.objectEntity = o?.ref || '';
-  } else if (meta.target === 'subProperty') {
-    if (s?.kind === 'attribute') {
-      base.scope = 'attribute';
-      base.subjectOwner = s.owner || '';
-      base.subjectAttr = s.ref || '';
-      base.objectOwner = o?.owner || '';
-      base.objectAttr = o?.ref || '';
-    } else {
-      base.scope = 'relation';
-      base.subjectRelation = s?.ref || '';
-      base.objectRelation = o?.ref || '';
-    }
-  } else if (meta.target === 'relation-only') {
-    base.subjectRelation = s?.ref || '';
-  } else if (meta.target === 'relation-chain') {
-    base.subjectRelation = s?.ref || '';
-    base.chain = (axiom.chain || []).map((item) => item.ref);
-  } else if (meta.target === 'attribute-facet') {
-    base.subjectOwner = s?.owner || '';
-    base.subjectAttr = s?.ref || '';
-    base.facets = (axiom.facets || []).map((item) => ({
-      kind: item.kind,
-      value: String(item.value ?? ''),
-    }));
-    if (base.facets.length === 0) base.facets = [{ kind: 'minInclusive', value: '' }];
-  }
-  return base;
-}
-
-function facetValueToPayload(facet: FormFacet): AxiomFacet {
-  const raw = facet.value.trim();
-  if (NUMERIC_FACETS.has(facet.kind) && raw !== '' && !Number.isNaN(Number(raw))) {
-    return { kind: facet.kind, value: Number(raw) };
-  }
-  return { kind: facet.kind, value: raw };
-}
-
-/** 表单 → 请求载荷；缺必填项时返回 error 文案 */
-function buildAxiomPayload(form: AxiomFormState): { payload?: AxiomSavePayload; error?: string } {
-  const meta = KIND_META[form.kind];
-  const common = {
-    kind: form.kind,
-    description: form.description.trim(),
-    status: form.status,
-  };
-  switch (meta.target) {
-    case 'entity-entity': {
-      if (!form.subjectEntity || !form.objectEntity) return { error: '请选择两侧的对象类' };
-      return {
-        payload: {
-          ...common,
-          subject: { kind: 'entity', ref: form.subjectEntity },
-          object: { kind: 'entity', ref: form.objectEntity },
-        },
-      };
-    }
-    case 'subProperty': {
-      if (form.scope === 'relation') {
-        if (!form.subjectRelation || !form.objectRelation) return { error: '请选择子关系与父关系' };
-        return {
-          payload: {
-            ...common,
-            subject: { kind: 'relation', ref: form.subjectRelation },
-            object: { kind: 'relation', ref: form.objectRelation },
-          },
-        };
-      }
-      if (!form.subjectOwner || !form.subjectAttr || !form.objectOwner || !form.objectAttr) {
-        return { error: '请选择两侧的属性（需带所属对象）' };
-      }
-      return {
-        payload: {
-          ...common,
-          subject: { kind: 'attribute', ref: form.subjectAttr, owner: form.subjectOwner },
-          object: { kind: 'attribute', ref: form.objectAttr, owner: form.objectOwner },
-        },
-      };
-    }
-    case 'relation-only': {
-      if (!form.subjectRelation) return { error: '请选择关系' };
-      return {
-        payload: {
-          ...common,
-          subject: { kind: 'relation', ref: form.subjectRelation },
-        },
-      };
-    }
-    case 'relation-chain': {
-      if (!form.subjectRelation) return { error: '请选择推出的目标关系' };
-      if (form.chain.length < 2) return { error: '属性链至少需要选择 2 个关系' };
-      return {
-        payload: {
-          ...common,
-          subject: { kind: 'relation', ref: form.subjectRelation },
-          chain: form.chain.map((ref) => ({ kind: 'relation' as const, ref })),
-        },
-      };
-    }
-    case 'attribute-facet': {
-      if (!form.subjectOwner || !form.subjectAttr) return { error: '请选择所属对象与属性' };
-      const facets = form.facets.filter((f) => f.value.trim() !== '');
-      if (facets.length === 0) return { error: '请至少填写一条取值限制' };
-      return {
-        payload: {
-          ...common,
-          subject: { kind: 'attribute', ref: form.subjectAttr, owner: form.subjectOwner },
-          facets: facets.map(facetValueToPayload),
-        },
-      };
-    }
-    default:
-      return { error: '未知公理类型' };
-  }
-}
-
-function isForceError(err: any): boolean {
-  return err?.bizCode === 1003 || err?.code === 1003;
-}
-
-// ── 组件 ─────────────────────────────────────────────────────
-
-const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
+import {
+  DictAttribute,
+  DictObject,
+  DictRelation,
+  KindMeta,
+  KINDS,
+  KIND_META,
+  FACET_KINDS,
+  FACET_KIND_SET,
+  NUMERIC_FACETS,
+  AXIOM_TAB_KEY,
+  AXIOM_NOTE_KEYS,
+  kindLabel,
+  facetLabel,
+  SEVERITY_COLOR,
+  pickItems,
+  collectTreeObjects,
+  mergeObjects,
+  optionLabel,
+  facetText,
+  xsdTypeOf,
+  createNameResolver,
+  NameResolver,
+  axiomSentence,
+  quoteIfNeeded,
+  localManchester,
+  FormFacet,
+  AxiomFormState,
+  emptyForm,
+  formFromAxiom,
+  facetValueToPayload,
+  buildAxiomPayload,
+  isImpactConflictError,
+  showAxiomIssuesError,
+} from './axiomHelpers';
+const AxiomTab: React.FC<Props> = ({
+  kbId, canWrite = false, refreshKey = 0, onChanged,
+}) => {
+  const { t } = useTranslation();
   // 列表状态
   const [items, setItems] = useState<OntologyAxiom[]>([]);
   const [total, setTotal] = useState(0);
   const [kindCounts, setKindCounts] = useState<Record<string, number>>({});
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const listRequestSeq = useRef(0);
 
   const [kindFilter, setKindFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | AxiomStatus>('all');
@@ -511,6 +94,8 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
   const [dictError, setDictError] = useState<string | null>(null);
   const [dictLoading, setDictLoading] = useState(false);
   const fetchingOwners = useRef<Set<string>>(new Set());
+  const dictRequestSeq = useRef(0);
+  const attrsSeq = useRef(0);
 
   // 状态切换
   const [togglingKey, setTogglingKey] = useState<string | null>(null);
@@ -531,6 +116,36 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
   const [previewIssues, setPreviewIssues] = useState<RuleIssue[]>([]);
   const [validating, setValidating] = useState(false);
   const validateTimer = useRef<ReturnType<typeof setTimeout>>();
+  const validateSeq = useRef(0);
+
+  // 切换 KB 时重置缓存/筛选/弹窗状态，并让旧 KB 的在途请求全部失效。
+  useEffect(() => {
+    listRequestSeq.current += 1;
+    dictRequestSeq.current += 1;
+    attrsSeq.current += 1;
+    validateSeq.current += 1;
+    setItems([]);
+    setTotal(0);
+    setKindCounts({});
+    setLoading(false);
+    setLoadError(null);
+    setDictObjects([]);
+    setDictRelations([]);
+    setDictError(null);
+    setDictLoading(false);
+    setAttrsCache({});
+    fetchingOwners.current.clear();
+    setPage(1);
+    setKindFilter('all');
+    setStatusFilter('all');
+    setKeywordInput('');
+    setKeyword('');
+    setModalOpen(false);
+    setPending(null);
+    setValidating(false);
+    setPreviewExpression('');
+    setPreviewIssues([]);
+  }, [kbId]);
 
   // 搜索防抖
   useEffect(() => {
@@ -542,8 +157,10 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
   }, [keywordInput]);
 
   const load = useCallback(async () => {
+    const seq = ++listRequestSeq.current;
     setLoading(true);
     setLoadError(null);
+    let refetching = false;
     try {
       const res = await listOntologyAxioms(kbId, {
         kind: kindFilter === 'all' ? undefined : kindFilter,
@@ -552,21 +169,33 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
         page,
         page_size: PAGE_SIZE,
       });
-      setItems(res.items || []);
-      setTotal(res.total ?? (res.items || []).length);
+      if (seq !== listRequestSeq.current) return;
+      const nextItems = res.items || [];
+      const nextTotal = res.total ?? nextItems.length;
+      const maxPage = Math.max(1, Math.ceil(nextTotal / PAGE_SIZE));
+      // 筛选/变更导致当前页越界时回退到最后一页，避免列表与分页控件一起消失。
+      if (page > maxPage) {
+        refetching = true;
+        setPage(maxPage);
+        return;
+      }
+      setItems(nextItems);
+      setTotal(nextTotal);
       setKindCounts(res.kind_counts || {});
-    } catch (err: any) {
-      setLoadError(err?.message || '加载公理列表失败');
+    } catch (err) {
+      if (seq !== listRequestSeq.current) return;
+      setLoadError(getErrorMessage(err, t(`${AXIOM_TAB_KEY}.loadFailed`)));
     } finally {
-      setLoading(false);
+      if (seq === listRequestSeq.current && !refetching) setLoading(false);
     }
-  }, [kbId, kindFilter, statusFilter, keyword, page]);
+  }, [kbId, kindFilter, statusFilter, keyword, page, refreshKey, t]);
 
   useEffect(() => {
     load();
   }, [load]);
 
   const loadDictionaries = useCallback(async () => {
+    const seq = ++dictRequestSeq.current;
     setDictLoading(true);
     setDictError(null);
     try {
@@ -575,6 +204,7 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
         Promise.resolve().then(() => getDefinitionTree(kbId)),
         Promise.resolve().then(() => listOntologyRelationDefs(kbId)),
       ]);
+      if (seq !== dictRequestSeq.current) return;
       const listItems = objectsRes.status === 'fulfilled' ? pickItems(objectsRes.value) : [];
       const treeNodes = treeRes.status === 'fulfilled' ? collectTreeObjects(treeRes.value) : [];
       const relations = relationsRes.status === 'fulfilled'
@@ -582,18 +212,23 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
         : [];
       const merged = mergeObjects(treeNodes, listItems);
       setDictObjects(merged);
+      // 名称解析保留停用关系，下拉选项在 relationOptions 单独过滤。
       setDictRelations(relations.filter((item) => item?.code));
       const failed = [objectsRes, treeRes, relationsRes].filter((r) => r.status === 'rejected');
-      if (failed.length === 3) {
+      if (failed.length > 0) {
         const first = failed[0] as PromiseRejectedResult;
-        setDictError(first.reason?.message || '加载对象 / 关系字典失败');
+        const base = getErrorMessage(first.reason, t(`${AXIOM_TAB_KEY}.dictLoadFailed`));
+        setDictError(failed.length === 3
+          ? base
+          : t(`${AXIOM_TAB_KEY}.dictPartialFailed`, { reason: base }));
       }
-    } catch (err: any) {
-      setDictError(err?.message || '加载对象 / 关系字典失败');
+    } catch (err) {
+      if (seq !== dictRequestSeq.current) return;
+      setDictError(getErrorMessage(err, t(`${AXIOM_TAB_KEY}.dictLoadFailed`)));
     } finally {
-      setDictLoading(false);
+      if (seq === dictRequestSeq.current) setDictLoading(false);
     }
-  }, [kbId]);
+  }, [kbId, refreshKey, t]);
 
   useEffect(() => {
     loadDictionaries();
@@ -614,15 +249,18 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
   const ensureOwnerAttributes = useCallback(async (ownerCode: string) => {
     if (!ownerCode) return;
     if (attrsByOwner[ownerCode] || fetchingOwners.current.has(ownerCode)) return;
+    const seq = attrsSeq.current;
     fetchingOwners.current.add(ownerCode);
     try {
       const res = await listOntologyAttributes(kbId, ownerCode);
+      if (seq !== attrsSeq.current) return;
       setAttrsCache((prev) => ({ ...prev, [ownerCode]: pickItems(res) as DictAttribute[] }));
     } catch {
+      if (seq !== attrsSeq.current) return;
       // 属性明细拉取失败不阻断编辑；下拉为空时仍可手动保存并在校验里暴露问题
       setAttrsCache((prev) => ({ ...prev, [ownerCode]: [] }));
     } finally {
-      fetchingOwners.current.delete(ownerCode);
+      if (seq === attrsSeq.current) fetchingOwners.current.delete(ownerCode);
     }
   }, [attrsByOwner, kbId]);
 
@@ -646,18 +284,21 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
       if (target === 'active') {
         const data = await previewOntologyAxiomStatus(kbId, record.axiom_key, target);
         if (data.unchanged) {
-          message.info('公理状态未变化');
+          message.info(t(`${AXIOM_TAB_KEY}.statusUnchanged`));
           return;
         }
         setForce(false);
         setPending({ axiom: record, target, data });
       } else {
-        await setOntologyAxiomStatus(kbId, record.axiom_key, target);
-        message.success('已停用公理');
+        await setOntologyAxiomStatus(kbId, record.axiom_key, target, {
+          expectedStatus: record.status,
+        });
+        message.success(t(`${AXIOM_TAB_KEY}.disabledSuccess`));
         await load();
+        onChanged?.();
       }
-    } catch (err: any) {
-      message.error(err?.message || '切换公理状态失败');
+    } catch (err) {
+      message.error(getErrorMessage(err, t(`${AXIOM_TAB_KEY}.toggleFailed`)));
     } finally {
       setTogglingKey(null);
     }
@@ -667,21 +308,27 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
     if (!pending) return;
     setApplying(true);
     try {
-      await setOntologyAxiomStatus(kbId, pending.axiom.axiom_key, pending.target, { force: forceFlag });
-      message.success(forceFlag ? '已强制启用公理' : '公理状态已更新');
+      await setOntologyAxiomStatus(kbId, pending.axiom.axiom_key, pending.target, {
+        force: forceFlag,
+        expectedStatus: pending.axiom.status,
+      });
+      message.success(forceFlag
+        ? t(`${AXIOM_TAB_KEY}.forcedEnabled`)
+        : t(`${AXIOM_TAB_KEY}.statusUpdated`));
       setPending(null);
       await load();
-    } catch (err: any) {
-      if (!forceFlag && isForceError(err)) {
+      onChanged?.();
+    } catch (err) {
+      if (!forceFlag && isImpactConflictError(err)) {
         Modal.confirm({
-          title: '启用公理会触发规则校验失败',
-          content: err?.message || '受影响规则存在冲突，是否强制启用？',
-          okText: '强制启用',
-          cancelText: '取消',
+          title: t(`${AXIOM_TAB_KEY}.enableConflictTitle`),
+          content: getErrorMessage(err, t(`${AXIOM_TAB_KEY}.enableConflictContent`)),
+          okText: t(`${AXIOM_TAB_KEY}.forceEnable`),
+          cancelText: t('common.cancel'),
           onOk: () => applyPending(true),
         });
       } else {
-        message.error(err?.message || '应用公理状态失败');
+        message.error(getErrorMessage(err, t(`${AXIOM_TAB_KEY}.applyFailed`)));
       }
     } finally {
       setApplying(false);
@@ -723,44 +370,86 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
     setPreviewIssues([]);
   };
 
+  const selectAttributeRef = (side: 'subject' | 'object', value?: string) => {
+    const hit = attributeRefOptions.find((item) => item.value === value);
+    if (side === 'subject') {
+      patchForm({ subjectOwner: hit?.owner || '', subjectAttr: hit?.attr || '' });
+    } else {
+      patchForm({ objectOwner: hit?.owner || '', objectAttr: hit?.attr || '' });
+    }
+  };
+
+  const addChainMember = () => patchForm({ chain: [...form.chain, ''] });
+  const updateChainMember = (index: number, value: string) => {
+    patchForm({
+      chain: form.chain.map((item, i) => (i === index ? value : item)),
+    });
+  };
+  const removeChainMember = (index: number) => {
+    patchForm({ chain: form.chain.filter((_, i) => i !== index) });
+  };
+  const moveChainMember = (index: number, offset: -1 | 1) => {
+    const target = index + offset;
+    if (target < 0 || target >= form.chain.length) return;
+    const next = [...form.chain];
+    [next[index], next[target]] = [next[target], next[index]];
+    patchForm({ chain: next });
+  };
+
+  const subjectAttributeValue = form.subjectOwner && form.subjectAttr
+    ? `${form.subjectOwner}.${form.subjectAttr}`
+    : '';
+  const objectAttributeValue = form.objectOwner && form.objectAttr
+    ? `${form.objectOwner}.${form.objectAttr}`
+    : '';
+
   // 未保存表单实时校验 + 表达式预览（防抖）
   useEffect(() => {
-    if (!modalOpen) return undefined;
+    validateSeq.current += 1;
     if (validateTimer.current) clearTimeout(validateTimer.current);
-    const { payload } = buildAxiomPayload(form);
+    // 任何离开校验态的变化（关闭弹窗、表单不完整、请求在途）都必须复位 spinner。
+    setValidating(false);
+    if (!modalOpen) return undefined;
+    const { payload } = buildAxiomPayload(form, t);
     if (!payload) {
       setPreviewExpression('');
       setPreviewIssues([]);
       return undefined;
     }
     validateTimer.current = setTimeout(async () => {
+      const seq = ++validateSeq.current;
       setValidating(true);
       try {
-        const res = await validateOntologyAxioms(kbId, [payload]);
+        const res = await validateOntologyAxioms(kbId, [{
+          ...payload,
+          ...(editing ? { axiom_key: editing.axiom_key } : {}),
+        }]);
+        if (seq !== validateSeq.current) return;
         const first = res.axioms?.[0];
         setPreviewExpression(first?.expression || localManchester(payload, names));
-        const issues = [
-          ...(first?.issues || []),
-          ...(res.issues || []),
-        ];
+        // 顶层 issues 已汇总单条 issues，二者直接拼接会重复展示同一条告警。
+        const issues = (res.issues && res.issues.length > 0)
+          ? res.issues
+          : (first?.issues || []);
         setPreviewIssues(issues);
-      } catch (err: any) {
+      } catch (err) {
+        if (seq !== validateSeq.current) return;
         setPreviewExpression(localManchester(payload, names));
-        const issues = err?.errorDetails?.issues;
+        const issues = (err as ApiError)?.errorDetails?.issues;
         setPreviewIssues(Array.isArray(issues) ? issues : []);
       } finally {
-        setValidating(false);
+        if (seq === validateSeq.current) setValidating(false);
       }
     }, 400);
     return () => {
       if (validateTimer.current) clearTimeout(validateTimer.current);
     };
-  }, [modalOpen, form, kbId, names]);
+  }, [modalOpen, form, kbId, names, editing?.axiom_key, t]);
 
   const save = async (forceFlag = false) => {
-    const { payload, error } = buildAxiomPayload(form);
+    const { payload, error } = buildAxiomPayload(form, t);
     if (error || !payload) {
-      message.error(error || '请补全公理信息');
+      message.error(error || t(`${AXIOM_TAB_KEY}.missingInfo`));
       return;
     }
     setSaving(true);
@@ -775,52 +464,112 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
       } else {
         await createOntologyAxiom(kbId, body);
       }
-      message.success(editing ? '公理已更新' : '公理已创建');
+      message.success(editing
+        ? t(`${AXIOM_TAB_KEY}.updated`)
+        : t(`${AXIOM_TAB_KEY}.created`));
       setModalOpen(false);
       await load();
-    } catch (err: any) {
-      if (!forceFlag && isForceError(err)) {
+      onChanged?.();
+    } catch (err) {
+      if (!forceFlag && isImpactConflictError(err)) {
         Modal.confirm({
-          title: '公理变更会影响规则校验',
-          content: err?.message || '保存后将导致规则校验失败，是否强制保存？',
-          okText: '强制保存',
-          cancelText: '取消',
+          title: t(`${AXIOM_TAB_KEY}.saveConflictTitle`),
+          content: getErrorMessage(err, t(`${AXIOM_TAB_KEY}.saveConflictContent`)),
+          okText: t(`${AXIOM_TAB_KEY}.forceSave`),
+          cancelText: t('common.cancel'),
           onOk: () => save(true),
         });
       } else {
-        message.error(err?.message || '保存公理失败');
+        showAxiomIssuesError(t(`${AXIOM_TAB_KEY}.error.saveFailed`), err, t);
       }
     } finally {
       setSaving(false);
     }
   };
 
-  const remove = async (record: OntologyAxiom) => {
+  const remove = async (record: OntologyAxiom, forceFlag = false) => {
     try {
-      await deleteOntologyAxiom(kbId, record.axiom_key);
-      message.success('公理已删除');
+      await deleteOntologyAxiom(kbId, record.axiom_key, { force: forceFlag });
+      message.success(t(`${AXIOM_TAB_KEY}.deleted`));
+      onChanged?.();
       await load();
-    } catch (err: any) {
-      message.error(err?.message || '删除公理失败');
+    } catch (err) {
+      if (!forceFlag && isImpactConflictError(err)) {
+        Modal.confirm({
+          title: t(`${AXIOM_TAB_KEY}.deleteConflictTitle`),
+          content: getErrorMessage(err, t(`${AXIOM_TAB_KEY}.deleteConflictContent`)),
+          okText: t(`${AXIOM_TAB_KEY}.forceDelete`),
+          cancelText: t('common.cancel'),
+          onOk: () => remove(record, true),
+        });
+      } else {
+        showAxiomIssuesError(t(`${AXIOM_TAB_KEY}.deleteFailed`), err, t);
+      }
     }
   };
 
   // ── 下拉选项 ──────────────────────────────────────────────
   const entityOptions = useMemo(
-    () => dictObjects.map((obj) => ({ value: obj.code, label: optionLabel(obj.name, obj.code) })),
-    [dictObjects],
+    () => dictObjects.map((obj) => ({ value: obj.code, label: optionLabel(obj.name, obj.code, t) })),
+    [dictObjects, t],
   );
   const relationOptions = useMemo(
-    () => dictRelations.map((rel) => ({ value: rel.code, label: optionLabel(rel.name, rel.code) })),
-    [dictRelations],
+    () => dictRelations
+      .filter((rel) => rel.enabled !== false)
+      .map((rel) => ({ value: rel.code, label: optionLabel(rel.name, rel.code, t) })),
+    [dictRelations, t],
   );
   const ownerOptions = entityOptions;
-  const attrOptionsOf = (owner: string) => (
-    (attrsByOwner[owner] || []).map((attr) => ({
-      value: attr.code,
-      label: optionLabel(attr.name, attr.code),
-    }))
-  );
+  const attributeRefOptions = useMemo(() => {
+    const out: {
+      value: string;
+      label: string;
+      name: string;
+      code: string;
+      owner: string;
+      attr: string;
+    }[] = [];
+    const seen = new Set<string>();
+    dictObjects.forEach((obj) => {
+      const attrs = attrsByOwner[obj.code] || obj.attributes || [];
+      attrs.forEach((attr) => {
+        if (!attr?.code) return;
+        const value = `${obj.code}.${attr.code}`;
+        if (seen.has(value)) return;
+        seen.add(value);
+        const name = `${obj.name || obj.code}.${attr.name || attr.code}`;
+        out.push({
+          value,
+          // 选中回填显示「对象名.属性名(对象编码.属性)」；下拉项用 optionRender 展示两行名称/编码。
+          label: `${name}(${value})`,
+          name,
+          code: value,
+          owner: obj.code,
+          attr: attr.code,
+        });
+      });
+    });
+    return out;
+  }, [attrsByOwner, dictObjects]);
+
+  const renderAttributeOption = (option: any) => {
+    const data = option?.data;
+    if (!data) return option?.label;
+    return (
+      <span className="axiom-attribute-option">
+        <span className="axiom-attribute-option-name">{data.name}</span>
+        <span className="axiom-attribute-option-code">{data.code}</span>
+      </span>
+    );
+  };
+
+  const filterAttributeOption = (input: string, option: any) => {
+    const keyword = input.trim().toLowerCase();
+    if (!keyword) return true;
+    const data = option?.data;
+    const haystack = `${data?.name || ''} ${data?.code || ''}`.toLowerCase();
+    return haystack.includes(keyword);
+  };
 
   // ── 表格 ──────────────────────────────────────────────────
   const renderIssues = (issues: RuleIssue[] = []) => (
@@ -837,14 +586,14 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
 
   const columns: ColumnsType<OntologyAxiom> = [
     {
-      title: '公理类型',
+      title: t(`${AXIOM_TAB_KEY}.columns.kind`),
       dataIndex: 'kind',
       width: 170,
       render: (value: string) => {
         const meta = KIND_META[value];
         return (
           <Space orientation="vertical" size={0}>
-            <span style={{ fontWeight: 500 }}>{meta?.label || value}</span>
+            <span style={{ fontWeight: 500 }}>{kindLabel(value, t)}</span>
             <span style={{ fontSize: 12, color: 'var(--yx-text-muted)' }}>
               {meta?.code || value}
             </span>
@@ -853,10 +602,10 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
       },
     },
     {
-      title: '公理表达式',
+      title: t(`${AXIOM_TAB_KEY}.columns.expression`),
       dataIndex: 'expression',
       render: (_: unknown, record) => {
-        const sentence = chineseSentence(record, names);
+        const sentence = axiomSentence(record, names, t);
         const manchester = record.expression || localManchester(toPayloadFromRecord(record), names);
         const issues = record.issues || [];
         return (
@@ -870,14 +619,14 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
       },
     },
     {
-      title: '说明',
+      title: t(`${AXIOM_TAB_KEY}.columns.description`),
       dataIndex: 'description',
       ellipsis: true,
       width: 200,
       render: (value: string | null | undefined) => value || '—',
     },
     {
-      title: '状态',
+      title: t(`${AXIOM_TAB_KEY}.columns.status`),
       dataIndex: 'status',
       width: 90,
       render: (value: AxiomStatus, record) => (
@@ -891,7 +640,7 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
       ),
     },
     {
-      title: '操作',
+      title: t(`${AXIOM_TAB_KEY}.columns.actions`),
       width: 150,
       render: (_: unknown, record) => (
         <Space size={4}>
@@ -902,18 +651,18 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
             disabled={!canWrite}
             onClick={() => openEdit(record)}
           >
-            编辑
+            {t('common.edit')}
           </Button>
           <Popconfirm
-            title="确认删除该公理？"
-            description="删除后不可恢复，且不再参与推理与规则校验。"
-            okText="删除"
-            cancelText="取消"
+            title={t(`${AXIOM_TAB_KEY}.deleteConfirmTitle`)}
+            description={t(`${AXIOM_TAB_KEY}.deleteConfirmDesc`)}
+            okText={t('common.delete')}
+            cancelText={t('common.cancel')}
             disabled={!canWrite}
             onConfirm={() => remove(record)}
           >
             <Button type="link" size="small" danger icon={<DeleteOutlined />} disabled={!canWrite}>
-              删除
+              {t('common.delete')}
             </Button>
           </Popconfirm>
         </Space>
@@ -946,9 +695,14 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
   };
 
   const currentKindMeta = KIND_META[form.kind] || KINDS[0];
-  const draftPayload = buildAxiomPayload(form).payload;
+  const draftPayload = buildAxiomPayload(form, t).payload;
   const fallbackExpression = draftPayload ? localManchester(draftPayload, names) : '';
   const shownExpression = previewExpression || fallbackExpression;
+  const maxPage = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const displayedPage = Math.min(page, maxPage);
+  const pendingNotes = Array.from(new Set(pending?.data.notes || []))
+    .filter((note) => Boolean(AXIOM_NOTE_KEYS[note]))
+    .map((note) => ({ key: note, text: t(AXIOM_NOTE_KEYS[note]) }));
 
   return (
     <div className="ontology-def-layout">
@@ -961,7 +715,7 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
             onClick={() => { setKindFilter('all'); setPage(1); }}
           >
             <span>
-              <div className="ontology-def-nav-title">全部公理</div>
+              <div className="ontology-def-nav-title">{t(`${AXIOM_TAB_KEY}.allAxioms`)}</div>
               <div className="ontology-def-nav-code">AllAxioms</div>
             </span>
             {allCount != null && <Tag className="ontology-def-nav-count">{allCount}</Tag>}
@@ -977,7 +731,7 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
                 onClick={() => { setKindFilter(meta.kind); setPage(1); }}
               >
                 <span style={{ minWidth: 0 }}>
-                  <div className="ontology-def-nav-title">{meta.label}</div>
+                  <div className="ontology-def-nav-title">{kindLabel(meta.kind, t)}</div>
                   <div className="ontology-def-nav-code">{meta.code}</div>
                 </span>
                 {count != null && <Tag className="ontology-def-nav-count">{count}</Tag>}
@@ -995,7 +749,7 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
             allowClear
             value={keywordInput}
             onChange={(event) => setKeywordInput(event.target.value)}
-            placeholder="搜索公理表达式 / 关联资源 / 说明"
+            placeholder={t(`${AXIOM_TAB_KEY}.searchPlaceholder`)}
             style={{ width: 260 }}
           />
           <Select
@@ -1003,14 +757,14 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
             onChange={(value) => { setStatusFilter(value); setPage(1); }}
             style={{ width: 140 }}
             options={[
-              { value: 'all', label: '全部状态' },
-              { value: 'active', label: '已启用' },
-              { value: 'inactive', label: '已停用' },
+              { value: 'all', label: t(`${AXIOM_TAB_KEY}.statusAll`) },
+              { value: 'active', label: t(`${AXIOM_TAB_KEY}.statusActive`) },
+              { value: 'inactive', label: t(`${AXIOM_TAB_KEY}.statusInactive`) },
             ]}
           />
           <div className="ontology-def-toolbar-spacer" />
           <Button icon={<ReloadOutlined />} loading={loading} onClick={load}>
-            刷新
+            {t(`${AXIOM_TAB_KEY}.refresh`)}
           </Button>
           <Button
             type="primary"
@@ -1018,7 +772,7 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
             disabled={!canWrite}
             onClick={openCreate}
           >
-            新增公理
+            {t(`${AXIOM_TAB_KEY}.createAxiom`)}
           </Button>
         </div>
 
@@ -1027,12 +781,12 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
             type="error"
             showIcon
             title={loadError}
-            action={<Button size="small" onClick={load}>重试</Button>}
+            action={<Button size="small" onClick={load}>{t(`${AXIOM_TAB_KEY}.retry`)}</Button>}
           />
         ) : loading ? (
           <div style={{ padding: 48, textAlign: 'center' }}><Spin /></div>
-        ) : items.length === 0 ? (
-          <Empty description="暂无公理" />
+        ) : total === 0 ? (
+          <Empty description={t(`${AXIOM_TAB_KEY}.empty`)} />
         ) : (
           <Table
             rowKey="axiom_key"
@@ -1040,11 +794,14 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
             dataSource={items}
             columns={columns}
             pagination={{
-              current: page,
+              current: displayedPage,
               pageSize: PAGE_SIZE,
               total,
               showSizeChanger: false,
-              showTotal: (count) => `共 ${count} 条公理 · ${PAGE_SIZE} 条 / 页`,
+              showTotal: (count) => t(`${AXIOM_TAB_KEY}.total`, {
+                count,
+                pageSize: PAGE_SIZE,
+              }),
               onChange: (nextPage) => setPage(nextPage),
             }}
           />
@@ -1053,309 +810,398 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
 
       {/* 新建 / 编辑弹窗 */}
       <Modal
-        title={editing ? '编辑公理' : '新增公理'}
+        title={editing ? t(`${AXIOM_TAB_KEY}.modal.editTitle`) : t(`${AXIOM_TAB_KEY}.modal.createTitle`)}
         open={modalOpen}
         width={720}
         destroyOnHidden
         onCancel={() => setModalOpen(false)}
         footer={(
           <Space>
-            <Button onClick={() => setModalOpen(false)}>取消</Button>
+            <Button onClick={() => setModalOpen(false)}>{t('common.cancel')}</Button>
             <Button type="primary" loading={saving} disabled={!canWrite} onClick={() => save(false)}>
-              保存
+              {t('common.save')}
             </Button>
           </Space>
         )}
       >
         <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
           <div>
-            <div style={{ marginBottom: 4 }}>公理类型</div>
+            <div style={{ marginBottom: 4 }}>{t(`${AXIOM_TAB_KEY}.form.kind`)}</div>
             <Select
               value={form.kind}
               style={{ width: '100%' }}
               onChange={changeKind}
               options={KINDS.map((meta) => ({
                 value: meta.kind,
-                label: `${meta.label}（${meta.kind}）`,
+                label: t(`${AXIOM_TAB_KEY}.form.kindOption`, {
+                  label: kindLabel(meta.kind, t),
+                  code: meta.kind,
+                }),
               }))}
             />
           </div>
 
+          <div style={{ marginTop: -8, fontSize: 12, color: 'var(--yx-text-muted)' }}>
+            {t(`${AXIOM_TAB_KEY}.form.switchKindHint`)}
+          </div>
+
           {currentKindMeta.target === 'entity-entity' && (
-            <Space wrap size="middle">
+            <>
               <div>
-                <div style={{ marginBottom: 4 }}>
-                  {form.kind === 'subClassOf' ? '子类' : '类 A'}
-                </div>
+                <div style={{ marginBottom: 4 }}>{t(`${AXIOM_TAB_KEY}.form.subject`)}</div>
                 <Select
                   showSearch
                   optionFilterProp="label"
-                  style={{ width: 260 }}
+                  style={{ width: '100%' }}
                   value={form.subjectEntity || undefined}
-                  placeholder="选择对象类"
+                  placeholder={t(`${AXIOM_TAB_KEY}.form.selectObject`)}
                   options={entityOptions}
                   onChange={(value) => patchForm({ subjectEntity: value })}
                 />
+                <div style={{ marginTop: 4, fontSize: 12, color: 'var(--yx-text-muted)' }}>
+                  {t(`${AXIOM_TAB_KEY}.form.referenceOnlyHint`)}
+                </div>
               </div>
               <div>
-                <div style={{ marginBottom: 4 }}>
-                  {form.kind === 'subClassOf' ? '父类' : '类 B'}
-                </div>
+                <div style={{ marginBottom: 4 }}>{t(`${AXIOM_TAB_KEY}.form.object`)}</div>
                 <Select
                   showSearch
                   optionFilterProp="label"
-                  style={{ width: 260 }}
+                  style={{ width: '100%' }}
                   value={form.objectEntity || undefined}
-                  placeholder="选择对象类"
+                  placeholder={t(`${AXIOM_TAB_KEY}.form.selectObject`)}
                   options={entityOptions}
                   onChange={(value) => patchForm({ objectEntity: value })}
                 />
               </div>
-            </Space>
+            </>
           )}
 
           {currentKindMeta.target === 'subProperty' && (
             <>
               <div>
-                <div style={{ marginBottom: 4 }}>子属性类型</div>
+                <div style={{ marginBottom: 4 }}>{t(`${AXIOM_TAB_KEY}.form.propertyType`)}</div>
                 <Select
-                  style={{ width: 200 }}
+                  style={{ width: '100%' }}
                   value={form.scope}
                   onChange={(value: 'relation' | 'attribute') => patchForm({ scope: value })}
                   options={[
-                    { value: 'relation', label: '关系子属性' },
-                    { value: 'attribute', label: '属性子属性' },
+                    { value: 'relation', label: t(`${AXIOM_TAB_KEY}.form.relationProperty`) },
+                    { value: 'attribute', label: t(`${AXIOM_TAB_KEY}.form.dataProperty`) },
                   ]}
                 />
               </div>
               {form.scope === 'relation' ? (
-                <Space wrap size="middle">
+                <>
                   <div>
-                    <div style={{ marginBottom: 4 }}>子关系</div>
+                    <div style={{ marginBottom: 4 }}>{t(`${AXIOM_TAB_KEY}.form.subject`)}</div>
                     <Select
                       showSearch
                       optionFilterProp="label"
-                      style={{ width: 260 }}
+                      style={{ width: '100%' }}
                       value={form.subjectRelation || undefined}
-                      placeholder="选择关系"
+                      placeholder={t(`${AXIOM_TAB_KEY}.form.selectRelation`)}
                       options={relationOptions}
                       onChange={(value) => patchForm({ subjectRelation: value })}
                     />
+                    <div style={{ marginTop: 4, fontSize: 12, color: 'var(--yx-text-muted)' }}>
+                      {t(`${AXIOM_TAB_KEY}.form.referenceOnlyHint`)}
+                    </div>
                   </div>
                   <div>
-                    <div style={{ marginBottom: 4 }}>父关系</div>
+                    <div style={{ marginBottom: 4 }}>{t(`${AXIOM_TAB_KEY}.form.object`)}</div>
                     <Select
                       showSearch
                       optionFilterProp="label"
-                      style={{ width: 260 }}
+                      style={{ width: '100%' }}
                       value={form.objectRelation || undefined}
-                      placeholder="选择关系"
+                      placeholder={t(`${AXIOM_TAB_KEY}.form.selectRelation`)}
                       options={relationOptions}
                       onChange={(value) => patchForm({ objectRelation: value })}
                     />
                   </div>
-                </Space>
+                </>
               ) : (
-                <Space wrap size="middle" align="start">
+                <>
                   <div>
-                    <div style={{ marginBottom: 4 }}>子属性（所属对象 / 属性）</div>
-                    <Space>
-                      <Select
-                        showSearch
-                        optionFilterProp="label"
-                        style={{ width: 150 }}
-                        value={form.subjectOwner || undefined}
-                        placeholder="所属对象"
-                        options={ownerOptions}
-                        onChange={(value) => patchForm({ subjectOwner: value, subjectAttr: '' })}
-                      />
-                      <Select
-                        showSearch
-                        optionFilterProp="label"
-                        style={{ width: 150 }}
-                        value={form.subjectAttr || undefined}
-                        placeholder="属性"
-                        options={attrOptionsOf(form.subjectOwner)}
-                        onChange={(value) => patchForm({ subjectAttr: value })}
-                      />
-                    </Space>
+                    <div style={{ marginBottom: 4 }}>{t(`${AXIOM_TAB_KEY}.form.subject`)}</div>
+                    <Select
+                      showSearch
+                      filterOption={filterAttributeOption}
+                      optionRender={renderAttributeOption}
+                      style={{ width: '100%' }}
+                      value={subjectAttributeValue || undefined}
+                      placeholder={t(`${AXIOM_TAB_KEY}.form.selectOwnerAttribute`)}
+                      options={attributeRefOptions}
+                      onChange={(value) => selectAttributeRef('subject', value)}
+                    />
+                    <div style={{ marginTop: 4, fontSize: 12, color: 'var(--yx-text-muted)' }}>
+                      {t(`${AXIOM_TAB_KEY}.form.referenceOnlyHint`)}
+                    </div>
                   </div>
                   <div>
-                    <div style={{ marginBottom: 4 }}>父属性（所属对象 / 属性）</div>
-                    <Space>
-                      <Select
-                        showSearch
-                        optionFilterProp="label"
-                        style={{ width: 150 }}
-                        value={form.objectOwner || undefined}
-                        placeholder="所属对象"
-                        options={ownerOptions}
-                        onChange={(value) => patchForm({ objectOwner: value, objectAttr: '' })}
-                      />
-                      <Select
-                        showSearch
-                        optionFilterProp="label"
-                        style={{ width: 150 }}
-                        value={form.objectAttr || undefined}
-                        placeholder="属性"
-                        options={attrOptionsOf(form.objectOwner)}
-                        onChange={(value) => patchForm({ objectAttr: value })}
-                      />
-                    </Space>
+                    <div style={{ marginBottom: 4 }}>{t(`${AXIOM_TAB_KEY}.form.object`)}</div>
+                    <Select
+                      showSearch
+                      filterOption={filterAttributeOption}
+                      optionRender={renderAttributeOption}
+                      style={{ width: '100%' }}
+                      value={objectAttributeValue || undefined}
+                      placeholder={t(`${AXIOM_TAB_KEY}.form.selectOwnerAttribute`)}
+                      options={attributeRefOptions}
+                      onChange={(value) => selectAttributeRef('object', value)}
+                    />
                   </div>
-                </Space>
+                </>
               )}
             </>
           )}
 
           {currentKindMeta.target === 'relation-only' && (
             <div>
-              <div style={{ marginBottom: 4 }}>关系</div>
+              <div style={{ marginBottom: 4 }}>{t(`${AXIOM_TAB_KEY}.form.subject`)}</div>
               <Select
                 showSearch
                 optionFilterProp="label"
-                style={{ width: 320 }}
+                style={{ width: '100%' }}
                 value={form.subjectRelation || undefined}
-                placeholder="选择关系"
+                placeholder={t(`${AXIOM_TAB_KEY}.form.selectRelation`)}
                 options={relationOptions}
                 onChange={(value) => patchForm({ subjectRelation: value })}
               />
+              <div style={{ marginTop: 4, fontSize: 12, color: 'var(--yx-text-muted)' }}>
+                {t(`${AXIOM_TAB_KEY}.form.referenceOnlyHint`)}
+              </div>
             </div>
           )}
 
           {currentKindMeta.target === 'relation-chain' && (
-            <Space orientation="vertical" size="small" style={{ width: '100%' }}>
+            <>
               <div>
-                <div style={{ marginBottom: 4 }}>推出的目标关系</div>
+                <div style={{ marginBottom: 4 }}>{t(`${AXIOM_TAB_KEY}.form.subject`)}</div>
                 <Select
                   showSearch
                   optionFilterProp="label"
-                  style={{ width: 320 }}
+                  style={{ width: '100%' }}
                   value={form.subjectRelation || undefined}
-                  placeholder="选择关系"
+                  placeholder={t(`${AXIOM_TAB_KEY}.form.selectRelation`)}
                   options={relationOptions}
                   onChange={(value) => patchForm({ subjectRelation: value })}
                 />
               </div>
               <div>
-                <div style={{ marginBottom: 4 }}>关系链（至少 2 个，按选择顺序）</div>
-                <Select
-                  mode="multiple"
-                  showSearch
-                  optionFilterProp="label"
-                  style={{ width: '100%' }}
-                  value={form.chain}
-                  placeholder="依次选择关系"
-                  options={relationOptions}
-                  onChange={(values: string[]) => patchForm({ chain: values })}
-                />
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    marginBottom: 8,
+                  }}
+                >
+                  <span>{t(`${AXIOM_TAB_KEY}.form.propertyChain`)}</span>
+                  <Button size="small" icon={<PlusOutlined />} onClick={addChainMember}>
+                    {t(`${AXIOM_TAB_KEY}.form.addChainMember`)}
+                  </Button>
+                </div>
+                {form.chain.length === 0 ? (
+                  <div style={{ color: 'var(--yx-text-muted)', fontSize: 12 }}>
+                    {t(`${AXIOM_TAB_KEY}.form.chainMinHint`)}
+                  </div>
+                ) : null}
+                {form.chain.map((ref, index) => (
+                  <div
+                    key={index}
+                    style={{
+                      border: '1px solid var(--yx-border-light, #e5e7eb)',
+                      borderRadius: 8,
+                      padding: '10px 12px',
+                      marginBottom: 8,
+                      background: 'var(--yx-bg-subtle, #fafbfc)',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        marginBottom: 8,
+                      }}
+                    >
+                      <span style={{ fontWeight: 500 }}>{t(`${AXIOM_TAB_KEY}.form.member`, { index: index + 1 })}</span>
+                      <Space size={0}>
+                        <Button
+                          type="text"
+                          size="small"
+                          icon={<ArrowUpOutlined />}
+                          aria-label={t(`${AXIOM_TAB_KEY}.form.moveUp`, { index: index + 1 })}
+                          disabled={index === 0}
+                          onClick={() => moveChainMember(index, -1)}
+                        />
+                        <Button
+                          type="text"
+                          size="small"
+                          icon={<ArrowDownOutlined />}
+                          aria-label={t(`${AXIOM_TAB_KEY}.form.moveDown`, { index: index + 1 })}
+                          disabled={index === form.chain.length - 1}
+                          onClick={() => moveChainMember(index, 1)}
+                        />
+                        <Button
+                          type="text"
+                          danger
+                          size="small"
+                          icon={<DeleteOutlined />}
+                          aria-label={t(`${AXIOM_TAB_KEY}.form.removeMember`, { index: index + 1 })}
+                          onClick={() => removeChainMember(index)}
+                        />
+                      </Space>
+                    </div>
+                    <div style={{ marginBottom: 4 }}>{t(`${AXIOM_TAB_KEY}.form.relation`)}</div>
+                    <Select
+                      showSearch
+                      optionFilterProp="label"
+                      style={{ width: '100%' }}
+                      value={ref || undefined}
+                      placeholder={t(`${AXIOM_TAB_KEY}.form.selectRelation`)}
+                      options={relationOptions}
+                      onChange={(value) => updateChainMember(index, value)}
+                    />
+                  </div>
+                ))}
               </div>
-            </Space>
+            </>
           )}
 
           {currentKindMeta.target === 'attribute-facet' && (
             <>
-              <Space wrap size="middle">
-                <div>
-                  <div style={{ marginBottom: 4 }}>所属对象</div>
-                  <Select
-                    showSearch
-                    optionFilterProp="label"
-                    style={{ width: 200 }}
-                    value={form.subjectOwner || undefined}
-                    placeholder="选择对象"
-                    options={ownerOptions}
-                    onChange={(value) => patchForm({ subjectOwner: value, subjectAttr: '' })}
-                  />
-                </div>
-                <div>
-                  <div style={{ marginBottom: 4 }}>属性</div>
-                  <Select
-                    showSearch
-                    optionFilterProp="label"
-                    style={{ width: 200 }}
-                    value={form.subjectAttr || undefined}
-                    placeholder="选择属性"
-                    options={attrOptionsOf(form.subjectOwner)}
-                    onChange={(value) => patchForm({ subjectAttr: value })}
-                  />
-                </div>
-              </Space>
               <div>
-                <div style={{ marginBottom: 4 }}>取值限制</div>
-                <Space orientation="vertical" size="small" style={{ width: '100%' }}>
-                  {form.facets.map((facet, index) => (
-                    <Space key={index}>
-                      <Select
-                        style={{ width: 240 }}
-                        value={facet.kind}
-                        options={FACET_OPTIONS}
-                        onChange={(value) => {
-                          const next = form.facets.map((item, i) => (
-                            i === index ? { ...item, kind: value } : item
-                          ));
-                          patchForm({ facets: next });
-                        }}
-                      />
-                      <Input
-                        style={{ width: 180 }}
-                        value={facet.value}
-                        placeholder={NUMERIC_FACETS.has(facet.kind) ? '请输入数值' : '请输入取值'}
-                        onChange={(event) => {
-                          const next = form.facets.map((item, i) => (
-                            i === index ? { ...item, value: event.target.value } : item
-                          ));
-                          patchForm({ facets: next });
-                        }}
-                      />
-                      <Button
-                        danger
-                        icon={<DeleteOutlined />}
-                        disabled={form.facets.length <= 1}
-                        onClick={() => {
-                          patchForm({ facets: form.facets.filter((_, i) => i !== index) });
-                        }}
-                      />
-                    </Space>
-                  ))}
+                <div style={{ marginBottom: 4 }}>{t(`${AXIOM_TAB_KEY}.form.subject`)}</div>
+                <Select
+                  allowClear
+                  showSearch
+                  filterOption={filterAttributeOption}
+                  optionRender={renderAttributeOption}
+                  style={{ width: '100%' }}
+                  value={subjectAttributeValue || undefined}
+                  placeholder={t(`${AXIOM_TAB_KEY}.form.selectOwnerAttribute`)}
+                  options={attributeRefOptions}
+                  onChange={(value) => selectAttributeRef('subject', value)}
+                />
+                <div style={{ marginTop: 4, fontSize: 12, color: 'var(--yx-text-muted)' }}>
+                  {t(`${AXIOM_TAB_KEY}.form.referenceOnlyHint`)}
+                </div>
+              </div>
+              <div>
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    marginBottom: 8,
+                  }}
+                >
+                  <span>{t(`${AXIOM_TAB_KEY}.form.datatypeFacet`)}</span>
                   <Button
-                    type="dashed"
                     size="small"
                     icon={<PlusOutlined />}
                     onClick={() => patchForm({
                       facets: [...form.facets, { kind: 'minInclusive', value: '' }],
                     })}
                   >
-                    添加限制
+                    {t(`${AXIOM_TAB_KEY}.form.addFacet`)}
                   </Button>
-                </Space>
+                </div>
+                {form.facets.map((facet, index) => (
+                  <div
+                    key={index}
+                    style={{
+                      border: '1px solid var(--yx-border-light, #e5e7eb)',
+                      borderRadius: 8,
+                      padding: '10px 12px',
+                      marginBottom: 8,
+                      background: 'var(--yx-bg-subtle, #fafbfc)',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        marginBottom: 8,
+                      }}
+                    >
+                      <span style={{ fontWeight: 500 }}>
+                        {facetLabel(facet.kind, t)}
+                      </span>
+                      <Button
+                        danger
+                        type="text"
+                        size="small"
+                        icon={<DeleteOutlined />}
+                        aria-label={t(`${AXIOM_TAB_KEY}.form.removeFacet`, { index: index + 1 })}
+                        onClick={() => patchForm({
+                          facets: form.facets.filter((_, i) => i !== index),
+                        })}
+                      />
+                    </div>
+                    <div style={{ marginBottom: 4 }}>{t(`${AXIOM_TAB_KEY}.form.facet`)}</div>
+                    <Select
+                      style={{ width: '100%' }}
+                      value={facet.kind}
+                      options={FACET_KINDS.map((value) => ({
+                        value,
+                        label: facetLabel(value, t),
+                      }))}
+                      onChange={(value) => {
+                        patchForm({
+                          facets: form.facets.map((item, i) => (
+                            i === index ? { ...item, kind: value } : item
+                          )),
+                        });
+                      }}
+                    />
+                    <div style={{ marginTop: 8, marginBottom: 4 }}>{t(`${AXIOM_TAB_KEY}.form.facetValue`)}</div>
+                    <Input
+                      value={facet.value}
+                      placeholder={NUMERIC_FACETS.has(facet.kind)
+                        ? t(`${AXIOM_TAB_KEY}.form.numericPlaceholder`)
+                        : t(`${AXIOM_TAB_KEY}.form.textPlaceholder`)}
+                      onChange={(event) => {
+                        patchForm({
+                          facets: form.facets.map((item, i) => (
+                            i === index ? { ...item, value: event.target.value } : item
+                          )),
+                        });
+                      }}
+                    />
+                  </div>
+                ))}
               </div>
             </>
           )}
 
           <div>
-            <div style={{ marginBottom: 4 }}>说明</div>
+            <div style={{ marginBottom: 4 }}>{t(`${AXIOM_TAB_KEY}.form.description`)}</div>
             <Input.TextArea
               rows={2}
               maxLength={500}
               value={form.description}
               onChange={(event) => patchForm({ description: event.target.value })}
-              placeholder="选填，描述该公理的业务含义"
+              placeholder={t(`${AXIOM_TAB_KEY}.form.descriptionPlaceholder`)}
             />
           </div>
           <div>
-            <div style={{ marginBottom: 4 }}>状态</div>
+            <div style={{ marginBottom: 4 }}>{t(`${AXIOM_TAB_KEY}.form.status`)}</div>
             <Switch
               checked={form.status === 'active'}
-              checkedChildren="启用"
-              unCheckedChildren="停用"
+              checkedChildren={t(`${AXIOM_TAB_KEY}.form.enabled`)}
+              unCheckedChildren={t(`${AXIOM_TAB_KEY}.form.disabled`)}
               onChange={(checked) => patchForm({ status: checked ? 'active' : 'inactive' })}
             />
           </div>
 
           <div>
             <div style={{ marginBottom: 4 }}>
-              表达式预览 {validating && <Spin size="small" style={{ marginLeft: 8 }} />}
+              {t(`${AXIOM_TAB_KEY}.form.expressionPreview`)} {validating && <Spin size="small" style={{ marginLeft: 8 }} />}
             </div>
             <div style={{
               padding: '8px 12px',
@@ -1366,18 +1212,22 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
               wordBreak: 'break-all',
               color: shownExpression ? 'inherit' : 'var(--yx-text-muted)',
             }}>
-              {shownExpression || '补全目标字段后自动生成 Manchester 表达式'}
+              {shownExpression || t(`${AXIOM_TAB_KEY}.form.expressionPlaceholder`)}
             </div>
             <div style={{ color: 'var(--yx-text-muted)', fontSize: 12, marginTop: 4 }}>
-              中文展示：{draftPayload ? chineseSentence({ ...draftPayload, kind: form.kind }, names) : '—'}
+              {t(`${AXIOM_TAB_KEY}.form.sentencePreview`, {
+                sentence: draftPayload
+                  ? axiomSentence({ ...draftPayload, kind: form.kind }, names, t)
+                  : t(`${AXIOM_TAB_KEY}.form.noSentence`),
+              })}
             </div>
             {dictError && (
               <Alert
                 type="warning"
                 showIcon
                 style={{ marginTop: 8 }}
-                title="对象 / 关系字典加载失败，下拉可能为空"
-                action={<Button size="small" onClick={loadDictionaries} loading={dictLoading}>重试</Button>}
+                title={t(`${AXIOM_TAB_KEY}.dictErrorAlert`)}
+                action={<Button size="small" onClick={loadDictionaries} loading={dictLoading}>{t(`${AXIOM_TAB_KEY}.retry`)}</Button>}
               />
             )}
             {previewIssues.length > 0 && (
@@ -1385,13 +1235,15 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
                 type={previewIssues.some((issue) => issue.severity === 'Violation') ? 'error' : 'warning'}
                 showIcon
                 style={{ marginTop: 8 }}
-                title="校验提示"
+                title={t(`${AXIOM_TAB_KEY}.form.validationTitle`)}
                 description={(
                   <ul style={{ margin: 0, paddingLeft: 18 }}>
                     {previewIssues.map((issue, index) => (
                       <li key={`${issue.code}-${index}`}>
-                        <code>{issue.code}</code>（{issue.severity}）
-                        {issue.params?.reason ? `：${String(issue.params.reason)}` : ''}
+                        <code>{issue.code}</code> ({issue.severity})
+                        {issue.params?.reason
+                          ? t(`${AXIOM_TAB_KEY}.form.issueReason`, { reason: String(issue.params.reason) })
+                          : ''}
                       </li>
                     ))}
                   </ul>
@@ -1404,21 +1256,23 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
 
       {/* 启用影响确认弹窗 */}
       <Modal
-        title={pending?.target === 'active' ? '启用公理确认' : '停用公理确认'}
+        title={pending?.target === 'active'
+          ? t(`${AXIOM_TAB_KEY}.confirm.enableTitle`)
+          : t(`${AXIOM_TAB_KEY}.confirm.disableTitle`)}
         open={!!pending}
         width={760}
         destroyOnHidden
         onCancel={() => setPending(null)}
         footer={(
           <Space>
-            <Button onClick={() => setPending(null)}>取消</Button>
+            <Button onClick={() => setPending(null)}>{t('common.cancel')}</Button>
             <Button
               type="primary"
               loading={applying}
               disabled={!!pending?.data.has_violation && !force}
               onClick={() => applyPending(force)}
             >
-              确认
+              {t(`${AXIOM_TAB_KEY}.confirm.confirm`)}
             </Button>
           </Space>
         )}
@@ -1428,43 +1282,46 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
             <Alert
               type="info"
               showIcon
-              title="状态切换影响面"
+              title={t(`${AXIOM_TAB_KEY}.confirm.impactTitle`)}
               description={(
                 <div>
                   <div>
-                    <code>{pending.axiom.kind}</code> · {chineseSentence(pending.axiom, names)}
+                    <code>{pending.axiom.kind}</code> · {axiomSentence(pending.axiom, names, t)}
                   </div>
                   <div style={{ marginTop: 4 }}>
-                    实体 {pending.data.impact.summary.entities} · 关系 {pending.data.impact.summary.relations}
-                    {' · '}属性 {pending.data.impact.summary.attributes}
-                    {' · '}特征 {pending.data.impact.summary.characteristics}
-                    {' · '}受影响规则 {pending.data.affected_rules.length}
+                    {t(`${AXIOM_TAB_KEY}.confirm.impactSummary`, {
+                      entities: pending.data.impact.summary.entities,
+                      relations: pending.data.impact.summary.relations,
+                      attributes: pending.data.impact.summary.attributes,
+                      characteristics: pending.data.impact.summary.characteristics,
+                      rules: pending.data.affected_rules.length,
+                    })}
                   </div>
                 </div>
               )}
             />
-            {(pending.data.notes || []).map((note) => (
+            {pendingNotes.map((note) => (
               <Alert
-                key={note}
+                key={note.key}
                 type="warning"
                 showIcon
                 style={{ marginTop: 8 }}
-                title={note}
+                title={note.text}
               />
             ))}
             {(pending.data.new_axiom_issues || []).length > 0 && (
               <div style={{ marginTop: 12 }}>
-                <div style={{ fontWeight: 600, marginBottom: 4 }}>公理校验问题</div>
+                <div style={{ fontWeight: 600, marginBottom: 4 }}>{t(`${AXIOM_TAB_KEY}.confirm.axiomIssues`)}</div>
                 {renderIssues(pending.data.new_axiom_issues || [])}
               </div>
             )}
-            {renderChanges('实体影响', pending.data.impact.entities)}
-            {renderChanges('关系影响', pending.data.impact.relations)}
-            {renderChanges('属性影响', pending.data.impact.attributes)}
-            {renderChanges('特征影响', pending.data.impact.characteristics)}
+            {renderChanges(t(`${AXIOM_TAB_KEY}.confirm.entityImpact`), pending.data.impact.entities)}
+            {renderChanges(t(`${AXIOM_TAB_KEY}.confirm.relationImpact`), pending.data.impact.relations)}
+            {renderChanges(t(`${AXIOM_TAB_KEY}.confirm.attributeImpact`), pending.data.impact.attributes)}
+            {renderChanges(t(`${AXIOM_TAB_KEY}.confirm.characteristicImpact`), pending.data.impact.characteristics)}
             {pending.data.affected_rules.length > 0 ? (
               <div style={{ marginTop: 12 }}>
-                <div style={{ fontWeight: 600, marginBottom: 4 }}>受影响规则</div>
+                <div style={{ fontWeight: 600, marginBottom: 4 }}>{t(`${AXIOM_TAB_KEY}.confirm.affectedRules`)}</div>
                 <Table
                   rowKey="rule_key"
                   size="small"
@@ -1472,7 +1329,7 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
                   dataSource={pending.data.affected_rules}
                   columns={[
                     {
-                      title: '规则',
+                      title: t(`${AXIOM_TAB_KEY}.confirm.rule`),
                       dataIndex: 'name',
                       render: (value: string, row) => (
                         <div>
@@ -1484,11 +1341,11 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
                       ),
                     },
                     {
-                      title: '新增问题',
+                      title: t(`${AXIOM_TAB_KEY}.confirm.newIssues`),
                       render: (_: unknown, row) => renderIssues(row.new_issues),
                     },
                     {
-                      title: '已解决',
+                      title: t(`${AXIOM_TAB_KEY}.confirm.resolvedIssues`),
                       render: (_: unknown, row) => renderIssues(row.resolved_issues),
                     },
                   ]}
@@ -1496,7 +1353,7 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
               </div>
             ) : (
               <div style={{ marginTop: 12, color: 'var(--yx-text-muted)', fontSize: 12 }}>
-                无受影响规则
+                {t(`${AXIOM_TAB_KEY}.confirm.noAffectedRules`)}
               </div>
             )}
             {pending.data.has_violation && (
@@ -1504,10 +1361,10 @@ const AxiomTab: React.FC<Props> = ({ kbId, canWrite = false }) => {
                 type="error"
                 showIcon
                 style={{ marginTop: 12 }}
-                title="启用后会导致规则校验失败，需确认强制启用"
+                title={t(`${AXIOM_TAB_KEY}.confirm.violationTitle`)}
                 description={(
                   <Checkbox checked={force} onChange={(event) => setForce(event.target.checked)}>
-                    我已知晓影响，强制启用
+                    {t(`${AXIOM_TAB_KEY}.confirm.forceCheckbox`)}
                   </Checkbox>
                 )}
               />

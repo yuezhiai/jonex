@@ -24,6 +24,7 @@ import {
 import styles from './Citation.module.scss';
 import WikiReferenceSnippet from './WikiReferenceSnippet';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 /**
  * [jonex] 引用详情面板 —— 点击答案内联引用角标后，在答案区右栏展开。
  *
@@ -221,8 +222,8 @@ export default function CitationDetailPanel({
     try {
       const { url } = await getDocumentViewTicket(reference.doc_id);
       clickDownloadLink(`${url}${url.includes('?') ? '&' : '?'}download=1`);
-    } catch (err: any) {
-      message.error(err?.message || t('knowledgeSearch.imageDownloadFailed'));
+    } catch (err) {
+      message.error(getErrorMessage(err, t('knowledgeSearch.imageDownloadFailed')));
     } finally {
       setDownloading(false);
     }

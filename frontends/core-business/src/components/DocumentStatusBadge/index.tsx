@@ -48,7 +48,7 @@ export interface DocumentStatusBadgeProps {
  * 单一线性状态徽章。图标 + 文案 + 颜色由 (status, ontology_status) 派生（utils/docPhase）；
  * llm-wiki 文档以 llm_wiki_compile_status 为准（其 ontology_status 恒 ready，不代表编译完成）。
  * - parse_failed / compile_failed 支持 hover 错误详情。
- * - 待编译/编译中/编译失败带「已可搜索/仍可搜索」副提示，让用户知道文档已能用。
+ * - 待编译/编译中带「已可搜索」副提示，让用户知道文档已能用；编译失败按失败态展示，不再带「仍可问答」提示。
  */
 export default function DocumentStatusBadge({
   docStatus,

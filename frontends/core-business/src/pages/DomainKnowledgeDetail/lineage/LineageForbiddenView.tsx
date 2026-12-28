@@ -18,6 +18,7 @@ import {
 import { actionsFor, STATUS_TAGS } from './forbiddenModel';
 import LineageForbiddenModal, { type ForbiddenPairForm } from './LineageForbiddenModal';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 interface Props {
   kbId: string;
   dsId: string;
@@ -39,8 +40,8 @@ export default function LineageForbiddenView({ kbId, dsId, canWrite = false }: P
     try {
       const data = await listLineageForbiddenPairs(kbId, dsId);
       setItems(data.items);
-    } catch (e: any) {
-      setError(e?.message || t('domainKnowledge.lineage.forbidden.loadFailed'));
+    } catch (e) {
+      setError(getErrorMessage(e, t('domainKnowledge.lineage.forbidden.loadFailed')));
     } finally {
       setLoading(false);
     }
@@ -55,8 +56,8 @@ export default function LineageForbiddenView({ kbId, dsId, canWrite = false }: P
     try {
       await updateLineageForbiddenPair(kbId, row.id, { status });
       await load();
-    } catch (e: any) {
-      message.error(e?.message || t('domainKnowledge.lineage.forbidden.saveFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('domainKnowledge.lineage.forbidden.saveFailed')));
     } finally {
       setBusyId(null);
     }
@@ -67,8 +68,8 @@ export default function LineageForbiddenView({ kbId, dsId, canWrite = false }: P
     try {
       await deleteLineageForbiddenPair(kbId, row.id);
       await load();
-    } catch (e: any) {
-      message.error(e?.message || t('domainKnowledge.lineage.forbidden.deleteFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('domainKnowledge.lineage.forbidden.deleteFailed')));
     } finally {
       setBusyId(null);
     }
@@ -82,8 +83,8 @@ export default function LineageForbiddenView({ kbId, dsId, canWrite = false }: P
         created: out.created, skipped: out.skipped,
       }));
       await load();
-    } catch (e: any) {
-      message.error(e?.message || t('domainKnowledge.lineage.forbidden.suggestFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('domainKnowledge.lineage.forbidden.suggestFailed')));
       setLoading(false);
     }
   };
@@ -94,8 +95,8 @@ export default function LineageForbiddenView({ kbId, dsId, canWrite = false }: P
       await createLineageForbiddenPair(kbId, { ...v, data_source_id: dsId });
       setModalOpen(false);
       await load();
-    } catch (e: any) {
-      message.error(e?.message || t('domainKnowledge.lineage.forbidden.createFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('domainKnowledge.lineage.forbidden.createFailed')));
     } finally {
       setSubmitting(false);
     }

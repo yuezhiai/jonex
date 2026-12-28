@@ -33,6 +33,7 @@ import type {
 import VocabSection from './VocabSection';
 import SchemaPreviewDrawer from './SchemaPreviewDrawer';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 interface Props {
   kbId: string;
   /** KB 写权限（权限矩阵） */
@@ -66,8 +67,8 @@ export default function LlmWikiSchemaTab({ kbId, canWrite = false }: Props) {
       setConceptTypes(s.concept_types || []);
       setAgentsMdExtra(s.agents_md_extra || '');
       setDirty(false);
-    } catch (err: any) {
-      message.error(err?.message || t('common.loadFailed'));
+    } catch (err) {
+      message.error(getErrorMessage(err, t('common.loadFailed')));
     } finally {
       setLoading(false);
     }
@@ -131,8 +132,8 @@ export default function LlmWikiSchemaTab({ kbId, canWrite = false }: Props) {
           t('llmWikiSchema.affectedDocuments', { count: saved.affected_documents }),
         );
       }
-    } catch (err: any) {
-      message.error(err?.message || t('common.saveFailed'));
+    } catch (err) {
+      message.error(getErrorMessage(err, t('common.saveFailed')));
     } finally {
       setSaving(false);
     }
@@ -144,8 +145,8 @@ export default function LlmWikiSchemaTab({ kbId, canWrite = false }: Props) {
       await applyLlmWikiSchema(kbId);
       message.success(t('llmWikiSchema.synced'));
       await load();
-    } catch (err: any) {
-      message.error(err?.message || t('common.loadFailed'));
+    } catch (err) {
+      message.error(getErrorMessage(err, t('common.loadFailed')));
     } finally {
       setSyncing(false);
     }
@@ -162,8 +163,8 @@ export default function LlmWikiSchemaTab({ kbId, canWrite = false }: Props) {
           submitted: r.submitted,
         }),
       );
-    } catch (err: any) {
-      message.error(err?.message || t('common.saveFailed'));
+    } catch (err) {
+      message.error(getErrorMessage(err, t('common.saveFailed')));
     } finally {
       setRecompiling(false);
     }
@@ -179,8 +180,8 @@ export default function LlmWikiSchemaTab({ kbId, canWrite = false }: Props) {
       a.download = `llm-wiki-schema-${kbId}.yaml`;
       a.click();
       URL.revokeObjectURL(url);
-    } catch (err: any) {
-      message.error(err?.message || t('common.loadFailed'));
+    } catch (err) {
+      message.error(getErrorMessage(err, t('common.loadFailed')));
     }
   };
 
@@ -203,8 +204,8 @@ export default function LlmWikiSchemaTab({ kbId, canWrite = false }: Props) {
         setImportText('');
         message.success(t('common.saveSuccess'));
       }
-    } catch (err: any) {
-      message.error(err?.message || t('llmWikiSchema.invalidYaml'));
+    } catch (err) {
+      message.error(getErrorMessage(err, t('llmWikiSchema.invalidYaml')));
     }
   };
 

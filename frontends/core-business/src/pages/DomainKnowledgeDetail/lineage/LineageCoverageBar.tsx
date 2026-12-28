@@ -11,6 +11,7 @@ import { useTranslation } from 'react-i18next';
 import { getLineageCoverage, type LineageCoverage } from '@/api/lineageImpact';
 import { originLabel } from './lineageOriginLabels';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 const { Text } = Typography;
 
 interface Props {
@@ -38,10 +39,10 @@ export default function LineageCoverageBar({ kbId, dsId, revision }: Props) {
     try {
       const result = await getLineageCoverage(kbId, dsId);
       if (reqRef.current === req) setData(result);
-    } catch (e: any) {
+    } catch (e) {
       if (reqRef.current === req) {
         setData(null);
-        setError(e?.message || t('domainKnowledge.lineage.coverage.loadFailed'));
+        setError(getErrorMessage(e, t('domainKnowledge.lineage.coverage.loadFailed')));
       }
     } finally {
       if (reqRef.current === req) setLoading(false);

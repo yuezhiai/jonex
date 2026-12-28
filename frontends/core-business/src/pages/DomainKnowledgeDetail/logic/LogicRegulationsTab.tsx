@@ -1,11 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
-  Alert, Button, Card, Descriptions, Drawer, Dropdown, Empty, Input, InputNumber, List, Modal, Popconfirm, Segmented, Select, Space, Spin, Steps, Switch, Table, Tag, Tooltip, Typography, Upload, message,
+  Alert, Button, Card, Descriptions, Drawer, Dropdown, Input, InputNumber, List, Modal, Popconfirm, Segmented, Select, Space, Spin, Switch, Table, Tag, Tooltip, Typography, Upload, message,
 } from 'antd';
 import {
   FileAddOutlined,
   ReloadOutlined,
-  RobotOutlined,
   SendOutlined,
   FilePdfOutlined,
   FileTextOutlined,
@@ -23,8 +22,10 @@ import {
 import { useTranslation } from 'react-i18next';
 
 import LogicRuleDetailDrawer from './LogicRuleDetailDrawer';
+import { ExtractRegulationDrawer, ImportRegulationModal, RegulationWizardModal, RulesDrawer } from './LogicRegulationDialogs';
 import {
   deleteLogicRegulation,
+  createLogicRule,
   importLogicDomainPackage,
   getLogicRegulationContent,
   listLogicRules,
@@ -39,6 +40,7 @@ import {
   type LogicPreviewJob,
   suggestLogicRuleSamples,
   updateLogicRuleSettings,
+  deleteLogicRule,
   type LogicRuleSampleSuggestion,
   reExtractLogicRegulation,
   type LogicRegulationContent,
@@ -339,6 +341,8 @@ export default function LogicRegulationsTab({ kbId, canWrite = false }: Props) {
 
   // 规则局部编辑（草稿）：只改 action / missing_fact / enabled
   const [editRule, setEditRule] = useState<LogicRuleDetail | null>(null);
+  // 规则所属规制：抽屉表格与右侧速览表共用同一个编辑弹窗，两处入口都要能定位到规制
+  const [editRuleRegulationId, setEditRuleRegulationId] = useState<string>('');
   const [editAction, setEditAction] = useState<string>('pass');
   const [editMissing, setEditMissing] = useState<string>('manual_review');
   const [editEnabled, setEditEnabled] = useState<boolean>(true);
@@ -346,8 +350,9 @@ export default function LogicRegulationsTab({ kbId, canWrite = false }: Props) {
   const [editMinConfidence, setEditMinConfidence] = useState<number>(0);
   const [editBusy, setEditBusy] = useState(false);
 
-  const openEditRule = (rule: LogicRuleDetail) => {
+  const openEditRule = (rule: LogicRuleDetail, regulationId?: string) => {
     setEditRule(rule);
+    setEditRuleRegulationId(regulationId || detailRegulation?.id || '');
     // 三个字段都必须回填库里的值：写死默认值会让"确定"顺手改掉你没碰的字段
     // （事实缺失时被强制成 manual_review、已停用的规则被重新启用）
     setEditAction(rule.action || 'pass');
@@ -357,10 +362,11 @@ export default function LogicRegulationsTab({ kbId, canWrite = false }: Props) {
   };
 
   const saveEditRule = async () => {
-    if (!editRule || !detailRegulation) return;
+    const regulationId = editRuleRegulationId || detailRegulation?.id || '';
+    if (!editRule || !regulationId) return;
     setEditBusy(true);
     try {
-      await updateLogicRuleSettings(detailRegulation.id, editRule.id, {
+      await updateLogicRuleSettings(regulationId, editRule.id, {
         action: editAction,
         missingFact: editMissing,
         enabled: editEnabled,
@@ -368,13 +374,137 @@ export default function LogicRegulationsTab({ kbId, canWrite = false }: Props) {
       });
       message.success(t('logicRegulation.ruleUpdated', { rule: editRule.id }));
       setEditRule(null);
-      const detail = await getLogicRegulation(detailRegulation.id);
+      const detail = await getLogicRegulation(regulationId);
       setDetailRules(detail.rules);
+      if (selectedRegulationId === regulationId) setSelectedRules(detail.rules);
       await load();
     } catch (err) {
       setError(errorText(err));
     } finally {
       setEditBusy(false);
+    }
+  };
+
+  const handleDeleteRule = async (regulationId: string, rule: { id: string }) => {
+    setEditBusy(true);
+    try {
+      await deleteLogicRule(regulationId, rule.id);
+      message.success(t('logicRegulation.ruleDeleted', { rule: rule.id }));
+      const detail = await getLogicRegulation(regulationId);
+      setDetailRules(detail.rules);
+      if (selectedRegulationId === regulationId) setSelectedRules(detail.rules);
+      await load();
+    } catch (err) {
+      message.error(errorText(err));
+    } finally {
+      setEditBusy(false);
+    }
+  };
+
+  // 新增规则（草稿）：只在「全部规则」视图下给入口
+  const [createRuleOpen, setCreateRuleOpen] = useState(false);
+  const [createRuleRegulationId, setCreateRuleRegulationId] = useState('');
+  const [createRuleId, setCreateRuleId] = useState('');
+  const [createRuleTitle, setCreateRuleTitle] = useState('');
+  const [createRuleAction, setCreateRuleAction] = useState('reject');
+  const [createRuleMissing, setCreateRuleMissing] = useState('manual_review');
+  const [createRulePredicate, setCreateRulePredicate] = useState('exists');
+  const [createRuleFact, setCreateRuleFact] = useState('');
+  const [createRuleLiteral, setCreateRuleLiteral] = useState('');
+  const [createRuleMinConfidence, setCreateRuleMinConfidence] = useState(0);
+  const [createRuleBusy, setCreateRuleBusy] = useState(false);
+
+  const openCreateRuleModal = () => {
+    const firstDraft = items.find((item) => item.status === 'draft');
+    if (!firstDraft) {
+      message.warning(t('logicRegulation.createRuleNoDraft'));
+      return;
+    }
+    setCreateRuleRegulationId(firstDraft.id);
+    setCreateRuleId('');
+    setCreateRuleTitle('');
+    setCreateRuleAction('reject');
+    setCreateRuleMissing('manual_review');
+    setCreateRulePredicate('exists');
+    setCreateRuleFact('');
+    setCreateRuleLiteral('');
+    setCreateRuleMinConfidence(0);
+    setCreateRuleOpen(true);
+  };
+
+  const submitCreateRule = async () => {
+    const fact = createRuleFact.trim();
+    const ruleId = createRuleId.trim();
+    if (!createRuleRegulationId || !ruleId || !fact) {
+      message.warning(t('logicRegulation.createRuleRequired'));
+      return;
+    }
+    const unary = createRulePredicate === 'exists' || createRulePredicate === 'missing';
+    const args: Record<string, unknown>[] = [{ fact }];
+    if (!unary) {
+      const raw = createRuleLiteral.trim();
+      if (!raw) {
+        message.warning(t('logicRegulation.createRuleLiteralRequired'));
+        return;
+      }
+      let literal: unknown = raw;
+      if (raw === 'true') literal = true;
+      else if (raw === 'false') literal = false;
+      else if (!Number.isNaN(Number(raw))) literal = Number(raw);
+      args.push({ literal });
+    }
+    setCreateRuleBusy(true);
+    try {
+      await createLogicRule(createRuleRegulationId, {
+        id: ruleId,
+        title: createRuleTitle.trim() || ruleId,
+        action: createRuleAction,
+        missing_fact: createRuleMissing,
+        enabled: true,
+        minimum_confidence: Number(createRuleMinConfidence) || 0,
+        check: { predicate: createRulePredicate, args },
+        evidence: [fact],
+      });
+      message.success(t('logicRegulation.ruleCreated', { rule: ruleId }));
+      setCreateRuleOpen(false);
+      await load();
+      await loadRules(ruleAction);
+    } catch (err) {
+      message.error(errorText(err));
+    } finally {
+      setCreateRuleBusy(false);
+    }
+  };
+
+  // 全部规则表里点规则 ID → 取该规则详情并打开详情抽屉（与右侧表同一个抽屉）
+  const openRuleDetailFromFlat = async (row: LogicFlatRule) => {
+    try {
+      const detail = await getLogicRegulation(row.regulationId);
+      const rule = (detail.rules ?? []).find((item) => item.id === row.ruleId);
+      if (!rule) {
+        message.warning(t('logicRegulation.ruleNotFound', { rule: row.ruleId }));
+        return;
+      }
+      setRuleDetailReg({ name: row.regulationName, status: row.regulationStatus });
+      setRuleDetail(rule);
+      setRuleDetailOpen(true);
+    } catch (err) {
+      message.error(errorText(err));
+    }
+  };
+
+  // 全部规则表里点「编辑」→ 先取规则详情（与详情抽屉/右侧表共用同一个编辑弹窗）
+  const openEditRuleFromFlat = async (row: LogicFlatRule) => {
+    try {
+      const detail = await getLogicRegulation(row.regulationId);
+      const rule = (detail.rules ?? []).find((item) => item.id === row.ruleId);
+      if (!rule) {
+        message.warning(t('logicRegulation.ruleNotFound', { rule: row.ruleId }));
+        return;
+      }
+      openEditRule(rule, row.regulationId);
+    } catch (err) {
+      message.error(errorText(err));
     }
   };
 
@@ -533,6 +663,8 @@ export default function LogicRegulationsTab({ kbId, canWrite = false }: Props) {
   // 规则详情抽屉（与规则页共用同一个组件）
   const [ruleDetailOpen, setRuleDetailOpen] = useState(false);
   const [ruleDetail, setRuleDetail] = useState<LogicRuleDetail | null>(null);
+  // 详情抽屉的规制上下文：右侧表 / 全部规则表两处入口都要带上正确的那份规制
+  const [ruleDetailReg, setRuleDetailReg] = useState<{ name: string; status: string } | null>(null);
   const [collapsedGroups, setCollapsedGroups] = useState<string[]>([]);
 
   const loadPackages = useCallback(async () => {
@@ -997,11 +1129,24 @@ export default function LogicRegulationsTab({ kbId, canWrite = false }: Props) {
     },
   ];
 
-  const extractStats = extractResult?.stats ?? {};
-
   // 门禁问题分两类：缺样例（按钮点得动）与规则本身的语义问题（补样例解决不了）
   const gateSampleIssueCount = gateIssues.filter((item) => item.code === 'samples_incomplete').length;
   const gateOtherIssueCount = gateIssues.length - gateSampleIssueCount;
+
+  // 规则文件页的统计：文件数 / 规则数 / 已发布 / 质量均值（有抽取分或导入分的规制才计入均值）
+  const regulationStats = (() => {
+    const total = items.length;
+    const rules = items.reduce((sum, item) => sum + (item.ruleCount ?? 0), 0);
+    const published = items.filter((item) => item.status === 'published').length;
+    const scores = items.map((item) => item.qualityScore).filter((v): v is number => typeof v === 'number');
+    const avg = scores.length ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : null;
+    return [
+      { key: 'files', label: t('logicRegulation.statFilesLabel'), value: total },
+      { key: 'rules', label: t('logicRegulation.statRulesLabel'), value: rules },
+      { key: 'published', label: t('logicRegulation.statPublishedLabel'), value: published },
+      { key: 'quality', label: t('logicRegulation.statQualityLabel'), value: avg ?? '—' },
+    ];
+  })();
 
   // 规则抽屉的过滤结果：关键字命中 规则 ID 或 标题，再叠加结论筛选
   const detailRuleKeywordNorm = detailRuleKeyword.trim().toLowerCase();
@@ -1031,15 +1176,47 @@ export default function LogicRegulationsTab({ kbId, canWrite = false }: Props) {
       />
 
       <div hidden={activeView !== 'files'}>
-      <Space style={{ marginBottom: 12 }} wrap>
-        {/* 领域与包版本只在页头展示（一处可改、一处可看会让人以为有两套绑定）； */}
-        {/* 这里不再重复显示，工具栏只留动作 */}
-        {/* 上传与刷新在左栏卡片里（与原型一致），工具栏只留导入 + 统计 */}
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 12,
+          flexWrap: 'wrap',
+          marginBottom: 12,
+        }}
+      >
         <Button icon={<FileAddOutlined />} disabled={!canWrite} onClick={() => setImportOpen(true)}>
           {t('logicRegulation.importYaml')}
         </Button>
-        {/* 上传/刷新在左栏卡片里（与原型一致）；「全部规则」由顶部 Segmented 提供 */}
-      </Space>
+        {/* 统计条：标签在上、数值在下，分格显示（之前一串纯文本挤在一起看不出层次） */}
+        <Space
+          size={0}
+          style={{
+            border: '1px solid rgba(0,0,0,0.06)',
+            borderRadius: 8,
+            background: 'rgba(0,0,0,0.02)',
+            padding: '4px 0',
+          }}
+        >
+          {regulationStats.map((stat, index) => {
+            const cell = (
+              <div style={{ padding: '0 14px', minWidth: 72 }}>
+                <div style={{ fontSize: 12, color: 'rgba(0,0,0,0.45)', lineHeight: '16px' }}>{stat.label}</div>
+                <div style={{ fontSize: 16, fontWeight: 600, lineHeight: '22px' }}>{stat.value}</div>
+              </div>
+            );
+            return (
+              <div
+                key={stat.key}
+                style={{ borderLeft: index === 0 ? undefined : '1px solid rgba(0,0,0,0.08)' }}
+              >
+                {stat.key === 'quality' ? <Tooltip title={t('logicRegulation.statQualityHint')}>{cell}</Tooltip> : cell}
+              </div>
+            );
+          })}
+        </Space>
+      </div>
 
       {error ? (
         <Alert
@@ -1175,24 +1352,6 @@ export default function LogicRegulationsTab({ kbId, canWrite = false }: Props) {
           })()}
         </Card>
       ) : null}
-
-      {(() => {
-        const total = items.length;
-        const rules = items.reduce((sum, item) => sum + (item.ruleCount ?? 0), 0);
-        const published = items.filter((item) => item.status === 'published').length;
-        const scores = items.map((item) => item.qualityScore).filter((v): v is number => typeof v === 'number');
-        const avg = scores.length ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : null;
-        return (
-          <Space style={{ marginBottom: 12 }} wrap size={16}>
-            <Typography.Text>{t('logicRegulation.statFiles', { count: total })}</Typography.Text>
-            <Typography.Text>{t('logicRegulation.statRules', { count: rules })}</Typography.Text>
-            <Typography.Text>{t('logicRegulation.statPublished', { count: published })}</Typography.Text>
-            <Typography.Text type="secondary">
-              {t('logicRegulation.statQuality', { score: avg ?? '-' })}
-            </Typography.Text>
-          </Space>
-        );
-      })()}
 
       <div style={{ display: 'flex', gap: 16, alignItems: 'flex-start' }}>
         {/* 左：分组目录（自由文本 folder，同名即同一组，不做层级）—— 样式对齐原型：
@@ -1411,7 +1570,7 @@ export default function LogicRegulationsTab({ kbId, canWrite = false }: Props) {
                 pagination={{ pageSize: 20, hideOnSinglePage: true }}
                 locale={{ emptyText: t('logicRegulation.noRules') }}
                 // 右侧面板窄：给定最小宽度横向滚动，避免标题被挤成竖排
-                scroll={{ x: 880 }}
+                scroll={{ x: 1000 }}
                 columns={[
                   {
                     title: t('logicRegulation.column.ruleId'),
@@ -1419,7 +1578,12 @@ export default function LogicRegulationsTab({ kbId, canWrite = false }: Props) {
                     key: 'id',
                     width: 120,
                     render: (_: unknown, rule: LogicRuleDetail) => (
-                      <Typography.Link onClick={() => { setRuleDetail(rule); setRuleDetailOpen(true); }}>
+                      <Typography.Link onClick={() => {
+                        const reg = items.find((item) => item.id === selectedRegulationId);
+                        setRuleDetailReg({ name: reg?.name ?? '', status: reg?.status ?? '' });
+                        setRuleDetail(rule);
+                        setRuleDetailOpen(true);
+                      }}>
                         {rule.id}
                       </Typography.Link>
                     ),
@@ -1494,6 +1658,38 @@ export default function LogicRegulationsTab({ kbId, canWrite = false }: Props) {
                       </Tag>
                     ),
                   },
+                  {
+                    title: t('logicRegulation.column.actions'),
+                    key: 'actions',
+                    width: 150,
+                    render: (_: unknown, rule: LogicRuleDetail) => {
+                      const draft = items.find((item) => item.id === selectedRegulationId)?.status === 'draft';
+                      const disabled = !canWrite || !draft;
+                      return (
+                        <Space size={4}>
+                          <Tooltip title={disabled ? t('logicRegulation.editRuleHint') : undefined}>
+                            <Button
+                              size="small"
+                              disabled={disabled}
+                              onClick={() => openEditRule(rule, selectedRegulationId || undefined)}
+                            >
+                              {t('logicRegulation.editRule')}
+                            </Button>
+                          </Tooltip>
+                          <Popconfirm
+                            title={t('logicRegulation.deleteRuleConfirm', { rule: rule.id })}
+                            okText={t('common.ok')}
+                            cancelText={t('common.cancel')}
+                            onConfirm={() => void handleDeleteRule(selectedRegulationId || '', rule)}
+                          >
+                            <Button size="small" danger disabled={disabled}>
+                              {t('logicRegulation.deleteRule')}
+                            </Button>
+                          </Popconfirm>
+                        </Space>
+                      );
+                    },
+                  },
                 ]}
               />
             </Space>
@@ -1534,6 +1730,9 @@ export default function LogicRegulationsTab({ kbId, canWrite = false }: Props) {
             <Button loading={rulesLoading} onClick={() => void loadRules(ruleAction)}>
               {t('logicRegulation.refresh')}
             </Button>
+            <Button type="primary" icon={<PlusOutlined />} disabled={!canWrite} onClick={openCreateRuleModal}>
+              {t('logicRegulation.createRule')}
+            </Button>
           </Space>
           <Table<LogicFlatRule>
             size="small"
@@ -1543,7 +1742,15 @@ export default function LogicRegulationsTab({ kbId, canWrite = false }: Props) {
             pagination={{ pageSize: 20, showSizeChanger: false }}
             locale={{ emptyText: t('logicRegulation.noRules') }}
             columns={[
-              { title: t('logicRegulation.column.ruleId'), dataIndex: 'ruleId', key: 'ruleId', width: 130 },
+              {
+                title: t('logicRegulation.column.ruleId'),
+                dataIndex: 'ruleId',
+                key: 'ruleId',
+                width: 130,
+                render: (_: unknown, row: LogicFlatRule) => (
+                  <Typography.Link onClick={() => void openRuleDetailFromFlat(row)}>{row.ruleId}</Typography.Link>
+                ),
+              },
               { title: t('logicRegulation.column.title'), dataIndex: 'title', key: 'title' },
               {
                 title: t('logicRegulation.column.action'),
@@ -1606,364 +1813,211 @@ export default function LogicRegulationsTab({ kbId, canWrite = false }: Props) {
                 ),
               },
               { title: t('logicRegulation.column.samples'), dataIndex: 'samples', key: 'samples', width: 90 },
+              {
+                title: t('logicRegulation.column.actions'),
+                key: 'actions',
+                width: 150,
+                render: (_: unknown, row: LogicFlatRule) => {
+                  const disabled = !canWrite || row.regulationStatus !== 'draft';
+                  return (
+                    <Space size={4}>
+                      <Button size="small" disabled={disabled} onClick={() => void openEditRuleFromFlat(row)}>
+                        {t('logicRegulation.editRule')}
+                      </Button>
+                      <Popconfirm
+                        title={t('logicRegulation.deleteRuleConfirm', { rule: row.ruleId })}
+                        okText={t('common.ok')}
+                        cancelText={t('common.cancel')}
+                        onConfirm={() => void handleDeleteRule(row.regulationId, { id: row.ruleId })}
+                      >
+                        <Button size="small" danger disabled={disabled}>
+                          {t('logicRegulation.deleteRule')}
+                        </Button>
+                      </Popconfirm>
+                    </Space>
+                  );
+                },
+              },
             ]}
           />
         </div>
       ) : null}
 
-      <Drawer
+      <RulesDrawer
         open={rulesOpen}
         onClose={() => setRulesOpen(false)}
-        title={t('logicRegulation.rulesTitle', { count: rules.length })}
-        width={960}
-      >
-        <Space style={{ marginBottom: 12 }} wrap>
-          <Select
-            style={{ width: 180 }}
-            allowClear
-            placeholder={t('logicRegulation.filterAction')}
-            value={ruleAction || undefined}
-            onChange={(value) => {
-              const next = (value as string) || "";
-              setRuleAction(next);
-              void loadRules(next);
-            }}
-            options={["pass", "reject", "manual_review", "not_applicable"].map((value) => ({ value, label: value }))}
-          />
-          <Button loading={rulesLoading} onClick={() => void loadRules(ruleAction)}>
-            {t('logicRegulation.refresh')}
-          </Button>
-        </Space>
-        <Table<LogicFlatRule>
-          size="small"
-          rowKey={(row) => row.regulationId + ":" + row.ruleId}
-          loading={rulesLoading}
-          dataSource={rules}
-          pagination={{ pageSize: 20, showSizeChanger: false }}
-          locale={{ emptyText: t('logicRegulation.noRules') }}
-          columns={[
-            { title: t('logicRegulation.column.ruleId'), dataIndex: 'ruleId', key: 'ruleId', width: 130 },
-            { title: t('logicRegulation.column.title'), dataIndex: 'title', key: 'title' },
-            {
-              title: t('logicRegulation.column.action'),
-              dataIndex: 'action',
-              key: 'action',
-              width: 130,
-              render: (value: string) => (
-                <Tag color={value === 'reject' ? 'error' : value === 'pass' ? 'success' : 'warning'}>
-                  {t(`logicRegulation.ruleAction.${value}`, { defaultValue: value })}
-                </Tag>
-              ),
-            },
-            { title: t('logicRegulation.column.predicate'), dataIndex: 'predicate', key: 'predicate', width: 110 },
-            {
-              title: t('logicRegulation.column.ruleKinds'),
-              key: 'ruleKinds',
-              width: 150,
-              render: (_: unknown, row: LogicFlatRule) =>
-                row.metadata?.ruleKinds?.length ? (
-                  <Space size={4} wrap>
-                    {row.metadata.ruleKinds.map((kind) => (
-                      <Tag key={kind}>{kind}</Tag>
-                    ))}
-                  </Space>
-                ) : (
-                  '-'
-                ),
-            },
-            {
-              title: t('logicRegulation.column.extractionQuality'),
-              key: 'extractionQuality',
-              width: 150,
-              render: (_: unknown, row: LogicFlatRule) => {
-                const meta = row.metadata;
-                if (!meta || (meta.extractionConfidence === null && !meta.reviewFlags.length)) return '-';
-                return (
-                  <Space size={4} wrap>
-                    {meta.extractionConfidence !== null ? (
-                      <Typography.Text>{meta.extractionConfidence.toFixed(2)}</Typography.Text>
-                    ) : null}
-                    {meta.reviewFlags.map((flag) => (
-                      <Tag key={flag} color="warning">{flag}</Tag>
-                    ))}
-                  </Space>
-                );
-              },
-            },
-            { title: t('logicRegulation.column.regulation'), dataIndex: 'regulationName', key: 'regulationName', width: 180 },
-            {
-              title: t('logicRegulation.column.published'),
-              dataIndex: 'published',
-              key: 'published',
-              width: 100,
-              render: (value: boolean) => (value ? <Tag color="green">published</Tag> : <Tag>draft</Tag>),
-            },
-            {
-              title: t('logicRegulation.column.samples'),
-              dataIndex: 'samples',
-              key: 'samples',
-              width: 90,
-            },
-          ]}
-        />
-      </Drawer>
-
-      <Modal
+        rules={rules}
+        loading={rulesLoading}
+        ruleAction={ruleAction}
+        onRuleActionChange={(value) => {
+          setRuleAction(value);
+          void loadRules(value);
+        }}
+        onRefresh={() => void loadRules(ruleAction)}
+      />
+      <ImportRegulationModal
         open={importOpen}
-        title={t('logicRegulation.importTitle')}
+        loading={importing}
+        name={importName}
+        scope={importScope}
+        yaml={importYaml}
+        onNameChange={setImportName}
+        onScopeChange={setImportScope}
+        onYamlChange={setImportYaml}
         onCancel={() => setImportOpen(false)}
         onOk={() => void handleImport()}
-        confirmLoading={importing}
-        okText={t('logicRegulation.importOk')}
-        width={720}
-      >
-        <Space direction="vertical" style={{ width: '100%' }} size={8}>
-          <Input
-            placeholder={t('logicRegulation.namePlaceholder')}
-            value={importName}
-            onChange={(event) => setImportName(event.target.value)}
-          />
-          <Input
-            placeholder={t('logicRegulation.scopePlaceholder')}
-            value={importScope}
-            onChange={(event) => setImportScope(event.target.value)}
-          />
-          <Input.TextArea
-            rows={12}
-            placeholder={t('logicRegulation.yamlPlaceholder')}
-            value={importYaml}
-            onChange={(event) => setImportYaml(event.target.value)}
-          />
-        </Space>
-      </Modal>
-
-      <Drawer
+      />
+      <ExtractRegulationDrawer
         open={extractOpen}
         onClose={() => setExtractOpen(false)}
-        title={t('logicRegulation.extractTitle')}
-        width={720}
-      >
-        <Space direction="vertical" style={{ width: '100%' }} size={12}>
-          <Alert type="info" showIcon message={t('logicRegulation.extractHint')} />
-          <Input
-            placeholder={t('logicRegulation.scopePlaceholder')}
-            value={extractScope}
-            onChange={(event) => setExtractScope(event.target.value)}
-          />
-          <Input.TextArea
-            rows={12}
-            placeholder={t('logicRegulation.extractTextPlaceholder')}
-            value={extractText}
-            onChange={(event) => setExtractText(event.target.value)}
-          />
-          <Space wrap>
-            <Upload
-              accept=".pdf,.doc,.docx,.txt,.md,.html,.htm"
-              showUploadList={false}
-              beforeUpload={(file) => {
-                void handleUploadAndExtract(file as unknown as File);
-                return false;
-              }}
-            >
-              <Button icon={<FileAddOutlined />} loading={uploading}>
-                {t('logicRegulation.uploadFile')}
-              </Button>
-            </Upload>
-            <Button type="primary" icon={<RobotOutlined />} loading={extracting} onClick={() => void handleExtract()}>
-              {t('logicRegulation.extractRun')}
-            </Button>
-          </Space>
-
-          {extractResult ? (
-            <>
-              <Descriptions size="small" column={2} bordered>
-                <Descriptions.Item label={t('logicRegulation.statRules')}>
-                  {String(extractStats.rules ?? 0)}
-                </Descriptions.Item>
-                <Descriptions.Item label={t('logicRegulation.statChunks')}>
-                  {String(extractStats.chunks ?? 0)}
-                </Descriptions.Item>
-                <Descriptions.Item label={t('logicRegulation.statInvalid')}>
-                  {String(extractStats.invalid ?? 0)}
-                </Descriptions.Item>
-                <Descriptions.Item label={t('logicRegulation.statUnsupported')}>
-                  {String(extractStats.unsupported ?? 0)}
-                </Descriptions.Item>
-                <Descriptions.Item label={t('logicRegulation.statGate')}>
-                  {String(extractStats.gate_issues ?? 0)}
-                </Descriptions.Item>
-                <Descriptions.Item label={t('logicRegulation.statHash')}>
-                  <Typography.Text code>{extractResult.rulesetHash.slice(0, 8) || '-'}</Typography.Text>
-                </Descriptions.Item>
-              </Descriptions>
-
-              {extractResult.issues.length ? (
-                <Alert
-                  type="warning"
-                  showIcon
-                  message={t('logicRegulation.issuesTitle', { count: extractResult.issues.length })}
-                  description={
-                    <ul style={{ margin: 0, paddingLeft: 18 }}>
-                      {extractResult.issues.slice(0, 8).map((issue, index) => (
-                        <li key={index}>
-                          <Typography.Text code>{issue.code}</Typography.Text> {issue.message}
-                        </li>
-                      ))}
-                    </ul>
-                  }
-                />
-              ) : null}
-
-              {extractResult.gateIssues.length ? (
-                <Alert
-                  type="warning"
-                  showIcon
-                  message={t('logicRegulation.gateTitle', { count: extractResult.gateIssues.length })}
-                  description={
-                    <ul style={{ margin: 0, paddingLeft: 18 }}>
-                      {extractResult.gateIssues.slice(0, 8).map((issue, index) => (
-                        <li key={index}>
-                          <Typography.Text code>{issue.code}</Typography.Text> {issue.ruleId} {issue.message}
-                        </li>
-                      ))}
-                    </ul>
-                  }
-                />
-              ) : null}
-            </>
-          ) : (
-            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('logicRegulation.extractEmpty')} />
-          )}
-        </Space>
-      </Drawer>
+        scope={extractScope}
+        text={extractText}
+        uploading={uploading}
+        extracting={extracting}
+        result={extractResult}
+        onScopeChange={setExtractScope}
+        onTextChange={setExtractText}
+        onUpload={(file) => void handleUploadAndExtract(file)}
+        onExtract={() => void handleExtract()}
+      />
+      <RegulationWizardModal
+        open={wizardOpen}
+        step={wizardStep}
+        busy={wizardBusy}
+        preview={wizardPreview}
+        job={wizardJob}
+        onClose={() => setWizardOpen(false)}
+        onPick={(file) => void handleWizardPick(file)}
+        onRetry={() => void handleWizardRetry()}
+        onConfirm={() => void handleWizardConfirm()}
+        onBackReset={() => {
+          setWizardStep(0);
+          setWizardPreview(null);
+          setWizardFile(null);
+        }}
+        onBackToStep0={() => setWizardStep(0)}
+      />
 
       <Modal
-        open={wizardOpen}
-        onCancel={() => setWizardOpen(false)}
-        title={t('logicRegulation.wizardTitle')}
-        width={720}
-        footer={
-          <Space>
-            <Button onClick={() => setWizardOpen(false)}>{t('common.cancel')}</Button>
-            {wizardStep === 0 ? null : (
-              <Button
-                onClick={() => {
-                  setWizardStep(0);
-                  setWizardPreview(null);
-                  setWizardFile(null);
-                }}
-              >
-                {t('logicRegulation.wizardBack')}
-              </Button>
-            )}
-            <Button
-              type="primary"
-              loading={wizardBusy}
-              disabled={wizardStep === 0 || !wizardPreview}
-              onClick={() => void handleWizardConfirm()}
-            >
-              {t('logicRegulation.wizardConfirm')}
-            </Button>
-          </Space>
-        }
+        open={createRuleOpen}
+        onCancel={() => { if (!createRuleBusy) setCreateRuleOpen(false); }}
+        title={t('logicRegulation.createRuleTitle')}
+        onOk={() => void submitCreateRule()}
+        okText={t('common.ok')}
+        cancelText={t('common.cancel')}
+        confirmLoading={createRuleBusy}
+        width={560}
       >
-        <Steps
-          size="small"
-          current={wizardStep}
-          style={{ marginBottom: 16 }}
-          items={[
-            { title: t('logicRegulation.wizardStepFile') },
-            { title: t('logicRegulation.wizardStepPreview') },
-            { title: t('logicRegulation.wizardStepSave') },
-          ]}
-        />
-
-        {wizardStep === 0 ? (
-          <Space direction="vertical" style={{ width: '100%' }} size={12}>
-            <Alert type="info" showIcon message={t('logicRegulation.wizardHint')} />
-            <Upload
-              accept=".pdf,.doc,.docx,.txt,.md,.html,.htm"
-              showUploadList={false}
-              beforeUpload={(file) => {
-                void handleWizardPick(file as unknown as File);
-                return false;
-              }}
-            >
-              <Button icon={<FileAddOutlined />} loading={wizardBusy}>
-                {t('logicRegulation.wizardPick')}
-              </Button>
-            </Upload>
-          </Space>
-        ) : null}
-
-        {wizardStep === 1 ? (
-          <Space direction="vertical" style={{ width: '100%' }} size={12}>
-            <Alert
-              type={wizardJob?.status === 'failed' ? 'error' : 'info'}
-              showIcon
-              message={
-                wizardJob?.status === 'failed'
-                  ? t('logicRegulation.wizardFailed')
-                  : wizardJob?.stage === 'extracting'
-                    ? t('logicRegulation.wizardExtracting')
-                    : t('logicRegulation.wizardParsing')
-              }
-              description={
-                wizardJob?.status === 'failed'
-                  ? wizardJob?.error
-                  : t('logicRegulation.wizardStageHint')
-              }
+        <Space direction="vertical" style={{ width: '100%' }} size={12}>
+          <Alert type="info" showIcon message={t('logicRegulation.createRuleHint')} />
+          <Space>
+            <Typography.Text style={{ width: 96, display: 'inline-block' }}>
+              {t('logicRegulation.createRuleRegulation')}
+            </Typography.Text>
+            <Select
+              style={{ width: 320 }}
+              value={createRuleRegulationId || undefined}
+              onChange={(value) => setCreateRuleRegulationId(value as string)}
+              options={items.filter((item) => item.status === 'draft').map((item) => ({ value: item.id, label: item.name }))}
             />
-            {wizardJob?.status === 'failed' ? (
-              <Space>
-                <Button type="primary" loading={wizardBusy} onClick={() => void handleWizardRetry()}>
-                  {t('logicRegulation.wizardRetry')}
-                </Button>
-                <Button onClick={() => setWizardStep(0)}>{t('logicRegulation.wizardBack')}</Button>
-              </Space>
-            ) : (
-              <Spin />
-            )}
           </Space>
-        ) : null}
-
-        {wizardStep === 2 && wizardPreview ? (
-          <Space direction="vertical" style={{ width: '100%' }} size={12}>
-            <Descriptions size="small" column={2} bordered>
-              <Descriptions.Item label={t('logicRegulation.column.file')}>
-                {wizardPreview.fileName}
-              </Descriptions.Item>
-              <Descriptions.Item label={t('logicRegulation.contentSize')}>
-                {Math.max(1, Math.round(wizardPreview.fileSize / 1024))} KB
-              </Descriptions.Item>
-              <Descriptions.Item label={t('logicRegulation.column.ruleCount')}>
-                {wizardPreview.ruleCount}
-              </Descriptions.Item>
-              <Descriptions.Item label={t('logicRegulation.column.quality')}>
-                Q{wizardPreview.qualityScore}
-              </Descriptions.Item>
-              <Descriptions.Item label={t('logicRegulation.contentHash')} span={2}>
-                <Typography.Text code>{(wizardPreview.contentHash || '').slice(0, 16)}</Typography.Text>
-              </Descriptions.Item>
-            </Descriptions>
-            {wizardPreview.issues.length ? (
-              <Alert
-                type="warning"
-                showIcon
-                message={t('logicRegulation.wizardIssues', { count: wizardPreview.issues.length })}
-                description={
-                  <ul style={{ margin: 0, paddingLeft: 18 }}>
-                    {wizardPreview.issues.slice(0, 6).map((issue, index) => (
-                      <li key={index}>
-                        <Typography.Text code>{issue.code}</Typography.Text> {issue.message}
-                      </li>
-                    ))}
-                  </ul>
-                }
+          <Space>
+            <Typography.Text style={{ width: 96, display: 'inline-block' }}>
+              {t('logicRegulation.column.ruleId')}
+            </Typography.Text>
+            <Input
+              style={{ width: 320 }}
+              value={createRuleId}
+              onChange={(event) => setCreateRuleId(event.target.value)}
+              placeholder="RULE-1"
+            />
+          </Space>
+          <Space>
+            <Typography.Text style={{ width: 96, display: 'inline-block' }}>
+              {t('logicRegulation.column.title')}
+            </Typography.Text>
+            <Input
+              style={{ width: 320 }}
+              value={createRuleTitle}
+              onChange={(event) => setCreateRuleTitle(event.target.value)}
+            />
+          </Space>
+          <Space>
+            <Typography.Text style={{ width: 96, display: 'inline-block' }}>
+              {t('logicRegulation.ruleFieldAction')}
+            </Typography.Text>
+            <Select
+              style={{ width: 180 }}
+              value={createRuleAction}
+              onChange={(value) => setCreateRuleAction(value as string)}
+              options={['pass', 'reject', 'manual_review'].map((value) => ({
+                value,
+                label: t(`logicRegulation.ruleAction.${value}`),
+              }))}
+            />
+          </Space>
+          <Space>
+            <Typography.Text style={{ width: 96, display: 'inline-block' }}>
+              {t('logicRegulation.ruleFieldMissingFact')}
+            </Typography.Text>
+            <Select
+              style={{ width: 180 }}
+              value={createRuleMissing}
+              onChange={(value) => setCreateRuleMissing(value as string)}
+              options={['manual_review', 'pass', 'fail'].map((value) => ({
+                value,
+                label: t(`logicRegulation.ruleMissingFact.${value}`, { defaultValue: value }),
+              }))}
+            />
+          </Space>
+          <Space>
+            <Typography.Text style={{ width: 96, display: 'inline-block' }}>
+              {t('logicRegulation.column.predicate')}
+            </Typography.Text>
+            <Select
+              style={{ width: 180 }}
+              value={createRulePredicate}
+              onChange={(value) => setCreateRulePredicate(value as string)}
+              options={['exists', 'missing', 'equals', 'not_equals', 'contains', 'gt', 'gte', 'lt', 'lte', 'boolean'].map((value) => ({ value, label: value }))}
+            />
+          </Space>
+          <Space>
+            <Typography.Text style={{ width: 96, display: 'inline-block' }}>
+              {t('logicRegulation.createRuleFact')}
+            </Typography.Text>
+            <Input
+              style={{ width: 320 }}
+              value={createRuleFact}
+              onChange={(event) => setCreateRuleFact(event.target.value)}
+              placeholder="entity.Organization.legal_name"
+            />
+          </Space>
+          {createRulePredicate !== 'exists' && createRulePredicate !== 'missing' ? (
+            <Space>
+              <Typography.Text style={{ width: 96, display: 'inline-block' }}>
+                {t('logicRegulation.createRuleLiteral')}
+              </Typography.Text>
+              <Input
+                style={{ width: 320 }}
+                value={createRuleLiteral}
+                onChange={(event) => setCreateRuleLiteral(event.target.value)}
+                placeholder="true / 0 / 文本"
               />
-            ) : null}
+            </Space>
+          ) : null}
+          <Space>
+            <Typography.Text style={{ width: 96, display: 'inline-block' }}>
+              {t('logicRegulation.ruleFieldMinimumConfidence')}
+            </Typography.Text>
+            <InputNumber
+              min={0}
+              max={1}
+              step={0.1}
+              value={createRuleMinConfidence}
+              onChange={(value) => setCreateRuleMinConfidence(typeof value === 'number' ? value : 0)}
+            />
           </Space>
-        ) : null}
+        </Space>
       </Modal>
 
       <Modal
@@ -2376,12 +2430,27 @@ export default function LogicRegulationsTab({ kbId, canWrite = false }: Props) {
             {
               title: t('logicRegulation.column.actions'),
               key: 'actions',
-              width: 100,
-              render: (_: unknown, row: LogicRuleDetail) => (
-                <Button size="small" disabled={!canWrite || detailRegulation?.status !== 'draft'} onClick={() => openEditRule(row)}>
-                  {t('logicRegulation.editRule')}
-                </Button>
-              ),
+              width: 150,
+              render: (_: unknown, row: LogicRuleDetail) => {
+                const disabled = !canWrite || detailRegulation?.status !== 'draft';
+                return (
+                  <Space size={4}>
+                    <Button size="small" disabled={disabled} onClick={() => openEditRule(row, detailRegulation?.id)}>
+                      {t('logicRegulation.editRule')}
+                    </Button>
+                    <Popconfirm
+                      title={t('logicRegulation.deleteRuleConfirm', { rule: row.id })}
+                      okText={t('common.ok')}
+                      cancelText={t('common.cancel')}
+                      onConfirm={() => void handleDeleteRule(detailRegulation?.id || '', row)}
+                    >
+                      <Button size="small" danger disabled={disabled}>
+                        {t('logicRegulation.deleteRule')}
+                      </Button>
+                    </Popconfirm>
+                  </Space>
+                );
+              },
             },
           ]}
         />
@@ -2391,8 +2460,8 @@ export default function LogicRegulationsTab({ kbId, canWrite = false }: Props) {
         open={ruleDetailOpen}
         onClose={() => setRuleDetailOpen(false)}
         rule={ruleDetail}
-        regulationName={selectedRegulationId ? (items.find((item) => item.id === selectedRegulationId)?.name ?? '') : ''}
-        regulationStatus={selectedRegulationId ? (items.find((item) => item.id === selectedRegulationId)?.status ?? '') : ''}
+        regulationName={ruleDetailReg?.name ?? (selectedRegulationId ? (items.find((item) => item.id === selectedRegulationId)?.name ?? '') : '')}
+        regulationStatus={ruleDetailReg?.status ?? (selectedRegulationId ? (items.find((item) => item.id === selectedRegulationId)?.status ?? '') : '')}
       />
     </div>
   );

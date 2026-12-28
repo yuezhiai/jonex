@@ -13,7 +13,7 @@ import MarkdownTable, { markdownTableCell } from './MarkdownTable';
 import WikiSourcePicture from './WikiSourcePicture';
 import type { WikiSourceImage } from '@/types/domainKnowledge';
 import { getWikiAuthoredAsset } from '@/api/wikiAuthoredEdit';
-import { normalizeMathDelimiters } from './wikiMarkdownMath';
+import { normalizeAnswerMath } from './wikiMarkdownMath';
 import { splitWikiSection, wikiSectionSlug } from './wikiSection';
 
 
@@ -204,7 +204,7 @@ function MarkdownBody({ content, components, wikiMath }: { content: string; comp
         : [rehypeRaw, [rehypeSanitize, sanitizeSchema]]}
       components={components}
     >
-      {wikiMath ? normalizeMathDelimiters(content) : content}
+      {wikiMath ? normalizeAnswerMath(content) : content}
     </ReactMarkdown>
   );
 }

@@ -18,6 +18,7 @@ import { createDataSource } from '@/api/dataSource';
 import type { DataSourceInstance } from '@/types/dataSource';
 import { buildEtlConfig } from './etlModel';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 interface Props {
   open: boolean;
   kbId: string;
@@ -77,9 +78,9 @@ export default function EtlSourceModal({ open, kbId, databaseSources,
         onCreated(ds);
         onClose();
       }
-    } catch (err: any) {
+    } catch (err) {
       // 原样透出后端 message（目标不是 database / 跨 KB / 参数错误都在里面）
-      message.error(err?.message || t('domainKnowledge.etl.createFailed'));
+      message.error(getErrorMessage(err, t('domainKnowledge.etl.createFailed')));
     } finally {
       setSubmitting(false);
     }

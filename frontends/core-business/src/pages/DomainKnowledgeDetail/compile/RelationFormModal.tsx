@@ -137,7 +137,6 @@ export default function RelationFormModal({ open, editing, objectNames, submitti
                 { label: t('compile.cardinality.oneToMany'), value: '一对多' },
                 { label: t('compile.cardinality.manyToOne'), value: '多对一' },
                 { label: t('compile.cardinality.manyToMany'), value: '多对多' },
-                { label: t('compile.cardinality.custom'), value: '自定义' },
               ]}
             />
           </Form.Item>

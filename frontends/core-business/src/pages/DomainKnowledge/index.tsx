@@ -18,7 +18,7 @@ import { useTranslation } from 'react-i18next';
 import { useStore } from '@/store';
 import { useQuota } from '@/hooks/useQuota';
 import useSpaceUrlSync from '@/hooks/useSpaceUrlSync';
-import { PageHeader, PageContent } from '@jonex/shared-lib';
+import { PageHeader, PageContent, getErrorMessage } from '@jonex/shared-lib';
 import type { DomainKnowledgeItem, KnowledgeBaseType } from '@/types/domainKnowledge';
 import {
   getDomainKnowledgeList,
@@ -168,9 +168,9 @@ const DomainKnowledge = function DomainKnowledge() {
         });
         setList(result.list);
         setTotal(result.pagination.total);
-      } catch (err: any) {
+      } catch (err) {
         // 失败原因常驻在列表上方，比一闪而过的 toast 好读
-        setListError(err?.message || t('domainKnowledge.fetchListFailed'));
+        setListError(getErrorMessage(err, t('domainKnowledge.fetchListFailed')));
       } finally {
         setLoading(false);
       }
@@ -242,11 +242,11 @@ const DomainKnowledge = function DomainKnowledge() {
         if (values.domain_scope && created?.id) {
           try {
             await bindLogicDomainPackage(created.id, values.domain_scope, values.domain_package_id);
-          } catch (bindErr: any) {
+          } catch (bindErr) {
             message.warning(
               t('domainKnowledge.reviewDomainBindFailed', {
                 scope: values.domain_scope,
-                reason: bindErr?.message || '',
+                reason: getErrorMessage(bindErr, ''),
               }),
             );
           }
@@ -257,9 +257,9 @@ const DomainKnowledge = function DomainKnowledge() {
       setEditingKb(null);
       fetchList(keyword);
       if (!editingKb) reloadQuota(); // 新建会改变知识库数量配额 used，编辑不改变
-    } catch (err: any) {
+    } catch (err) {
       message.error(
-        err?.message || (editingKb ? t('domainKnowledge.updateFailed') : t('domainKnowledge.createFailed')),
+        getErrorMessage(err, editingKb ? t('domainKnowledge.updateFailed') : t('domainKnowledge.createFailed')),
       );
     } finally {
       setCreateSubmitting(false);
@@ -285,8 +285,8 @@ const DomainKnowledge = function DomainKnowledge() {
       setDeletingKb(null);
       fetchList(keyword);
       reloadQuota(); // 删除会释放知识库数量配额 used
-    } catch (err: any) {
-      message.error(err?.message || t('common.deleteFailed'));
+    } catch (err) {
+      message.error(getErrorMessage(err, t('common.deleteFailed')));
     } finally {
       setDeleteSubmitting(false);
     }

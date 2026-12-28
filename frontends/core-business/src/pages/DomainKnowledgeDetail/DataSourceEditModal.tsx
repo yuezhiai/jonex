@@ -5,6 +5,7 @@ import { useTranslation } from 'react-i18next';
 import { updateDataSource } from '@/api/dataSource';
 import type { DataSourceConfig } from '@/types/domainKnowledge';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 interface DataSourceEditModalProps {
   editingDs: DataSourceConfig | null;
   onClose: () => void;
@@ -96,8 +97,8 @@ export default function DataSourceEditModal({ editingDs, onClose, onSaved }: Dat
       });
       message.success(t('domainKnowledge.updated'));
       onSaved();
-    } catch (err: any) {
-      message.error(err?.message || t('domainKnowledge.updateFailed'));
+    } catch (err) {
+      message.error(getErrorMessage(err, t('domainKnowledge.updateFailed')));
     } finally {
       setSubmitting(false);
     }

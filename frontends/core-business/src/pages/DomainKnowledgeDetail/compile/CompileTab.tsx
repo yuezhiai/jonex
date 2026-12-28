@@ -18,7 +18,11 @@ import {
   saveEngineSetting,
   fetchCompiledSchemaForEditing,
   exportCompiledSchemaYaml,
+  migrateCompiledSchemaIdentity,
   importCompiledSchemaYaml,
+  listCompiledSchemaHistory,
+  restoreCompiledSchemaHistorySnapshot,
+  type CompiledSchemaSnapshotSummary,
 } from '@/api/domainKnowledge';
 import { getAbstractSchema } from '@/api/abstractSchema';
 import AxiomTab from '../axioms/AxiomTab';
@@ -34,6 +38,8 @@ import ProceduralExtractSwitch from './ProceduralExtractSwitch';
 import ExtractToolSwitch from './ExtractToolSwitch';
 import './compile.scss';
 
+import type { ApiError } from '@jonex/shared-lib';
+import { getErrorMessage } from '@jonex/shared-lib';
 interface Props {
   kbId: string;
   canWrite?: boolean;
@@ -47,6 +53,25 @@ export default function CompileTab({ kbId, canWrite = false }: Props) {
   const [engine, setEngine] = useState<EngineSetting | null>(null);
   const [loadingCompiledSchema, setLoadingCompiledSchema] = useState(false);
   const [compiledSchema, setCompiledSchema] = useState<CompiledSchema | null>(null);
+
+  // 异步响应统一按 kbId + 序号双重校验，切库后旧响应不得回写新 KB 状态。
+  const kbIdRef = useRef(kbId);
+  kbIdRef.current = kbId;
+  const abstractSeqRef = useRef(0);
+  const yamlImportSeqRef = useRef(0);
+  const yamlFileInputRef = useRef<HTMLInputElement>(null);
+  const yamlImportFileRef = useRef<File | null>(null);
+
+  useEffect(() => {
+    setCompiledSchema(null);
+    // 切库：作废旧 KB 的抽象 schema 探针与 YAML 预演/导入，清空弹窗与 loading 标记。
+    abstractSeqRef.current += 1;
+    yamlImportSeqRef.current += 1;
+    setAbstractActive(false);
+    setYamlImporting(false);
+    setYamlImportModal({ open: false, result: null, loading: false, error: null });
+    yamlImportFileRef.current = null;
+  }, [kbId]);
 
   // 生命周期面板的刷新触发器：页内所有写口都经 reloadCompiledSchema / onChanged
   // 自增，让新鲜度面板重拉（否则会一直显示编辑前的旧状态）。
@@ -64,7 +89,6 @@ export default function CompileTab({ kbId, canWrite = false }: Props) {
   const [bindModalOpen, setBindModalOpen] = useState(false);
 
   // YAML import state
-  const yamlFileInputRef = useRef<HTMLInputElement>(null);
   const [yamlImportModal, setYamlImportModal] = useState<{
     open: boolean;
     result: YamlImportResult | null;
@@ -73,22 +97,36 @@ export default function CompileTab({ kbId, canWrite = false }: Props) {
   }>({ open: false, result: null, loading: false, error: null });
   const [yamlExporting, setYamlExporting] = useState(false);
   const [yamlImporting, setYamlImporting] = useState(false);
+  const [historyModalOpen, setHistoryModalOpen] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyItems, setHistoryItems] = useState<CompiledSchemaSnapshotSummary[]>([]);
+  const [historyRestoringId, setHistoryRestoringId] = useState<string | null>(null);
 
   // ── v2 收口：抽象 schema active 探针 ──────────────────
   // 该 KB 一旦有 active 且非空的抽象 schema，检索/编译链路读的就是它；本页编辑的
   // 定义层写入会被后端以 1003 拦截。顶部保留横幅说明，入口不额外隐藏（由后端兜底）。
   const [abstractActive, setAbstractActive] = useState(false);
   useEffect(() => {
-    getAbstractSchema(kbId)
-      .then((s) => setAbstractActive(s?.status === 'active' && (s.schema.entities?.length ?? 0) > 0))
-      .catch(() => setAbstractActive(false));
+    const requestedKbId = kbId;
+    const seq = ++abstractSeqRef.current;
+    const isCurrent = () =>
+      seq === abstractSeqRef.current && kbIdRef.current === requestedKbId;
+    getAbstractSchema(requestedKbId)
+      .then((s) => {
+        if (!isCurrent()) return;
+        setAbstractActive(s?.status === 'active' && (s.schema?.entities?.length ?? 0) > 0);
+      })
+      .catch(() => {
+        if (!isCurrent()) return;
+        setAbstractActive(false);
+      });
   }, [kbId]);
 
   const loadSteps = useCallback(() => {
     setLoadingSteps(true);
     getCompileSteps(kbId)
       .then(setSteps)
-      .catch((e) => message.error(e?.message || t('compile.loadStepsFailed')))
+      .catch((e) => message.error(getErrorMessage(e, t('compile.loadStepsFailed'))))
       .finally(() => setLoadingSteps(false));
   }, [kbId, t]);
 
@@ -96,16 +134,32 @@ export default function CompileTab({ kbId, canWrite = false }: Props) {
     setLoadingEngine(true);
     getEngineSetting(kbId)
       .then(setEngine)
-      .catch((e) => message.error(e?.message || t('compile.loadEngineFailed')))
+      .catch((e) => message.error(getErrorMessage(e, t('compile.loadEngineFailed'))))
       .finally(() => setLoadingEngine(false));
   }, [kbId, t]);
 
+  const schemaRequestSeq = useRef(0);
+
   const loadCompiledSchema = useCallback(() => {
+    const requestedKb = kbId;
+    const seq = ++schemaRequestSeq.current;
     setLoadingCompiledSchema(true);
-    fetchCompiledSchemaForEditing(kbId)
-      .then(setCompiledSchema)
-      .catch((e) => message.error(e?.message || 'Failed to load compiled schema'))
-      .finally(() => setLoadingCompiledSchema(false));
+    fetchCompiledSchemaForEditing(requestedKb)
+      .then((data) => {
+        if (seq === schemaRequestSeq.current && kbIdRef.current === requestedKb) {
+          setCompiledSchema(data);
+        }
+      })
+      .catch((e) => {
+        if (seq === schemaRequestSeq.current && kbIdRef.current === requestedKb) {
+          message.error(getErrorMessage(e, 'Failed to load compiled schema'));
+        }
+      })
+      .finally(() => {
+        if (seq === schemaRequestSeq.current && kbIdRef.current === requestedKb) {
+          setLoadingCompiledSchema(false);
+        }
+      });
   }, [kbId]);
 
   useEffect(() => {
@@ -122,10 +176,11 @@ export default function CompileTab({ kbId, canWrite = false }: Props) {
     loadCompiledSchema();
   }, [loadCompiledSchema]);
 
-  // 定义页内增删改成功后：只刷新生命周期面板与 compiled schema 元信息，
-  // 避免触发定义页二次重拉（定义页自己会刷新）。
+  // 定义页内增删改成功后：刷新生命周期面板、compiled schema 元信息，并通知
+  // 其它已挂载的子页签重拉数据（关系/约束/对象/公理之间存在交叉引用）。
   const handleDefinitionsChanged = useCallback(() => {
     setLifecycleRefreshKey((k) => k + 1);
+    setDefsRefreshKey((k) => k + 1);
     loadCompiledSchema();
   }, [loadCompiledSchema]);
 
@@ -141,8 +196,8 @@ export default function CompileTab({ kbId, canWrite = false }: Props) {
       }
       setStepModal({ open: false, editing: null });
       loadSteps();
-    } catch (e: any) {
-      message.error(e?.message || t('compile.saveStepFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('compile.saveStepFailed')));
     } finally {
       setSubmitting(false);
     }
@@ -168,20 +223,61 @@ export default function CompileTab({ kbId, canWrite = false }: Props) {
       const next = await saveEngineSetting(kbId, model);
       setEngine(next);
       message.success(t('compile.engineSaved'));
-    } catch (e: any) {
-      message.error(e?.message || t('compile.saveEngineFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('compile.saveEngineFailed')));
     }
   };
 
   // ─── YAML 导出/导入 ────────────────────────────────
 
-  const yamlImportFileRef = useRef<File | null>(null);
+  const cancelYamlImport = () => {
+    // 作废在途预演/导入请求：迟到响应不得重新弹窗或写入已关闭的弹窗。
+    yamlImportSeqRef.current += 1;
+    setYamlImportModal({ open: false, result: null, loading: false, error: null });
+    setYamlImporting(false);
+    yamlImportFileRef.current = null;
+  };
 
   const handleExportYaml = async () => {
     setYamlExporting(true);
     try {
-      const result = await exportCompiledSchemaYaml(kbId);
-      const blob = new Blob([result.yaml_text], { type: 'application/x-yaml' });
+      let result = await exportCompiledSchemaYaml(kbId);
+      if (result.identity_migration_required) {
+        const version = compiledSchema?.schema_version;
+        if (version == null) {
+          message.error(t('compile.identityMigrationMissingVersion'));
+          return;
+        }
+        setYamlExporting(false);
+        const confirmed = await new Promise<boolean>((resolve) => {
+          Modal.confirm({
+            title: t('compile.identityMigrationTitle'),
+            content: t('compile.identityMigrationContent', {
+              count: result.missing_identity?.length ?? 0,
+            }),
+            okText: t('compile.identityMigrationConfirm'),
+            cancelText: t('compile.yamlImportCancel'),
+            onOk: () => resolve(true),
+            onCancel: () => resolve(false),
+          });
+        });
+        if (!confirmed) return;
+        setYamlExporting(true);
+        const migration = await migrateCompiledSchemaIdentity(kbId, version);
+        result = await exportCompiledSchemaYaml(kbId);
+        reloadCompiledSchema();
+        if (migration.identity_mappings?.length) {
+          message.success(
+            t('compile.identityMigrationDone', { count: migration.identity_mappings.length }),
+          );
+        }
+      }
+      const yamlText = result.yaml_text ?? '';
+      if (!yamlText) {
+        message.error(t('compile.yamlExportFailed'));
+        return;
+      }
+      const blob = new Blob([yamlText], { type: 'application/x-yaml' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -190,11 +286,59 @@ export default function CompileTab({ kbId, canWrite = false }: Props) {
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
-    } catch (e: any) {
-      message.error(e?.message || t('compile.yamlImportFailed'));
+      if ((result.excluded_items?.length ?? 0) > 0) {
+        message.info(
+          t('compile.yamlExportExcludedInfo', { count: result.excluded_items?.length ?? 0 }),
+        );
+      }
+      message.success(
+        t('compile.yamlExportSuccess', { profile: result.profile || 'release' }),
+      );
+    } catch (e) {
+      message.error(getErrorMessage(e, t('compile.yamlExportFailed')));
     } finally {
       setYamlExporting(false);
     }
+  };
+
+  const loadCompiledSchemaHistory = useCallback(() => {
+    setHistoryLoading(true);
+    listCompiledSchemaHistory(kbId, 20)
+      .then((res) => setHistoryItems(res.items || []))
+      .catch((e: unknown) => message.error(getErrorMessage(e, t('compile.history.loadFailed'))))
+      .finally(() => setHistoryLoading(false));
+  }, [kbId, t]);
+
+  const openHistoryModal = () => {
+    setHistoryModalOpen(true);
+    loadCompiledSchemaHistory();
+  };
+
+  const handleRestoreSnapshot = (snapshot: CompiledSchemaSnapshotSummary) => {
+    const schemaVersion = compiledSchema?.schema_version;
+    if (schemaVersion == null) {
+      message.error(t('compile.history.restoreFailed'));
+      return;
+    }
+    Modal.confirm({
+      title: t('compile.history.restoreConfirmTitle'),
+      content: t('compile.history.restoreConfirmContent', { version: snapshot.schema_version }),
+      okText: t('compile.history.restore'),
+      cancelText: t('common.cancel'),
+      onOk: async () => {
+        setHistoryRestoringId(snapshot.id);
+        try {
+          const res = await restoreCompiledSchemaHistorySnapshot(kbId, snapshot.id, schemaVersion);
+          message.success(t('compile.history.restoreSuccess', { version: res.schema_version ?? '' }));
+          setHistoryModalOpen(false);
+          reloadCompiledSchema();
+        } catch (e) {
+          message.error(getErrorMessage(e, t('compile.history.restoreFailed')));
+        } finally {
+          setHistoryRestoringId(null);
+        }
+      },
+    });
   };
 
   const handleImportYamlClick = () => {
@@ -202,22 +346,34 @@ export default function CompileTab({ kbId, canWrite = false }: Props) {
   };
 
   const doImport = async (dryRun: boolean) => {
+    const requestedKb = kbId;
     const file = yamlImportFileRef.current;
     const schemaVersion = compiledSchema?.schema_version;
+    const seq = ++yamlImportSeqRef.current;
+    const isCurrent = () =>
+      seq === yamlImportSeqRef.current && kbIdRef.current === requestedKb;
     if (!file || schemaVersion == null) {
-      message.error(t('compile.yamlImportSelectFile'));
+      const msg = file
+        ? '编译 schema 尚未加载完成，请刷新后重试'
+        : t('compile.yamlImportSelectFile');
+      message.error(msg);
+      setYamlImportModal((prev) => (
+        prev.open ? { ...prev, loading: false, error: msg } : prev
+      ));
       return;
     }
 
     if (!dryRun) {
       if (abstractActive) {
         message.warning(t('compile.abstractTakesOver'));
+        setYamlImportModal((prev) => ({ ...prev, loading: false }));
         return;
       }
       setYamlImporting(true);
     }
     try {
-      const result = await importCompiledSchemaYaml(kbId, schemaVersion, file, dryRun);
+      const result = await importCompiledSchemaYaml(requestedKb, schemaVersion, file, dryRun);
+      if (!isCurrent()) return;
       if (dryRun) {
         setYamlImportModal({ open: true, result, loading: false, error: null });
       } else {
@@ -226,19 +382,30 @@ export default function CompileTab({ kbId, canWrite = false }: Props) {
         yamlImportFileRef.current = null;
         reloadCompiledSchema();
       }
-    } catch (e: any) {
-      const errMsg = e?.message || t('compile.yamlImportFailed');
-      if (dryRun) {
-        setYamlImportModal((prev) => ({ ...prev, loading: false, error: errMsg }));
-      } else {
-        if (errMsg.includes('409') || errMsg.includes('conflict') || errMsg.includes('已被更新')) {
-          message.error(t('compile.yamlImportConflict'));
-        } else {
-          message.error(errMsg);
-        }
-      }
+    } catch (e) {
+      if (!isCurrent()) return;
+      const isAbstractConflict = (e as ApiError)?.errorDetails?.reason === 'abstract_schema_active';
+      const isConflict = (e as ApiError)?.status === 409 || (e as ApiError)?.bizCode === 1003 || (e as ApiError & { code?: number })?.code === 1003;
+      const rawDetails = (e as ApiError)?.errorDetails || {};
+      const detailItems: string[] = [
+        ...(Array.isArray(rawDetails.errors) ? rawDetails.errors : []),
+        ...(Array.isArray(rawDetails.issues)
+          ? rawDetails.issues.map((issue: any) => `${(issue as { code?: string })?.code || '校验失败'}（${issue?.severity || 'Violation'}）`)
+          : []),
+      ].map(String);
+      const baseMsg = isAbstractConflict
+        ? (getErrorMessage(e, t('compile.abstractTakesOver')))
+        : isConflict
+          ? t('compile.yamlImportConflict')
+          : (getErrorMessage(e, t('compile.yamlImportFailed')));
+      const errMsg = detailItems.length > 0
+        ? `${baseMsg}：${detailItems.slice(0, 8).join('；')}`
+        : baseMsg;
+      setYamlImportModal((prev) => (
+        prev.open ? { ...prev, loading: false, error: errMsg } : prev
+      ));
     } finally {
-      if (!dryRun) {
+      if (!dryRun && isCurrent()) {
         setYamlImporting(false);
       }
     }
@@ -269,6 +436,7 @@ export default function CompileTab({ kbId, canWrite = false }: Props) {
       label: t('compile.tabObjectDef'),
       children: (
         <ObjectDefinitionPage
+          key={kbId}
           kbId={kbId}
           canWrite={canWrite}
           refreshKey={defsRefreshKey}
@@ -281,6 +449,7 @@ export default function CompileTab({ kbId, canWrite = false }: Props) {
       label: t('compile.tabRelationDef'),
       children: (
         <RelationDefinitionPage
+          key={kbId}
           kbId={kbId}
           canWrite={canWrite}
           refreshKey={defsRefreshKey}
@@ -293,6 +462,7 @@ export default function CompileTab({ kbId, canWrite = false }: Props) {
       label: t('compile.tabConstraintDef'),
       children: (
         <ConstraintDefinitionPage
+          key={kbId}
           kbId={kbId}
           canWrite={canWrite}
           refreshKey={defsRefreshKey}
@@ -305,7 +475,15 @@ export default function CompileTab({ kbId, canWrite = false }: Props) {
       // 子页签里展示，与概念对齐模式无关。
       key: 'axioms',
       label: t('compile.tabAxioms'),
-      children: <AxiomTab kbId={kbId} canWrite={canWrite} />,
+      children: (
+        <AxiomTab
+          key={kbId}
+          kbId={kbId}
+          canWrite={canWrite}
+          refreshKey={defsRefreshKey}
+          onChanged={handleDefinitionsChanged}
+        />
+      ),
     },
   ];
 
@@ -360,6 +538,9 @@ export default function CompileTab({ kbId, canWrite = false }: Props) {
                     {t('compile.binding.button')}
                   </Button>
                 ) : null}
+                <Button icon={<span>&#x23F1;</span>} onClick={openHistoryModal}>
+                  {t('compile.history.button')}
+                </Button>
                 <Button icon={<span>&#x1F4E4;</span>} loading={yamlExporting} onClick={handleExportYaml}>
                   {t('compile.exportYaml')}
                 </Button>
@@ -418,18 +599,10 @@ export default function CompileTab({ kbId, canWrite = false }: Props) {
       <Modal
         title={t('compile.yamlImportTitle')}
         open={yamlImportModal.open}
-        onCancel={() => {
-          setYamlImportModal({ open: false, result: null, loading: false, error: null });
-          yamlImportFileRef.current = null;
-        }}
+        onCancel={cancelYamlImport}
         footer={
           <Space>
-            <Button
-              onClick={() => {
-                setYamlImportModal({ open: false, result: null, loading: false, error: null });
-                yamlImportFileRef.current = null;
-              }}
-            >
+            <Button onClick={cancelYamlImport}>
               {t('compile.yamlImportCancel')}
             </Button>
             <Button
@@ -438,7 +611,10 @@ export default function CompileTab({ kbId, canWrite = false }: Props) {
               disabled={
                 yamlImportModal.loading ||
                 !!yamlImportModal.error ||
-                (!!yamlImportModal.result?.errors && yamlImportModal.result.errors.length > 0)
+                (!!yamlImportModal.result?.errors && yamlImportModal.result.errors.length > 0) ||
+                (yamlImportModal.result?.axioms?.issues || []).some(
+                  (issue) => issue.severity === 'Violation',
+                )
               }
               onClick={handleYamlImportConfirm}
             >
@@ -475,23 +651,173 @@ export default function CompileTab({ kbId, canWrite = false }: Props) {
                 style={{ marginBottom: 16 }}
               />
             )}
-            <Typography.Title level={5}>{t('compile.yamlImportSummary')}</Typography.Title>
-            <div style={{ paddingLeft: 8 }}>
-              {yamlImportModal.result.counts?.entities != null && (
-                <div>{t('compile.yamlImportCountEntities', { count: yamlImportModal.result.counts.entities })}</div>
-              )}
-              {yamlImportModal.result.counts?.attributes != null && (
-                <div>{t('compile.yamlImportCountAttributes', { count: yamlImportModal.result.counts.attributes })}</div>
-              )}
-              {yamlImportModal.result.counts?.relations != null && (
-                <div>{t('compile.yamlImportCountRelations', { count: yamlImportModal.result.counts.relations })}</div>
-              )}
-              {yamlImportModal.result.counts?.constraints != null && (
-                <div>{t('compile.yamlImportCountConstraints', { count: yamlImportModal.result.counts.constraints })}</div>
-              )}
-            </div>
+            {(() => {
+              const summary = yamlImportModal.result.summary || {};
+              const counts = {
+                entities: summary.entity_types_count ?? yamlImportModal.result.counts?.entities,
+                attributes: summary.attributes_count ?? yamlImportModal.result.counts?.attributes,
+                relations: summary.relation_types_count ?? yamlImportModal.result.counts?.relations,
+                constraints: summary.constraints_count ?? yamlImportModal.result.counts?.constraints,
+              };
+              const axiomIssues = yamlImportModal.result.axioms?.issues || [];
+              return (
+                <>
+                  {axiomIssues.length > 0 && (
+                    <Alert
+                      type="error"
+                      message="公理 / 规则校验问题"
+                      description={
+                        <ul style={{ margin: 0, paddingLeft: 20 }}>
+                          {axiomIssues.map((issue, idx) => (
+                            <li key={`${issue.code || 'issue'}-${idx}`}>
+                              {issue.code || '校验失败'}（{issue.severity || 'Violation'}）
+                            </li>
+                          ))}
+                        </ul>
+                      }
+                      showIcon
+                      style={{ marginBottom: 16 }}
+                    />
+                  )}
+                  <Typography.Title level={5}>{t('compile.yamlImportSummary')}</Typography.Title>
+                  <div style={{ paddingLeft: 8 }}>
+                    {counts.entities != null && (
+                      <div>{t('compile.yamlImportCountEntities', { count: counts.entities })}</div>
+                    )}
+                    {counts.attributes != null && (
+                      <div>{t('compile.yamlImportCountAttributes', { count: counts.attributes })}</div>
+                    )}
+                    {counts.relations != null && (
+                      <div>{t('compile.yamlImportCountRelations', { count: counts.relations })}</div>
+                    )}
+                    {counts.constraints != null && (
+                      <div>{t('compile.yamlImportCountConstraints', { count: counts.constraints })}</div>
+                    )}
+                    {summary.axioms_count != null && (
+                      <div>{t('compile.yamlImportCountAxioms', { count: summary.axioms_count })}</div>
+                    )}
+                  </div>
+                  {summary.profile && (
+                    <div style={{ marginTop: 12 }}>
+                      <Typography.Text strong>{t('compile.yamlImportV3Report')}</Typography.Text>
+                      <div style={{ paddingLeft: 8, marginTop: 4 }}>
+                        <div>
+                          {t('compile.yamlImportLossless', {
+                            value: yamlImportModal.result.lossless
+                              ? t('compile.yamlImportLosslessYes')
+                              : t('compile.yamlImportLosslessNo'),
+                          })}
+                        </div>
+                        <div>
+                          {t('compile.yamlImportExcluded', {
+                            count: yamlImportModal.result.excluded_items?.length ?? 0,
+                          })}
+                        </div>
+                        <div>
+                          {t('compile.yamlImportPreservedExtensions', {
+                            count: yamlImportModal.result.preserved_extensions?.length ?? 0,
+                          })}
+                        </div>
+                        <div>
+                          {t('compile.yamlImportIdentityMappings', {
+                            count: yamlImportModal.result.identity_mappings?.length ?? 0,
+                          })}
+                        </div>
+                      </div>
+                      {(yamlImportModal.result.blocking_unsupported_sections?.length ?? 0) > 0 && (
+                        <Alert
+                          type="error"
+                          showIcon
+                          style={{ marginTop: 8 }}
+                          message={t('compile.yamlImportBlockingSectionsTitle')}
+                          description={
+                            <ul style={{ margin: 0, paddingLeft: 18 }}>
+                              {(yamlImportModal.result.blocking_unsupported_sections ?? []).map((item, idx) => (
+                                <li key={idx}>{item}</li>
+                              ))}
+                            </ul>
+                          }
+                        />
+                      )}
+                      {(yamlImportModal.result.warnings?.length ?? 0) > 0 && (
+                        <Alert
+                          type="warning"
+                          showIcon
+                          style={{ marginTop: 8 }}
+                          message={t('compile.yamlImportWarningsTitle')}
+                          description={
+                            <ul style={{ margin: 0, paddingLeft: 18 }}>
+                              {(yamlImportModal.result.warnings ?? []).map((item, idx) => (
+                                <li key={idx}>{item}</li>
+                              ))}
+                            </ul>
+                          }
+                        />
+                      )}
+                    </div>
+                  )}
+                </>
+              );
+            })()}
           </div>
         ) : null}
+      </Modal>
+
+      <Modal
+        title={t('compile.history.title')}
+        open={historyModalOpen}
+        onCancel={() => setHistoryModalOpen(false)}
+        footer={
+          <Button onClick={() => setHistoryModalOpen(false)}>
+            {t('common.close')}
+          </Button>
+        }
+      >
+        {historyLoading ? (
+          <div style={{ textAlign: 'center', padding: 24 }}><Spin /></div>
+        ) : historyItems.length === 0 ? (
+          <Typography.Text type="secondary">{t('compile.history.empty')}</Typography.Text>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {historyItems.map((item) => (
+              <div
+                key={item.id}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                  padding: '8px 10px',
+                  border: '1px solid var(--yx-border)',
+                  borderRadius: 6,
+                }}
+              >
+                <div style={{ fontSize: 12 }}>
+                  <div>
+                    <strong>{t('compile.history.version', { version: item.schema_version })}</strong>
+                    {' · '}{item.source}
+                    {item.saved_by ? ` · ${item.saved_by}` : ''}
+                  </div>
+                  <div style={{ color: 'var(--yx-text-secondary)' }}>
+                    {item.created_at || '-'} · {t('compile.history.counts', {
+                      entities: item.entity_count,
+                      relations: item.relation_count,
+                      constraints: item.constraint_count,
+                    })}
+                  </div>
+                </div>
+                <Button
+                  size="small"
+                  disabled={!canWrite}
+                  loading={historyRestoringId === item.id}
+                  onClick={() => handleRestoreSnapshot(item)}
+                >
+                  {t('compile.history.restore')}
+                </Button>
+              </div>
+            ))}
+          </div>
+        )}
       </Modal>
     </div>
   );

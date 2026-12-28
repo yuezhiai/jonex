@@ -14,7 +14,7 @@ import {
   CaretRightOutlined,
   DownloadOutlined,
 } from '@ant-design/icons';
-import { CommonTable } from '@jonex/shared-lib';
+import { CommonTable, getErrorMessage } from '@jonex/shared-lib';
 import type { CommonTableRef, TableQueryParams } from '@jonex/shared-lib';
 import { useTranslation } from 'react-i18next';
 import { createColumns } from './config';
@@ -173,7 +173,7 @@ export default function DocumentLibrary({
     if (!kbId) return;
     getFolderList(kbId)
       .then((res) => setFolders(res.items))
-      .catch((err: any) => message.error(err?.message || t('common.folderListLoadFailed')));
+      .catch((err: unknown) => message.error(getErrorMessage(err, t('common.folderListLoadFailed'))));
   }, [kbId]);
 
   useEffect(() => {
@@ -205,10 +205,9 @@ export default function DocumentLibrary({
       }
       setFolderModalOpen(false);
       fetchFolders();
-    } catch (err: any) {
+    } catch (err) {
       message.error(
-        err?.message ||
-          (folderModalMode === 'create' ? t('common.folderCreateFailed') : t('common.folderRenameFailed')),
+        getErrorMessage(err, folderModalMode === 'create' ? t('common.folderCreateFailed') : t('common.folderRenameFailed')),
       );
     } finally {
       setFolderModalLoading(false);
@@ -230,8 +229,8 @@ export default function DocumentLibrary({
             setSelectedKeys(['all']);
           }
           fetchFolders();
-        } catch (err: any) {
-          message.error(err?.message || t('common.folderDeleteFailed'));
+        } catch (err) {
+          message.error(getErrorMessage(err, t('common.folderDeleteFailed')));
         }
       },
     });
@@ -356,8 +355,8 @@ export default function DocumentLibrary({
         await reparseDocument(record.id);
         message.success(t('common.retryTriggered'));
         reload();
-      } catch (err: any) {
-        message.error(err?.message || t('common.retryFailed'));
+      } catch (err) {
+        message.error(getErrorMessage(err, t('common.retryFailed')));
       }
     },
     [reload],
@@ -373,8 +372,8 @@ export default function DocumentLibrary({
         // 后端真正进入流转态后遮罩自动失效，轮询继续接管后续进度。
         optimisticCompiling.current[record.id] = Date.now() + 60_000;
         reload();
-      } catch (err: any) {
-        message.error(err?.message || t('common.recompileFailed'));
+      } catch (err) {
+        message.error(getErrorMessage(err, t('common.recompileFailed')));
       }
     },
     [kbId, reload],
@@ -394,8 +393,8 @@ export default function DocumentLibrary({
             // 删除后：刷新列表 + 文件夹计数 + 统计（统计刷新在 reload 里，见上）
             fetchFolders();
             reload();
-          } catch (err: any) {
-            message.error(err?.message || t('common.deleteFailed'));
+          } catch (err) {
+            message.error(getErrorMessage(err, t('common.deleteFailed')));
           }
         },
       });
@@ -419,9 +418,9 @@ export default function DocumentLibrary({
       setSelectedRowKeys([]);
       fetchFolders();
       reload();
-    } catch (err: any) {
+    } catch (err) {
       // 直接显示接口报错信息（request 层 toApiError 已提取后端 message）
-      message.error(err?.message);
+      message.error(getErrorMessage(err, t('common.operationFailed')));
     } finally {
       setMoveLoading(false);
     }
@@ -473,8 +472,8 @@ export default function DocumentLibrary({
         message.success(t('common.moveSuccess'));
         fetchFolders();
         reload();
-      } catch (err: any) {
-        message.error(err?.message);
+      } catch (err) {
+        message.error(getErrorMessage(err, t('common.operationFailed')));
       } finally {
         setDraggingDocId(null);
         setDraggingDocFolderId(null);
@@ -798,7 +797,7 @@ export default function DocumentLibrary({
             rowClassName={(record) => (draggingDocId === record.id ? 'doc-library-row--dragging' : '')}
             onQueryChange={handleQueryChange}
             fetch={fetchDocs}
-            onError={(err: any) => message.error(err?.message || t('common.docListLoadFailed'))}
+            onError={(err: any) => message.error(getErrorMessage(err, t('common.docListLoadFailed')))}
           />
         </div>
       </div>

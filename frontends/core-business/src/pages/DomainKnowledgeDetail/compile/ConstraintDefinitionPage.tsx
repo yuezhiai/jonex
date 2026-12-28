@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Button,
@@ -16,6 +16,7 @@ import {
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { DeleteOutlined, EditOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons';
+import { getErrorMessage } from '@jonex/shared-lib';
 import {
   createOntologyConstraintDef,
   deleteOntologyConstraintDef,
@@ -43,6 +44,7 @@ import {
   constraintTypeLabel,
   normalizeConstraintTargetType,
   normalizeConstraintType,
+  objectDisplayName,
 } from './definitionsShared';
 
 interface Props {
@@ -118,7 +120,7 @@ const ConstraintFormModal: React.FC<ConstraintFormModalProps> = ({
     () =>
       objects.map((o) => ({
         value: o.code,
-        label: `${o.name}（${o.code}）`,
+        label: `${objectDisplayName(o)}（${o.code}）`,
       })),
     [objects],
   );
@@ -130,7 +132,7 @@ const ConstraintFormModal: React.FC<ConstraintFormModalProps> = ({
         const value = `${o.code}.${attr.code}`;
         out.push({
           value,
-          label: `${o.name}.${attr.name}（${value}）`,
+          label: `${objectDisplayName(o)}.${attr.name}（${value}）`,
         });
       });
     });
@@ -159,7 +161,8 @@ const ConstraintFormModal: React.FC<ConstraintFormModalProps> = ({
   };
 
   const handleOk = async () => {
-    const values = await form.validateFields();
+    const values = await form.validateFields().catch(() => null);
+    if (!values) return;
     const ctype = values.constraint_type;
     const ttype = values.target_type;
     const targets = (values.targets || []).map((t) => t.trim()).filter(Boolean);
@@ -255,7 +258,16 @@ const ConstraintFormModal: React.FC<ConstraintFormModalProps> = ({
       destroyOnHidden
       width={620}
     >
-      <Form form={form} layout="vertical">
+      <Form
+        form={form}
+        layout="vertical"
+        onValuesChange={(changed) => {
+          // 切换目标类型后旧目标不属于新类型，立即清空，避免串类型提交。
+          if (Object.prototype.hasOwnProperty.call(changed, 'target_type')) {
+            form.setFieldsValue({ targets: [] });
+          }
+        }}
+      >
         <Form.Item
           label="约束名称"
           name="name"
@@ -383,49 +395,66 @@ const ConstraintDefinitionPage: React.FC<Props> = ({
     deleting: boolean;
   } | null>(null);
 
+  // 旧响应丢弃：切库或快速切换关键词/约束类型时，只认最新一次请求的结果。
+  const kbIdRef = useRef(kbId);
+  kbIdRef.current = kbId;
+  const constraintsSeqRef = useRef(0);
+  const optionsSeqRef = useRef(0);
+
   const loadConstraints = useCallback(async () => {
+    const requestedKbId = kbId;
+    const seq = ++constraintsSeqRef.current;
+    const isCurrent = () =>
+      seq === constraintsSeqRef.current && kbIdRef.current === requestedKbId;
     setLoading(true);
     setLoadError(null);
     try {
-      const res = await listOntologyConstraintDefs(kbId, {
+      const res = await listOntologyConstraintDefs(requestedKbId, {
         keyword: appliedKeyword || undefined,
         constraint_type: typeFilter || undefined,
       });
+      if (!isCurrent()) return;
       const list = res?.items || [];
       setItems(list);
       setTotal(res?.total ?? list.length);
-    } catch (e: any) {
-      const msg = e?.message || '加载约束定义失败';
+    } catch (e) {
+      if (!isCurrent()) return;
+      const msg = getErrorMessage(e, '加载约束定义失败');
       setLoadError(msg);
       message.error(msg);
       setItems([]);
       setTotal(0);
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
   }, [appliedKeyword, kbId, typeFilter]);
 
   const loadTargetOptions = useCallback(async () => {
+    const requestedKbId = kbId;
+    const seq = ++optionsSeqRef.current;
+    const isCurrent = () =>
+      seq === optionsSeqRef.current && kbIdRef.current === requestedKbId;
     setOptionsLoading(true);
     try {
       const [objResult, relResult] = await Promise.allSettled([
-        listOntologyObjects(kbId),
-        listOntologyRelationDefs(kbId),
+        listOntologyObjects(requestedKbId),
+        listOntologyRelationDefs(requestedKbId),
       ]);
+      if (!isCurrent()) return;
       if (objResult.status === 'fulfilled') {
         setObjects(objResult.value?.items || []);
       } else {
         setObjects([]);
-        message.error(objResult.reason?.message || '加载对象选项失败');
+        message.error(getErrorMessage(objResult.reason, '加载对象选项失败'));
       }
       if (relResult.status === 'fulfilled') {
         setRelations(relResult.value?.items || []);
       } else {
         setRelations([]);
-        message.error(relResult.reason?.message || '加载关系选项失败');
+        message.error(getErrorMessage(relResult.reason, '加载关系选项失败'));
       }
     } finally {
-      setOptionsLoading(false);
+      if (isCurrent()) setOptionsLoading(false);
     }
   }, [kbId]);
 
@@ -460,8 +489,8 @@ const ConstraintDefinitionPage: React.FC<Props> = ({
       setModalState({ open: false, editing: null });
       loadConstraints();
       onChanged?.();
-    } catch (e: any) {
-      message.error(e?.message || '保存约束失败');
+    } catch (e) {
+      message.error(getErrorMessage(e, '保存约束失败'));
     } finally {
       setSubmitting(false);
     }
@@ -476,8 +505,8 @@ const ConstraintDefinitionPage: React.FC<Props> = ({
       message.success(active ? '约束已启用' : '约束已停用');
       loadConstraints();
       onChanged?.();
-    } catch (e: any) {
-      message.error(e?.message || '切换约束状态失败');
+    } catch (e) {
+      message.error(getErrorMessage(e, '切换约束状态失败'));
     } finally {
       setTogglingId(null);
     }
@@ -492,8 +521,8 @@ const ConstraintDefinitionPage: React.FC<Props> = ({
       setDeleteTarget(null);
       loadConstraints();
       onChanged?.();
-    } catch (e: any) {
-      message.error(e?.message || '删除约束失败');
+    } catch (e) {
+      message.error(getErrorMessage(e, '删除约束失败'));
       setDeleteTarget((prev) => (prev ? { ...prev, deleting: false } : prev));
     }
   };

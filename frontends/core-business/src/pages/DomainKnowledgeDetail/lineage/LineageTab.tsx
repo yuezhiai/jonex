@@ -65,6 +65,7 @@ import LineageForbiddenView from './LineageForbiddenView';
 import LineageGraphView from './LineageGraphView';
 import LineageImpactView from './LineageImpactView';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 const { Text } = Typography;
 
 interface DrillState {
@@ -153,8 +154,8 @@ export default function LineageTab({ kbId, canWrite = false,
         fixedDataSourceId
           || (prev && scoped.some((ds) => ds.id === prev) ? prev : scoped[0]?.id),
       );
-    } catch (e: any) {
-      setSourcesError(e?.message || t('domainKnowledge.lineage.loadDataSourcesFailed'));
+    } catch (e) {
+      setSourcesError(getErrorMessage(e, t('domainKnowledge.lineage.loadDataSourcesFailed')));
     } finally {
       setSourcesLoading(false);
     }
@@ -184,9 +185,9 @@ export default function LineageTab({ kbId, canWrite = false,
         setEdges(data.items);
         setEdgesRevisionSeq((seq) => seq + 1);
       }
-    } catch (e: any) {
+    } catch (e) {
       if (edgesReqRef.current === req) {
-        setEdgesError(e?.message || t('domainKnowledge.lineage.loadFailed'));
+        setEdgesError(getErrorMessage(e, t('domainKnowledge.lineage.loadFailed')));
       }
     } finally {
       if (edgesReqRef.current === req) setEdgesLoading(false);
@@ -228,12 +229,11 @@ export default function LineageTab({ kbId, canWrite = false,
       }
       await loadEdges();
       closeModal();
-    } catch (err: any) {
+    } catch (err) {
       // ⚠️ 原样透出后端 message：400 说的是「表 X 上没有列 Y」「该血缘边已存在（同一四元组）」
       // —— 那是用户唯一能看懂「为什么写不进去」的地方。吞成「操作失败」等于让人无解可查。
       message.error(
-        err?.message ||
-          t(editingEdge ? 'domainKnowledge.lineage.saveFailed' : 'domainKnowledge.lineage.createFailed'),
+        getErrorMessage(err, t(editingEdge ? 'domainKnowledge.lineage.saveFailed' : 'domainKnowledge.lineage.createFailed')),
       );
     } finally {
       setSubmitting(false);
@@ -245,8 +245,8 @@ export default function LineageTab({ kbId, canWrite = false,
     try {
       await deleteLineageEdge(kbId, edge.id);
       await loadEdges();
-    } catch (err: any) {
-      message.error(err?.message || t('domainKnowledge.lineage.deleteFailed'));
+    } catch (err) {
+      message.error(getErrorMessage(err, t('domainKnowledge.lineage.deleteFailed')));
     } finally {
       setDeletingId(null);
     }

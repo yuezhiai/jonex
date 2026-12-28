@@ -18,6 +18,7 @@ import {
 } from '@/api/verifiedQuery';
 import VerifiedQueryFormModal from './VerifiedQueryFormModal';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 interface Props {
   kbId: string;
   canWrite?: boolean;
@@ -60,8 +61,8 @@ export default function VerifiedQueryTab({ kbId, canWrite = false }: Props) {
       ]);
       setItems(res.items || []);
       setDataSources(ds.map((d) => ({ id: d.id, name: d.name, accessType: d.accessType })));
-    } catch (e: any) {
-      setError(e?.message || t('domainKnowledge.verifiedQuery.loadFailed'));
+    } catch (e) {
+      setError(getErrorMessage(e, t('domainKnowledge.verifiedQuery.loadFailed')));
     } finally {
       setLoading(false);
     }
@@ -79,8 +80,8 @@ export default function VerifiedQueryTab({ kbId, canWrite = false }: Props) {
       setModalOpen(false);
       setEditing(null);
       await load();
-    } catch (e: any) {
-      message.error(e?.message || t('domainKnowledge.verifiedQuery.saveFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('domainKnowledge.verifiedQuery.saveFailed')));
     } finally {
       setSubmitting(false);
     }
@@ -92,8 +93,8 @@ export default function VerifiedQueryTab({ kbId, canWrite = false }: Props) {
       if (op === 'activate') await activateVerifiedQuery(kbId, row.id, row.version);
       else await retireVerifiedQuery(kbId, row.id, row.version);
       await load();
-    } catch (e: any) {
-      message.error(e?.message || t('domainKnowledge.verifiedQuery.statusFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('domainKnowledge.verifiedQuery.statusFailed')));
     } finally {
       setBusyId(null);
     }
@@ -104,8 +105,8 @@ export default function VerifiedQueryTab({ kbId, canWrite = false }: Props) {
     try {
       await deleteVerifiedQuery(kbId, row.id, row.version);
       await load();
-    } catch (e: any) {
-      message.error(e?.message || t('domainKnowledge.verifiedQuery.deleteFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('domainKnowledge.verifiedQuery.deleteFailed')));
     } finally {
       setBusyId(null);
     }
@@ -116,8 +117,8 @@ export default function VerifiedQueryTab({ kbId, canWrite = false }: Props) {
     setPreviewing(true);
     try {
       setPreview(await previewVerifiedMatch(kbId, previewDs, previewQuestion.trim()));
-    } catch (e: any) {
-      message.error(e?.message || t('domainKnowledge.verifiedQuery.previewFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('domainKnowledge.verifiedQuery.previewFailed')));
     } finally {
       setPreviewing(false);
     }

@@ -7,6 +7,7 @@ import { getSearchFeedbackList, toggleSearchFeedbackAdopted, cancelSearchFeedbac
 import type { SearchFeedbackItem, SearchFeedbackType } from '@/types/knowledgeSearch';
 import { useTranslation } from 'react-i18next';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 interface FeedbackListProps {
   kbId: string;
   feedbackType: SearchFeedbackType;
@@ -49,8 +50,8 @@ export default function FeedbackList({ kbId, feedbackType, title }: FeedbackList
         setTotal(filtered.length);
         setData(filtered.slice(0, PAGE_SIZE));
       }
-    } catch (err: any) {
-      message.error(err?.message || t('common.loadFailed'));
+    } catch (err) {
+      message.error(getErrorMessage(err, t('common.loadFailed')));
     } finally {
       setLoading(false);
     }
@@ -68,8 +69,8 @@ export default function FeedbackList({ kbId, feedbackType, title }: FeedbackList
       });
       setData(result.items);
       setTotal(result.total);
-    } catch (err: any) {
-      message.error(err?.message || t('common.loadFailed'));
+    } catch (err) {
+      message.error(getErrorMessage(err, t('common.loadFailed')));
     } finally {
       setLoading(false);
     }
@@ -102,8 +103,8 @@ export default function FeedbackList({ kbId, feedbackType, title }: FeedbackList
       await toggleSearchFeedbackAdopted(item.id);
       setData((prev) => prev.map((i) => (i.id === item.id ? { ...i, adopted: !i.adopted } : i)));
       message.success(item.adopted ? t('compile.cancelAdopted') : t('compile.adopted'));
-    } catch (err: any) {
-      message.error(err?.message || t('common.operationFailed'));
+    } catch (err) {
+      message.error(getErrorMessage(err, t('common.operationFailed')));
     }
   };
 
@@ -124,8 +125,8 @@ export default function FeedbackList({ kbId, feedbackType, title }: FeedbackList
           setData((prev) => prev.filter((i) => i.id !== item.id));
           setTotal((prev) => Math.max(0, prev - 1));
           message.success(t('common.deleteSuccess'));
-        } catch (err: any) {
-          message.error(err?.message || t('common.deleteFailed'));
+        } catch (err) {
+          message.error(getErrorMessage(err, t('common.deleteFailed')));
         }
       },
     });

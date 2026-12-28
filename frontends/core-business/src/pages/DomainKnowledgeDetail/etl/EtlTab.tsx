@@ -49,6 +49,7 @@ import { formatLocalDateTime } from '@/utils/dateTime';
 import { canImportFile, etlKindLabelKey, isEtlSource } from './etlModel';
 import EtlSourceModal from './EtlSourceModal';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 const { Text } = Typography;
 
 interface Props {
@@ -106,9 +107,9 @@ export default function EtlTab({ kbId, canWrite = false,
         setSources(list.filter(isEtlSource).filter((ds) =>
           !targetDataSourceId
           || String((ds.configJson || {}).data_source_id || '') === targetDataSourceId));
-      } catch (e: any) {
+      } catch (e) {
         if (sourcesReqRef.current !== req) return;
-        setError(e?.message || t('domainKnowledge.etl.loadFailed'));
+        setError(getErrorMessage(e, t('domainKnowledge.etl.loadFailed')));
       } finally {
         // 只让「最新那一发」收 loading：迟到的旧请求不能把新一轮的转圈关掉。
         if (sourcesReqRef.current === req) setLoading(false);
@@ -144,9 +145,9 @@ export default function EtlTab({ kbId, canWrite = false,
       }
       // 导入会推进 last_sync_*（后端 `import_lineage_file` 收尾写入），静默刷新列表。
       await load(true);
-    } catch (err: any) {
+    } catch (err) {
       // 后端 message 原样透出（UTF-8 / 行数上限 / 不是 file 类型 / 列不存在…）
-      message.error(err?.message || t('domainKnowledge.etl.importFailed'));
+      message.error(getErrorMessage(err, t('domainKnowledge.etl.importFailed')));
     } finally {
       setUploadingId(null);
     }
@@ -161,8 +162,8 @@ export default function EtlTab({ kbId, canWrite = false,
       } else {
         message.error(t('domainKnowledge.etl.resetFailed'));
       }
-    } catch (err: any) {
-      message.error(err?.message || t('domainKnowledge.etl.resetFailed'));
+    } catch (err) {
+      message.error(getErrorMessage(err, t('domainKnowledge.etl.resetFailed')));
     } finally {
       setResettingId(null);
     }
@@ -173,8 +174,8 @@ export default function EtlTab({ kbId, canWrite = false,
     try {
       await deleteDataSource(ds.id);
       await load(true);
-    } catch (err: any) {
-      message.error(err?.message || t('domainKnowledge.etl.deleteFailed'));
+    } catch (err) {
+      message.error(getErrorMessage(err, t('domainKnowledge.etl.deleteFailed')));
     } finally {
       setDeletingId(null);
     }

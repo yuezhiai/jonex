@@ -11,6 +11,7 @@ import type { SourceSpan } from '@/components/bboxOverlay';
 import type { SpanExpect } from '@/components/documentBBox';
 import { clickDownloadLink } from '@/utils/batchDocumentDownload';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 // 全平台统一的文档查看器：音视频/图片/PDF/文本全部在弹层内预览，
 // 视频/音频支持按时间点定位（time_start）。底层统一走 getDocumentViewTicket
 // → /documents/{id}/view-ticket → /documents/{id}/raw（cos 302 预签名 / local FileResponse Range）。
@@ -228,8 +229,8 @@ export function useDocumentViewer() {
         const sep = url.includes('?') ? '&' : '?';
         clickDownloadLink(`${url}${sep}download=1`);
       }
-    } catch (err: any) {
-      message.error(err?.message || t('common.downloadOriginalFailed'));
+    } catch (err) {
+      message.error(getErrorMessage(err, t('common.downloadOriginalFailed')));
     } finally {
       setDownloading(false);
     }

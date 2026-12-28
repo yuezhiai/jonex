@@ -18,6 +18,7 @@ import {
 import ActionExecuteDrawer from './ActionExecuteDrawer';
 import ToolBindingFormModal from './ToolBindingFormModal';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 interface Props {
   kbId: string;
   /** KB 写权限（权限矩阵） */
@@ -41,9 +42,9 @@ export default function ToolBindingTab({ kbId, canWrite = false }: Props) {
     setToolsLoading(true);
     listBindableTools(kbId)
       .then(setTools)
-      .catch((e: any) => {
+      .catch((e: unknown) => {
         setTools([]);
-        message.error(e?.message || t('common.operationFailed'));
+        message.error(getErrorMessage(e, t('common.operationFailed')));
       })
       .finally(() => setToolsLoading(false));
   }, [kbId, t]);
@@ -59,8 +60,8 @@ export default function ToolBindingTab({ kbId, canWrite = false }: Props) {
       message.success(t('common.saveSuccess'));
       closeForm();
       refresh();
-    } catch (e: any) {
-      message.error(e?.message || t('common.saveFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('common.saveFailed')));
     } finally {
       setSubmitting(false);
     }
@@ -93,8 +94,8 @@ export default function ToolBindingTab({ kbId, canWrite = false }: Props) {
       message.success(t('common.saveSuccess'));
       closeForm();
       refresh();
-    } catch (e: any) {
-      message.error(e?.message || t('common.saveFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('common.saveFailed')));
     } finally {
       setSubmitting(false);
     }
@@ -106,8 +107,8 @@ export default function ToolBindingTab({ kbId, canWrite = false }: Props) {
       await setToolBindingEnabled(record.id, enabled);
       message.success(t('common.saveSuccess'));
       refresh();
-    } catch (e: any) {
-      message.error(e?.message || t('common.saveFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('common.saveFailed')));
     } finally {
       setTogglingId(null);
     }
@@ -119,8 +120,8 @@ export default function ToolBindingTab({ kbId, canWrite = false }: Props) {
       await setToolBindingQaCallable(record.id, qaCallable);
       message.success(t('common.saveSuccess'));
       refresh();
-    } catch (e: any) {
-      message.error(e?.message || t('common.saveFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('common.saveFailed')));
     } finally {
       setQaTogglingId(null);
     }
@@ -153,8 +154,8 @@ export default function ToolBindingTab({ kbId, canWrite = false }: Props) {
       await deleteToolBinding(record.id);
       message.success(t('common.deleteSuccess'));
       refresh();
-    } catch (e: any) {
-      message.error(e?.message || t('common.deleteFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('common.deleteFailed')));
     }
   };
 
@@ -303,22 +304,26 @@ export default function ToolBindingTab({ kbId, canWrite = false }: Props) {
         return (
           <Space size={12}>
             <Tooltip title={disabledReason || undefined}>
-              <a
-                className="yx-table-action"
-                style={disabledReason ? { opacity: 0.4, cursor: 'not-allowed' } : undefined}
-                onClick={() => !disabledReason && setExecuteTarget(r.canonicalName)}
+              <Button
+                type="link"
+                size="small"
+                icon={<PlayCircleOutlined />}
+                disabled={!!disabledReason}
+                onClick={() => setExecuteTarget(r.canonicalName)}
               >
-                <PlayCircleOutlined /> {t('toolBinding.trialExecute')}
-              </a>
+                {t('toolBinding.trialExecute')}
+              </Button>
             </Tooltip>
             <Tooltip title={canWrite ? undefined : t('toolBinding.editDisabledNoPerm')}>
-              <a
-                className="yx-table-action"
-                style={canWrite ? undefined : { opacity: 0.4, cursor: 'not-allowed' }}
-                onClick={() => canWrite && openEdit(r)}
+              <Button
+                type="link"
+                size="small"
+                icon={<EditOutlined />}
+                disabled={!canWrite}
+                onClick={() => openEdit(r)}
               >
-                <EditOutlined /> {t('toolBinding.edit')}
-              </a>
+                {t('toolBinding.edit')}
+              </Button>
             </Tooltip>
             {renderDelete(r)}
           </Space>
@@ -338,12 +343,15 @@ export default function ToolBindingTab({ kbId, canWrite = false }: Props) {
           disabled={!canWrite}
           onConfirm={() => handleDelete(r)}
         >
-          <a
-            className="yx-table-action"
-            style={canWrite ? { color: '#ef4444' } : { color: '#ef4444', opacity: 0.4, cursor: 'not-allowed' }}
+          <Button
+            type="link"
+            size="small"
+            danger
+            icon={<DeleteOutlined />}
+            disabled={!canWrite}
           >
-            <DeleteOutlined /> {t('common.delete')}
-          </a>
+            {t('common.delete')}
+          </Button>
         </Popconfirm>
     );
   }
@@ -371,7 +379,7 @@ export default function ToolBindingTab({ kbId, canWrite = false }: Props) {
           showIcon
           style={{ marginBottom: 12 }}
           message={error}
-          action={<a onClick={refresh}>{t('common.retry')}</a>}
+          action={<Button type="link" size="small" onClick={refresh}>{t('common.retry')}</Button>}
         />
       )}
 

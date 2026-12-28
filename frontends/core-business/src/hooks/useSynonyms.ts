@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import type { SynonymGroup } from '@/types/domainKnowledge';
 import { listSynonyms } from '@/api/ontologySynonym';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 export interface UseSynonymsResult {
   data: SynonymGroup[];
   total: number;
@@ -32,7 +33,7 @@ export function useSynonyms(kbId: string, pageSize = 20): UseSynonymsResult {
         setData(res.items);
         setTotal(res.total);
       })
-      .catch((e: any) => setError(e?.message || t('synonym.fetchFailed')))
+      .catch((e: unknown) => setError(getErrorMessage(e, t('synonym.fetchFailed'))))
       .finally(() => setLoading(false));
   }, [kbId, page, pageSize, t]);
 

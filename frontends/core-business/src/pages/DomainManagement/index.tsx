@@ -85,7 +85,7 @@ const DomainManagement = function DomainManagement() {
   });
 
   // ── CRUD handlers ──
-  // 空间管理权限（owner/租户管理员）：服务增删改、启停、配置均为管理动作（设计 2026-08-19）
+  // 空间管理权限（owner/租户管理员）：服务增删改、启停为管理动作；「服务配置」弹窗只读，不在此列
   const canManageServices = global.currentSpace?.can_write_space ?? false;
 
   const openCreate = () => {
@@ -232,11 +232,10 @@ const DomainManagement = function DomainManagement() {
         const isActive = r.status === 'active';
         return (
           <Space size={4}>
+            {/* 服务配置是只读接入信息弹窗，弹窗内再按权限码逐块控制；不应被空间写权限挡住 */}
             <Button
               type="link"
               size="small"
-              disabled={!canManageServices}
-              title={canManageServices ? undefined : t('domainSpace.noManagePermission')}
               onClick={() => openSrvConfig(r)}
             >
               {t('domainManagement.srvConfigTitle')}

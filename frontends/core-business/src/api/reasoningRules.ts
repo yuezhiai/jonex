@@ -375,11 +375,12 @@ export async function updateOntologyAxiom(
 export async function deleteOntologyAxiom(
   kbId: string,
   axiomKey: string,
+  options: { force?: boolean } = {},
 ): Promise<{ deleted: boolean }> {
   return deleteData<{ deleted: boolean }>(
     `${AXIOM_BASE}/${encodeURIComponent(axiomKey)}`,
     undefined,
-    { params: { knowledge_base_id: kbId } },
+    { params: { knowledge_base_id: kbId, force: options.force ?? false } },
   );
 }
 
@@ -398,7 +399,7 @@ export async function setOntologyAxiomStatus(
   kbId: string,
   axiomKey: string,
   status: AxiomStatus,
-  options: { force?: boolean } = {},
+  options: { force?: boolean; expectedStatus?: AxiomStatus } = {},
 ): Promise<AxiomStatusSetResult> {
   return putData<AxiomStatusSetResult>(
     `${AXIOM_BASE}/${encodeURIComponent(axiomKey)}/status`,
@@ -406,6 +407,7 @@ export async function setOntologyAxiomStatus(
       knowledge_base_id: kbId,
       status,
       force: options.force ?? false,
+      ...(options.expectedStatus ? { expected_status: options.expectedStatus } : {}),
     },
   );
 }

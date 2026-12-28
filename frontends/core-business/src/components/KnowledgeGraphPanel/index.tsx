@@ -16,6 +16,7 @@ import { useTranslation } from 'react-i18next';
 import { getECData } from 'echarts/lib/util/innerStore.js';
 import { getOntologyGraph, expandOntologyNeighbors } from '@/api/domainKnowledge';
 import type { OntologyGraphNode, OntologyGraphData } from '@/types/domainKnowledge';
+import { getErrorMessage } from '@jonex/shared-lib';
 import {
   NODE_LIMIT,
   buildGraph,
@@ -452,8 +453,8 @@ export default function KnowledgeGraphPanel({ kbId, docId, bare }: KnowledgeGrap
         chartRef.current.setOption(buildGraphOption(next, hiddenTypesRef.current));
         setMeta((m) => (m ? { ...m, returned_nodes: cur.nodes.length, returned_edges: cur.edges.length } : m));
         message.success(t('knowledgeGraph.expandCount', { newNodes: newNodes.length, newEdges: newEdges.length }));
-      } catch (e: any) {
-        message.error(e?.message || t('knowledgeGraph.expandFailed'));
+      } catch (e) {
+        message.error(getErrorMessage(e, t('knowledgeGraph.expandFailed')));
       } finally {
         setExpanding(false);
       }
@@ -533,6 +534,15 @@ export default function KnowledgeGraphPanel({ kbId, docId, bare }: KnowledgeGrap
           : [],
       );
 
+      // 空图不初始化 ECharts：ECharts 6.1 的缩略图（thumbnail）在空数据集上
+      // 包围盒退化成 0×0 → 矩阵行列式 NaN → matrixInvert 返回 null → matrixCopy
+      // 读 null[0] 抛 TypeError（与「图例关掉最后一个类型」同一个内核缺陷）。
+      // 直接交回下面的 Empty 空态（noGraphData），不要走到 setOption。
+      if (!built.nodes.length) {
+        chartRef.current = null;
+        return;
+      }
+
       try {
         const echarts = (await import('./echartsSetup')).default;
         const chart = echarts.init(containerRef.current, undefined, { renderer: 'canvas' });
@@ -593,8 +603,8 @@ export default function KnowledgeGraphPanel({ kbId, docId, bare }: KnowledgeGrap
         stopFollowRef.current = fitChartWhenSettled(chart);
         // 实例是在 loading 还没落回 false 时建的，遮罩得在这里补挂
         if (loadingRef.current) chart.showLoading('default', loadingOpts(t('knowledgeGraph.loadingGraph')));
-      } catch (e: any) {
-        setError(t('knowledgeGraph.graphRenderFailed', { message: e?.message || e }));
+      } catch (e) {
+        setError(t('knowledgeGraph.graphRenderFailed', { message: getErrorMessage(e, String(e)) }));
       }
     },
     [onNodeClick, onNodeDblClick, clearSearchFocus, t],
@@ -621,8 +631,8 @@ export default function KnowledgeGraphPanel({ kbId, docId, bare }: KnowledgeGrap
       });
 
       await renderGraph(graphData);
-    } catch (e: any) {
-      setError(e?.message || t('knowledgeGraph.loadFailed'));
+    } catch (e) {
+      setError(getErrorMessage(e, t('knowledgeGraph.loadFailed')));
     } finally {
       setLoading(false);
     }

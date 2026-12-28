@@ -73,6 +73,7 @@ import { LineageTableNode } from './LineageTableNode';
 // 不改任何全局样式。
 import '@xyflow/react/dist/style.css';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 /** 数据流方向（与后端 `direction` 参数同字面量）。 */
 type Direction = 'upstream' | 'downstream' | 'both';
 
@@ -200,14 +201,14 @@ export default function LineageGraphView({ kbId, dsId, tables, revision }: Props
         );
         setFullGraphTruncated(data.truncated === true);
       })
-      .catch((e: any) => {
+      .catch((e: unknown) => {
         if (fullGraphReqRef.current !== req) return;
         // 回退到父级血缘边里的表；画布照常可用。
         setFullGraphTables([]);
         setFullGraphTruncated(false);
         // 后端 message 原样保留（渲染层仅在无任何候选时展示）；没有 message
         // 时记 `''`，渲染层回退到通用文案，避免把失败画成空态。
-        setFullGraphError(e?.message || '');
+        setFullGraphError(getErrorMessage(e, ''));
       })
       .finally(() => {
         if (fullGraphReqRef.current === req) setFullGraphLoading(false);
@@ -300,10 +301,10 @@ export default function LineageGraphView({ kbId, dsId, tables, revision }: Props
         if (reqRef.current !== req) return;
         setGraph(buildLineageGraph(data, anchor));
       })
-      .catch((e: any) => {
+      .catch((e: unknown) => {
         if (reqRef.current !== req) return;
         // 后端 message 原样透出（如参数被网关 422 拒绝的原因），不吞成通用文案。
-        setError(e?.message || t('domainKnowledge.lineage.graph.error'));
+        setError(getErrorMessage(e, t('domainKnowledge.lineage.graph.error')));
         setGraph(undefined);
       })
       .finally(() => {
@@ -374,10 +375,10 @@ export default function LineageGraphView({ kbId, dsId, tables, revision }: Props
           .map((summary) => summary.index);
         setHighlight({ result, model, missedPathIndexes });
       })
-      .catch((e: any) => {
+      .catch((e: unknown) => {
         if (pathsReqRef.current !== req) return;
         // 与画布同口径：后端 message 原样透出，不吞成通用文案。
-        setPathsError(e?.message || t('domainKnowledge.lineage.paths.error'));
+        setPathsError(getErrorMessage(e, t('domainKnowledge.lineage.paths.error')));
       })
       .finally(() => {
         if (pathsReqRef.current === req) setPathsLoading(false);

@@ -2,6 +2,7 @@
 // 执行会真实调用对方接口；权限只认调用人对该知识库的写权限（后端判定）。
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { getErrorMessage } from '@jonex/shared-lib';
 import {
   Alert,
   Button,
@@ -169,9 +170,9 @@ export default function ActionExecuteDrawer({ open, kbId, actionName, onClose }:
     setLoadError(null);
     try {
       setPlan(await resolveActionExecution(kbId, actionName));
-    } catch (e: any) {
+    } catch (e) {
       setPlan(null);
-      setLoadError(e?.message || t('actionExecute.loadFailed'));
+      setLoadError(getErrorMessage(e, t('actionExecute.loadFailed')));
     } finally {
       setLoading(false);
     }
@@ -229,8 +230,8 @@ export default function ActionExecuteDrawer({ open, kbId, actionName, onClose }:
       } else {
         setExecResult(res);
       }
-    } catch (e: any) {
-      setRunError(e?.message || t('common.operationFailed'));
+    } catch (e) {
+      setRunError(getErrorMessage(e, t('common.operationFailed')));
     } finally {
       inFlight.current = false;
       setSubmitting(false);

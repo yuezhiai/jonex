@@ -9,6 +9,7 @@ import {
 } from '@/api/ontologyAction';
 import type { ActionExecutionRecord, PendingActionView } from '@/types/knowledgeSearch';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 const CONFIRM_KEY: Record<string, string> = {
   authorization: 'authorization',
   precondition: 'preconditions',
@@ -111,8 +112,8 @@ export default function PendingActionCard({ item, actionResults }: Props) {
         setConfirmations({});
         setPreflight(null);
       }
-    } catch (e: any) {
-      setError(e?.message || t('pendingAction.failed'));
+    } catch (e) {
+      setError(getErrorMessage(e, t('pendingAction.failed')));
     } finally {
       setBusy(null);
     }

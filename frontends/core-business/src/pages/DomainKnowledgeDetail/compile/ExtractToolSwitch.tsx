@@ -24,6 +24,9 @@ export default function ExtractToolSwitch({ kbId, canWrite, onEnabledChange }: P
   // 异步返回时丢弃过期结果：切库或卸载后不再改状态、不再弹提示
   const kbIdRef = useRef(kbId);
   const mountedRef = useRef(true);
+  // 加载与切换共享同一 KB 版本：切库瞬间旧响应就可能回来，必须按 kbId + 序号双重丢弃
+  const loadSeqRef = useRef(0);
+  const toggleSeqRef = useRef(0);
   kbIdRef.current = kbId;
 
   useEffect(() => {
@@ -34,25 +37,30 @@ export default function ExtractToolSwitch({ kbId, canWrite, onEnabledChange }: P
   }, []);
 
   useEffect(() => {
-    let alive = true;
+    const requestedKbId = kbId;
+    const seq = ++loadSeqRef.current;
+    // 新的加载（切库/重试）让旧 KB 的在途切换结果失效，并复位 saving，
+    // 避免旧请求永远不回写导致新 KB 开关卡死在 loading。
+    toggleSeqRef.current += 1;
     setLoading(true);
     setLoadError(false);
     setEnabled(false);
-    getDomainKnowledgeDetail(kbId)
+    setAvailable(false);
+    setSaving(false);
+    const isCurrent = () =>
+      mountedRef.current && kbIdRef.current === requestedKbId && seq === loadSeqRef.current;
+    getDomainKnowledgeDetail(requestedKbId)
       .then((detail) => {
-        if (!alive) return;
+        if (!isCurrent()) return;
         setEnabled(detail.extractToolCalls === true);
         setAvailable(detail.extractToolCallsAvailable === true);
       })
       .catch(() => {
-        if (alive) setLoadError(true);
+        if (isCurrent()) setLoadError(true);
       })
       .finally(() => {
-        if (alive) setLoading(false);
+        if (isCurrent()) setLoading(false);
       });
-    return () => {
-      alive = false;
-    };
   }, [kbId, reloadToken]);
 
   useEffect(() => {
@@ -61,19 +69,22 @@ export default function ExtractToolSwitch({ kbId, canWrite, onEnabledChange }: P
 
   const handleToggle = async (checked: boolean) => {
     const requestKbId = kbId;
+    const seq = ++toggleSeqRef.current;
     const previous = enabled;
+    const isCurrent = () =>
+      mountedRef.current && kbIdRef.current === requestKbId && seq === toggleSeqRef.current;
     setEnabled(checked);
     setSaving(true);
     try {
       await updateKnowledgeInfo(requestKbId, { extract_tool_calls: checked });
-      if (!mountedRef.current || kbIdRef.current !== requestKbId) return;
+      if (!isCurrent()) return;
       message.success(checked ? t('compile.extractTool.enabledMsg') : t('compile.extractTool.disabledMsg'));
     } catch (err) {
-      if (!mountedRef.current || kbIdRef.current !== requestKbId) return;
+      if (!isCurrent()) return;
       setEnabled(previous);
       message.error((err as { message?: string })?.message || t('common.saveFailed'));
     } finally {
-      if (mountedRef.current && kbIdRef.current === requestKbId) setSaving(false);
+      if (isCurrent()) setSaving(false);
     }
   };
 

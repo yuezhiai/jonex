@@ -177,13 +177,12 @@ export const PHASE_DISPLAY: Record<DocPhase, PhaseDisplay> = {
   },
   compile_failed: {
     label: 'docPhase.compileFailed',
-    color: '#f59e0b',
-    icon: 'warning',
+    color: '#ef4444',
+    icon: 'error',
     searchable: true,
     canReparse: true,
     canRecompile: true,
     canDelete: true,
-    hint: 'docPhase.stillSearchable',
   },
   deleting: {
     label: 'docPhase.deleting',

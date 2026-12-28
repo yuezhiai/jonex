@@ -8,6 +8,7 @@ import type { WikiRelationshipRow } from '@/types/domainKnowledge';
 import { useTranslation } from 'react-i18next';
 import { getWikiRelationships } from '@/api/domainKnowledge';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 const PAGE_SIZE = 10;
 
 interface WikiRelationTabProps {
@@ -38,8 +39,8 @@ export default function WikiRelationTab({ kbId, title: propTitle }: WikiRelation
           });
           setRows(res.list);
           setTotal(res.pagination.total);
-        } catch (err: any) {
-          message.error(err?.message || t('common.loadFailed'));
+        } catch (err) {
+          message.error(getErrorMessage(err, t('common.loadFailed')));
         } finally {
           setLoading(false);
         }

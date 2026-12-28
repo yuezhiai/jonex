@@ -7,8 +7,7 @@ import {
   ApiRuntimeFields,
   formValuesToRuntime,
   runtimeToFormValues,
-  type ApiRuntimeFormValues,
-} from '@jonex/shared-lib';
+  type ApiRuntimeFormValues, getErrorMessage } from '@jonex/shared-lib';
 import type { KbTool } from '@/types/domainKnowledge';
 import { listKbTools } from '@/api/kbTool';
 import type { KbToolAiDraft, SaveKbToolPayload } from '@/api/kbTool';
@@ -159,8 +158,8 @@ export default function KbToolFormModal({ open, kbId, tool, onClose, onSubmit }:
     let values: FormValues;
     try {
       values = await form.validateFields();
-    } catch (err: any) {
-      const first = err?.errorFields?.[0]?.name;
+    } catch (err) {
+      const first = (err as { errorFields?: Array<{ name: string }> })?.errorFields?.[0]?.name;
       if (first) form.scrollToField(first, { block: 'center' });
       message.warning(t('kbTool.validationFailed'));
       return;
@@ -218,8 +217,8 @@ export default function KbToolFormModal({ open, kbId, tool, onClose, onSubmit }:
     try {
       await onSubmit(payload);
       onClose();
-    } catch (err: any) {
-      message.error(err?.message || t('common.saveFailed'));
+    } catch (err) {
+      message.error(getErrorMessage(err, t('common.saveFailed')));
     } finally {
       setSaving(false);
     }

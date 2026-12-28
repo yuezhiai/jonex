@@ -15,8 +15,9 @@ const {
   // 进度条文案走真实 i18n key + 插值：这里把 done/total 拼进返回值，
   // 便于断言页面出现「3/10」，而不是只锁 key。
   tMock: (key: string, params?: Record<string, unknown>) =>
-    key === 'abstractSchema.landingAgent.progress' && params
-      ? `${key} ${params.done}/${params.total} ${params.phase}`
+    (key === 'abstractSchema.landingAgent.inline'
+      || key === 'abstractSchema.landingAgent.counters') && params
+      ? `${key} ${params.done}/${params.total} ${params.phase ?? ''}`
       : params ? `${key}(${JSON.stringify(params)})` : key,
   genMock: vi.fn(),
   getMock: vi.fn(),
@@ -244,7 +245,7 @@ describe('AbstractSchemaEditorPage 落点后台生成', () => {
     render(<AbstractSchemaEditorPage kbId="kb_1" canWrite />);
     await confirmGenerate();
 
-    expect(await screen.findByText(/3\/10/)).toBeTruthy();
+    expect(await screen.findByRole('button', { name: /3\/10/ })).toBeTruthy();
     // 终态后 load() 重拉当前 schema（首次挂载 1 次 + 完成后 1 次）
     await waitFor(() => expect(getMock).toHaveBeenCalledTimes(2), { timeout: 6000 });
     expect(successSpy).toHaveBeenCalledWith('abstractSchema.landingAgent.succeeded');
@@ -590,7 +591,7 @@ describe('AbstractSchemaEditorPage 落点模式守卫', () => {
     fireEvent.click(await screen.findByRole('button', { name: /abstractSchema\.generate/ }));
     fireEvent.click(await screen.findByRole('button', { name: 'abstractSchema.aliasHints.confirm' }));
 
-    await waitFor(() => expect(screen.getByText(/landingAgent\.progressOnly/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/abstractSchema\.landingAgent\.inline/)).toBeTruthy());
     expect(screen.queryByText(/ · /)).toBeNull();
   });
 });

@@ -17,6 +17,7 @@ import {
 import MappingEditor from './MappingEditor';
 import { mappingToText, parseMapping, sameMapping } from './mappingUtils';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 // 新绑定只接受 Action：执行器只执行单个动作；Skill 是多步规程，后端同样拒绝
 const ENTITY_TYPE = 'Action' as const;
 
@@ -184,11 +185,11 @@ export default function ToolBindingFormModal({
       if (seq !== previewSeq.current) return;
       setPreview(res);
       setPreviewStale(false);
-    } catch (e: any) {
+    } catch (e) {
       if (seq !== previewSeq.current) return;
       setPreview(null);
       setPreviewStale(false);
-      setPreviewError(e?.message || t('toolBinding.mappingPreviewFailed'));
+      setPreviewError(getErrorMessage(e, t('toolBinding.mappingPreviewFailed')));
     } finally {
       if (seq === previewSeq.current) setPreviewLoading(false);
     }
@@ -225,9 +226,9 @@ export default function ToolBindingFormModal({
       });
       if (seq !== aiRequestSeq.current) return;
       applyAiProposal(res);
-    } catch (e: any) {
+    } catch (e) {
       if (seq !== aiRequestSeq.current) return;
-      setAiError(e?.message || t('toolBinding.mappingAiFailed'));
+      setAiError(getErrorMessage(e, t('toolBinding.mappingAiFailed')));
     } finally {
       if (seq === aiRequestSeq.current) setAiLoading(false);
     }
@@ -261,9 +262,9 @@ export default function ToolBindingFormModal({
       });
       if (seq !== aiRequestSeq.current) return;
       applyAiProposal(res);
-    } catch (e: any) {
+    } catch (e) {
       if (seq !== aiRequestSeq.current) return;
-      setAiError(e?.message || t('toolBinding.mappingAiFailed'));
+      setAiError(getErrorMessage(e, t('toolBinding.mappingAiFailed')));
     } finally {
       if (seq === aiRequestSeq.current) setAiLoading(false);
     }

@@ -12,6 +12,7 @@ import {
   Alert, Button, Empty, Input, List, Modal, Space, Spin, Tag, Typography, message,
 } from 'antd';
 import { useTranslation } from 'react-i18next';
+import { getErrorMessage } from '@jonex/shared-lib';
 import {
   buildMetricProposal,
   decideMetricProposal,
@@ -58,8 +59,8 @@ export default function MetricProposalSection({ kbId, canWrite }: Props) {
     setError('');
     try {
       setProposals(await listMetricProposals(kbId));
-    } catch (e: any) {
-      setError(e?.message || t('metricProposal.loadFailed'));
+    } catch (e) {
+      setError(getErrorMessage(e, t('metricProposal.loadFailed')));
     } finally {
       setLoading(false);
     }
@@ -81,8 +82,8 @@ export default function MetricProposalSection({ kbId, canWrite }: Props) {
       setBuildOpen(false);
       setTask('');
       await load();
-    } catch (e: any) {
-      message.error(e?.message || t('metricProposal.buildFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('metricProposal.buildFailed')));
     } finally {
       setBuilding(false);
     }
@@ -103,8 +104,8 @@ export default function MetricProposalSection({ kbId, canWrite }: Props) {
       setDeciding(null);
       setNote('');
       await load();
-    } catch (e: any) {
-      message.error(e?.message || t('metricProposal.decideFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('metricProposal.decideFailed')));
     } finally {
       setSubmitting(false);
     }

@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useKbPermission } from '@/hooks/useKbPermission';
 import { Button, Space, Tag, Tabs, Spin, message } from 'antd';
-import { PageContent, PageHeader } from '@jonex/shared-lib';
+import { PageContent, PageHeader, getErrorMessage } from '@jonex/shared-lib';
 import {
   FileTextOutlined,
   ReloadOutlined,
@@ -94,7 +94,7 @@ export default function DomainKnowledgeDocumentResult() {
     setLoading(true);
     getManualDocumentDetail(id, docId, t)
       .then(setDoc)
-      .catch((err: any) => message.error(err?.message || t('domainKnowledge.documentDetailLoadFailed')))
+      .catch((err: unknown) => message.error(getErrorMessage(err, t('domainKnowledge.documentDetailLoadFailed'))))
       .finally(() => setLoading(false));
   }, [id, docId, t]);
 
@@ -155,8 +155,8 @@ export default function DomainKnowledgeDocumentResult() {
     try {
       await reparseDocument(docId);
       message.success(t('domainKnowledge.reparseTriggered'));
-    } catch (err: any) {
-      message.error(err?.message || t('domainKnowledge.reparseFailed'));
+    } catch (err) {
+      message.error(getErrorMessage(err, t('domainKnowledge.reparseFailed')));
     } finally {
       setReparseLoading(false);
     }
@@ -172,12 +172,11 @@ export default function DomainKnowledgeDocumentResult() {
           ? t('domainKnowledge.wikiRecompileTriggered')
           : t('domainKnowledge.recompileTriggered'),
       );
-    } catch (err: any) {
+    } catch (err) {
       message.error(
-        err?.message
-          || (isLlmWikiType(kbType)
-            ? t('domainKnowledge.wikiRecompileFailed')
-            : t('domainKnowledge.retryOntologyFailed')),
+        getErrorMessage(err, isLlmWikiType(kbType)
+          ? t('domainKnowledge.wikiRecompileFailed')
+          : t('domainKnowledge.retryOntologyFailed')),
       );
     } finally {
       setRecompileLoading(false);

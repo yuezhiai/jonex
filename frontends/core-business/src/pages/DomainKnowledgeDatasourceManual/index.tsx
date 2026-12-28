@@ -17,7 +17,7 @@ import DataSourceDocTable from '@/components/datasource/DataSourceDocTable';
 import DocumentStatusFilter from '@/components/DocumentStatusFilter';
 import DocumentStatsBar from '@/components/DocumentStatsBar';
 import { type DocPhase } from '@/utils/docPhase';
-import { PageContent, PageHeader } from '@jonex/shared-lib';
+import { PageContent, PageHeader, getErrorMessage } from '@jonex/shared-lib';
 import { FORMAT_DISPLAY } from '@/constants/upload';
 
 const PAGE_SIZE = 7;
@@ -48,7 +48,7 @@ export default function DomainKnowledgeDatasourceManual() {
     setDetailLoading(true);
     getDomainKnowledgeDetail(id)
       .then(setDetail)
-      .catch((err: any) => message.error(err?.message || t('common.knowledgeBaseDetailLoadFailed')))
+      .catch((err: unknown) => message.error(getErrorMessage(err, t('common.knowledgeBaseDetailLoadFailed'))))
       .finally(() => setDetailLoading(false));
   }, [id, t]);
 
@@ -67,8 +67,8 @@ export default function DomainKnowledgeDatasourceManual() {
         });
         setDocs(result.list);
         setTotal(result.pagination.total);
-      } catch (err: any) {
-        message.error(err?.message || t('common.docListLoadFailed'));
+      } catch (err) {
+        message.error(getErrorMessage(err, t('common.docListLoadFailed')));
       } finally {
         setLoading(false);
       }

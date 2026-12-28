@@ -8,6 +8,7 @@ import { useTranslation } from 'react-i18next';
 import { getWikiGraph } from '@/api/domainKnowledge';
 import type { WikiGraphData } from '@/types/domainKnowledge';
 
+import { getErrorMessage } from '@jonex/shared-lib';
 interface WikiGraphTabProps {
   kbId: string;
   /** [jonex] 文档级子图必传（透传 parse-results/graph 的 document_id） */
@@ -36,9 +37,9 @@ export default function WikiGraphTab({ kbId, docId, fillHeight }: WikiGraphTabPr
         setData(res);
         setLoading(false);
       })
-      .catch((err: any) => {
+      .catch((err: unknown) => {
         if (cancelled) return;
-        message.error(err?.message || t('common.loadFailed'));
+        message.error(getErrorMessage(err, t('common.loadFailed')));
         setLoading(false);
       });
     return () => {
@@ -140,8 +141,8 @@ export default function WikiGraphTab({ kbId, docId, fillHeight }: WikiGraphTabPr
 
         graphRef.current = g6Graph;
       })
-      .catch((err: any) => {
-        if (!cancelled) message.error(err?.message || t('common.loadFailed'));
+      .catch((err: unknown) => {
+        if (!cancelled) message.error(getErrorMessage(err, t('common.loadFailed')));
       });
 
     return () => {

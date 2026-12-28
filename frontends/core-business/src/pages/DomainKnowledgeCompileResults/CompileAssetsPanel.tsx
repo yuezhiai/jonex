@@ -78,6 +78,8 @@ interface CompileAssetsPanelProps {
    * null/undefined = 还没到位，按 0 渲染。
    */
   wikiStats?: WikiStats | null;
+  /** Wiki 阅读界面切到页面级滚动时通知宿主页（用于切换 PageContent 的高度模式）。 */
+  onPageScrollChange?: (active: boolean) => void;
 }
 
 // 计数未到位时的占位：只在 tab 计数上体现，不影响内容渲染
@@ -88,7 +90,7 @@ const EMPTY_WIKI_STATS: WikiStats = { summaries: 0, concepts: 0, entities: 0 };
  * llm-wiki 下为 Wiki 页面/图谱/列视图），不含页头——三处统计总数统一由宿主页面
  * （知识库详情页）的 PageHeader 用标签展示，这里不再重复一份。
  */
-export default function CompileAssetsPanel({ kbId, kbType = 'lightrag', wikiStats = null }: CompileAssetsPanelProps) {
+export default function CompileAssetsPanel({ kbId, kbType = 'lightrag', wikiStats = null, onPageScrollChange }: CompileAssetsPanelProps) {
   const { t } = useTranslation();
   const [activeTab, setActiveTab] = useState('ontology');
   const navigationGuard = useRef<WikiNavigationGuard | null>(null);
@@ -120,6 +122,14 @@ export default function CompileAssetsPanel({ kbId, kbType = 'lightrag', wikiStat
   // （与文档级 CompileResultPanel 一致），后者保持原页面树 + 实体关系图。
   const isJonexWiki = kbType === 'jonex_wiki';
   const isLlmWiki = isOpenKB || isJonexWiki;
+  const readerPageScroll = isJonexWiki && activeTab === 'wikiPages';
+
+  // Wiki 界面使用页面级滚动时通知宿主页把 PageContent 从「撑满」切换为「内容撑开」，
+  // 这样页头、顶部 tab、Wiki 子 tab 与工具栏会随页面自然滚走；其他子 tab 保持原布局。
+  useEffect(() => {
+    onPageScrollChange?.(readerPageScroll);
+  }, [readerPageScroll, onPageScrollChange]);
+  useEffect(() => () => onPageScrollChange?.(false), [onPageScrollChange]);
 
   // [jonex] kbType 异步加载：挂载瞬间默认 lightrag（activeTab='ontology' 对 llm-wiki 无效），
   // kbType 返回 llm-wiki 后把 activeTab 对齐到有效 key（openkb: wikiPages/wikiGraph；
@@ -143,6 +153,20 @@ export default function CompileAssetsPanel({ kbId, kbType = 'lightrag', wikiStat
   useEffect(() => {
     if (!kbId) return;
     let alive = true;
+    // [perf] llm-wiki（openkb / jonex_wiki）的 tab 与统计全部来自 wikiStats，
+    // 不消费本体统计/实例类型——此前仍无条件并发 4 个请求，且 initialLoading 被
+    // getOntologyStatistics 的 ~1s 响应卡住，切进「编译资产」要白等一遍。跳过。
+    if (isLlmWiki) {
+      setStatsData(null);
+      setStatsLoading(false);
+      setStatsError(null);
+      setTypesError(null);
+      setTypesDegraded(false);
+      setEntityTypes(null);
+      setRelationTypes(null);
+      setFeedbackStats(null);
+      return () => { alive = false; };
+    }
     setStatsLoading(true);
     setStatsError(null);
     setTypesError(null);
@@ -192,7 +216,7 @@ export default function CompileAssetsPanel({ kbId, kbType = 'lightrag', wikiStat
     return () => {
       alive = false;
     };
-  }, [kbId, reloadToken, t]);
+  }, [kbId, reloadToken, t, isLlmWiki]);
 
   const tabs = useMemo(() => {
     // llm-wiki 的 tab 计数来自宿主页下发的 wikiStats，不依赖本体统计——
@@ -204,7 +228,8 @@ export default function CompileAssetsPanel({ kbId, kbType = 'lightrag', wikiStat
   // 首次加载（tab 计数还没到位）走骨架屏，撑住布局。
   // lightrag 的 tab 计数取自 statsData，llm-wiki 取自宿主页下发的 wikiStats——
   // 后者比 statsData 晚到也不算问题：计数只是 tab 头上一行灰字，补上时不引起跳变。
-  const initialLoading = statsLoading;
+  // llm-wiki 不等本体统计：tabs 来自 wikiStats，子视图各自管理加载态。
+  const initialLoading = !isLlmWiki && statsLoading;
   // lightrag 的 tab 构建依赖本体统计，统计 404/失败 ⇒ 整页错误态（含重试）。
   // llm-wiki 的 tab 用 wikiStats，统计失败不影响它们，交给子视图各自报错。
   const loadError = !isLlmWiki && !!statsError;
@@ -223,7 +248,7 @@ export default function CompileAssetsPanel({ kbId, kbType = 'lightrag', wikiStat
     if (isJonexWiki) {
       switch (activeTab) {
         case 'wikiPages':
-          return <WikiReaderShell kbId={kbId} documentId="" registerNavigationGuard={registerNavigationGuard} />;
+          return <WikiReaderShell kbId={kbId} documentId="" pageScroll={readerPageScroll} registerNavigationGuard={registerNavigationGuard} />;
         case 'wikiColumns':
           return <WikiColumnBoard kbId={kbId} documentId="" height="100%" />;
         default:
@@ -259,13 +284,20 @@ export default function CompileAssetsPanel({ kbId, kbType = 'lightrag', wikiStat
       default:
         return null;
     }
-  }, [activeTab, kbId, entityTypes, relationTypes, isOpenKB, isJonexWiki, registerNavigationGuard]);
+  }, [activeTab, kbId, entityTypes, relationTypes, isOpenKB, isJonexWiki, readerPageScroll, registerNavigationGuard]);
+
+  const panelStyle: CSSProperties = readerPageScroll
+    ? { display: 'flex', flexDirection: 'column' }
+    : PANEL_FILL_STYLE;
+  const bodyStyle: CSSProperties = readerPageScroll
+    ? { padding: 0, display: 'flex', flexDirection: 'column' }
+    : CARD_BODY_FILL_STYLE;
 
   return (
-    <div style={PANEL_FILL_STYLE}>
+    <div style={panelStyle}>
       {/* Tabs & Table —— 不再套 Card：与同页「文档列表」tab 的落法一致（内容直接落在页面上，
           子 tab 与子组件各自带内边距），少一层白底容器嵌套 */}
-      <div style={CARD_BODY_FILL_STYLE}>
+      <div style={bodyStyle}>
         {initialLoading ? (
           // 骨架：一排 tab 头占位 + 内容区，与加载完成后的「Tabs」结构对齐
           // （Tabs 已不再加左右内边距，这里同步去掉，否则加载完成时内容会横跳 20px）
@@ -323,11 +355,13 @@ export default function CompileAssetsPanel({ kbId, kbType = 'lightrag', wikiStat
                 key: t.key,
                 label: renderTabLabel(t, statsDegraded),
               }))}
-              style={{ flexShrink: 0, ...(isJonexWiki ? { position: 'sticky', top: 0, zIndex: 2, background: '#fff' } as CSSProperties : {}) }}
+              style={{ flexShrink: 0 }}
             />
             {/* 内容容器要是 flex column：子视图靠 flex:1 / height:100% 取高度，
                 这里不给确定高度和方向，它们就没有可对齐的父级 */}
-            <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>{tabContent}</div>
+            <div style={readerPageScroll
+              ? { display: 'flex', flexDirection: 'column' }
+              : { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>{tabContent}</div>
           </>
         )}
       </div>

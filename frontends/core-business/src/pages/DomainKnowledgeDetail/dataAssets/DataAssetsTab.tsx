@@ -41,6 +41,8 @@ import {
 } from '@/api/structuredDataAssets';
 import { formatLocalDateTime } from '@/utils/dateTime';
 
+import type { ApiError } from '@jonex/shared-lib';
+import { getErrorMessage } from '@jonex/shared-lib';
 interface Props {
   kbId: string;
   canWrite?: boolean;
@@ -172,8 +174,8 @@ export default function DataAssetsTab({
       const res = await listStructuredDataAssets(kbId);
       setItems(res.items);
       setPending(res.pending);
-    } catch (e: any) {
-      setError(e?.message || t('domainKnowledge.dataAssets.loadFailed'));
+    } catch (e) {
+      setError(getErrorMessage(e, t('domainKnowledge.dataAssets.loadFailed')));
     } finally {
       setLoading(false);
     }
@@ -190,8 +192,8 @@ export default function DataAssetsTab({
         t,
       );
       setDocs((res.list || []).filter((d) => SUPPORTED_FILE.test(d.name)));
-    } catch (e: any) {
-      message.error(e?.message || t('domainKnowledge.dataAssets.docLoadFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('domainKnowledge.dataAssets.docLoadFailed')));
     } finally {
       setDocsLoading(false);
     }
@@ -348,13 +350,13 @@ export default function DataAssetsTab({
       } else {
         setEditorColumns([]);
       }
-    } catch (e: any) {
-      const details = (e?.errorDetails || {}) as {
+    } catch (e) {
+      const details = ((e as ApiError)?.errorDetails || {}) as {
         fidelity?: string;
         reasons?: string[];
       };
       setPreviewError({
-        message: e?.message || t('domainKnowledge.dataAssets.previewFailed'),
+        message: getErrorMessage(e, t('domainKnowledge.dataAssets.previewFailed')),
         fidelity: details.fidelity,
         reasons: Array.isArray(details.reasons) ? details.reasons : undefined,
       });
@@ -409,9 +411,9 @@ export default function DataAssetsTab({
         count: result.checked,
       }));
       void load();
-    } catch (e: any) {
+    } catch (e) {
       message.error(
-        e?.message || t('domainKnowledge.dataAssets.scanFailed'),
+        getErrorMessage(e, t('domainKnowledge.dataAssets.scanFailed')),
       );
     } finally {
       setScanning(false);
@@ -510,10 +512,10 @@ export default function DataAssetsTab({
       } else {
         setPublishError(result);
       }
-    } catch (e: any) {
+    } catch (e) {
       setPublishError({
         ok: false,
-        reason: e?.message || t('domainKnowledge.dataAssets.publishFailed'),
+        reason: getErrorMessage(e, t('domainKnowledge.dataAssets.publishFailed')),
       });
     } finally {
       setPublishing(false);
@@ -535,8 +537,8 @@ export default function DataAssetsTab({
         message.error(result.reason || result.reason_code
           || t('domainKnowledge.dataAssets.rollbackFailed'));
       }
-    } catch (e: any) {
-      message.error(e?.message || t('domainKnowledge.dataAssets.rollbackFailed'));
+    } catch (e) {
+      message.error(getErrorMessage(e, t('domainKnowledge.dataAssets.rollbackFailed')));
     } finally {
       setRollingBackId(undefined);
     }
