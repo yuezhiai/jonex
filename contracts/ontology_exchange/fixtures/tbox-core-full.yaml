@@ -1,0 +1,102 @@
+format: jonex-ontology-exchange
+version: 3
+profile: release
+strict: true
+binding:
+  binding_id: bind-project
+  domain_id: domain-project
+  module_id: module-project
+  knowledge_base_id: kb_demo
+  base_revision: 12
+domain:
+  id: domain-project
+  display_name: 项目管理
+  disambiguation: { case_insensitive: true, alias_merge: true }
+ontology:
+  entity_types:
+    - id: ent-order
+      iri: urn:ontology:entity:order
+      name: Order
+      display_name: 订单
+      description: 订单实体
+      aliases: [单子]
+      status: active
+      module_id: module-project
+      extensions: { nexonto: { evidence: [] } }
+      attributes:
+        - { id: attr-amount, name: amount, display_name: 金额, type: integer, required: true, is_primary_key: false }
+        - { id: attr-status, name: status, display_name: 状态, type: enum, required: true, is_primary_key: false, enum_values: [open, paid] }
+        - { id: attr-created, name: created_at, display_name: 创建时间, type: datetime, required: false, is_primary_key: false }
+        - { id: attr-note, name: note, display_name: 备注, type: text, required: false, is_primary_key: false }
+        - { id: attr-meta, name: meta, display_name: 元信息, type: string, required: false, is_primary_key: false }
+        - { id: attr-fee, name: fee, display_name: 费用, type: number, required: false, is_primary_key: false }
+        - { id: attr-day, name: day, display_name: 日期, type: date, required: false, is_primary_key: false }
+        - { id: attr-flag, name: flag, display_name: 标记, type: boolean, required: false, is_primary_key: false }
+    - { id: ent-item, name: OrderItem, display_name: 订单明细, status: active, aliases: [], attributes: [] }
+    - { id: ent-document, name: Document, display_name: 单据, status: active, aliases: [], attributes: [] }
+  relation_types:
+    - id: rel-has-item
+      name: HAS_ITEM
+      display_name: 包含明细
+      description: 订单包含明细
+      aliases: [含有]
+      source_ref: { id: ent-order, name: Order }
+      target_ref: { id: ent-item, name: OrderItem }
+      source_type_refs: [{ id: ent-order, name: Order }]
+      target_type_refs: [{ id: ent-item, name: OrderItem }]
+      inverse_of: ITEM_OF
+      cardinality: one_to_many
+      status: active
+      module_id: module-project
+      extensions: {}
+  axioms:
+    - id: ax-1
+      kind: subClassOf
+      subject_ref: { kind: entity, id: ent-order }
+      object_ref: { kind: entity, id: ent-document }
+      status: active
+      source: manual
+      extensions: {}
+validation:
+  constraints:
+    - id: c-req
+      type: required_attribute
+      target: { kind: attribute, id: attr-amount, owner_id: ent-order }
+      severity: error
+      enabled: true
+      extensions: {}
+    - id: c-range
+      type: value_range
+      target: { kind: attribute, id: attr-amount, owner_id: ent-order }
+      min: 0
+      max: 1000000
+      severity: warning
+      enabled: true
+      prompt_hint: 金额不得为负
+      extensions: {}
+    - id: c-rel
+      type: relation_cardinality
+      target: { kind: relation, id: rel-has-item }
+      min: 1
+      max: unbounded
+      severity: error
+      enabled: true
+      extensions: {}
+  shacl_shapes: []
+annotations:
+  prompt_hints:
+    - id: hint-1
+      target: { kind: attribute, id: attr-amount, owner_id: ent-order }
+      type: query_rule
+      expression: 金额统计前过滤退款单
+      suggestion: ""
+      enabled: true
+      extensions: {}
+classification:
+  skos:
+    schemes: []
+data_bindings:
+  mappings: []
+extensions:
+  jonex: {}
+  nexonto: {}

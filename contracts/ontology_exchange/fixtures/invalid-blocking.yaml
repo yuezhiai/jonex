@@ -1,0 +1,16 @@
+format: jonex-ontology-exchange
+version: 3
+profile: release
+binding:
+  binding_id: bind-demo
+  domain_id: domain-demo
+  module_id: module-demo
+  knowledge_base_id: kb_demo
+domain:
+  id: domain-demo
+ontology:
+  entity_types: []
+  relation_types: []
+  axioms: []
+local_editor_state:
+  zoom: 1

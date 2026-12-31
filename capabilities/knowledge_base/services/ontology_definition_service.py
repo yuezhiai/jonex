@@ -13,6 +13,8 @@ import re
 import uuid
 from collections import defaultdict, deque
 from datetime import datetime, timezone
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from jonex_core.common.database import get_db_session
@@ -492,8 +494,9 @@ def _rule_refs(rule) -> tuple[set[str], set[str]]:
                 for key in ("cls", "type", "class", "entity_type", "class_code"):
                     value = node.get(key)
                     if isinstance(value, str) and value.strip():
-                        if value.strip().lower() != kind:
-                            type_codes.add(value.strip().lower())
+                        # 类型编码可以是 "Type"/"Class" 等与 AST kind 同名的合法名称，
+                        # 不能拿业务编码去和节点 kind 比较。
+                        type_codes.add(value.strip().lower())
                         break
             elif kind in ("rel", "relation", "edge", "object_relation", "predicate"):
                 for key in ("p", "relation", "predicate", "relation_code", "rel"):
@@ -629,7 +632,8 @@ def _class_parent_edges(
     edges: dict[str, set[str]] = defaultdict(set)
     override = parent_override or {}
     for obj in index.objects:
-        refs = override.get(obj.code.lower(), obj.parent_codes or [])
+        # 对象定义不再保存父类字段；类层级只来自启用的公理（以及显式 override）。
+        refs = override.get(obj.code.lower(), [])
         for ref in refs or []:
             parent_code = index.resolve_entity_code(ref)
             if parent_code and parent_code.lower() != obj.code.lower():
@@ -859,9 +863,45 @@ def _object_item(index: _DefinitionIndex, obj: OntologyObjectDef,
     return item
 
 
+@lru_cache(maxsize=1)
+def _builtin_relation_display_names() -> dict[str, str]:
+    """默认本体 YAML 里的关系显示名；用于修复历史定义 name==code 的展示。"""
+    from .ontology_compiler import ONTOLOGY_SCHEMA_FALLBACK_PATH
+
+    result: dict[str, str] = {}
+    base = Path(ONTOLOGY_SCHEMA_FALLBACK_PATH)
+    if not base.is_file():
+        base = (
+            Path(__file__).resolve().parents[3]
+            / "deploy/config/ontology/default.yaml"
+        )
+    candidates = [base, base.with_name("generic_enterprise.yaml")]
+    try:
+        from jonex_core.capability.atomic.ontology.registry import OntologyRegistry
+
+        registry = OntologyRegistry()
+        for candidate in candidates:
+            if not candidate.is_file():
+                continue
+            schema = registry.load(candidate)
+            for rel in schema.relation_types:
+                display = getattr(rel, "display_name", None)
+                if display and rel.name:
+                    result.setdefault(rel.name.lower(), display)
+    except Exception:  # noqa: BLE001 — 展示兜底失败不影响接口
+        return {}
+    return result
+
+
 def _relation_item(rel: OntologyRelationDef, *, axiom_count: Optional[int] = None,
                    constraint_count: Optional[int] = None) -> dict:
     item = rel.to_dict()
+    name = str(item.get("name") or "").strip()
+    code = str(item.get("code") or "").strip()
+    if code and (not name or name.lower() == code.lower()):
+        fallback = _builtin_relation_display_names().get(code.lower())
+        if fallback:
+            item["name"] = fallback
     if axiom_count is not None:
         item["related_axiom_count"] = axiom_count
     if constraint_count is not None:
@@ -1042,23 +1082,46 @@ class OntologyDefinitionService:
             entities = [
                 o for o in index.objects if (o.category or OBJECT_CATEGORY_ENTITY) == OBJECT_CATEGORY_ENTITY
             ]
-            # 子节点按父类映射；同一对象多父会在多个父的 children 下重复出现。
+            # 对象层级来自启用的 subClassOf 公理；停用/其它公理不参与对象树。
+            axiom_rows = await OntologyDefinitionAuxRepository(session).list_axioms(
+                tenant_id, knowledge_base_id,
+            )
+            active_subclasses = []
+            for row in axiom_rows:
+                axiom = _axiom_row_to_dict(row)
+                if str(axiom.get("status") or "").strip().lower() != "active":
+                    continue
+                if str(axiom.get("kind") or "").strip() != "subClassOf":
+                    continue
+                active_subclasses.append(axiom)
+            class_edges = _class_parent_edges(index, active_subclasses)
+
+            # 子节点按启用的 subClassOf 公理映射；同一对象多父会在多个父的
+            # children 下重复出现。
             valid_children: dict[str, list[str]] = defaultdict(list)
             resolved_parents: dict[str, list[str]] = {}
+            entity_codes = {e.code.lower() for e in entities}
             for entity in entities:
-                parents = []
-                for ref in entity.parent_codes or []:
+                resolved_parents.setdefault(entity.code.lower(), [])
+            for child_code, parent_refs in class_edges.items():
+                child_obj = obj_by_code.get(child_code.lower())
+                if child_obj is None or child_obj.code.lower() not in entity_codes:
+                    continue
+                parents: list[str] = []
+                for ref in parent_refs or []:
                     parent_code = index.resolve_entity_code(ref)
-                    if not parent_code:
+                    if not parent_code or parent_code.lower() == child_obj.code.lower():
                         continue
                     parent_obj = obj_by_code.get(parent_code.lower())
-                    if not parent_obj or parent_obj.id == entity.id:
-                        continue
-                    if (parent_obj.category or OBJECT_CATEGORY_ENTITY) != OBJECT_CATEGORY_ENTITY:
+                    if (
+                        not parent_obj
+                        or parent_obj.id == child_obj.id
+                        or parent_obj.code.lower() not in entity_codes
+                    ):
                         continue
                     parents.append(parent_obj.code)
-                    valid_children[parent_obj.code.lower()].append(entity.code)
-                resolved_parents[entity.code.lower()] = _dedupe_strings(parents)
+                    valid_children[parent_obj.code.lower()].append(child_obj.code)
+                resolved_parents[child_obj.code.lower()] = _dedupe_strings(parents)
 
             needed: Optional[set[str]] = None
             if kw:
@@ -1092,7 +1155,6 @@ class OntologyDefinitionService:
                     "code": e.code,
                     "name": e.name,
                     "description": e.description or "",
-                    "parent_codes": list(e.parent_codes or []),
                     "aliases": [
                         str(a).strip()
                         for a in ((e.extras or {}).get("aliases") or [])
@@ -1109,10 +1171,12 @@ class OntologyDefinitionService:
                 e.code.lower(): (int(e.sort_order or 0), e.code.lower())
                 for e in entities
             }
+            covered: set[str] = set()
 
             def build_node(obj, stack: set[str]) -> dict:
                 code_lower = obj.code.lower()
                 node = nodes_by_objid[obj.id]
+                covered.add(code_lower)
                 if code_lower in stack:
                     return node
                 next_stack = stack | {code_lower}
@@ -1151,6 +1215,16 @@ class OntologyDefinitionService:
                     roots.append(entity)
             roots.sort(key=lambda o: (int(o.sort_order or 0), o.code.lower()))
             root_nodes = [build_node(o, set()) for o in roots]
+            # 公理成环时可能没有根节点：剩余对象兜底作为根，避免整棵树消失。
+            for entity in sorted(
+                entities, key=lambda o: (int(o.sort_order or 0), o.code.lower()),
+            ):
+                code_lower = entity.code.lower()
+                if needed is not None and code_lower not in needed:
+                    continue
+                if code_lower in covered:
+                    continue
+                root_nodes.append(build_node(entity, set()))
 
             groups = [
                 {
@@ -1161,8 +1235,8 @@ class OntologyDefinitionService:
                 },
             ]
             for key, label, category, fallback_code, fallback_name in (
-                ("skill", "Skill", OBJECT_CATEGORY_SKILL, "Skill", "技能"),
-                ("action", "Action", OBJECT_CATEGORY_ACTION, "Action", "动作"),
+                ("skill", "Skill", OBJECT_CATEGORY_SKILL, "Skill", "Skill"),
+                ("action", "Action", OBJECT_CATEGORY_ACTION, "Action", "Action"),
             ):
                 builtin = obj_by_code.get(fallback_code.lower())
                 if builtin is not None:
@@ -1172,7 +1246,6 @@ class OntologyDefinitionService:
                         "name": builtin.name,
                         "category": builtin.category or category,
                         "is_builtin": bool(builtin.is_builtin),
-                        "parent_codes": list(builtin.parent_codes or []),
                         "aliases": [
                             str(a).strip()
                             for a in ((builtin.extras or {}).get("aliases") or [])
@@ -1187,7 +1260,6 @@ class OntologyDefinitionService:
                         "name": fallback_name,
                         "category": category,
                         "is_builtin": True,
-                        "parent_codes": [],
                         "aliases": [],
                         "attribute_count": 0,
                     }
@@ -1422,31 +1494,8 @@ class OntologyDefinitionService:
         self, index: _DefinitionIndex, obj: OntologyObjectDef, own_attrs: list,
     ) -> list[dict]:
         items: list[dict] = []
-        obj_lower = obj.code.lower()
-        # 1) 当前对象作为子类的父类项
-        for ref in obj.parent_codes or []:
-            parent_obj = index.resolve_entity(ref)
-            parent_code = parent_obj.code if parent_obj else _clean(ref)
-            if not parent_code:
-                continue
-            items.append(_derived_axiom(
-                "subClassOf",
-                {"kind": "entity", "ref": obj.code},
-                {"kind": "entity", "ref": parent_code},
-                f"Class: {_return_manchester(obj.code)} SubClassOf: {_return_manchester(parent_code)}",
-            ))
-        # 2) 反向：其它对象把当前对象设为父类
-        for other in index.objects:
-            if other.id == obj.id:
-                continue
-            if any(str(p).lower() == obj_lower for p in other.parent_codes or []):
-                items.append(_derived_axiom(
-                    "subClassOf",
-                    {"kind": "entity", "ref": other.code},
-                    {"kind": "entity", "ref": obj.code},
-                    f"Class: {_return_manchester(other.code)} SubClassOf: {_return_manchester(obj.code)}",
-                ))
-        # 3) 当前对象属性作为子属性的父属性项
+        # 对象类层级由公理表管理；这里只保留属性父属性派生的展示项。
+        # 当前对象属性作为子属性的父属性项
         own_attr_refs = {f"{obj.code}.{a.code}".lower(): a for a in own_attrs}
         for attr in own_attrs:
             for ref in attr.parent_attributes or []:
@@ -1739,10 +1788,6 @@ class OntologyDefinitionService:
             requirement = _optional_text(data.get("requirement"), "requirement")
             aliases = _object_alias_list(data.get("aliases")) if "aliases" in data else []
             sort_order = _int_value(data.get("sort_order", 0), "sort_order")
-            parent_refs = _string_list(data.get("parent_codes"), "parent_codes")
-            canonical_parents = _validate_object_parent_refs(
-                index, parent_refs, self_code=code,
-            )
             attrs_payload = data.get("attributes")
             if attrs_payload is not None and not isinstance(attrs_payload, list):
                 raise _invalid(
@@ -1779,7 +1824,6 @@ class OntologyDefinitionService:
                 description=description,
                 category=OBJECT_CATEGORY_ENTITY,
                 requirement=requirement,
-                parent_codes=canonical_parents,
                 is_builtin=False,
                 sort_order=sort_order,
                 extras={
@@ -1812,7 +1856,6 @@ class OntologyDefinitionService:
                 ))
             await session.flush()
             await _validate_attr_parents(session, tenant_id, knowledge_base_id, user_id)
-            await _check_object_parent_cycles(session, tenant_id, knowledge_base_id)
             await _check_inherited_attr_conflicts(
                 session, tenant_id, knowledge_base_id, obj.code,
             )
@@ -1849,6 +1892,7 @@ class OntologyDefinitionService:
                         "reason": "builtin_object_immutable",
                     },
                 )
+            obj.updated_by = user_id
             if "code" in data and data.get("code") is not None:
                 if _clean(data.get("code")) != obj.code:
                     raise _conflict(
@@ -1880,14 +1924,7 @@ class OntologyDefinitionService:
                 obj.updated_by = user_id
             if "sort_order" in data:
                 obj.sort_order = _int_value(data.get("sort_order"), "sort_order")
-            parent_changed = False
-            if "parent_codes" in data:
-                refs = _string_list(data.get("parent_codes"), "parent_codes")
-                obj.parent_codes = _validate_object_parent_refs(
-                    index, refs, self_code=obj.code,
-                )
-                parent_changed = True
-                obj.updated_by = user_id
+            # 对象定义不接收父类字段；类层级由公理维护。
 
             if "attributes" in data:
                 raw_attrs = data.get("attributes")
@@ -2022,9 +2059,6 @@ class OntologyDefinitionService:
             else:
                 await session.flush()
 
-            if parent_changed:
-                obj.updated_by = user_id
-            await _check_object_parent_cycles(session, tenant_id, knowledge_base_id)
             await _validate_attr_parents(session, tenant_id, knowledge_base_id, user_id)
             await _check_inherited_attr_conflicts(
                 session, tenant_id, knowledge_base_id, obj.code,
@@ -2353,8 +2387,14 @@ class OntologyDefinitionService:
                         details={"field": "code", "reason": "immutable"},
                     )
             was_enabled = bool(rel.enabled)
+            old_inverse = _clean(rel.inverse_code) or _clean(
+                (rel.extras or {}).get("legacy_inverse_of")
+            )
             spec = _validate_relation_payload(
                 index, data, existing=rel, self_code=rel.code,
+            )
+            new_inverse = spec["inverse_code"] or _clean(
+                (spec["extras"] or {}).get("legacy_inverse_of")
             )
             rel.name = spec["name"]
             rel.description = spec["description"]
@@ -2366,6 +2406,12 @@ class OntologyDefinitionService:
             rel.sort_order = spec["sort_order"]
             rel.extras = spec["extras"]
             rel.updated_by = user_id
+            # 互逆关系改向/解除时，旧对方仍指向本关系会造成投影冲突，一并清理。
+            if old_inverse and old_inverse.lower() != new_inverse.lower():
+                old_target = index.resolve_relation(old_inverse)
+                if old_target is not None and old_target.id != rel.id:
+                    if _clear_relation_back_reference(old_target, rel.code):
+                        old_target.updated_by = user_id
             await session.flush()
             axiom_counts, constraint_counts = await _relation_counts(
                 session, tenant_id, knowledge_base_id, rel.code,
@@ -2418,7 +2464,11 @@ class OntologyDefinitionService:
                 referencing = sorted({
                     other.code for other in index.relations
                     if other.id != rel.id
-                    and _clean(other.inverse_code).lower() == rel.code.lower()
+                    and (
+                        _clean(other.inverse_code).lower() == rel.code.lower()
+                        or _clean((other.extras or {}).get("legacy_inverse_of")).lower()
+                        == rel.code.lower()
+                    )
                 })
                 if referencing:
                     raise _conflict(
@@ -2427,6 +2477,8 @@ class OntologyDefinitionService:
                             "field": "inverse_code",
                             "referencing_relation_codes": referencing,
                         },
+                        key="err.ontology.relation_inverse_referenced",
+                        params={"relation_code": rel.code},
                     )
             else:
                 # 启用时重新校验端点存在与逆关系合法。
@@ -2724,6 +2776,8 @@ def _validate_attribute_payload(
     extras = dict(existing.extras or {}) if existing is not None else {
         "is_primary_key": False,
     }
+    if "is_primary_key" in data:
+        extras["is_primary_key"] = _bool_value(data.get("is_primary_key"), "is_primary_key")
     return {
         "code": code,
         "name": name,
@@ -2735,64 +2789,6 @@ def _validate_attribute_payload(
         "sort_order": sort_order,
         "extras": extras,
     }
-
-
-def _validate_object_parent_refs(
-    index: _DefinitionIndex, refs: list[str], *, self_code: str,
-) -> list[str]:
-    """校验父类引用：存在、category='entity'、非内置、非自身；返回 canonical 编码。"""
-    result: list[str] = []
-    for ref in _dedupe_strings(refs):
-        if ref.lower() == self_code.lower():
-            raise _invalid(
-                f"对象 {self_code} 不能把自身设为父类",
-                details={"field": "parent_codes", "code": ref, "reason": "self"},
-                key="err.ontology.parent_self",
-            )
-        target = index.by_code.get(ref.lower())
-        if target is None:
-            raise _invalid(
-                f"父类对象不存在: {ref}",
-                details={"field": "parent_codes", "code": ref, "reason": "not_found"},
-                key="err.ontology.parent_not_found",
-            )
-        if (target.category or OBJECT_CATEGORY_ENTITY) != OBJECT_CATEGORY_ENTITY:
-            raise _invalid(
-                f"父类只能是业务实体: {ref}",
-                details={"field": "parent_codes", "code": ref, "reason": "not_entity"},
-                key="err.ontology.parent_not_entity",
-            )
-        if target.is_builtin:
-            raise _invalid(
-                f"内置对象不能作为父类: {ref}",
-                details={"field": "parent_codes", "code": ref, "reason": "builtin"},
-                key="err.ontology.parent_builtin",
-            )
-        result.append(target.code)
-    return _dedupe_strings(result)
-
-
-async def _check_object_parent_cycles(
-    session, tenant_id: str, knowledge_base_id: str,
-) -> None:
-    objects = await OntologyObjectDefRepository(session).list_by_kb(
-        tenant_id, knowledge_base_id,
-    )
-    by_code = {o.code.lower(): o.code for o in objects}
-    edges: dict[str, set[str]] = defaultdict(set)
-    for obj in objects:
-        edges.setdefault(obj.code, set())
-        for ref in obj.parent_codes or []:
-            parent_code = by_code.get(_clean(ref).lower())
-            if parent_code and parent_code.lower() != obj.code.lower():
-                edges[obj.code].add(parent_code)
-    cycle = _find_cycle(edges)
-    if cycle:
-        raise _invalid(
-            "对象父类设置形成环: " + " -> ".join(str(x) for x in cycle),
-            details={"field": "parent_codes", "cycle": [str(x) for x in cycle]},
-            key="err.ontology.parent_codes_cycle",
-        )
 
 
 async def _validate_attr_parents(
@@ -2901,13 +2897,18 @@ async def _validate_attr_parents(
 
 
 async def _check_inherited_attr_conflicts(
-    session, tenant_id: str, knowledge_base_id: str, object_code: str,
+    session, tenant_id: str, knowledge_base_id: str,
+    object_code: Optional[str],
 ) -> None:
-    """多父同名属性类型不兼容时阻断保存。"""
+    """多父同名属性类型不兼容时阻断保存。
+
+    传 `object_code` 时检查该对象及其后代；`None` 表示检查全部对象。
+    """
     index = await _load_index_for_session(session, tenant_id, knowledge_base_id)
-    obj = index.by_code.get(_clean(object_code).lower())
-    if obj is None:
-        return
+    if object_code is None:
+        target_codes = [o.code for o in index.objects]
+    else:
+        target_codes = [object_code]
     aux = OntologyDefinitionAuxRepository(session)
     axiom_rows = await aux.list_axioms(tenant_id, knowledge_base_id)
     active_axioms = [
@@ -2915,39 +2916,55 @@ async def _check_inherited_attr_conflicts(
         if str(row.status or "").strip().lower() == "active"
     ]
     edges = _class_parent_edges(index, active_axioms)
-    ancestors = _ancestors_ordered(edges, obj.code)
-    own_codes = {a.code.lower() for a in index.attrs_of(obj)}
-    grouped: dict[str, list[tuple[str, OntologyAttributeDef]]] = defaultdict(list)
-    for ancestor_code in ancestors:
-        ancestor_obj = index.by_code.get(ancestor_code.lower())
-        if not ancestor_obj or ancestor_obj.id == obj.id:
-            continue
-        for attr in index.attrs_of(ancestor_obj):
-            if attr.code.lower() in own_codes:
-                continue
-            grouped[attr.code.lower()].append((ancestor_obj.code, attr))
-    for lower_code, items in grouped.items():
-        types = [a.data_type or "string" for _, a in items]
-        incompatible = any(
-            not _type_compatible(types[i], types[j])
-            for i in range(len(types))
-            for j in range(i + 1, len(types))
-        )
-        if incompatible:
-            conflicts = [
-                {"object_code": code, "data_type": attr.data_type}
-                for code, attr in items
-            ]
-            raise _invalid(
-                f"对象 {obj.code} 继承的属性 {items[0][1].code} 在多父间类型不兼容",
-                details={
-                    "field": "parent_codes",
-                    "code": items[0][1].code,
-                    "reason": "attribute_type_conflict",
-                    "conflicts": conflicts,
-                },
-                key="err.ontology.parent_attr_conflict",
+    if object_code is not None:
+        root_code = _clean(object_code).lower()
+        target_codes = [
+            obj.code for obj in index.objects
+            if obj.code.lower() == root_code
+            or any(
+                str(ancestor).lower() == root_code
+                for ancestor in _ancestors_ordered(edges, obj.code)
             )
+        ]
+        if not target_codes:
+            target_codes = [object_code]
+    for target_code in target_codes:
+        obj = index.by_code.get(_clean(target_code).lower())
+        if obj is None:
+            continue
+        ancestors = _ancestors_ordered(edges, obj.code)
+        own_codes = {a.code.lower() for a in index.attrs_of(obj)}
+        grouped: dict[str, list[tuple[str, OntologyAttributeDef]]] = defaultdict(list)
+        for ancestor_code in ancestors:
+            ancestor_obj = index.by_code.get(ancestor_code.lower())
+            if not ancestor_obj or ancestor_obj.id == obj.id:
+                continue
+            for attr in index.attrs_of(ancestor_obj):
+                if attr.code.lower() in own_codes:
+                    continue
+                grouped[attr.code.lower()].append((ancestor_obj.code, attr))
+        for _lower_code, items in grouped.items():
+            types = [a.data_type or "string" for _, a in items]
+            incompatible = any(
+                not _type_compatible(types[i], types[j])
+                for i in range(len(types))
+                for j in range(i + 1, len(types))
+            )
+            if incompatible:
+                conflicts = [
+                    {"object_code": code, "data_type": attr.data_type}
+                    for code, attr in items
+                ]
+                raise _invalid(
+                    f"对象 {obj.code} 继承的属性 {items[0][1].code} 在多父间类型不兼容",
+                    details={
+                        "field": "subClassOf",
+                        "code": items[0][1].code,
+                        "reason": "attribute_type_conflict",
+                        "conflicts": conflicts,
+                    },
+                    key="err.ontology.parent_attr_conflict",
+                )
 
 
 async def _load_index_for_session(
@@ -3014,6 +3031,23 @@ def _validate_relation_endpoints(
     return _dedupe_strings(result)
 
 
+def _clear_relation_back_reference(rel, target_code: str) -> bool:
+    """清理指向 target_code 的逆关系引用（真实 inverse_code 与 legacy 都清理）。"""
+    target_lower = _clean(target_code).lower()
+    if not target_lower:
+        return False
+    changed = False
+    if _clean(rel.inverse_code).lower() == target_lower:
+        rel.inverse_code = None
+        changed = True
+    extras = dict(rel.extras or {})
+    if _clean(extras.get("legacy_inverse_of")).lower() == target_lower:
+        extras.pop("legacy_inverse_of", None)
+        rel.extras = extras
+        changed = True
+    return changed
+
+
 def _validate_relation_inverse(
     index: _DefinitionIndex,
     relation_code: str,
@@ -3053,17 +3087,23 @@ def _validate_relation_inverse(
             },
             key="err.ontology.inverse_target_disabled",
         )
-    target_inverse = _clean(target.inverse_code)
-    if target_inverse and target_inverse.lower() != relation_code.lower():
-        raise _invalid(
-            f"关系 {target.code} 的逆关系已指向 {target_inverse}",
-            details={
-                "field": "inverse_code",
-                "relation_code": target.code,
-                "conflict_with": target_inverse,
-            },
-            key="err.ontology.inverse_of_conflict",
-        )
+    # 目标关系可能同时带真实 inverse_code 与默认本体遗留的 legacy_inverse_of，
+    # 两者都视为已声明的逆关系引用，任意一个指向第三方都构成冲突。
+    target_references = [
+        _clean(target.inverse_code),
+        _clean((target.extras or {}).get("legacy_inverse_of")),
+    ]
+    for target_inverse in target_references:
+        if target_inverse and target_inverse.lower() != relation_code.lower():
+            raise _invalid(
+                f"关系 {target.code} 的逆关系已指向 {target_inverse}",
+                details={
+                    "field": "inverse_code",
+                    "relation_code": target.code,
+                    "conflict_with": target_inverse,
+                },
+                key="err.ontology.inverse_of_conflict",
+            )
     return target.code
 
 
@@ -3167,7 +3207,11 @@ def _validate_relation_payload(
         referencing = sorted({
             other.code for other in index.relations
             if other.id != existing.id
-            and _clean(other.inverse_code).lower() == code.lower()
+            and (
+                _clean(other.inverse_code).lower() == code.lower()
+                or _clean((other.extras or {}).get("legacy_inverse_of")).lower()
+                == code.lower()
+            )
         })
         if referencing:
             raise _conflict(
@@ -3176,6 +3220,8 @@ def _validate_relation_payload(
                     "field": "inverse_code",
                     "referencing_relation_codes": referencing,
                 },
+                key="err.ontology.relation_inverse_referenced",
+                params={"relation_code": code},
             )
 
     if "sort_order" in data:
@@ -3186,7 +3232,9 @@ def _validate_relation_payload(
         sort_order = int(default_sort_order)
 
     extras = dict(existing.extras or {}) if existing is not None else {}
-    if inverse_key_present:
+    # 前端编辑关系时固定回传 inverse_code: null；不能据此清掉默认本体的虚拟
+    # 逆关系（legacy_inverse_of），只有真正设置了新的 inverse_code 才替换旧 legacy。
+    if inverse_key_present and inverse_code:
         extras.pop("legacy_inverse_of", None)
     return {
         "code": code,
@@ -3386,12 +3434,28 @@ def _validate_constraint_payload_data(
             key="err.ontology.invalid_constraint_type",
         )
 
-    if "expression" in data:
+    expression_provided = "expression" in data
+    if expression_provided:
         expression = _optional_text(data.get("expression"), "expression")
     elif existing is not None:
         expression = existing.expression or ""
     else:
         expression = ""
+    if existing is not None:
+        old_type = normalize_constraint_type(existing.constraint_type) or _clean(
+            existing.constraint_type
+        )
+        if constraint_type != old_type:
+            old_expression = _optional_text(existing.expression or "", "expression")
+            # 切换约束类型时，前端表单常把旧类型自动表达式（如 required(...)）原样回填；
+            # 缺省或仍是旧表达式时一律丢弃，按新类型重新生成默认表达式或触发必填校验，
+            # 避免 required(...) 被带进 value_range 等类型后静默失效。
+            if (
+                not expression_provided
+                or not expression
+                or expression.strip() == old_expression.strip()
+            ):
+                expression = ""
     if "suggestion" in data:
         suggestion = _optional_text(data.get("suggestion"), "suggestion")
     elif existing is not None:
@@ -3425,6 +3489,9 @@ def _validate_constraint_payload_data(
     extras.pop("enabled", None)
     if "target_label" in data and _clean(data.get("target_label")):
         extras["target_label"] = _clean(data.get("target_label"))
+    elif "targets" in data:
+        # 目标变更但未带新标签时清掉旧标签，避免详情显示过期目标名。
+        extras.pop("target_label", None)
 
     return {
         "name": name,
@@ -3636,31 +3703,24 @@ async def _build_object_delete_plan(
     deleted_rel_codes = {_clean(r.code).lower() for r in plan["relations_delete"]}
     deleted_rel_ids = {r.id for r in plan["relations_delete"]}
 
-    # 2) 逆关系引用清理
+    # 2) 逆关系引用清理（含库存虚拟逆名）
     for rel in index.relations:
         if rel.id in deleted_rel_ids:
             continue
         inverse = _clean(rel.inverse_code)
-        if inverse and inverse.lower() in deleted_rel_codes:
-            plan["inverse_entries"].append((rel, inverse))
+        legacy = _clean((rel.extras or {}).get("legacy_inverse_of"))
+        ref = inverse if inverse and inverse.lower() in deleted_rel_codes else (
+            legacy if legacy and legacy.lower() in deleted_rel_codes else ""
+        )
+        if ref:
+            plan["inverse_entries"].append((rel, ref))
             impact["to_update"]["inverse_references"].append({
                 "id": rel.id,
                 "code": rel.code,
-                "inverse_code": inverse,
+                "inverse_code": ref,
             })
 
-    # 3) 其它对象的父类 / 父属性引用清理
-    for other in index.objects:
-        if other.id == obj.id:
-            continue
-        parents = list(other.parent_codes or [])
-        if any(_clean(p).lower() == obj_lower for p in parents):
-            new_parents = [p for p in parents if _clean(p).lower() != obj_lower]
-            plan["parent_updates"].append(("object", other, new_parents))
-            impact["to_update"]["parent_references"].append({
-                "object_code": other.code,
-                "parent_code": obj.code,
-            })
+    # 3) 其它对象的父属性引用清理（对象父类字段已移除）
     for attr in index.attributes:
         owner = index.owner_of(attr)
         if owner is None or owner.id == obj.id:
@@ -3853,12 +3913,16 @@ async def _build_relation_delete_plan(
         if other.id == rel.id:
             continue
         inverse = _clean(other.inverse_code)
-        if inverse and inverse.lower() == rel_lower:
-            plan["inverse_entries"].append((other, inverse))
+        legacy = _clean((other.extras or {}).get("legacy_inverse_of"))
+        ref = inverse if inverse and inverse.lower() == rel_lower else (
+            legacy if legacy and legacy.lower() == rel_lower else ""
+        )
+        if ref:
+            plan["inverse_entries"].append((other, ref))
             impact["to_update"]["inverse_references"].append({
                 "id": other.id,
                 "code": other.code,
-                "inverse_code": inverse,
+                "inverse_code": ref,
             })
 
     for constraint in constraints:
@@ -3930,15 +3994,18 @@ async def _apply_delete_plan(session, plan: dict, user_id: Optional[str]) -> Non
         rel.is_deleted = 1
         rel.updated_by = user_id
 
-    for rel, _old_inverse in plan["inverse_entries"]:
-        rel.inverse_code = None
+    for rel, old_inverse in plan["inverse_entries"]:
+        if _clean(rel.inverse_code).lower() == _clean(old_inverse).lower():
+            rel.inverse_code = None
+        extras = dict(rel.extras or {})
+        if _clean(extras.get("legacy_inverse_of")).lower() == _clean(old_inverse).lower():
+            extras.pop("legacy_inverse_of", None)
+            rel.extras = extras
         rel.updated_by = user_id
     for entry_kind, row, new_refs in plan["parent_updates"]:
-        if entry_kind == "object":
-            row.parent_codes = new_refs
-        else:
+        if entry_kind == "attribute":
             row.parent_attributes = new_refs
-        row.updated_by = user_id
+            row.updated_by = user_id
     for constraint in plan["constraints"]:
         constraint.is_deleted = 1
         constraint.updated_by = user_id

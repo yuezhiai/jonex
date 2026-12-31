@@ -130,20 +130,6 @@ def _build_view(ctx: ReasoningContext) -> ReasoningView:
         for key in context.deprecated_relations
     }
 
-    # 定义层「父类」列：与生效 subClassOf 公理取并集（§5.1.5）。
-    for key, entity in context.entities.items():
-        child = entity.get("name") or key
-        if child in view.deprecated_types:
-            continue
-        for parent_ref in entity.get("parent_codes") or []:
-            parent_key = context.resolve_entity(parent_ref)
-            if not parent_key:
-                continue
-            parent = (context.entities.get(parent_key) or {}).get("name")
-            if not parent or parent == child or parent in view.deprecated_types:
-                continue
-            class_parents.setdefault(child, set()).add(parent)
-
     # 定义层「父属性」列：与生效 subPropertyOf 属性公理取并集。
     for (owner_key, attr_key), attr in context.attributes.items():
         if not isinstance(attr, dict):
@@ -258,9 +244,22 @@ def _build_view(ctx: ReasoningContext) -> ReasoningView:
     return view
 
 
+def _content_cache_key(ctx: ReasoningContext) -> str:
+    """无显式指纹时按语义内容生成缓存键，绝不使用固定的 "empty" 键。"""
+    import hashlib
+    import json
+
+    payload = {
+        "schema": ctx.merged_schema or {},
+        "axioms": ctx.axioms or [],
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+    return "content:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 def build_reasoning_view(ctx: ReasoningContext) -> ReasoningView:
     """按 fingerprint 缓存的推理视图；环只记 warning，不抛错。"""
-    key = ctx.fingerprint or "empty"
+    key = ctx.fingerprint or _content_cache_key(ctx)
     cached = _VIEW_CACHE.get(key)
     if cached is not None:
         _VIEW_CACHE.move_to_end(key)

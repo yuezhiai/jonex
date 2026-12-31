@@ -35,6 +35,7 @@ async def resolve_reasoning_context(
     compiler: Optional[OntologyCompiler] = None,
     session_cm=get_db_session,
     repo_cls=OntologyAxiomRepository,
+    auto_compile: bool = True,
 ) -> ReasoningContext:
     """取 S1–S4 共用的上下文。
 
@@ -46,7 +47,7 @@ async def resolve_reasoning_context(
     schema = await compiler._get_merged_schema_raw(tenant_id, knowledge_base_id)
     if not schema:
         schema = await compiler._get_compiled_schema_raw(
-            tenant_id, knowledge_base_id, auto_compile=True,
+            tenant_id, knowledge_base_id, auto_compile=auto_compile,
         )
     schema = schema if isinstance(schema, dict) else {}
 

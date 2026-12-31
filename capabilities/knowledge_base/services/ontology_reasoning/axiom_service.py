@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import uuid
 from typing import Any, Optional
 
@@ -55,6 +56,8 @@ from .rule_checks import check_rules
 from .rule_conflicts import check_rule_conflicts
 from .schema_context import SchemaContext, load_schema_context
 from .view import build_reasoning_view
+
+logger = logging.getLogger(__name__)
 
 _ZERO_IMPACT_SUMMARY = {
     "entities": 0, "relations": 0, "attributes": 0, "characteristics": 0,
@@ -107,6 +110,13 @@ def _rule_is_active(row: Any) -> bool:
     # 兼容尚未迁移完成的旧数据 / 旧桩对象：仅在属性存在且显式为 False 时排除。
     enabled = _row_get(row, "enabled", None)
     return enabled is not False
+
+
+def _rule_payload_for_compat(row: Any) -> dict:
+    """存量规则进入规则校验前启用旧版对象编码变量的类型推断。"""
+    data = _row_dict(row)
+    data["_infer_legacy_types"] = True
+    return data
 
 
 class AxiomService:
@@ -273,7 +283,14 @@ class AxiomService:
             if str(a.get("axiom_key") or "") != str(canonical_item.get("axiom_key") or "")
         ]
         _, issues = check_axioms([canonical_item], context, others)
-        return issues
+        # 只返回「加入本条公理后新出现」的问题：既过滤掉其它既有公理之间的
+        # 冲突泄漏，也保留跨公理冲突（issue.target 可能指向既有公理 key 的场景）。
+        _, baseline_issues = check_axioms([], context, others)
+        baseline_sigs = {self._issue_signature(issue) for issue in baseline_issues}
+        return [
+            issue for issue in issues
+            if self._issue_signature(issue) not in baseline_sigs
+        ]
 
     @staticmethod
     def _issue_signature(issue: dict) -> str:
@@ -669,13 +686,23 @@ class AxiomService:
                 return value
             return old_data.get(field, default)
 
+        new_kind = pick("kind")
+        object_kinds = {"subClassOf", "disjointWith", "equivalentClass", "subPropertyOf"}
+        chain_kinds = {"propertyChain"}
+        facet_kinds = {"datatypeFacet"}
         raw = {
             "axiom_key": axiom_key,
-            "kind": pick("kind"),
+            "kind": new_kind,
             "subject": pick("subject"),
-            "object": payload.get("object") if "object" in payload else old_data.get("object"),
-            "chain": pick("chain", []),
-            "facets": pick("facets", []),
+            "object": (
+                payload.get("object") if "object" in payload else old_data.get("object")
+            ) if new_kind in object_kinds else None,
+            "chain": (
+                payload.get("chain") if "chain" in payload else old_data.get("chain")
+            ) if new_kind in chain_kinds else [],
+            "facets": (
+                payload.get("facets") if "facets" in payload else old_data.get("facets")
+            ) if new_kind in facet_kinds else [],
             "status": new_status,
             "source": old_data.get("source") or AXIOM_SOURCE_MANUAL,
             "origin": old_data.get("origin") or AXIOM_ORIGIN_PLATFORM,
@@ -774,8 +801,36 @@ class AxiomService:
         kb_id: str,
         axiom_key: str,
         user_id: str = "",
+        force: bool = False,
     ) -> dict:
         tenant_id = require_tenant(tenant_id)
+        context = await self._context(tenant_id, kb_id)
+        rows = await self._load_rows(tenant_id, kb_id)
+        if self._find_row(rows, axiom_key) is None:
+            raise ResourceNotFoundError(
+                message=translate(
+                    "err.ontology_axiom.not_found",
+                    params={"axiom_key": axiom_key},
+                    fallback=f"公理不存在: {axiom_key}",
+                ),
+            )
+        current_active = self._canonical_active(rows, context)
+        next_active = [
+            a for a in current_active
+            if str(a.get("axiom_key") or "") != str(axiom_key)
+        ]
+        if len(next_active) != len(current_active):
+            violations, affected = await self._rule_violation_delta(
+                tenant_id, kb_id, context, current_active, next_active,
+            )
+            if violations and not force:
+                raise ResourceConflictError(
+                    message=translate(
+                        "err.ontology_axiom.status_rule_violation",
+                        fallback="公理状态变更会导致规则校验失败，请先处理受影响规则",
+                    ),
+                    details={"issues": violations[:50], "affected_rules": affected},
+                )
         async with self._session_cm() as session:
             repo = self._repo_cls(session)
             row = await repo.get_by_key(tenant_id, kb_id, axiom_key)
@@ -796,18 +851,18 @@ class AxiomService:
     # ── 状态启停（两态）：preview → apply ────────────────────────
 
     @staticmethod
-    def _status_fingerprint(active: list[dict], context: SchemaContext) -> str:
+    def _status_fingerprint(
+        active: list[dict], context: SchemaContext,
+        *,
+        tenant_id: str = "", kb_id: str = "",
+    ) -> str:
+        from ..ontology_canonical import axiom_fingerprint, schema_fingerprint
+
         payload = {
-            "axioms": [
-                [a.get("axiom_key"), a.get("content_revision"),
-                 a.get("content_hash"), a.get("status")]
-                for a in active
-            ],
-            "entities": sorted(getattr(context, "entities", None) or {}),
-            "relations": sorted(getattr(context, "relations", None) or {}),
-            "attributes": sorted([
-                list(key) for key in (getattr(context, "attributes", None) or {})
-            ]),
+            "tenant_id": tenant_id,
+            "knowledge_base_id": kb_id,
+            "schema": schema_fingerprint(getattr(context, "schema", None) or {}),
+            "axioms": axiom_fingerprint(active),
         }
         raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
@@ -839,6 +894,66 @@ class AxiomService:
             })
         return changes
 
+    async def _rule_violation_delta(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        context: SchemaContext,
+        current_active: list[dict],
+        next_active: list[dict],
+    ) -> tuple[list[dict], list[dict]]:
+        """比较 active 公理集合变化前后 active 规则的新增 Violation。
+
+        返回 (new_violations, affected_rules)；用于公理导入/删除也遵守
+        「新增 Violation 默认阻断，force 才放行」的口径。
+        """
+        rule_rows = [
+            r for r in await self._load_rule_rows(tenant_id, kb_id)
+            if _rule_is_active(r)
+        ]
+        if not rule_rows:
+            return [], []
+        raw_rules = [_rule_payload_for_compat(r) for r in rule_rows]
+        before_norm, before_issues = check_rules(
+            raw_rules, context, current_active,
+        )
+        after_norm, after_issues = check_rules(
+            raw_rules, context, next_active,
+        )
+        before_issues.extend(check_rule_conflicts(
+            before_norm, context, active_axioms=current_active,
+        ))
+        after_issues.extend(check_rule_conflicts(
+            after_norm, context, active_axioms=next_active,
+        ))
+        before_by_rule = self._group_issues(before_issues)
+        after_by_rule = self._group_issues(after_issues)
+        new_violations: list[dict] = []
+        affected: list[dict] = []
+        for row in rule_rows:
+            key = str(_row_get(row, "rule_key", "") or "")
+            before = before_by_rule.get(key, {})
+            after = after_by_rule.get(key, {})
+            new_issues = [
+                issue for sig, issue in after.items() if sig not in before
+            ]
+            resolved = [
+                issue for sig, issue in before.items() if sig not in after
+            ]
+            violations = [
+                i for i in new_issues if i.get("severity") == "Violation"
+            ]
+            if violations:
+                new_violations.extend(violations)
+            if new_issues or resolved:
+                affected.append({
+                    "rule_key": key,
+                    "name": str(_row_get(row, "name", "") or key),
+                    "new_issues": new_issues,
+                    "resolved_issues": resolved,
+                })
+        return new_violations, affected
+
     async def _evaluate_change(
         self,
         tenant_id: str,
@@ -858,7 +973,7 @@ class AxiomService:
             schema_context=context,
             fingerprint=(
                 "status-current:"
-                f"{self._status_fingerprint(current_active, context)}"
+                f"{self._status_fingerprint(current_active, context, tenant_id=tenant_id, kb_id=kb_id)}"
             ),
         )
         next_ctx = ReasoningContext(
@@ -867,7 +982,7 @@ class AxiomService:
             schema_context=context,
             fingerprint=(
                 "status-next:"
-                f"{self._status_fingerprint(next_active, context)}"
+                f"{self._status_fingerprint(next_active, context, tenant_id=tenant_id, kb_id=kb_id)}"
             ),
         )
         current_view = build_reasoning_view(current_ctx)
@@ -915,7 +1030,7 @@ class AxiomService:
             r for r in await self._load_rule_rows(tenant_id, kb_id)
             if _rule_is_active(r)
         ]
-        raw_rules = [_row_dict(r) for r in rule_rows]
+        raw_rules = [_rule_payload_for_compat(r) for r in rule_rows]
         before_norm, before_issues = check_rules(raw_rules, context, current_active)
         after_norm, after_issues = check_rules(raw_rules, context, next_active)
         before_issues.extend(check_rule_conflicts(
@@ -1157,8 +1272,23 @@ class AxiomService:
                 ),
                 details={"errors": parse_errors},
             )
-        active = self._canonical_active(rows, context)
+        validating_keys = {
+            str(item.get("axiom_key") or item.get("id") or "").strip()
+            for item in raw
+            if isinstance(item, dict)
+        } - {""}
+        active = [
+            a for a in self._canonical_active(rows, context)
+            if str(a.get("axiom_key") or "") not in validating_keys
+        ]
         normalized, issues = check_axioms(raw, context, active)
+        # 只返回提交公理引入的新问题，隐藏既有公理之间早已存在的冲突。
+        _, baseline_issues = check_axioms([], context, active)
+        baseline_sigs = {self._issue_signature(i) for i in baseline_issues}
+        issues = [
+            issue for issue in issues
+            if self._issue_signature(issue) not in baseline_sigs
+        ]
         by_key: dict[str, list[dict]] = {}
         for issue in issues:
             target_key = (issue.get("target") or {}).get("id") or ""
@@ -1193,6 +1323,7 @@ class AxiomService:
         dry_run: bool = False,
         mode: str = "merge",
         removed_axiom_keys: Optional[list[str]] = None,
+        force: bool = False,
     ) -> dict:
         payload, errors, warnings = parse_axiom_yaml(yaml_text)
         if errors or payload is None:
@@ -1211,7 +1342,7 @@ class AxiomService:
         return await self.import_axiom_list(
             tenant_id, kb_id, payload.get("axioms") or [],
             user_id=user_id, dry_run=dry_run, mode=mode,
-            removed_axiom_keys=removed, warnings=warnings,
+            removed_axiom_keys=removed, warnings=warnings, force=force,
         )
 
     async def import_axiom_list(
@@ -1226,6 +1357,7 @@ class AxiomService:
         removed_axiom_keys: Optional[list[str]] = None,
         schema_override: Optional[dict] = None,
         warnings: Optional[list[str]] = None,
+        force: bool = False,
     ) -> dict:
         tenant_id = require_tenant(tenant_id)
         mode = (mode or "merge").strip().lower()
@@ -1244,13 +1376,49 @@ class AxiomService:
             if key and key not in removed:
                 removed.append(key)
 
+        seen_keys: set[str] = set()
+        duplicate_keys: list[str] = []
+        for item in axioms:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("axiom_key") or item.get("id") or "").strip()
+            if not key:
+                continue
+            if key in seen_keys and key not in duplicate_keys:
+                duplicate_keys.append(key)
+            seen_keys.add(key)
+        if duplicate_keys:
+            raise InvalidParameterError(
+                message="导入公理中存在重复的 axiom_key",
+                details={
+                    "field": "axioms",
+                    "reason": "duplicate_axiom_key",
+                    "duplicate_keys": duplicate_keys,
+                },
+            )
+
         context = await self._context(tenant_id, kb_id, schema_override)
         rows = await self._load_rows(tenant_id, kb_id)
         existing_by_key = {
             str(_row_get(row, "axiom_key", "") or ""): row for row in rows
         }
         existing_active = self._canonical_active(rows, context)
-        normalized, issues = check_axioms(axioms, context, existing_active)
+        # 本批会替换/移除的同 key 旧公理不能参与校验，否则修改或翻转现有公理
+        # 时会被自己的旧版本冲突/环阻断；replace 模式旧公理整批作废，同理排除。
+        incoming_keys = {
+            str(item.get("axiom_key") or item.get("id") or "").strip()
+            for item in axioms
+            if isinstance(item, dict)
+        } - {""}
+        excluded_keys = incoming_keys | set(removed)
+        if mode == "replace":
+            validation_existing: list[dict] = []
+        else:
+            validation_existing = [
+                item for item in existing_active
+                if str(item.get("axiom_key") or "") not in excluded_keys
+            ]
+        normalized, issues = check_axioms(axioms, context, validation_existing)
         if has_violation(issues) and not dry_run:
             violations = [i for i in issues if i.get("severity") == "Violation"]
             raise InvalidParameterError(
@@ -1270,6 +1438,50 @@ class AxiomService:
             normalized, existing_by_key, mode=mode, removed=removed,
             existing_hashes=existing_hashes, context=context,
         )
+        # 模拟导入后的 active 公理集合，评估对 active 规则的新增 Violation。
+        simulated = {key: _row_dict(row) for key, row in existing_by_key.items()}
+        for item in plan["items"]:
+            action = item.get("action")
+            key = item.get("axiom_key")
+            if action == "reject":
+                simulated.pop(key, None)
+            elif action in {"create", "update", "unchanged"} and item.get("axiom"):
+                simulated[key] = dict(item["axiom"])
+        next_active = self._canonical_active(list(simulated.values()), context)
+        rule_violations, affected_rules = await self._rule_violation_delta(
+            tenant_id, kb_id, context, existing_active, next_active,
+        )
+        if rule_violations:
+            _seen: set[str] = set()
+            _merged: list[dict] = []
+            for _issue_item in [*issues, *rule_violations]:
+                _sig = self._issue_signature(_issue_item)
+                if _sig in _seen:
+                    continue
+                _seen.add(_sig)
+                _merged.append(_issue_item)
+            issues = _merged
+            if dry_run:
+                return {
+                    "dry_run": True,
+                    "contract_version": CONTRACT_VERSION,
+                    "summary": plan["summary"],
+                    "plan": plan["items"],
+                    "issues": issues,
+                    "warnings": warnings,
+                    "affected_rules": affected_rules,
+                }
+            if not force:
+                raise ResourceConflictError(
+                    message=translate(
+                        "err.ontology_axiom.status_rule_violation",
+                        fallback="公理状态变更会导致规则校验失败，请先处理受影响规则",
+                    ),
+                    details={
+                        "issues": rule_violations[:50],
+                        "affected_rules": affected_rules,
+                    },
+                )
         if dry_run:
             return {
                 "dry_run": True,
@@ -1278,6 +1490,7 @@ class AxiomService:
                 "plan": plan["items"],
                 "issues": issues,
                 "warnings": warnings,
+                "affected_rules": affected_rules,
             }
 
         async with self._session_cm() as session:

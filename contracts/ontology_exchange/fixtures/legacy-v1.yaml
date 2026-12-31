@@ -1,0 +1,19 @@
+version: 1
+domain: legacy-demo
+entity_types:
+  - name: Company
+    display_name: 公司
+    aliases: [企业]
+    attributes:
+      - name: name
+        type: text
+        required: true
+        is_primary_key: true
+relation_types:
+  - name: EMPLOYS
+    source: Company
+    target: Company
+constraints: []
+disambiguation:
+  case_insensitive: true
+  alias_merge: true

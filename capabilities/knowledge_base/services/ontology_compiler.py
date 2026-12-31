@@ -4,6 +4,7 @@ Ontology compiler and KB-side ontology editor service.
 import json
 import logging
 import os
+import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -36,7 +37,7 @@ ONTOLOGY_SCHEMA_FALLBACK_PATH = os.getenv(
     "deploy/config/ontology/default.yaml",
 )
 
-VALID_ATTR_TYPES = {"string", "text", "number", "date", "enum", "boolean"}
+VALID_ATTR_TYPES = {"string", "text", "number", "integer", "date", "datetime", "enum", "boolean"}
 VALID_CARDINALITY = {"one_to_one", "one_to_many", "many_to_one", "many_to_many", "custom"}
 
 CARDINALITY_MAP = {
@@ -50,6 +51,14 @@ CARDINALITY_MAP = {
     "many_to_many": "many_to_many",
     "one_to_one": "one_to_one",
     "custom": "custom",
+}
+
+# 定义层约束类型 → legacy v1 YAML 约束类型（Ontology Builder v1 只认右侧词表；
+# 不映射的话 required/unique/cardinality 会在同步时被 OB 静默丢弃）。
+_LEGACY_YAML_CONSTRAINT_TYPE_MAP = {
+    "required": "required_attribute",
+    "unique": "unique_attribute",
+    "cardinality": "relation_cardinality",
 }
 
 
@@ -68,6 +77,44 @@ def _compiled_key(tenant_id: str, knowledge_base_id: str, data_source_id: Option
 
 def _hash_key(tenant_id: str, knowledge_base_id: str, data_source_id: Optional[str] = None) -> str:
     return f"ontology:compiled:hash:{tenant_id}:{knowledge_base_id}:{_ds_slot(data_source_id)}"
+
+
+def _normalize_compare_schema(data: dict) -> dict:
+    """比较显示/重投影差异前补齐定义投影会输出的默认字段，避免无意义重投影。"""
+    if not isinstance(data, dict):
+        return data
+    normalized = dict(data)
+    entities = []
+    for item in data.get("entity_types") or []:
+        if not isinstance(item, dict):
+            entities.append(item)
+            continue
+        copy = dict(item)
+        copy.setdefault("aliases", [])
+        copy.setdefault("requirement", "")
+        copy.setdefault("extraction_skills", None)
+        attrs = []
+        for attr in copy.get("attributes") or []:
+            if not isinstance(attr, dict):
+                attrs.append(attr)
+                continue
+            attr_copy = dict(attr)
+            attr_copy.setdefault("parent_attributes", [])
+            attrs.append(attr_copy)
+        copy["attributes"] = attrs
+        entities.append(copy)
+    normalized["entity_types"] = entities
+    relations = []
+    for item in data.get("relation_types") or []:
+        if not isinstance(item, dict):
+            relations.append(item)
+            continue
+        copy = dict(item)
+        copy.setdefault("aliases", [])
+        copy.setdefault("inverse_of", None)
+        relations.append(copy)
+    normalized["relation_types"] = relations
+    return normalized
 
 
 def abstract_to_compiled_types(schema: dict) -> tuple[list[dict], list[dict]]:
@@ -137,6 +184,244 @@ def abstract_to_compiled_types(schema: dict) -> tuple[list[dict], list[dict]]:
     return entity_types, relation_types
 
 
+def _type_compatible(left: str, right: str) -> bool:
+    if left == right:
+        return True
+    return {left, right} <= {"string", "text"}
+
+
+def _cycle_exists(edges: dict) -> bool:
+    state: dict = {}
+
+    def visit(node) -> bool:
+        state[node] = 1
+        for nxt in edges.get(node, set()):
+            if state.get(nxt) == 1:
+                return True
+            if nxt not in state and nxt in edges and visit(nxt):
+                return True
+        state[node] = 2
+        return False
+
+    return any(node not in state and visit(node) for node in edges)
+
+
+def _validate_compiled_hierarchy(
+    entity_types: list[dict],
+    external_entities: Optional[list[dict]] = None,
+) -> list[str]:
+    """校验父属性引用、类型兼容与环（与定义层写接口同口径）。
+
+    `external_entities` 用于数据源级 compiled schema：允许父属性引用
+    KB 级或其他数据源里已有的对象；外部引用按运行期 SchemaContext 口径支持
+    别名/大小写不敏感/属性物理名。环检测只从本次提交的节点出发，避免与本次
+    保存无关的历史外部环阻断保存。
+    """
+    errors: list[str] = []
+
+    local_entities: dict[str, dict] = {}
+    for item in entity_types or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        if name:
+            local_entities[name.lower()] = item
+
+    entities: dict[str, dict] = {}
+    for item in external_entities or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        if name:
+            entities[name.lower()] = item
+    # 本份定义覆盖同名外部对象，校验里以本份为准。
+    entities.update(local_entities)
+
+    allow_alias = external_entities is not None
+    alias_owners: dict[str, set[str]] = {}
+    attr_lookup: dict[tuple[str, str], tuple[str, str, dict]] = {}
+    attr_physical: dict[tuple[str, str], set[str]] = {}
+    for lower, entity in entities.items():
+        if allow_alias:
+            for alias in entity.get("aliases") or []:
+                alias_key = str(alias or "").strip().lower()
+                if alias_key and alias_key != lower and alias_key not in entities:
+                    alias_owners.setdefault(alias_key, set()).add(lower)
+        for attr in entity.get("attributes") or []:
+            if not isinstance(attr, dict):
+                continue
+            attr_name = str(attr.get("name") or "").strip()
+            if not attr_name:
+                continue
+            attr_low = attr_name.lower()
+            attr_lookup[(lower, attr_low)] = (
+                str(entity.get("name") or ""), attr_name, attr,
+            )
+            if allow_alias:
+                physical = str(attr.get("physical_name") or "").strip().lower()
+                if physical and physical != attr_low:
+                    attr_physical.setdefault((lower, physical), set()).add(attr_low)
+
+    entity_alias = {
+        alias: next(iter(owners))
+        for alias, owners in alias_owners.items()
+        if len(owners) == 1
+    }
+
+    def resolve_entity(ref) -> Optional[str]:
+        raw = str(ref or "").strip()
+        if not raw:
+            return None
+        key = raw.lower()
+        if key in entities:
+            return key
+        return entity_alias.get(key) if allow_alias else None
+
+    def resolve_attr(owner_key: str, attr_ref) -> Optional[tuple[str, tuple[str, str, dict]]]:
+        key = str(attr_ref or "").strip().lower()
+        if not key:
+            return None
+        found = attr_lookup.get((owner_key, key))
+        if found is not None:
+            return key, found
+        candidates = attr_physical.get((owner_key, key)) if allow_alias else None
+        if candidates and len(candidates) == 1:
+            resolved_low = next(iter(candidates))
+            return resolved_low, attr_lookup[(owner_key, resolved_low)]
+        return None
+
+    for lower, entity in local_entities.items():
+        text = str(entity.get("name") or "")
+        for attr in entity.get("attributes") or []:
+            if not isinstance(attr, dict):
+                continue
+            attr_name = str(attr.get("name") or "").strip()
+            if not attr_name:
+                continue
+            attr_low = attr_name.lower()
+            self_ref = f"{lower}.{attr_low}"
+            parent_refs = [
+                str(r).strip() for r in (attr.get("parent_attributes") or [])
+                if str(r or "").strip()
+            ]
+            for ref in parent_refs:
+                if "." not in ref:
+                    errors.append(f"父属性引用格式不合法: {ref}")
+                    continue
+                owner_part, attr_part = ref.split(".", 1)
+                owner_key = resolve_entity(owner_part)
+                if owner_key is None:
+                    errors.append(f"父属性引用的对象不存在: {ref}")
+                    continue
+                resolved_attr = resolve_attr(owner_key, attr_part)
+                if resolved_attr is None:
+                    errors.append(f"父属性不存在: {ref}")
+                    continue
+                target_attr_low, (_, _, target_attr) = resolved_attr
+                target_key = f"{owner_key}.{target_attr_low}"
+                if target_key == self_ref:
+                    errors.append(f"属性 {text}.{attr_name} 不能把自己设为父属性")
+                    continue
+                left_type = str(attr.get("type") or "string").strip().lower()
+                right_type = str(target_attr.get("type") or "string").strip().lower()
+                if not _type_compatible(left_type, right_type):
+                    errors.append(f"父属性类型不兼容: {text}.{attr_name} -> {ref}")
+
+    # 属性环检测：本份与外部父链一起建图，但从本份节点出发查环。
+    attr_edges: dict[str, set[str]] = {}
+    local_attr_nodes: set[str] = set()
+    for entity_lower, entity in entities.items():
+        for attr in entity.get("attributes") or []:
+            if not isinstance(attr, dict):
+                continue
+            attr_name = str(attr.get("name") or "").strip()
+            if not attr_name:
+                continue
+            attr_low = attr_name.lower()
+            node = f"{entity_lower}.{attr_low}"
+            if entity_lower in local_entities:
+                local_attr_nodes.add(node)
+            targets: set[str] = set()
+            for ref in attr.get("parent_attributes") or []:
+                if not isinstance(ref, str) or "." not in ref:
+                    continue
+                owner_part, attr_part = ref.split(".", 1)
+                owner_key = resolve_entity(owner_part)
+                if owner_key is None:
+                    continue
+                resolved_attr = resolve_attr(owner_key, attr_part)
+                if resolved_attr is None:
+                    continue
+                targets.add(f"{owner_key}.{resolved_attr[0]}")
+            attr_edges[node] = targets
+
+    def has_cycle_from_roots(edges: dict[str, set[str]], roots: set[str]) -> bool:
+        state: dict[str, int] = {}
+
+        def visit(node: str) -> bool:
+            state[node] = 1
+            for nxt in edges.get(node, ()):
+                status = state.get(nxt, 0)
+                if status == 1:
+                    return True
+                if status == 0 and nxt in edges and visit(nxt):
+                    return True
+            state[node] = 2
+            return False
+
+        return any(
+            root in edges and state.get(root, 0) == 0 and visit(root)
+            for root in roots
+        )
+
+    if has_cycle_from_roots(attr_edges, local_attr_nodes):
+        errors.append("属性父属性设置形成环")
+    return errors
+
+
+def _validate_compiled_constraints(constraints: list[dict]) -> list[str]:
+    """校验 compiled 约束的 constraint_type 与 target_type / 目标数量组合。
+
+    与定义层 `_validate_constraint_combination` 共用同一规则，YAML 预览和正式导入
+    都提前拦截，避免落库后在定义页无法编辑。
+    """
+    if not constraints:
+        return []
+    from .ontology_definition_compiler import (
+        normalize_constraint_target_type,
+        normalize_constraint_type,
+    )
+    from .ontology_definition_service import _validate_constraint_combination
+
+    errors: list[str] = []
+    for idx, item in enumerate(constraints, start=1):
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or f"constraints[{idx}]")
+        raw_type = item.get("constraint_type") or item.get("type") or ""
+        constraint_type = (
+            normalize_constraint_type(raw_type) or str(raw_type).strip()
+        )
+        raw_target_type = item.get("target_type") or ""
+        target_type = (
+            normalize_constraint_target_type(raw_target_type)
+            or str(raw_target_type).strip().lower()
+        )
+        targets: list[str] = []
+        for raw in [item.get("target_code"), *(item.get("target_codes") or [])]:
+            value = str(raw or "").strip()
+            if value and value not in targets:
+                targets.append(value)
+        expression = str(item.get("expression") or "").strip()
+        try:
+            _validate_constraint_combination(
+                name, target_type, targets, constraint_type, expression,
+            )
+        except InvalidParameterError as exc:
+            errors.append(exc.message)
+    return errors
+
+
 def merge_schema_parts(parts: list[dict], tenant_id: str, knowledge_base_id: str) -> dict:
     """把若干「schema 形状 dict」（抽象投影在前 + 各 ds 行）合并成一份视图。
 
@@ -190,6 +475,8 @@ def _normalize_editor_status(raw: Optional[str]) -> str:
     value = (raw or "").strip().lower()
     if value == "deprecated":
         return "deprecated"
+    if value == "proposed":
+        return "proposed"
     if value in {"inactive", "disabled", "draft", "off"}:
         return "inactive"
     return "active"
@@ -507,6 +794,14 @@ class OntologyCompiler:
                     await self._set_cache(tenant_id, knowledge_base_id, existing.to_dict())
                     return result
 
+            hierarchy_errors = _validate_compiled_hierarchy(
+                list(compiled.get("entity_types") or []),
+            )
+            if hierarchy_errors:
+                raise InvalidParameterError(
+                    message=f"本体层级定义不合法: {hierarchy_errors[0]}",
+                    details={"errors": hierarchy_errors},
+                )
             cs = await repo.upsert_compiled_schema(
                 tenant_id=tenant_id,
                 knowledge_base_id=knowledge_base_id,
@@ -544,21 +839,51 @@ class OntologyCompiler:
         """把 compiled 写入结果同步到定义表；若定义层合并保留了内置对象 / extras
         而 compiled 行缺失（如模板不含 Skill/Action），重新投影一次保证运行态一致。
 
-        失败只告警，不回滚已提交 schema；返回更新后的 compiled（未更新返回 None）。
+        - 抽象 schema 接管时同步会返回 skipped：此时必须跳过重投影，不能拿旧定义表
+          覆盖刚落库的 compiled 行；
+        - 定义层校验/逆关系冲突属于需暴露的数据错误，向上抛出而不是吞掉；
+        - 其它同步失败只告警，不回滚已提交 schema；返回更新后的 compiled（未更新返回 None）。
         """
         try:
             from .ontology_definition_seed import sync_from_compiled_schema
 
-            await sync_from_compiled_schema(
+            sync_result = await sync_from_compiled_schema(
                 tenant_id, knowledge_base_id, compiled,
                 user_id=edited_by, delete_missing=True,
             )
-            return await self._reproject_if_definitions_diverged(
-                tenant_id, knowledge_base_id, compiled, edited_by=edited_by,
+        except (InvalidParameterError, ResourceConflictError):
+            logger.error(
+                "compiled schema 同步定义表校验失败 kb=%s", knowledge_base_id,
+                exc_info=True,
             )
+            raise
         except Exception as exc:  # noqa: BLE001 — 定义同步失败不阻断既有编译链路
             logger.warning(
                 "compiled schema 同步定义表失败 kb=%s: %s",
+                knowledge_base_id, exc,
+            )
+            return None
+
+        if isinstance(sync_result, dict) and sync_result.get("skipped"):
+            logger.info(
+                "compiled schema 同步定义表已跳过 kb=%s reason=%s",
+                knowledge_base_id, sync_result.get("skipped"),
+            )
+            return None
+
+        try:
+            return await self._reproject_if_definitions_diverged(
+                tenant_id, knowledge_base_id, compiled, edited_by=edited_by,
+            )
+        except (InvalidParameterError, ResourceConflictError):
+            logger.error(
+                "定义同步后重投影存在冲突 kb=%s", knowledge_base_id,
+                exc_info=True,
+            )
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "定义同步后重投影失败 kb=%s: %s",
                 knowledge_base_id, exc,
             )
             return None
@@ -602,10 +927,11 @@ class OntologyCompiler:
         )
 
         def _sig(data: dict) -> str:
+            normalized = _normalize_compare_schema(data)
             return _json.dumps({
-                "entity_types": data.get("entity_types") or [],
-                "relation_types": data.get("relation_types") or [],
-                "constraints": data.get("constraints") or [],
+                "entity_types": normalized.get("entity_types") or [],
+                "relation_types": normalized.get("relation_types") or [],
+                "constraints": normalized.get("constraints") or [],
             }, ensure_ascii=False, sort_keys=True, default=str)
 
         if _sig(projected) == _sig(compiled):
@@ -699,7 +1025,9 @@ class OntologyCompiler:
         if not schema or data_source_id is not None:
             # 数据源级那份是源映射，不是 KB 本体，不做层级展开。
             return schema
-        return await self._expand_schema(tenant_id, knowledge_base_id, schema)
+        return await self._expand_schema(
+            tenant_id, knowledge_base_id, schema, auto_compile=auto_compile,
+        )
 
     async def _get_compiled_schema_raw(
         self,
@@ -758,13 +1086,16 @@ class OntologyCompiler:
 
     async def _expand_schema(
         self, tenant_id: str, knowledge_base_id: str, schema: dict,
+        *, auto_compile: bool = True,
     ) -> dict:
         """T5：读时展开（属性/约束继承、端点扩展、过滤 deprecated）。"""
         from .ontology_reasoning.context import resolve_reasoning_context
         from .ontology_reasoning.expand_schema import expand_compiled_schema
         from .ontology_reasoning.view import build_reasoning_view
 
-        ctx = await resolve_reasoning_context(tenant_id, knowledge_base_id)
+        ctx = await resolve_reasoning_context(
+            tenant_id, knowledge_base_id, auto_compile=auto_compile,
+        )
         expanded = expand_compiled_schema(schema, build_reasoning_view(ctx))
         if isinstance(expanded, dict):
             # 落库的 prompt_schema 是保存时预计算的旧值；读时用展开结果重算，
@@ -1165,6 +1496,14 @@ class OntologyCompiler:
         没有可写的知识库级 schema」）——都不在热路径。
         """
         async with get_db_session() as session:
+            try:
+                info = await KnowledgeInfoRepository(session).get_required(
+                    knowledge_base_id, tenant_id,
+                )
+                if not bool(getattr(info, "structured_enabled", True)):
+                    return None
+            except Exception:  # noqa: BLE001 — 查询失败按原行为继续判断
+                pass
             row = await OntologyAbstractSchemaRepository(session).get_by_kb(tenant_id, knowledge_base_id)
         if row is None or row.status != "active":
             return None
@@ -1172,6 +1511,21 @@ class OntologyCompiler:
         if not schema or not (schema.get("entities") or []):
             return None
         entity_types, relation_types = abstract_to_compiled_types(schema)
+        # 运行态投影过滤 deprecated（展示/编辑路径仍由抽象 schema 原样保留）
+        deprecated_names = {
+            str(e.get("name")) for e in entity_types
+            if _normalize_editor_status(e.get("status")) == "deprecated"
+        }
+        entity_types = [
+            e for e in entity_types
+            if _normalize_editor_status(e.get("status")) != "deprecated"
+        ]
+        relation_types = [
+            r for r in relation_types
+            if _normalize_editor_status(r.get("status")) != "deprecated"
+            and r.get("source") not in deprecated_names
+            and r.get("target") not in deprecated_names
+        ]
         return {
             "tenant_id": tenant_id,
             "knowledge_base_id": knowledge_base_id,
@@ -1184,6 +1538,19 @@ class OntologyCompiler:
             "disambiguation": {"case_insensitive": True, "alias_merge": True},
             "prompt_schema": self._build_prompt_schema(entity_types, relation_types),
         }
+
+    async def _abstract_active_best_effort(
+        self, tenant_id: str, knowledge_base_id: str,
+    ) -> Optional[bool]:
+        """dry-run 预判抽象 schema 是否激活；读库失败时返回 None，由保存阶段兜底。"""
+        try:
+            return await self._abstract_projection(tenant_id, knowledge_base_id) is not None
+        except Exception as exc:  # noqa: BLE001 — 预判失败不阻断纯解析型 dry-run
+            logger.debug(
+                "YAML dry-run abstract precheck skipped kb=%s: %s",
+                knowledge_base_id, exc,
+            )
+            return None
 
     def prepare_generated_schema(
         self, entity_types: list[dict], relation_types: list[dict],
@@ -1202,6 +1569,235 @@ class OntologyCompiler:
         )
         return normalized_entities, normalized_relations, prompt_schema
 
+    async def _hierarchy_external_entities(
+        self, tenant_id: str, knowledge_base_id: str, data_source_id: str,
+    ) -> list[dict]:
+        """数据源级编译 schema 校验时可见的外部实体集合（KB 级 + 其他数据源）。"""
+        projected = await self._abstract_projection(tenant_id, knowledge_base_id)
+        async with get_db_session() as session:
+            rows = await OntologySchemaRepository(session).list_compiled_schemas(
+                tenant_id, knowledge_base_id,
+            )
+        # 与运行期 _get_merged_schema_raw 同口径排序：知识库级在前，数据源按 id 升序；
+        # 否则「先到先得」的合并结果会依赖数据库返回顺序。
+        rows.sort(key=lambda r: (r.data_source_id is not None, r.data_source_id or ""))
+        parts: list[dict] = []
+        if projected is not None:
+            parts.append(projected)
+            parts.extend(
+                row.to_dict() for row in rows
+                if row.data_source_id is not None
+                and str(row.data_source_id) != str(data_source_id)
+            )
+        else:
+            parts.extend(
+                row.to_dict() for row in rows
+                if str(row.data_source_id or "") != str(data_source_id)
+            )
+        if not parts:
+            return []
+        merged = merge_schema_parts(parts, tenant_id, knowledge_base_id)
+        return [item for item in (merged.get("entity_types") or []) if isinstance(item, dict)]
+
+    async def _merge_kb_schema_with_data_sources(
+        self,
+        tenant_id: str,
+        knowledge_base_id: str,
+        entity_types: list[dict],
+        relation_types: list[dict],
+        disambiguation: Optional[dict] = None,
+    ) -> dict:
+        """把一份 KB 级替换视图与既有数据源行按运行期规则合并成临时 schema。"""
+        async with get_db_session() as session:
+            rows = await OntologySchemaRepository(session).list_compiled_schemas(
+                tenant_id, knowledge_base_id,
+            )
+        ds_parts = sorted(
+            (
+                row.to_dict() for row in rows
+                if row.data_source_id is not None
+            ),
+            key=lambda part: str(part.get("data_source_id") or ""),
+        )
+        kb_part = {
+            "tenant_id": tenant_id,
+            "knowledge_base_id": knowledge_base_id,
+            "data_source_id": None,
+            "schema_version": 1,
+            "entity_types": entity_types,
+            "relation_types": relation_types,
+            "constraints": [],
+            "disambiguation": disambiguation or {
+                "case_insensitive": True, "alias_merge": True,
+            },
+        }
+        return merge_schema_parts(
+            [kb_part, *ds_parts], tenant_id, knowledge_base_id,
+        )
+
+    async def _yaml_axiom_schema_override(
+        self,
+        tenant_id: str,
+        knowledge_base_id: str,
+        entity_types: list[dict],
+        relation_types: list[dict],
+        disambiguation: Optional[dict] = None,
+    ) -> dict:
+        """模拟 YAML 落库后的合并视图，供公理/规则预演与运行期判定保持同源。
+
+        保存 KB 级 schema 后会立即同步定义表并重投影：YAML 未声明的别名/逆关系/
+        物理名按定义层保留，内置 Skill/Action 始终补种，随后再并入既有数据源行。
+        """
+        del disambiguation  # 保存沿用当前 KB 行既有 disambiguation，不使用 YAML 顶层字段
+        async with get_db_session() as session:
+            rows = await OntologySchemaRepository(session).list_compiled_schemas(
+                tenant_id, knowledge_base_id,
+            )
+        row_dicts = [row.to_dict() for row in rows]
+        kb_row = next(
+            (item for item in row_dicts if item.get("data_source_id") is None),
+            None,
+        )
+        old_entities = {
+            str(ent.get("name") or "").strip().lower(): ent
+            for ent in (kb_row or {}).get("entity_types") or []
+            if isinstance(ent, dict) and str(ent.get("name") or "").strip()
+        }
+        old_relations = {
+            str(rel.get("name") or "").strip().lower(): rel
+            for rel in (kb_row or {}).get("relation_types") or []
+            if isinstance(rel, dict) and str(rel.get("name") or "").strip()
+        }
+
+        merged_entities: list[dict] = []
+        entity_positions: dict[str, int] = {}
+        for raw_entity in entity_types:
+            if not isinstance(raw_entity, dict):
+                continue
+            item = dict(raw_entity)
+            name = str(item.get("name") or "").strip()
+            old = old_entities.get(name.lower()) if name else None
+            if old:
+                for key in ("aliases", "extraction_skills", "coverage",
+                            "requirement"):
+                    if key in old and (
+                        key not in item
+                        or (key == "extraction_skills" and item.get(key) is None)
+                    ):
+                        item[key] = old[key]
+                old_attrs = {
+                    str(attr.get("name") or "").strip().lower(): attr
+                    for attr in old.get("attributes") or []
+                    if isinstance(attr, dict)
+                }
+                attrs = []
+                for raw_attr in item.get("attributes") or []:
+                    if not isinstance(raw_attr, dict):
+                        continue
+                    attr_item = dict(raw_attr)
+                    old_attr = old_attrs.get(str(attr_item.get("name") or "").strip().lower())
+                    if old_attr:
+                        for key in ("physical_name", "role", "unit", "grain",
+                                    "semantic_sources", "semantic_conflicts"):
+                            if key not in attr_item and key in old_attr:
+                                attr_item[key] = old_attr[key]
+                    attrs.append(attr_item)
+                item["attributes"] = attrs
+            if name:
+                entity_positions[name.lower()] = len(merged_entities)
+            merged_entities.append(item)
+
+        # 内置 Skill / Action 在定义同步后始终存在；补默认属性，并保留内置对象上
+        # 未被 YAML 声明的存量自定义属性与扩展字段。
+        try:
+            from .ontology_definition_seed import BUILTIN_SPECS
+        except Exception:  # pragma: no cover — 防御性回退
+            BUILTIN_SPECS = []
+        for spec in BUILTIN_SPECS:
+            code = str(spec.get("code") or "").strip()
+            if not code:
+                continue
+            old = old_entities.get(code.lower())
+            default_attrs = [
+                {
+                    "name": attr["code"],
+                    "display_name": attr.get("name") or attr["code"],
+                    "description": attr.get("description") or "",
+                    "type": attr.get("data_type") or "string",
+                    "required": bool(attr.get("required", False)),
+                    "is_primary_key": False,
+                }
+                for attr in (spec.get("attributes") or [])
+                if isinstance(attr, dict) and attr.get("code")
+            ]
+            position = entity_positions.get(code.lower())
+            if position is None:
+                if old:
+                    item = dict(old)
+                else:
+                    item = {
+                        "name": code,
+                        "display_name": spec.get("name") or code,
+                        "description": "",
+                        "status": "active",
+                        "aliases": list(spec.get("aliases") or []),
+                        "extraction_skills": spec.get("extraction_skills"),
+                        "attributes": [],
+                    }
+            else:
+                item = dict(merged_entities[position])
+            if not item.get("aliases"):
+                item["aliases"] = list(spec.get("aliases") or [])
+            if not item.get("extraction_skills"):
+                item["extraction_skills"] = spec.get("extraction_skills")
+            attrs = [dict(attr) for attr in (item.get("attributes") or [])
+                     if isinstance(attr, dict)]
+            seen_attr_names = {
+                str(attr.get("name") or "").strip().lower() for attr in attrs
+            }
+            if old:
+                for old_attr in old.get("attributes") or []:
+                    if not isinstance(old_attr, dict):
+                        continue
+                    key = str(old_attr.get("name") or "").strip().lower()
+                    if key and key not in seen_attr_names:
+                        attrs.append(dict(old_attr))
+                        seen_attr_names.add(key)
+            for attr in default_attrs:
+                key = str(attr["name"]).strip().lower()
+                if key not in seen_attr_names:
+                    attrs.append(attr)
+                    seen_attr_names.add(key)
+            item["attributes"] = attrs
+            if position is None:
+                entity_positions[code.lower()] = len(merged_entities)
+                merged_entities.append(item)
+            else:
+                merged_entities[position] = item
+
+        merged_relations: list[dict] = []
+        for raw_relation in relation_types:
+            if not isinstance(raw_relation, dict):
+                continue
+            item = dict(raw_relation)
+            name = str(item.get("name") or "").strip()
+            old = old_relations.get(name.lower()) if name else None
+            if old:
+                for key in ("aliases", "inverse_of", "source_column",
+                            "target_column", "origin"):
+                    if key not in item and key in old:
+                        item[key] = old[key]
+            merged_relations.append(item)
+
+        effective_disambiguation = (
+            (kb_row or {}).get("disambiguation")
+            or {"case_insensitive": True, "alias_merge": True}
+        )
+        return await self._merge_kb_schema_with_data_sources(
+            tenant_id, knowledge_base_id,
+            merged_entities, merged_relations, effective_disambiguation,
+        )
+
     async def save_compiled_schema(
         self,
         tenant_id: str,
@@ -1214,6 +1810,7 @@ class OntologyCompiler:
         data_source_id: Optional[str] = None,
         _mirror_from_abstract: bool = False,
         _carry_enabled: bool = True,
+        snapshot_source: str = "manual",
     ) -> dict:
         """保存某一份编译 schema。
 
@@ -1258,12 +1855,33 @@ class OntologyCompiler:
         if constraints is not None:
             constraints = _strip_derived_constraints(constraints)
         normalized_entities = self._normalize_entity_types(entity_types)
-        # 固化抽取工具的不可变身份（解析不到保持原样，兼容期）
+        normalized_relations = self._normalize_relation_types(relation_types, normalized_entities)
+        has_parent_refs = any(
+            any(bool(attr.get("parent_attributes"))
+                for attr in entity.get("attributes") or []
+                if isinstance(attr, dict))
+            for entity in normalized_entities
+        )
+        external_entities = (
+            await self._hierarchy_external_entities(
+                tenant_id, knowledge_base_id, str(data_source_id),
+            )
+            if data_source_id is not None and has_parent_refs else None
+        )
+        hierarchy_errors = _validate_compiled_hierarchy(
+            normalized_entities, external_entities=external_entities,
+        )
+        if hierarchy_errors:
+            raise InvalidParameterError(
+                message=f"本体层级定义不合法: {hierarchy_errors[0]}",
+                details={"errors": hierarchy_errors},
+            )
+        # 固化抽取工具的不可变身份（解析不到保持原样，兼容期）；放在结构校验之后，
+        # 避免无效 schema 失败前仍写入 kb_tool_ref 等副作用。
         try:
             await _freeze_extraction_targets(tenant_id, knowledge_base_id, normalized_entities)
         except Exception:  # noqa: BLE001
             pass
-        normalized_relations = self._normalize_relation_types(relation_types, normalized_entities)
         edited_at = datetime.now(timezone.utc)
 
         async with get_db_session() as session:
@@ -1281,7 +1899,10 @@ class OntologyCompiler:
 
             # 约束三态：None=保留现有（顺带清理历史 stub）；[]=清空；非空=替换（校验目标存在性）
             if constraints is None:
-                final_constraints = self._strip_legacy_stub(current.constraints if current else [])
+                final_constraints = self._filter_constraints_for_schema(
+                    self._strip_legacy_stub(current.constraints if current else []),
+                    normalized_entities, normalized_relations,
+                )
             else:
                 # 跨层防护（P1-4）：旧客户端（如画布）会把约束重建成不含
                 # `enabled` 的固定 7 键对象；归一化的 fail-open 会把它当启用，
@@ -1345,6 +1966,10 @@ class OntologyCompiler:
                 edited_by=edited_by,
                 expected_version=expected_schema_version,
             )
+            await self._record_compiled_schema_history(
+                session, tenant_id, knowledge_base_id, data_source_id,
+                compiled, saved_by=edited_by, source=snapshot_source,
+            )
             await session.commit()
 
         await self._set_cache(tenant_id, knowledge_base_id, compiled.to_dict(), data_source_id)
@@ -1365,6 +1990,183 @@ class OntologyCompiler:
             await project_source_best_effort(
                 tenant_id, knowledge_base_id, str(data_source_id))
         return synced_compiled or compiled.to_dict()
+
+    async def _record_compiled_schema_history(
+        self,
+        session,
+        tenant_id: str,
+        knowledge_base_id: str,
+        data_source_id: Optional[str],
+        compiled,
+        *,
+        saved_by: Optional[str] = None,
+        source: str = "manual",
+    ) -> None:
+        """记录编译 schema 保存快照（同事务 SAVEPOINT，失败不影响主保存）。"""
+        from sqlalchemy import delete, select
+
+        from ..models.ontology_schema import CompiledSchemaSaveHistory
+
+        snapshot = {
+            "entity_types": getattr(compiled, "entity_types", None) or [],
+            "relation_types": getattr(compiled, "relation_types", None) or [],
+            "constraints": getattr(compiled, "constraints", None) or [],
+            "disambiguation": getattr(compiled, "disambiguation", None) or {},
+            "prompt_schema": getattr(compiled, "prompt_schema", None) or {},
+            "source_type": getattr(compiled, "source_type", None),
+            "schema_version": getattr(compiled, "schema_version", None),
+            "data_source_id": data_source_id,
+        }
+        try:
+            async def _write():
+                session.add(CompiledSchemaSaveHistory(
+                    id=uuid.uuid4().hex,
+                    tenant_id=tenant_id,
+                    knowledge_base_id=knowledge_base_id,
+                    data_source_id=data_source_id,
+                    schema_version=int(compiled.schema_version or 0),
+                    snapshot=snapshot,
+                    saved_by=saved_by or None,
+                    source=source,
+                ))
+                await session.flush()
+                stmt = select(CompiledSchemaSaveHistory.id).where(
+                    CompiledSchemaSaveHistory.tenant_id == tenant_id,
+                    CompiledSchemaSaveHistory.knowledge_base_id == knowledge_base_id,
+                )
+                if data_source_id is None:
+                    stmt = stmt.where(CompiledSchemaSaveHistory.data_source_id.is_(None))
+                else:
+                    stmt = stmt.where(CompiledSchemaSaveHistory.data_source_id == data_source_id)
+                rows = (await session.execute(
+                    stmt.order_by(
+                        CompiledSchemaSaveHistory.created_at.desc(),
+                        CompiledSchemaSaveHistory.id.desc(),
+                    )
+                )).scalars().all()
+                stale = list(rows[20:])
+                if stale:
+                    await session.execute(
+                        delete(CompiledSchemaSaveHistory).where(
+                            CompiledSchemaSaveHistory.id.in_(stale)
+                        )
+                    )
+            if hasattr(session, "begin_nested"):
+                async with session.begin_nested():
+                    await _write()
+            else:
+                await _write()
+        except Exception as exc:  # noqa: BLE001 — 历史记录失败不阻断保存
+            logger.warning(
+                "编译 schema 历史记录失败 kb=%s v=%s err=%s",
+                knowledge_base_id, getattr(compiled, "schema_version", None), exc,
+            )
+
+    @staticmethod
+    def _compiled_snapshot_meta(row) -> dict:
+        snapshot = row.snapshot if isinstance(row.snapshot, dict) else {}
+        return {
+            "id": row.id,
+            "knowledge_base_id": row.knowledge_base_id,
+            "data_source_id": row.data_source_id,
+            "schema_version": row.schema_version,
+            "saved_by": row.saved_by,
+            "source": row.source,
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+            "entity_count": len(snapshot.get("entity_types") or []),
+            "relation_count": len(snapshot.get("relation_types") or []),
+            "constraint_count": len(snapshot.get("constraints") or []),
+        }
+
+    async def list_compiled_schema_snapshots(
+        self,
+        tenant_id: str,
+        knowledge_base_id: str,
+        data_source_id: Optional[str] = None,
+        limit: int = 20,
+    ) -> dict:
+        from sqlalchemy import func, select
+
+        from ..models.ontology_schema import CompiledSchemaSaveHistory
+
+        tenant_id = require_tenant(tenant_id)
+        limit_value = max(1, min(int(limit or 20), 50))
+        async with get_db_session() as session:
+            base = select(CompiledSchemaSaveHistory).where(
+                CompiledSchemaSaveHistory.tenant_id == tenant_id,
+                CompiledSchemaSaveHistory.knowledge_base_id == knowledge_base_id,
+            )
+            count_stmt = select(func.count()).select_from(CompiledSchemaSaveHistory).where(
+                CompiledSchemaSaveHistory.tenant_id == tenant_id,
+                CompiledSchemaSaveHistory.knowledge_base_id == knowledge_base_id,
+            )
+            if data_source_id is None:
+                base = base.where(CompiledSchemaSaveHistory.data_source_id.is_(None))
+                count_stmt = count_stmt.where(CompiledSchemaSaveHistory.data_source_id.is_(None))
+            else:
+                base = base.where(CompiledSchemaSaveHistory.data_source_id == data_source_id)
+                count_stmt = count_stmt.where(CompiledSchemaSaveHistory.data_source_id == data_source_id)
+            total = await session.scalar(count_stmt)
+            rows = (await session.execute(
+                base.order_by(
+                    CompiledSchemaSaveHistory.created_at.desc(),
+                    CompiledSchemaSaveHistory.id.desc(),
+                ).limit(limit_value)
+            )).scalars().all()
+        return {
+            "items": [self._compiled_snapshot_meta(row) for row in rows],
+            "total": int(total or 0),
+        }
+
+    async def get_compiled_schema_snapshot(
+        self,
+        tenant_id: str,
+        knowledge_base_id: str,
+        snapshot_id: str,
+    ) -> dict:
+        from sqlalchemy import select
+
+        from ..models.ontology_schema import CompiledSchemaSaveHistory
+
+        tenant_id = require_tenant(tenant_id)
+        async with get_db_session() as session:
+            row = (await session.execute(
+                select(CompiledSchemaSaveHistory).where(
+                    CompiledSchemaSaveHistory.id == snapshot_id,
+                    CompiledSchemaSaveHistory.tenant_id == tenant_id,
+                    CompiledSchemaSaveHistory.knowledge_base_id == knowledge_base_id,
+                )
+            )).scalar_one_or_none()
+        if row is None:
+            raise ResourceNotFoundError(message="编译 schema 历史快照不存在")
+        return {**self._compiled_snapshot_meta(row), "snapshot": row.snapshot or {}}
+
+    async def restore_compiled_schema_snapshot(
+        self,
+        tenant_id: str,
+        knowledge_base_id: str,
+        snapshot_id: str,
+        expected_schema_version: int,
+        *,
+        edited_by: Optional[str] = None,
+    ) -> dict:
+        detail = await self.get_compiled_schema_snapshot(
+            tenant_id, knowledge_base_id, snapshot_id,
+        )
+        snapshot = detail.get("snapshot") or {}
+        result = await self.save_compiled_schema(
+            tenant_id=tenant_id,
+            knowledge_base_id=knowledge_base_id,
+            entity_types=snapshot.get("entity_types") or [],
+            relation_types=snapshot.get("relation_types") or [],
+            edited_by=edited_by,
+            constraints=snapshot.get("constraints") if "constraints" in snapshot else None,
+            expected_schema_version=expected_schema_version,
+            data_source_id=detail.get("data_source_id"),
+            _carry_enabled=False,
+            snapshot_source="restore",
+        )
+        return {**result, "restored_from_snapshot_id": snapshot_id}
 
     async def mirror_from_abstract(
         self,
@@ -1428,27 +2230,129 @@ class OntologyCompiler:
                 tenant_id, knowledge_base_id, data_source_id, evidence,
             )
 
+    async def _load_export_axioms(
+        self, tenant_id: str, knowledge_base_id: str, warnings: list[str],
+    ) -> list[dict]:
+        """读取导出的公理条目；公理表不可用时不阻断 schema 导出。"""
+        from ..repository.ontology_axiom_repository import OntologyAxiomRepository
+        from .ontology_reasoning.axiom_yaml import axiom_to_export_dict
+
+        try:
+            async with get_db_session() as session:
+                axiom_rows = await OntologyAxiomRepository(session).list_by_kb(
+                    tenant_id, knowledge_base_id, limit=10_000,
+                )
+            return [axiom_to_export_dict(row.to_dict()) for row in axiom_rows]
+        except Exception as exc:  # noqa: BLE001 — 公理表读取失败不阻断 schema 导出
+            logger.warning(
+                "Compiled YAML export: axiom table unavailable kb=%s err=%s",
+                knowledge_base_id, exc,
+            )
+            warnings.append("公理表读取失败，导出文件不含 axioms 段")
+            return []
+
+    async def _export_compiled_schema_v3(
+        self, knowledge_base_id: str, tenant_id: str, profile: str,
+    ) -> dict:
+        from jonex_core.common.ontology_exchange_v3 import (
+            dump_exchange_v3, exchange_fingerprint,
+        )
+        from .ontology_exchange_adapter import build_exchange_v3_package
+
+        if profile != "release":
+            raise InvalidParameterError(
+                message=translate(
+                    "err.ontology.exchange_profile_unsupported",
+                    params={"profile": profile},
+                    fallback="当前阶段仅支持 release 交换包，archive 容器尚未实现",
+                )
+            )
+
+        schema = await self.get_compiled_schema(
+            tenant_id, knowledge_base_id, auto_compile=False,
+        )
+        if not schema:
+            raise ResourceNotFoundError(
+                message=translate(
+                    "err.ontology.compiled_schema_not_found",
+                    fallback=f"知识库 {knowledge_base_id} 的编译 schema 不存在，请先绑定模板或初始化 schema",
+                ),
+            )
+        warnings: list[str] = []
+        schema = dict(schema)
+        schema["entity_types"] = _strip_derived_entity_types(
+            schema.get("entity_types") or [],
+        )
+        schema["relation_types"] = _strip_derived_relation_types(
+            schema.get("relation_types") or [],
+        )
+        schema["constraints"] = _strip_derived_constraints(
+            schema.get("constraints") or [],
+        )
+        axioms = await self._load_export_axioms(
+            tenant_id, knowledge_base_id, warnings,
+        )
+        built = build_exchange_v3_package(
+            knowledge_base_id, tenant_id, schema, axioms, warnings,
+        )
+        filename = f"{knowledge_base_id}_ontology_schema.yaml"
+        base = {
+            "filename": filename,
+            "warnings": built["warnings"],
+            "lossless": False,
+            "excluded_items": list(built["excluded_items"]),
+            "preserved_extensions": list(built["preserved_extensions"]),
+            "blocking_unsupported_sections": [],
+            "identity_mappings": [],
+            "profile": "release",
+            "format_version": 3,
+        }
+        if built["identity_migration_required"]:
+            base.update({
+                "yaml_text": None,
+                "identity_migration_required": True,
+                "missing_identity": list(built["missing_identity"]),
+            })
+            base["warnings"].append(
+                "存在缺少稳定身份的条目，请先执行 migrate_compiled_schema_identity"
+            )
+            return base
+        pkg = built["pkg"]
+        base.update({
+            "yaml_text": dump_exchange_v3(pkg),
+            "identity_migration_required": False,
+            "schema_fingerprint": exchange_fingerprint(pkg),
+        })
+        return base
+
     async def export_compiled_schema_yaml(
         self,
         knowledge_base_id: str,
         tenant_id: str,
+        *,
+        profile: Optional[str] = None,
+        format_version: int = 3,
     ) -> dict:
         """[jonex] Export compiled schema as YAML text.
 
-        Reads the current compiled schema from DB, maps entity_types/relation_types/constraints
-        to ontology_yaml data structures, strips internal tracking fields
-        (source_object_id, source_attribute_id, source_relation_id), and serializes to YAML.
-
-        Returns:
-            dict with keys: filename, yaml_text, warnings
+        ``profile`` 为 None 时保持 legacy v1 导出行为；传入 ``profile="release"``
+        走 v3 交换包（阶段一仅支持 release，archive 显式拒绝）。
         """
+        tenant_id = require_tenant(tenant_id)
+        if profile is not None:
+            if format_version != 3:
+                raise InvalidParameterError(
+                    message="v3 交换包仅支持 format_version=3",
+                )
+            return await self._export_compiled_schema_v3(
+                knowledge_base_id, tenant_id, profile,
+            )
+
         from jonex_core.common.ontology_yaml import (
             dump_yaml, OntologyYamlDocument, YamlAttribute,
             YamlConstraint, YamlEntity, YamlRelation, to_yaml_attr_type,
             ONTOLOGY_YAML_FORMAT_VERSION,
         )
-
-        tenant_id = require_tenant(tenant_id)
 
         # 读展开视图后立即剥离派生字段：导出只导出声明，同时保留
         # `get_compiled_schema` 的可替换点（测试/适配层会 monkeypatch 它）。
@@ -1496,17 +2400,40 @@ class OntologyCompiler:
                     type=yaml_type,
                     required=bool(attr.get("required", False)),
                     is_primary_key=bool(attr.get("is_primary_key", False)),
+                    parent_attributes=(
+                        list(attr.get("parent_attributes") or []) or None
+                    ),
+                    enum_values=(
+                        list(attr.get("enum_values") or attr.get("values") or []) or None
+                    ),
+                    physical_name=attr.get("physical_name"),
+                    role=attr.get("role"),
+                    unit=attr.get("unit"),
+                    grain=attr.get("grain"),
+                    semantic_sources=(
+                        dict(attr["semantic_sources"])
+                        if isinstance(attr.get("semantic_sources"), dict) else None
+                    ),
+                    semantic_conflicts=(
+                        dict(attr["semantic_conflicts"])
+                        if isinstance(attr.get("semantic_conflicts"), dict) else None
+                    ),
                 ))
             entities.append(YamlEntity(
                 name=et["name"],
                 display_name=et.get("display_name"),
                 description=et.get("description"),
                 aliases=et.get("aliases", []),
+                aliases_declared=("aliases" in et),
                 attributes=attrs,
                 # TBox 构建技能声明：漏传会让「导出 → 导入」往返清空库里的技能链
                 extraction_skills=et.get("extraction_skills") or None,
                 # T3：deprecated/inactive 需要在导出里保留
                 status=et.get("status") or None,
+                requirement=(str(et.get("requirement") or "").strip() or None),
+                coverage=(
+                    dict(et["coverage"]) if isinstance(et.get("coverage"), dict) else None
+                ),
             ))
 
         # [jonex] Map relation_types → YamlRelation, strip source_relation_id
@@ -1519,12 +2446,16 @@ class OntologyCompiler:
                 display_name=rt.get("display_name"),
                 description=rt.get("description"),
                 aliases=rt.get("aliases", []),
+                aliases_declared=("aliases" in rt),
                 cardinality=rt.get("cardinality", "custom"),
                 inverse_of=rt.get("inverse_of") or None,
                 source_types=list(rt.get("source_types") or []),
                 target_types=list(rt.get("target_types") or []),
                 # T3：关系状态同上
                 status=rt.get("status") or None,
+                source_column=rt.get("source_column") or None,
+                target_column=rt.get("target_column") or None,
+                origin=rt.get("origin") or None,
             ))
 
         # [jonex] Map constraints → YamlConstraint, decompose target_code.
@@ -1549,8 +2480,16 @@ class OntologyCompiler:
             else:
                 continue  # unknown target_type, skip
 
+            all_targets: list[str] = []
+            for raw_target in [target_code, *(ct.get("target_codes") or [])]:
+                value = str(raw_target or "").strip()
+                if value and value not in all_targets:
+                    all_targets.append(value)
+            raw_type = str(ct.get("constraint_type") or "custom").strip()
+            yaml_type = _LEGACY_YAML_CONSTRAINT_TYPE_MAP.get(raw_type.lower(), raw_type)
             constraints.append(YamlConstraint(
-                type=ct.get("constraint_type", "custom"),
+                type=yaml_type,
+                name=ct.get("name") or None,
                 entity=entity,
                 attribute=attribute,
                 relation=relation,
@@ -1558,28 +2497,16 @@ class OntologyCompiler:
                 suggestion=ct.get("suggestion"),
                 # T3/D12：把编译 schema 的约束启停带进 YAML。
                 enabled=ct.get("enabled") if "enabled" in ct else None,
+                targets=all_targets if len(all_targets) > 1 else None,
             ))
 
         disambiguation = schema.get("disambiguation") or {"case_insensitive": True, "alias_merge": True}
         domain = schema.get("template_domain_id") or schema.get("source_type") or "default"
 
         # T4：编译 YAML 带上公理表（只导出声明；派生字段不落 YAML）。
-        from ..repository.ontology_axiom_repository import OntologyAxiomRepository
-        from .ontology_reasoning.axiom_yaml import axiom_to_export_dict
-
-        axioms: list[dict] = []
-        try:
-            async with get_db_session() as session:
-                axiom_rows = await OntologyAxiomRepository(session).list_by_kb(
-                    tenant_id, knowledge_base_id, limit=10_000,
-                )
-            axioms = [axiom_to_export_dict(row.to_dict()) for row in axiom_rows]
-        except Exception as exc:  # noqa: BLE001 — 公理表读取失败不阻断 schema 导出
-            logger.warning(
-                "Compiled YAML export: axiom table unavailable kb=%s err=%s",
-                knowledge_base_id, exc,
-            )
-            warnings.append("公理表读取失败，导出文件不含 axioms 段")
+        axioms = await self._load_export_axioms(
+            tenant_id, knowledge_base_id, warnings,
+        )
 
         doc = OntologyYamlDocument(
             # YAML 格式版本固定为 1；schema["schema_version"] 是乐观锁版本（每次编辑自增），
@@ -1609,6 +2536,8 @@ class OntologyCompiler:
         yaml_text: str,
         expected_schema_version: int,
         dry_run: bool = True,
+        *,
+        snapshot_source: str = "yaml_import",
     ) -> dict:
         """[jonex] Import compiled schema from YAML text.
 
@@ -1622,6 +2551,18 @@ class OntologyCompiler:
 
         tenant_id = require_tenant(tenant_id)
 
+        import yaml as _yaml_parser
+        raw_yaml = _yaml_parser.safe_load(yaml_text)
+        if isinstance(raw_yaml, dict) and (
+            raw_yaml.get("format") == "jonex-ontology-exchange"
+            or raw_yaml.get("version") == 3
+        ):
+            return await self._import_compiled_schema_v3(
+                knowledge_base_id, tenant_id, raw_yaml,
+                expected_schema_version, dry_run,
+                snapshot_source=snapshot_source,
+            )
+
         # 1. Parse YAML
         doc, validation = parse_yaml(yaml_text)
         if doc is None:
@@ -1630,6 +2571,11 @@ class OntologyCompiler:
                 "summary": None,
                 "warnings": validation.warnings,
                 "errors": validation.errors,
+                "lossless": False,
+                "excluded_items": [],
+                "preserved_extensions": [],
+                "blocking_unsupported_sections": [],
+                "identity_mappings": [],
             }
 
         warnings = list(validation.warnings)
@@ -1637,8 +2583,6 @@ class OntologyCompiler:
 
         # [jonex] Check raw YAML for constraints key presence (distinguishes
         # "no constraints section" → keep existing vs "empty constraints" → clear)
-        import yaml as _yaml_parser
-        raw_yaml = _yaml_parser.safe_load(yaml_text)
         has_constraints_key = isinstance(raw_yaml, dict) and "constraints" in raw_yaml
 
         # [jonex] Build entity index for constraint target_label resolution
@@ -1654,7 +2598,7 @@ class OntologyCompiler:
         for ye in doc.entity_types:
             attrs = []
             for ya in ye.attributes:
-                attrs.append({
+                attr_item = {
                     "name": ya.name,
                     "display_name": ya.display_name or ya.name,
                     "description": ya.description or "",
@@ -1662,57 +2606,85 @@ class OntologyCompiler:
                     "required": ya.required,
                     "is_primary_key": ya.is_primary_key,
                     "source_attribute_id": None,  # [jonex] strip tracking field
-                })
-            entity_types.append({
+                }
+                # 只在 YAML 显式声明时下传：旧文件缺键时由定义同步保留库内既有配置。
+                if ya.parent_attributes is not None:
+                    attr_item["parent_attributes"] = list(ya.parent_attributes)
+                if ya.enum_values is not None:
+                    attr_item["enum_values"] = list(ya.enum_values)
+                raw_attr = ya.raw if isinstance(ya.raw, dict) else {}
+                for key in ("physical_name", "role", "unit", "grain"):
+                    if key in raw_attr:
+                        attr_item[key] = getattr(ya, key, None) or ""
+                for key in ("semantic_sources", "semantic_conflicts"):
+                    value = getattr(ya, key, None)
+                    if key in raw_attr and isinstance(value, dict):
+                        attr_item[key] = dict(value)
+                attrs.append(attr_item)
+            entity_item = {
                 "name": ye.name,
                 "display_name": ye.display_name or ye.name,
                 "description": ye.description or "",
-                "requirement": "",  # [jonex] default
+                **({"requirement": ye.requirement or ""}
+                   if ye.requirement is not None else {}),
                 "status": ye.status or "active",  # T3：保留 YAML 显式状态
-                "aliases": ye.aliases,
+                **({"aliases": list(ye.aliases)} if ye.aliases_declared else {}),
                 "source_object_id": None,  # [jonex] strip tracking field
                 "attributes": attrs,
                 # 整份交给 save_compiled_schema 落库：不带就会把库里已有的技能链清空
                 "extraction_skills": ye.extraction_skills,
-            })
+            }
+            if isinstance(ye.coverage, dict) and ye.coverage:
+                entity_item["coverage"] = dict(ye.coverage)
+            entity_types.append(entity_item)
 
         # 3. Convert relations
         relation_types: list[dict] = []
         for yr in doc.relation_types:
-            relation_types.append({
+            relation_item = {
                 "name": yr.name,
                 "display_name": yr.display_name or yr.name,
                 "description": yr.description or "",
                 "status": yr.status or "active",  # T3：保留 YAML 显式状态
-                "aliases": yr.aliases,
+                **({"aliases": list(yr.aliases)} if yr.aliases_declared else {}),
                 "source": yr.source,
                 "target": yr.target,
                 "source_relation_id": None,  # [jonex] strip tracking field
                 "cardinality": yr.cardinality,
-                # ⚠️ 必须显式写进来。`parse_yaml` 已把 inverse_of 解析到
-                # `yr.inverse_of`，但这里若不带上，下游 `_normalize_relation_types`
-                # 的 `item.get("inverse_of")` 只会读到 None——
-                # 于是导入的 TBox 里每条关系的 inverse_of 都成 null，
-                # 检索侧 `_build_inverse_map` 建出空映射，inverse 语义翻译静默失效。
-                # （`_normalize_relation_types` 本身就带 inverse_of 的互指校验，
-                #  说明这个键是它预期收到的——只是导入这条路上漏传了。）
-                "inverse_of": yr.inverse_of,
-                # 同上：inverse_of / 多态端点不带就会在落库时被清空
-                "inverse_of": yr.inverse_of,
                 "source_types": list(yr.source_types or []),
                 "target_types": list(yr.target_types or []),
-            })
+            }
+            # 只有 YAML 显式声明 inverse_of（含显式 null/空串）才传键，未声明时
+            # 下游同步会保留定义表已有逆关系配置。
+            if yr.inverse_of_declared:
+                relation_item["inverse_of"] = yr.inverse_of
+            for key in ("source_column", "target_column", "origin"):
+                value = getattr(yr, key, None)
+                if value:
+                    relation_item[key] = value
+            relation_types.append(relation_item)
 
         # 4. Convert constraints
         constraints: list[dict] = []
+        entity_codes_for_constraint = {ye.name for ye in doc.entity_types}
+        relation_codes_for_constraint = {yr.name for yr in doc.relation_types}
         for yc in doc.constraints:
-            target_type, target_code = _yaml_constraint_target(yc)
+            target_type, target_code = _yaml_constraint_target(
+                yc,
+                entity_codes=entity_codes_for_constraint,
+                relation_codes=relation_codes_for_constraint,
+            )
             if not target_type or not target_code:
                 warnings.append(f"跳过无法解析 target 的约束: type={yc.type}")
                 continue
             target_label = _resolve_constraint_label(yc, entity_index, target_type, target_code)
-            constraint_name = _derive_constraint_name(yc, target_code)
-            constraints.append({
+            constraint_name = (yc.name or "").strip() or _derive_constraint_name(yc, target_code)
+            all_targets = [target_code]
+            for raw_target in (yc.targets or []):
+                value = str(raw_target or "").strip()
+                if value and value not in all_targets:
+                    all_targets.append(value)
+            constraint_item = {
                 "name": constraint_name,
                 "target_type": target_type,
                 "target_code": target_code,
@@ -1723,10 +2695,37 @@ class OntologyCompiler:
                 # T3/D12：YAML 缺键 = 启用。显式写 true，避免 save 的
                 # `_carry_over_constraint_enabled` 把同名的历史停用状态带回来。
                 "enabled": yc.enabled is not False,
-            })
+            }
+            if len(all_targets) > 1:
+                constraint_item["target_codes"] = all_targets
+            constraints.append(constraint_item)
 
         # [jonex] Constraint handling: no section → keep existing; section present → replace
         final_constraints: Optional[list[dict]] = constraints if has_constraints_key else None
+
+        # 解析错误/层级不变量/约束组合在 dry-run 也暴露，正式导入前统一阻断。
+        preview_entities: list[dict] = []
+        preview_relations: list[dict] = []
+        preview_constraints: list[dict] = []
+        if not errors:
+            try:
+                preview_entities = self._normalize_entity_types(entity_types)
+                preview_relations = self._normalize_relation_types(
+                    relation_types, preview_entities,
+                )
+                if final_constraints is not None:
+                    preview_constraints = self._normalize_constraints(
+                        final_constraints, preview_entities, preview_relations,
+                    )
+                errors.extend(_validate_compiled_hierarchy(preview_entities))
+                errors.extend(_validate_compiled_constraints(preview_constraints))
+            except InvalidParameterError as exc:
+                errors.append(exc.message)
+        if errors and not dry_run:
+            raise InvalidParameterError(
+                message="YAML 校验失败，未导入",
+                details={"errors": errors},
+            )
 
         # Build summary
         if final_constraints is None:
@@ -1738,6 +2737,9 @@ class OntologyCompiler:
 
         summary = {
             "entity_types_count": len(entity_types),
+            "attributes_count": sum(
+                len(e.get("attributes") or []) for e in entity_types
+            ),
             "relation_types_count": len(relation_types),
             "constraints_count": len(constraints),
             "constraints_mode": constraint_mode,
@@ -1747,11 +2749,31 @@ class OntologyCompiler:
         }
 
         # T4：编译 YAML 顶层 axioms 段 → 公理表（复用同一套校验/合并语义）。
-        axiom_override = {
-            "entity_types": entity_types,
-            "relation_types": relation_types,
-            "disambiguation": doc.disambiguation,
-        }
+        # 预演必须基于与运行期一致的合并视图（新 YAML KB 行 + 既有数据源行），
+        # 不能只看 YAML 自身，否则多数据源 KB 上的引用会被误判/漏判。
+        axiom_override: Optional[dict] = None
+        abstract_active = False
+        if dry_run and not errors:
+            state = await self._abstract_active_best_effort(tenant_id, knowledge_base_id)
+            if state is True:
+                abstract_active = True
+                errors.append(
+                    "该知识库已启用抽象 schema（概念对齐层），知识库级 schema 不可直接写入；"
+                    "请先在抽象 schema 编辑器中修改或停用后再导入",
+                )
+        if doc.axioms and not errors:
+            # active 抽象 schema 时交给 save_compiled_schema 返回统一 1003，
+            # 不在预演阶段用另一种错误抢先拦截。
+            if not dry_run:
+                abstract_active = (
+                    await self._abstract_projection(tenant_id, knowledge_base_id) is not None
+                )
+            if not abstract_active:
+                axiom_override = await self._yaml_axiom_schema_override(
+                    tenant_id, knowledge_base_id,
+                    preview_entities, preview_relations,
+                    doc.disambiguation,
+                )
 
         def _axiom_service():
             from .ontology_reasoning.axiom_service import AxiomService
@@ -1759,7 +2781,7 @@ class OntologyCompiler:
 
         if dry_run:
             axiom_result = None
-            if doc.axioms:
+            if doc.axioms and not errors and axiom_override is not None:
                 axiom_result = await _axiom_service().import_axiom_list(
                     tenant_id, knowledge_base_id, doc.axioms,
                     dry_run=True, mode="merge", schema_override=axiom_override,
@@ -1769,8 +2791,33 @@ class OntologyCompiler:
                 "summary": summary,
                 "warnings": warnings,
                 "errors": errors,
+                "lossless": False,
+                "excluded_items": [],
+                "preserved_extensions": [],
+                "blocking_unsupported_sections": [],
+                "identity_mappings": [],
                 **({"axioms": axiom_result} if axiom_result else {}),
             }
+
+        # 正式导入前先按 schema_override 预演公理/规则校验，避免 schema 落库后
+        # 公理校验失败留下半成品（后续重试还会撞乐观锁 409）。
+        if doc.axioms and axiom_override is not None:
+            axiom_preview = await _axiom_service().import_axiom_list(
+                tenant_id, knowledge_base_id, doc.axioms,
+                dry_run=True, mode="merge", schema_override=axiom_override,
+            )
+            preview_violations = [
+                issue for issue in (axiom_preview.get("issues") or [])
+                if str(issue.get("severity") or "") == "Violation"
+            ]
+            if preview_violations:
+                raise InvalidParameterError(
+                    message="公理或受影响的推理规则校验失败，未导入",
+                    details={
+                        "issues": preview_violations[:50],
+                        "affected_rules": axiom_preview.get("affected_rules") or [],
+                    },
+                )
 
         # 5. Persist via existing save_compiled_schema
         result = await self.save_compiled_schema(
@@ -1781,14 +2828,17 @@ class OntologyCompiler:
             constraints=final_constraints,
             expected_schema_version=expected_schema_version,
             edited_by=None,
+            snapshot_source=snapshot_source,
         )
 
         axiom_result = None
         if doc.axioms:
-            # schema 已落库后再写公理：此时合并视图能解析到新实体/关系。
+            # 与预演使用同一份合成 override，避免定义同步失败/差异导致正式写入
+            # 换成另一套解析视图而在 schema 提交后才失败。
             axiom_result = await _axiom_service().import_axiom_list(
                 tenant_id, knowledge_base_id, doc.axioms,
                 dry_run=False, mode="merge",
+                schema_override=axiom_override,
             )
 
         return {
@@ -1797,7 +2847,197 @@ class OntologyCompiler:
             "warnings": warnings,
             "errors": errors,
             "schema_version": result.get("schema_version"),
+            "lossless": False,
+            "excluded_items": [],
+            "preserved_extensions": [],
+            "blocking_unsupported_sections": [],
+            "identity_mappings": [],
             **({"axioms": axiom_result} if axiom_result else {}),
+        }
+
+    async def _import_compiled_schema_v3(
+        self,
+        knowledge_base_id: str,
+        tenant_id: str,
+        raw_yaml: dict,
+        expected_schema_version: int,
+        dry_run: bool,
+        *,
+        snapshot_source: str = "yaml_import",
+    ) -> dict:
+        from jonex_core.common.ontology_exchange_v3 import parse_exchange_v3
+        from .ontology_exchange_adapter import apply_exchange_v3_package
+
+        pkg, report = parse_exchange_v3(raw_yaml)
+        report_warnings = list(report.warnings)
+        report_fields = {
+            "lossless": False,
+            "excluded_items": list(report.excluded_items),
+            "preserved_extensions": list(report.preserved_extensions),
+            "blocking_unsupported_sections": list(report.blocking_unsupported_sections),
+            "identity_mappings": list(report.identity_mappings),
+        }
+        if pkg is None:
+            errors = list(report_warnings) or ["v3 交换包校验失败"]
+            return {
+                "dry_run": dry_run,
+                "summary": None,
+                "warnings": report_warnings,
+                "errors": errors,
+                **report_fields,
+            }
+        mapped = apply_exchange_v3_package(pkg)
+        if mapped["errors"]:
+            return {
+                "dry_run": dry_run,
+                "summary": None,
+                "warnings": report_warnings,
+                "errors": list(mapped["errors"]),
+                **report_fields,
+            }
+        summary = {
+            "entity_types_count": len(mapped["entity_types"]),
+            "relation_types_count": len(mapped["relation_types"]),
+            "constraints_count": len(mapped["constraints"]),
+            "constraints_mode": "replace" if mapped["constraints"] else "clear",
+            "axioms_count": len(mapped["axioms"]),
+            "schema_version": pkg.version,
+            "domain": pkg.domain.id,
+            "profile": pkg.profile,
+        }
+        axiom_override = {
+            "entity_types": mapped["entity_types"],
+            "relation_types": mapped["relation_types"],
+            "disambiguation": mapped["disambiguation"],
+        }
+
+        def _axiom_service():
+            from .ontology_reasoning.axiom_service import AxiomService
+            return AxiomService()
+
+        if dry_run:
+            axiom_result = None
+            if mapped["axioms"]:
+                axiom_result = await _axiom_service().import_axiom_list(
+                    tenant_id, knowledge_base_id, mapped["axioms"],
+                    dry_run=True, mode="merge", schema_override=axiom_override,
+                )
+            return {
+                "dry_run": True,
+                "summary": summary,
+                "warnings": report_warnings,
+                "errors": [],
+                **report_fields,
+                **({"axioms": axiom_result} if axiom_result else {}),
+            }
+
+        result = await self.save_compiled_schema(
+            tenant_id=tenant_id,
+            knowledge_base_id=knowledge_base_id,
+            entity_types=mapped["entity_types"],
+            relation_types=mapped["relation_types"],
+            constraints=mapped["constraints"],
+            expected_schema_version=expected_schema_version,
+            edited_by=None,
+            snapshot_source=snapshot_source,
+        )
+        axiom_result = None
+        if mapped["axioms"]:
+            axiom_result = await _axiom_service().import_axiom_list(
+                tenant_id, knowledge_base_id, mapped["axioms"],
+                dry_run=False, mode="merge",
+            )
+        return {
+            "dry_run": False,
+            "summary": summary,
+            "warnings": report_warnings,
+            "errors": [],
+            "schema_version": result.get("schema_version"),
+            **report_fields,
+            **({"axioms": axiom_result} if axiom_result else {}),
+        }
+
+    async def migrate_compiled_schema_identity(
+        self,
+        tenant_id: str,
+        knowledge_base_id: str,
+        expected_schema_version: Optional[int],
+        dry_run: bool = True,
+    ) -> dict:
+        """为存量 compiled schema 条目生成并持久化稳定 id（显式身份迁移）。"""
+        tenant_id = require_tenant(tenant_id)
+        schema = await self.get_compiled_schema(
+            tenant_id, knowledge_base_id, auto_compile=False,
+        )
+        if not schema:
+            raise ResourceNotFoundError(
+                message=f"知识库 {knowledge_base_id} 的编译 schema 不存在",
+            )
+        current_version = int(schema.get("schema_version") or 1)
+        if expected_schema_version is not None and int(expected_schema_version) != current_version:
+            raise ResourceConflictError(
+                message=f"schema_version 冲突: expected={expected_schema_version} current={current_version}",
+            )
+        entity_types = json.loads(json.dumps(schema.get("entity_types") or []))
+        relation_types = json.loads(json.dumps(schema.get("relation_types") or []))
+        constraints = json.loads(json.dumps(schema.get("constraints") or []))
+        mappings: list[dict] = []
+
+        def new_id(prefix: str) -> str:
+            return f"{prefix}_{uuid.uuid4().hex[:16]}"
+
+        for entity in entity_types:
+            if isinstance(entity, dict) and not entity.get("id"):
+                entity["id"] = new_id("ent")
+                mappings.append({
+                    "kind": "entity", "name": entity.get("name"),
+                    "old_id": None, "new_id": entity["id"],
+                })
+            for attr in (entity.get("attributes") or []) if isinstance(entity, dict) else []:
+                if isinstance(attr, dict) and not attr.get("id"):
+                    attr["id"] = new_id("attr")
+                    mappings.append({
+                        "kind": "attribute",
+                        "name": f"{entity.get('name')}.{attr.get('name')}",
+                        "old_id": None, "new_id": attr["id"],
+                    })
+        for relation in relation_types:
+            if isinstance(relation, dict) and not relation.get("id"):
+                relation["id"] = new_id("rel")
+                mappings.append({
+                    "kind": "relation", "name": relation.get("name"),
+                    "old_id": None, "new_id": relation["id"],
+                })
+        for constraint in constraints:
+            if isinstance(constraint, dict) and not constraint.get("id"):
+                constraint["id"] = new_id("cst")
+                mappings.append({
+                    "kind": "constraint", "name": constraint.get("name"),
+                    "old_id": None, "new_id": constraint["id"],
+                })
+
+        if dry_run or not mappings:
+            return {
+                "dry_run": dry_run,
+                "schema_version": current_version,
+                "identity_mappings": mappings,
+                "requires_migration": bool(mappings),
+            }
+        result = await self.save_compiled_schema(
+            tenant_id=tenant_id,
+            knowledge_base_id=knowledge_base_id,
+            entity_types=entity_types,
+            relation_types=relation_types,
+            constraints=constraints,
+            expected_schema_version=current_version,
+            edited_by=None,
+            snapshot_source="identity_migration",
+        )
+        return {
+            "dry_run": False,
+            "schema_version": result.get("schema_version"),
+            "identity_mappings": mappings,
+            "requires_migration": True,
         }
 
     async def reseed_from_template(
@@ -1901,9 +3141,8 @@ class OntologyCompiler:
                 "name": code,
                 "display_name": obj.name,
                 "description": obj.description or "",
-                "requirement": "",
                 "status": _normalize_editor_status(obj.status),
-                "aliases": obj.aliases or [],
+                **({"aliases": list(obj.aliases)} if obj.aliases else {}),
                 "source_object_id": obj.id,
                 "attributes": [
                     {
@@ -1931,13 +3170,13 @@ class OntologyCompiler:
                 "display_name": rel.name,
                 "description": rel.description or "",
                 "status": _normalize_editor_status(rel.status),
-                "aliases": rel.aliases or [],
+                **({"aliases": list(rel.aliases)} if rel.aliases else {}),
                 "source": source_name,
                 "target": target_name,
                 "source_relation_id": rel.id,
                 "cardinality": _normalize_cardinality(rel.relation_type),
-                # [jonex] P1：模板场景侧无 inverse_of/多态端点概念，显式缺省（与 yaml 路径结构一致）
-                "inverse_of": None,
+                # [jonex] P1：模板场景侧无 inverse_of/多态端点概念，缺键表示
+                # 未声明（同步保留定义表已有逆关系配置）。
                 "source_types": [],
                 "target_types": [],
             })
@@ -1968,7 +3207,6 @@ class OntologyCompiler:
                     "name": entity_type.name,
                     "display_name": entity_type.name,
                     "description": "",
-                    "requirement": "",
                     "status": "active",
                     "aliases": entity_type.aliases,
                     "source_object_id": None,
@@ -1994,7 +3232,7 @@ class OntologyCompiler:
             relation_types = [
                 {
                     "name": relation_type.name,
-                    "display_name": relation_type.name,
+                    "display_name": relation_type.display_name or relation_type.name,
                     # [jonex] P0-fix：透传 YAML 语义说明（此前硬编码 ""，
                     # _writeback_custom_kg 的 rel_desc 读完整 compiled 档 →
                     # LightRAG 图里 TBox 内关系描述恒空）
@@ -2044,9 +3282,9 @@ class OntologyCompiler:
 
         for index, item in enumerate(entity_types, start=1):
             name = self._require_name(item.get("name"), f"entity_types[{index}].name")
-            if name in names_seen:
+            if name.lower() in names_seen:
                 raise InvalidParameterError(message=translate("err.ontology.entity_code_duplicate", params={"name": name}, fallback=f"实体编码重复: {name}")  )  # 原消息)
-            names_seen.add(name)
+            names_seen.add(name.lower())
 
             # 显示名（对象名称）在同 KB 内唯一，与 name 编码唯一性分开校验
             display_name = (item.get("display_name") or name).strip()
@@ -2058,9 +3296,9 @@ class OntologyCompiler:
             attributes = []
             for attr_index, attr in enumerate(item.get("attributes") or [], start=1):
                 attr_name = self._require_name(attr.get("name"), f"entity_types[{index}].attributes[{attr_index}].name")
-                if attr_name in attr_names_seen:
+                if attr_name.lower() in attr_names_seen:
                     raise InvalidParameterError(message=translate("err.ontology.attr_code_duplicate", params={"name": name, "attr_name": attr_name}, fallback=f"实体 {name} 下属性编码重复: {attr_name}")  )  # 原消息)
-                attr_names_seen.add(attr_name)
+                attr_names_seen.add(attr_name.lower())
                 attr_type = (attr.get("type") or "string").strip().lower()
                 if attr_type not in VALID_ATTR_TYPES:
                     raise InvalidParameterError(message=translate("err.ontology.invalid_attr_type", params={"name": name, "attr_name": attr_name, "attr_type": attr_type}, fallback=f"属性类型不合法: {name}.{attr_name}={attr_type}")  )  # 原消息)
@@ -2082,13 +3320,22 @@ class OntologyCompiler:
                     # 物理列名（catalog 原名，可能带空格/大写）。属性名是归一后的 slug，
                     # ② NL→SQL 生成 SQL 时必须用物理名 —— 白名单丢了就会拿 slug 去查
                     # 一张没有该列的表（2026-10-23 BIRD 实测）。
-                    **({"physical_name": str(attr["physical_name"])}
-                       if attr.get("physical_name") else {}),
-                    **({"role": str(attr["role"]).strip()[:32]} if attr.get("role") else {}),
-                    **({"unit": str(attr["unit"]).strip()[:64]} if attr.get("unit") else {}),
-                    **({"grain": str(attr["grain"]).strip()[:64]} if attr.get("grain") else {}),
+                    **({"physical_name": str(attr.get("physical_name") or "")}
+                       if "physical_name" in attr else {}),
+                    **({"role": str(attr.get("role") or "").strip()[:32]}
+                       if "role" in attr else {}),
+                    **({"unit": str(attr.get("unit") or "").strip()[:64]}
+                       if "unit" in attr else {}),
+                    **({"grain": str(attr.get("grain") or "").strip()[:64]}
+                       if "grain" in attr else {}),
                     **({"values": _dedupe_strings(attr["values"])[:50]}
                        if attr.get("values") else {}),
+                    **({"id": str(attr["id"])} if attr.get("id") else {}),
+                    **({"iri": str(attr["iri"])} if attr.get("iri") else {}),
+                    **({"enum_values": _dedupe_strings(attr["enum_values"])}
+                       if isinstance(attr.get("enum_values"), list) else {}),
+                    **({"extensions": dict(attr["extensions"])}
+                       if isinstance(attr.get("extensions"), dict) else {}),
                 }
                 # N1-5：编辑器保存视为人工确认；显式来源原样保留（不把 derived 升级）。
                 if isinstance(attr.get("semantic_sources"), dict):
@@ -2101,20 +3348,26 @@ class OntologyCompiler:
                 "name": name,
                 "display_name": display_name,
                 "description": (item.get("description") or "").strip(),
-                "requirement": (item.get("requirement") or "").strip(),
+                # 缺键表示未声明（同步保留定义表现值），显式空串表示清空。
+                **({"requirement": (item.get("requirement") or "").strip()}
+                   if "requirement" in item else {}),
                 "status": _normalize_editor_status(item.get("status")),
-                "aliases": _dedupe_strings(item.get("aliases") or []),
+                # 缺键保留“未声明”语义（YAML/模板未写 aliases 不清空定义层已有别名）。
+                **({"aliases": _dedupe_strings(item.get("aliases") or [])}
+                   if "aliases" in item else {}),
                 "source_object_id": item.get("source_object_id"),
                 "attributes": attributes,
                 # [jonex] P1：TBox 构建技能声明透传（否则保存路径静默丢弃）
                 "extraction_skills": item.get("extraction_skills"),
-                # 父类（对象自身列）：缺省时不补键，模板 / YAML 不携带时由同步保留原值。
-                **({"parent_codes": _dedupe_strings(item.get("parent_codes") or [])}
-                   if "parent_codes" in item else {}),
                 # 日期覆盖（{from, to}）：发布时由 spec 注入；编辑器/回滚保存重归一化
                 # 时不能丢 —— 丢了运行时就无法做「问题期间 vs 数据覆盖」校验。
                 **({"coverage": dict(item["coverage"])}
                    if isinstance(item.get("coverage"), dict) else {}),
+                **({"id": str(item["id"])} if item.get("id") else {}),
+                **({"iri": str(item["iri"])} if item.get("iri") else {}),
+                **({"module_id": str(item["module_id"])} if item.get("module_id") else {}),
+                **({"extensions": dict(item["extensions"])}
+                   if isinstance(item.get("extensions"), dict) else {}),
             })
 
         return normalized
@@ -2122,33 +3375,56 @@ class OntologyCompiler:
     def _normalize_relation_types(self, relation_types: list[dict], entity_types: list[dict]) -> list[dict]:
         normalized: list[dict] = []
         names_seen: set[str] = set()
-        entity_names = {item["name"] for item in entity_types}
+        entity_lookup = {item["name"].lower(): item["name"] for item in entity_types}
 
         # [jonex] P1（M1）：预处理收集全部 relation name，供 inverse_of 冲突/互指校验
-        all_names: set[str] = set()
+        all_names: dict[str, str] = {}
         for index, item in enumerate(relation_types, start=1):
-            all_names.add(self._require_name(item.get("name"), f"relation_types[{index}].name"))
+            raw_name = self._require_name(item.get("name"), f"relation_types[{index}].name")
+            all_names[raw_name.lower()] = raw_name
 
-        # name → inverse_of 映射（互指检测用）
+        # name → inverse_of 映射（互指检测用，大小写不敏感）
         inverse_by_name: dict[str, str] = {}
+        inverse_sources: dict[str, str] = {}
         for item in relation_types:
             raw_inverse = (item.get("inverse_of") or "").strip()
             item_name = (item.get("name") or "").strip()
             if item_name and raw_inverse:
-                inverse_by_name[item_name] = raw_inverse
+                inverse_by_name[item_name.lower()] = raw_inverse
+                canonical_target = all_names.get(raw_inverse.lower())
+                if canonical_target:
+                    target_key = canonical_target.lower()
+                    existing_source = inverse_sources.get(target_key)
+                    if existing_source and existing_source.lower() != item_name.lower():
+                        raise InvalidParameterError(
+                            message=translate(
+                                "err.ontology.inverse_of_conflict",
+                                params={"name": item_name, "inverse_of": canonical_target},
+                                fallback=f"关系 {canonical_target} 的逆关系已被 {existing_source} 占用，关系 {item_name} 不能同时指向它",
+                            ),
+                            details={
+                                "field": "inverse_of",
+                                "relation_code": item_name,
+                                "target": canonical_target,
+                                "conflict_with": existing_source,
+                            },
+                        )
+                    inverse_sources[target_key] = item_name
 
         for index, item in enumerate(relation_types, start=1):
             name = self._require_name(item.get("name"), f"relation_types[{index}].name")
-            if name in names_seen:
+            if name.lower() in names_seen:
                 raise InvalidParameterError(message=translate("err.ontology.relation_code_duplicate", params={"name": name}, fallback=f"关系编码重复: {name}")  )  # 原消息)
-            names_seen.add(name)
+            names_seen.add(name.lower())
 
-            source = self._require_name(item.get("source"), f"relation_types[{index}].source")
-            target = self._require_name(item.get("target"), f"relation_types[{index}].target")
-            if source not in entity_names:
-                raise InvalidParameterError(message=translate("err.ontology.relation_source_missing", params={"name": name, "source": source}, fallback=f"关系 {name} 的 source 不存在: {source}")  )  # 原消息)
-            if target not in entity_names:
-                raise InvalidParameterError(message=translate("err.ontology.relation_target_missing", params={"name": name, "target": target}, fallback=f"关系 {name} 的 target 不存在: {target}")  )  # 原消息)
+            raw_source = self._require_name(item.get("source"), f"relation_types[{index}].source")
+            raw_target = self._require_name(item.get("target"), f"relation_types[{index}].target")
+            source = entity_lookup.get(raw_source.lower())
+            target = entity_lookup.get(raw_target.lower())
+            if source is None:
+                raise InvalidParameterError(message=translate("err.ontology.relation_source_missing", params={"name": name, "source": raw_source}, fallback=f"关系 {name} 的 source 不存在: {raw_source}")  )  # 原消息)
+            if target is None:
+                raise InvalidParameterError(message=translate("err.ontology.relation_target_missing", params={"name": name, "target": raw_target}, fallback=f"关系 {name} 的 target 不存在: {raw_target}")  )  # 原消息)
 
             cardinality = _normalize_cardinality(item.get("cardinality") or "custom")
             if cardinality not in VALID_CARDINALITY:
@@ -2158,52 +3434,62 @@ class OntologyCompiler:
             # 同时兼容存量 Studio / YAML 的虚拟逆名（不在现有关系编码集合内）。
             inverse_of = (item.get("inverse_of") or "").strip() or None
             if inverse_of:
-                if inverse_of == name:
+                if inverse_of.lower() == name.lower():
                     raise InvalidParameterError(message=translate("err.ontology.inverse_of_self", params={"name": name}, fallback=f"关系 {name} 的 inverse_of 不能指向自身")  )  # 原消息)
-                if inverse_of in all_names:
-                    target_inverse = inverse_by_name.get(inverse_of)
+                canonical_inverse = all_names.get(inverse_of.lower())
+                if canonical_inverse:
+                    target_inverse = inverse_by_name.get(canonical_inverse.lower())
                     # 目标关系若指向第三方（既非空、也非当前关系）→ 冲突。
-                    if target_inverse and target_inverse != name:
+                    if target_inverse and target_inverse.lower() != name.lower():
                         raise InvalidParameterError(
                             message=translate(
                                 "err.ontology.inverse_of_conflict",
-                                params={"name": name, "inverse_of": inverse_of},
-                                fallback=f"关系 {name} 的逆关系 {inverse_of} 已指向 {target_inverse}",
+                                params={"name": name, "inverse_of": canonical_inverse},
+                                fallback=f"关系 {name} 的逆关系 {canonical_inverse} 已指向 {target_inverse}",
                             ),
                             details={
                                 "field": "inverse_of",
-                                "relation_code": inverse_of,
+                                "relation_code": canonical_inverse,
                                 "conflict_with": target_inverse,
                             },
                         )
+                    inverse_of = canonical_inverse
                     # 单侧声明 / 双向互指均合法。
                 # 不在 all_names 中 → 存量虚拟逆名，保持兼容不报冲突。
 
             source_types = _dedupe_strings(item.get("source_types") or [])
             target_types = _dedupe_strings(item.get("target_types") or [])
+            canonical_source_types: list[str] = []
             for type_name in source_types:
-                if type_name not in entity_names:
+                canonical = entity_lookup.get(type_name.lower())
+                if canonical is None:
                     raise InvalidParameterError(message=translate("err.ontology.source_type_missing", params={"name": name, "type": type_name}, fallback=f"关系 {name} 的 source_types 越界: {type_name}")  )  # 原消息)
+                canonical_source_types.append(canonical)
+            canonical_target_types: list[str] = []
             for type_name in target_types:
-                if type_name not in entity_names:
+                canonical = entity_lookup.get(type_name.lower())
+                if canonical is None:
                     raise InvalidParameterError(message=translate("err.ontology.target_type_missing", params={"name": name, "type": type_name}, fallback=f"关系 {name} 的 target_types 越界: {type_name}")  )  # 原消息)
+                canonical_target_types.append(canonical)
+            source_types = _dedupe_strings(canonical_source_types)
+            target_types = _dedupe_strings(canonical_target_types)
             # 数组是单值超集，须包含 source/target 单值
             if source_types and source not in source_types:
                 raise InvalidParameterError(message=translate("err.ontology.source_types_missing_single", params={"name": name, "source": source}, fallback=f"关系 {name} 的 source_types 必须包含 source 单值: {source}")  )  # 原消息)
             if target_types and target not in target_types:
                 raise InvalidParameterError(message=translate("err.ontology.target_types_missing_single", params={"name": name, "target": target}, fallback=f"关系 {name} 的 target_types 必须包含 target 单值: {target}")  )  # 原消息)
 
-            normalized.append({
+            relation_item = {
                 "name": name,
                 "display_name": (item.get("display_name") or name).strip(),
                 "description": (item.get("description") or "").strip(),
                 "status": _normalize_editor_status(item.get("status")),
-                "aliases": _dedupe_strings(item.get("aliases") or []),
+                **({"aliases": _dedupe_strings(item.get("aliases") or [])}
+                   if "aliases" in item else {}),
                 "source": source,
                 "target": target,
                 "source_relation_id": item.get("source_relation_id"),
                 "cardinality": cardinality,
-                "inverse_of": inverse_of,
                 "source_types": source_types,
                 "target_types": target_types,
                 # join 键（P0-2）：生成器算出来的两个端点列 + 来源档。
@@ -2212,7 +3498,17 @@ class OntologyCompiler:
                 "source_column": (item.get("source_column") or None),
                 "target_column": (item.get("target_column") or None),
                 "origin": (item.get("origin") or None),
-            })
+                **({"id": str(item["id"])} if item.get("id") else {}),
+                **({"iri": str(item["iri"])} if item.get("iri") else {}),
+                **({"module_id": str(item["module_id"])} if item.get("module_id") else {}),
+                **({"extensions": dict(item["extensions"])}
+                   if isinstance(item.get("extensions"), dict) else {}),
+            }
+            # 只在入参显式携带 inverse_of 键时写回：模板/YAML 未声明该键表示
+            # 「保留定义表已有配置」，显式 null/空串才表示清空。
+            if "inverse_of" in item:
+                relation_item["inverse_of"] = inverse_of
+            normalized.append(relation_item)
 
         return normalized
 
@@ -2266,6 +3562,61 @@ class OntologyCompiler:
             else:
                 out.append(item)
         return out
+
+    @staticmethod
+    def _filter_constraints_for_schema(
+        constraints: list[dict], entity_types: list[dict], relation_types: list[dict],
+    ) -> list[dict]:
+        """保留目标仍存在的约束（导入省略 constraints 段时不留下悬空 active 约束）。"""
+        entity_codes = {str(e.get("name") or "").lower() for e in entity_types or []}
+        relation_codes = {str(r.get("name") or "").lower() for r in relation_types or []}
+        attribute_codes = {
+            f"{str(e.get('name') or '').lower()}.{str(a.get('name') or '').lower()}"
+            for e in entity_types or []
+            for a in (e.get("attributes") or [])
+            if isinstance(a, dict) and a.get("name")
+        }
+
+        def valid_targets(target_type: str, raw_targets: list[str]) -> list[str]:
+            kind = "entity" if target_type in ("entity", "object") else target_type
+            allowed = {
+                "entity": entity_codes,
+                "attribute": attribute_codes,
+                "relation": relation_codes,
+            }.get(kind)
+            if allowed is None:
+                return []
+            result: list[str] = []
+            for raw in raw_targets:
+                value = str(raw or "").strip()
+                if value and value.lower() in allowed and value not in result:
+                    result.append(value)
+            return result
+
+        result: list[dict] = []
+        for item in constraints or []:
+            if not isinstance(item, dict):
+                continue
+            target_type = str(item.get("target_type") or "").strip().lower()
+            raw_targets = [
+                str(item.get("target_code") or "").strip(),
+                *[str(t or "").strip() for t in (item.get("target_codes") or [])],
+            ]
+            kept = valid_targets(target_type, [t for t in raw_targets if t])
+            if not kept:
+                logger.warning(
+                    "丢弃目标已不存在的保留约束 name=%s target_type=%s targets=%s",
+                    item.get("name"), target_type, raw_targets,
+                )
+                continue
+            copied = dict(item)
+            copied["target_code"] = kept[0]
+            if len(kept) > 1:
+                copied["target_codes"] = kept
+            else:
+                copied.pop("target_codes", None)
+            result.append(copied)
+        return result
 
     def _normalize_constraints(
         self,
@@ -2342,6 +3693,69 @@ class OntologyCompiler:
             # 是 7 键（没有 enabled），若无条件补键，任何一次保存都会改变内容
             # 指纹 —— 老版本快照的 hash 对不上（restore_snapshot 拒绝回滚）、
             # P1-1 编译漂移首次保存误报。缺键的语义继续由读取侧 fail-open 承担。
+            # v3 结构化约束字段：稳定 id / severity / min / max / 说明 / 口径注解 / 扩展
+            if item.get("id"):
+                row["id"] = str(item["id"]).strip()
+            if item.get("severity") is not None:
+                severity = str(item.get("severity")).strip().lower()
+                if severity not in {"error", "warning"}:
+                    raise InvalidParameterError(
+                        message=translate(
+                            "err.ontology.invalid_constraint_severity",
+                            params={"name": name, "severity": severity},
+                            fallback=f"约束 severity 不合法: {name}={severity}",
+                        )
+                    )
+                row["severity"] = severity
+            if item.get("min") is not None:
+                value = item.get("min")
+                if row["constraint_type"] == "relation_cardinality":
+                    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                        raise InvalidParameterError(
+                            message=translate(
+                                "err.ontology.invalid_constraint_min",
+                                params={"name": name},
+                                fallback=f"关系基数约束 {name} 的 min 必须是非负整数",
+                            )
+                        )
+                elif isinstance(value, bool) or not isinstance(value, (int, float, str)):
+                    raise InvalidParameterError(
+                        message=translate(
+                            "err.ontology.invalid_constraint_min",
+                            params={"name": name},
+                            fallback=f"约束 {name} 的 min 必须是数字或字符串",
+                        )
+                    )
+                row["min"] = value
+            if item.get("max") is not None:
+                value = item.get("max")
+                if row["constraint_type"] == "relation_cardinality":
+                    valid_max = value == "unbounded" or (
+                        isinstance(value, int) and not isinstance(value, bool) and value >= 0
+                    )
+                    if not valid_max:
+                        raise InvalidParameterError(
+                            message=translate(
+                                "err.ontology.invalid_constraint_max",
+                                params={"name": name},
+                                fallback=f"关系基数约束 {name} 的 max 必须是非负整数或 unbounded",
+                            )
+                        )
+                elif isinstance(value, bool) or not isinstance(value, (int, float, str)):
+                    raise InvalidParameterError(
+                        message=translate(
+                            "err.ontology.invalid_constraint_max",
+                            params={"name": name},
+                            fallback=f"约束 {name} 的 max 必须是数字或字符串",
+                        )
+                    )
+                row["max"] = value
+            if item.get("description") is not None:
+                row["description"] = str(item.get("description") or "").strip()
+            if item.get("prompt_hint") is not None:
+                row["prompt_hint"] = str(item.get("prompt_hint") or "").strip()
+            if isinstance(item.get("extensions"), dict):
+                row["extensions"] = dict(item["extensions"])
             if "enabled" in item:
                 row["enabled"] = item.get("enabled") is not False
             # 新定义层写入若携带 status（active/inactive），透传不丢。
@@ -2529,7 +3943,10 @@ class OntologyCompiler:
 # [jonex] Convert YamlConstraint → (target_type, target_code) for DB storage
 
 
-def _yaml_constraint_target(yc) -> tuple[str, str]:
+def _yaml_constraint_target(
+    yc, *, entity_codes: Optional[set[str]] = None,
+    relation_codes: Optional[set[str]] = None,
+) -> tuple[str, str]:
     """[jonex] Derive DB constraint (target_type, target_code) from YamlConstraint."""
     from jonex_core.common.ontology_yaml import YamlConstraint as _YamlConstraint
 
@@ -2539,6 +3956,24 @@ def _yaml_constraint_target(yc) -> tuple[str, str]:
         return ("attribute", f"{yc.entity}.{yc.attribute}")
     if yc.entity:
         return ("entity", yc.entity)
+    # 只声明多目标 targets 时按首个目标推断目标类型
+    raw_targets = [str(t).strip() for t in (yc.targets or []) if str(t or "").strip()]
+    if raw_targets:
+        first = raw_targets[0]
+        if "." in first:
+            return ("attribute", first)
+        if entity_codes is not None and first in entity_codes:
+            return ("entity", first)
+        if relation_codes is not None and first in relation_codes:
+            return ("relation", first)
+        ctype = str(yc.type or "").strip().lower()
+        if ctype in {"cardinality", "relation_validity"}:
+            return ("relation", first)
+        if ctype == "mutually_exclusive":
+            return ("entity", first)
+        if ctype in {"required", "value_range", "enum"}:
+            return ("attribute", first)
+        return ("entity", first)
     # 无 entity/attribute/relation → 约束缺少 target，不能映射
     return ("", "")
 

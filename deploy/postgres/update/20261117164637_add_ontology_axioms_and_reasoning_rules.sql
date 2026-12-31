@@ -94,8 +94,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_ontology_reasoning_rules_name
     ON knowledge_base.ontology_reasoning_rules (tenant_id, knowledge_base_id, name)
     WHERE is_deleted = 0;
 
+-- 注意：这里不带 enabled —— 由终态 migrations 建出来的表已经没有这一列（status+enabled 在
+-- 20261215120000 合并为两态 status 并删列）；CREATE TABLE IF NOT EXISTS 不会补列，
+-- 带上它会让这个历史增量在那种库上直接失败。20261215120000 会把索引重建为同一形状。
 CREATE INDEX IF NOT EXISTS idx_ontology_reasoning_rules_kb
     ON knowledge_base.ontology_reasoning_rules
-       (tenant_id, knowledge_base_id, enabled, status);
+       (tenant_id, knowledge_base_id, status);
 
 COMMIT;

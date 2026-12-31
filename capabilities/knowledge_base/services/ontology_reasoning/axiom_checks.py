@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import uuid
 from dataclasses import dataclass, field
 from typing import Iterable, Optional
@@ -27,6 +28,13 @@ RELATION_CHARACTERISTICS = frozenset({
     "reflexive", "irreflexive", "asymmetric",
 })
 ATTRIBUTE_AXIOM_KINDS = frozenset({"datatypeFacet"})
+FACET_KINDS = frozenset({
+    "pattern", "minLength", "maxLength", "totalDigits",
+    "fractionDigits", "minInclusive", "maxInclusive",
+})
+INTEGER_FACET_KINDS = frozenset({
+    "minLength", "maxLength", "totalDigits", "fractionDigits",
+})
 _OVERLAP_RELATIONS = frozenset({"part_of", "belongs_to"})
 
 
@@ -49,6 +57,147 @@ def _issue(
 
 def _norm(value) -> str:
     return str(value or "").strip()
+
+
+def _resolve_relation_with_inverse(
+    context: SchemaContext, name,
+) -> tuple[Optional[str], bool]:
+    """解析关系名，返回 (canonical 关系 key, 是否虚拟逆关系)。
+
+    `inverse_names` 收录的不在真实关系表里的 `inverse_of` 名是虚拟逆名：
+    它表示真实关系的反向，解析成 owner 关系时带上方向标记，调用方据此
+    交换端点或转换 functional / inverseFunctional。
+    """
+    resolved = context.resolve_relation(name)
+    if resolved:
+        return resolved, False
+    owner = context.inverse_names.get(context._key(name))
+    if owner:
+        return owner, True
+    return None, False
+
+
+def _logical_relation_key(context: SchemaContext, name) -> Optional[str]:
+    """带方向的关系标识：真实关系用 canonical key，虚拟逆名加 `~` 前缀。"""
+    resolved, inverse = _resolve_relation_with_inverse(context, name)
+    if not resolved:
+        return None
+    return f"~{resolved}" if inverse else resolved
+
+
+def _logical_characteristic(kind: str, inverse: bool) -> str:
+    """虚拟逆关系上的特征：functional 与 inverseFunctional 互为逆命题。"""
+    if not inverse:
+        return kind
+    return {
+        "functional": "inverseFunctional",
+        "inverseFunctional": "functional",
+    }.get(kind, kind)
+
+
+def _relation_endpoints_with_inverse(
+    context: SchemaContext, key: str, inverse: bool, side: str,
+) -> set[str]:
+    actual_side = side
+    if inverse:
+        actual_side = "target" if side == "source" else "source"
+    return context.relation_endpoints(key, actual_side)
+
+
+def _check_facet_list(axiom: dict) -> list[dict]:
+    """校验 datatypeFacet 的 facets 结构与取值，避免非法约束被静默忽略。"""
+    issues: list[dict] = []
+    key = axiom.get("axiom_key") or ""
+    facets = axiom.get("facets") or []
+    if not facets:
+        issues.append(_issue(
+            "checks.axiom.facetInvalid", "Violation", key,
+            field_name="facets", params={"reason": "empty"},
+        ))
+        return issues
+    for index, facet in enumerate(facets):
+        field_name = f"facets[{index}]"
+        if not isinstance(facet, dict):
+            issues.append(_issue(
+                "checks.axiom.facetInvalid", "Violation", key,
+                field_name=field_name,
+                params={"reason": "not_an_object", "index": index},
+            ))
+            continue
+        facet_kind = _norm(facet.get("kind"))
+        if not facet_kind:
+            issues.append(_issue(
+                "checks.axiom.facetInvalid", "Violation", key,
+                field_name=field_name,
+                params={"reason": "missing_kind", "index": index},
+            ))
+            continue
+        if facet_kind not in FACET_KINDS:
+            issues.append(_issue(
+                "checks.axiom.facetInvalid", "Violation", key,
+                field_name=field_name,
+                params={"reason": "unknown_kind", "kind": facet_kind, "index": index},
+            ))
+            continue
+        value = facet.get("value")
+        if value is None or (isinstance(value, str) and not value.strip()):
+            issues.append(_issue(
+                "checks.axiom.facetInvalid", "Violation", key,
+                field_name=field_name,
+                params={"reason": "missing_value", "kind": facet_kind, "index": index},
+            ))
+            continue
+        if facet_kind == "pattern":
+            if not isinstance(value, str):
+                issues.append(_issue(
+                    "checks.axiom.facetInvalid", "Violation", key,
+                    field_name=field_name,
+                    params={
+                        "reason": "invalid_value", "kind": facet_kind,
+                        "expected": "string", "index": index,
+                    },
+                ))
+            continue
+        if facet_kind in INTEGER_FACET_KINDS:
+            # bool 是 int 的子类，必须先排除，避免 true/false 混进数值 facet。
+            if isinstance(value, bool) or not isinstance(value, int):
+                issues.append(_issue(
+                    "checks.axiom.facetInvalid", "Violation", key,
+                    field_name=field_name,
+                    params={
+                        "reason": "invalid_value", "kind": facet_kind,
+                        "expected": "integer", "index": index,
+                    },
+                ))
+            elif value < 0:
+                issues.append(_issue(
+                    "checks.axiom.facetInvalid", "Violation", key,
+                    field_name=field_name,
+                    params={
+                        "reason": "out_of_range", "kind": facet_kind, "index": index,
+                    },
+                ))
+            continue
+        # minInclusive / maxInclusive：有限数值，不接受字符串或布尔值。
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            issues.append(_issue(
+                "checks.axiom.facetInvalid", "Violation", key,
+                field_name=field_name,
+                params={
+                    "reason": "invalid_value", "kind": facet_kind,
+                    "expected": "number", "index": index,
+                },
+            ))
+        elif not math.isfinite(float(value)):
+            issues.append(_issue(
+                "checks.axiom.facetInvalid", "Violation", key,
+                field_name=field_name,
+                params={
+                    "reason": "invalid_value", "kind": facet_kind,
+                    "expected": "finite_number", "index": index,
+                },
+            ))
+    return issues
 
 
 def _norm_ref(raw, axiom_key: str, field_name: str, issues: list[dict]) -> Optional[dict]:
@@ -268,13 +417,15 @@ def build_index(context: SchemaContext, axioms: Iterable[dict]) -> AxiomIndex:
             child_r = _relation_key(subject)
             parent_r = _relation_key(object_ref)
             if child_r and parent_r:
-                child = context.resolve_relation(child_r)
-                parent = context.resolve_relation(parent_r)
+                child, child_inv = _resolve_relation_with_inverse(context, child_r)
+                parent, parent_inv = _resolve_relation_with_inverse(context, parent_r)
                 if child and parent:
+                    child_key = ("relation", child, child_inv)
+                    parent_key = ("relation", parent, parent_inv)
                     index.sub_prop_parents.setdefault(
-                        ("relation", child), set(),
-                    ).add(("relation", parent))
-                    index.sub_prop_axiom[(("relation", child), ("relation", parent))] = key
+                        child_key, set(),
+                    ).add(parent_key)
+                    index.sub_prop_axiom[(child_key, parent_key)] = key
             child_a = _attribute_key(subject)
             parent_a = _attribute_key(object_ref)
             if child_a and parent_a:
@@ -289,10 +440,13 @@ def build_index(context: SchemaContext, axioms: Iterable[dict]) -> AxiomIndex:
                     index.sub_prop_axiom[(child, parent)] = key
 
         elif kind in RELATION_CHARACTERISTICS:
-            relation = context.resolve_relation(subject.get("ref"))
+            relation, inverse = _resolve_relation_with_inverse(
+                context, subject.get("ref"),
+            )
             if relation:
-                index.characteristics.setdefault(relation, set()).add(kind)
-                index.relation_axiom[f"{relation}:{kind}"] = key
+                logical_kind = _logical_characteristic(kind, inverse)
+                index.characteristics.setdefault(relation, set()).add(logical_kind)
+                index.relation_axiom[f"{relation}:{logical_kind}"] = key
     return index
 
 
@@ -306,8 +460,19 @@ def _check_refs(axiom: dict, context: SchemaContext) -> list[dict]:
     if kind in ENTITY_AXIOM_KINDS:
         expected_subject, expected_object = "entity", "entity"
     elif kind == "subPropertyOf":
-        expected_subject = subject.get("kind") if isinstance(subject, dict) else None
-        expected_object = expected_subject if expected_subject in {"relation", "attribute"} else None
+        raw_subject_kind = subject.get("kind") if isinstance(subject, dict) else None
+        if raw_subject_kind not in {"relation", "attribute"}:
+            issues.append(_issue(
+                "checks.axiom.missingRef", "Violation", key,
+                field_name="subject",
+                params={
+                    "expectedKind": "relation|attribute",
+                    "actualKind": raw_subject_kind or "",
+                },
+            ))
+            expected_subject = expected_object = None
+        else:
+            expected_subject = expected_object = raw_subject_kind
     elif kind in RELATION_CHARACTERISTICS or kind == "propertyChain":
         expected_subject, expected_object = "relation", None
     elif kind == "datatypeFacet":
@@ -340,16 +505,16 @@ def _check_refs(axiom: dict, context: SchemaContext) -> list[dict]:
                     params={"ref": ref.get("ref") or "", "deprecated": True},
                 ))
         elif actual == "relation":
-            raw_key = context._key(ref.get("ref"))
-            resolved = context.resolve_relation(ref.get("ref"))
-            # inverse_of 是虚拟名：引用存在，但它是「方向相反」，由语义检查报
-            # checks.hierarchy.sub_of_inverse，不在这里当 missingRef。
-            if not resolved and raw_key not in context.inverse_names:
+            # inverse_of 是虚拟逆名：引用存在，但解析为 owner 关系时带反向标记。
+            resolved, _inverse = _resolve_relation_with_inverse(
+                context, ref.get("ref"),
+            )
+            if not resolved:
                 issues.append(_issue(
                     "checks.axiom.missingRef", "Violation", key,
                     field_name=field_name, params={"ref": ref.get("ref") or ""},
                 ))
-            elif resolved and resolved in context.deprecated_relations:
+            elif resolved in context.deprecated_relations:
                 issues.append(_issue(
                     "checks.ref.relation_exists", "Violation", key,
                     field_name=field_name,
@@ -391,10 +556,7 @@ def _check_refs(axiom: dict, context: SchemaContext) -> list[dict]:
             else:
                 check_ref(ref, "relation", f"chain[{position}]")
     if kind == "datatypeFacet":
-        facets = axiom.get("facets") or []
-        if not facets:
-            issues.append(_issue("checks.axiom.facetInvalid", "Violation", key,
-                                 field_name="facets", params={"reason": "empty"}))
+        issues.extend(_check_facet_list(axiom))
     return issues
 
 
@@ -407,11 +569,21 @@ def _check_semantics(axiom: dict, index: AxiomIndex) -> list[dict]:
     context = index.context
 
     if kind in {"subClassOf", "subPropertyOf"}:
-        same = (
-            subject.get("kind") == object_ref.get("kind")
-            and subject.get("ref") == object_ref.get("ref")
-            and subject.get("owner") == object_ref.get("owner")
-        )
+        if kind == "subPropertyOf" \
+                and subject.get("kind") == "relation" \
+                and object_ref.get("kind") == "relation":
+            child_logical = _logical_relation_key(context, subject.get("ref"))
+            parent_logical = _logical_relation_key(context, object_ref.get("ref"))
+            if child_logical and parent_logical:
+                same = child_logical == parent_logical
+            else:
+                same = subject.get("ref") == object_ref.get("ref")
+        else:
+            same = (
+                subject.get("kind") == object_ref.get("kind")
+                and subject.get("ref") == object_ref.get("ref")
+                and subject.get("owner") == object_ref.get("owner")
+            )
         if same:
             issues.append(_issue("checks.axiom.selfReference", "Violation", key))
 
@@ -423,29 +595,52 @@ def _check_semantics(axiom: dict, index: AxiomIndex) -> list[dict]:
                                  params={"reason": "disjoint_vs_equivalent"}))
 
     if kind == "subPropertyOf":
-        child_key = context._key(subject.get("ref"))
-        parent_key = context._key(object_ref.get("ref"))
-        child_name = context.resolve_relation(subject.get("ref"))
-        parent_name = context.resolve_relation(object_ref.get("ref"))
+        child_name, child_inv = _resolve_relation_with_inverse(
+            context, subject.get("ref"),
+        )
+        parent_name, parent_inv = _resolve_relation_with_inverse(
+            context, object_ref.get("ref"),
+        )
         if child_name:
+            sub_of_inverse = False
             if parent_name:
-                child_chars = index.characteristics.get(child_name, set())
-                parent_chars = index.characteristics.get(parent_name, set())
+                child_chars = set(index.characteristics.get(child_name, set()))
+                parent_chars = set(index.characteristics.get(parent_name, set()))
+                if child_inv:
+                    child_chars = {
+                        _logical_characteristic(item, True) for item in child_chars
+                    }
+                if parent_inv:
+                    parent_chars = {
+                        _logical_characteristic(item, True) for item in parent_chars
+                    }
                 if "irreflexive" in parent_chars and "reflexive" in child_chars:
                     issues.append(_issue("checks.axiom.conflict", "Violation", key,
                                          params={"reason": "sub_reflexive_parent_irreflexive"}))
                 if "asymmetric" in parent_chars and "symmetric" in child_chars:
                     issues.append(_issue("checks.axiom.conflict", "Violation", key,
                                          params={"reason": "sub_symmetric_parent_asymmetric"}))
+                if child_name == parent_name and child_inv != parent_inv:
+                    sub_of_inverse = True
             # 方向相反被当成包含：R subPropertyOf S，且 S 是 R 的 inverse_of。
-            child_rel = context.relations.get(child_name) or {}
+            child_rel = context.relations.get(
+                context.resolve_relation(subject.get("ref")) or "",
+            ) or {}
+            parent_rel = context.relations.get(
+                context.resolve_relation(object_ref.get("ref")) or "",
+            ) or {}
             inverse_child = context._key(child_rel.get("inverse_of"))
-            inverse_parent = ""
-            if parent_name:
-                parent_rel = context.relations.get(parent_name) or {}
-                inverse_parent = context._key(parent_rel.get("inverse_of"))
-            if (inverse_child and inverse_child == parent_key) \
-                    or (inverse_parent and inverse_parent == child_key):
+            inverse_parent = context._key(parent_rel.get("inverse_of"))
+            child_targets = {
+                context._key(subject.get("ref")), child_name or "",
+            }
+            parent_targets = {
+                context._key(object_ref.get("ref")), parent_name or "",
+            }
+            if (inverse_child and inverse_child in parent_targets) \
+                    or (inverse_parent and inverse_parent in child_targets):
+                sub_of_inverse = True
+            if sub_of_inverse:
                 issues.append(_issue(
                     "checks.hierarchy.sub_of_inverse", "Warning", key,
                 ))
@@ -466,26 +661,6 @@ def _check_semantics(axiom: dict, index: AxiomIndex) -> list[dict]:
                         params={"relation": rel.get("name") or rel_name},
                     ))
                     break
-
-    if kind == "subClassOf":
-        # 不可满足类：自身闭包里出现互斥对。只在 subClassOf 上报告，
-        # 避免 disjointWith/equivalentClass 的冲突被重复报成 unsatisfiable。
-        child = context.resolve_entity(subject.get("ref"))
-        if child:
-            ancestors = index.ancestors(child)
-            found = False
-            for left in ancestors:
-                for right in ancestors:
-                    if left < right and frozenset((left, right)) in index.disjoint_pairs:
-                        found = True
-                        break
-                if found:
-                    break
-            if found:
-                issues.append(_issue(
-                    "checks.hierarchy.unsatisfiable", "Violation", key,
-                    params={"class": subject.get("ref") or ""},
-                ))
     return issues
 
 
@@ -499,13 +674,21 @@ def _check_property_axioms(axiom: dict, index: AxiomIndex) -> list[dict]:
     object_ref = axiom.get("object") or {}
 
     if subject.get("kind") == "relation" and object_ref.get("kind") == "relation":
-        child = context.resolve_relation(subject.get("ref"))
-        parent = context.resolve_relation(object_ref.get("ref"))
+        child, child_inv = _resolve_relation_with_inverse(
+            context, subject.get("ref"),
+        )
+        parent, parent_inv = _resolve_relation_with_inverse(
+            context, object_ref.get("ref"),
+        )
         if not child or not parent:
             return issues
         for side in ("source", "target"):
-            child_types = index.relation_endpoints(child, side)
-            parent_types = index.relation_endpoints(parent, side)
+            child_types = _relation_endpoints_with_inverse(
+                context, child, child_inv, side,
+            )
+            parent_types = _relation_endpoints_with_inverse(
+                context, parent, parent_inv, side,
+            )
             if not child_types or not parent_types:
                 continue
             compatible = any(
@@ -580,8 +763,8 @@ def _check_cycles(axioms: Iterable[dict], context: SchemaContext) -> list[dict]:
                 child = context.resolve_entity(subject.get("ref"))
                 parent = context.resolve_entity(object_ref.get("ref"))
             elif subject.get("kind") == "relation" and object_ref.get("kind") == "relation":
-                child = context.resolve_relation(subject.get("ref"))
-                parent = context.resolve_relation(object_ref.get("ref"))
+                child = _logical_relation_key(context, subject.get("ref"))
+                parent = _logical_relation_key(context, object_ref.get("ref"))
             elif subject.get("kind") == "attribute" and object_ref.get("kind") == "attribute":
                 child = context.resolve_attribute(subject.get("owner"), subject.get("ref"))
                 parent = context.resolve_attribute(object_ref.get("owner"), object_ref.get("ref"))
@@ -622,7 +805,9 @@ def _check_cycles(axioms: Iterable[dict], context: SchemaContext) -> list[dict]:
     return issues
 
 
-def _check_characteristic_conflicts(axioms: Iterable[dict]) -> list[dict]:
+def _check_characteristic_conflicts(
+    axioms: Iterable[dict], context: SchemaContext,
+) -> list[dict]:
     issues: list[dict] = []
     by_relation: dict[str, dict[str, str]] = {}
     for axiom in axioms:
@@ -632,8 +817,14 @@ def _check_characteristic_conflicts(axioms: Iterable[dict]) -> list[dict]:
         if kind not in RELATION_CHARACTERISTICS:
             continue
         ref = (axiom.get("subject") or {}).get("ref") or ""
-        if ref:
-            by_relation.setdefault(ref, {})[kind] = axiom.get("axiom_key") or ""
+        resolved, inverse = _resolve_relation_with_inverse(context, ref)
+        if not resolved:
+            continue
+        # 虚拟逆关系解析到 owner 关系，特征按逆命题换算后再按关系归组。
+        logical_kind = _logical_characteristic(kind, inverse)
+        by_relation.setdefault(resolved, {})[logical_kind] = (
+            axiom.get("axiom_key") or ""
+        )
     for ref, chars in by_relation.items():
         if "symmetric" in chars and "asymmetric" in chars:
             issues.append(_issue("checks.axiom.conflict", "Violation",
@@ -709,7 +900,32 @@ def canonicalize_axiom_refs(axiom: dict, context: SchemaContext) -> dict:
         out["object"] = _canonical_ref(out.get("object"), context)
     if isinstance(out.get("chain"), list):
         out["chain"] = [_canonical_ref(item, context) for item in out["chain"]]
+    # 关系特征公理上的虚拟逆名不能原样落库：解析为 owner 关系，并把
+    # functional / inverseFunctional 按逆关系成对换算，否则特征会被静默忽略。
+    kind = _norm(out.get("kind"))
+    subject = out.get("subject")
+    if kind in RELATION_CHARACTERISTICS and isinstance(subject, dict) \
+            and _norm(subject.get("kind")).lower() == "relation":
+        resolved, inverse = _resolve_relation_with_inverse(
+            context, subject.get("ref"),
+        )
+        if resolved:
+            relation = (getattr(context, "relations", None) or {}).get(resolved) or {}
+            out["subject"] = {
+                **subject,
+                "ref": _norm(relation.get("name")) or _norm(subject.get("ref")),
+            }
+            out["kind"] = _logical_characteristic(kind, inverse)
     return out
+
+
+def _unsatisfiable_classes(index: AxiomIndex) -> set[str]:
+    """返回闭包上同时落在互斥类之下的类 key 集合。"""
+    candidates: set[str] = set(index.sub_class_parents) | set(index.equivalent_parents)
+    for left, right in index.disjoint_pairs:
+        candidates.add(left)
+        candidates.add(right)
+    return {cls for cls in candidates if index.classes_disjoint(cls, cls)}
 
 
 def check_axioms(
@@ -735,12 +951,20 @@ def check_axioms(
         issues.extend(axiom_issues)
 
     existing: list[dict] = []
+    # 同 key 的本批公理会替换旧版本，旧版本不参与环/冲突/重复校验。
+    incoming_keys = {
+        str(item.get("axiom_key") or "") for item in normalized
+    } - {""}
     for item in existing_active or []:
         if not isinstance(item, dict):
             continue
         status = normalize_axiom_status(item.get("status"), default=AXIOM_STATUS_ACTIVE)
         if status == AXIOM_STATUS_ACTIVE:
-            existing.append({**item, "status": AXIOM_STATUS_ACTIVE})
+            key = str(item.get("axiom_key") or "")
+            if key and key in incoming_keys:
+                continue
+            canonical = canonicalize_axiom_refs(item, context)
+            existing.append({**canonical, "status": AXIOM_STATUS_ACTIVE})
     incoming_active = [
         a for a in normalized
         if normalize_axiom_status(a.get("status"), default=AXIOM_STATUS_ACTIVE)
@@ -754,9 +978,43 @@ def check_axioms(
     for axiom in incoming_active:
         issues.extend(_check_semantics(axiom, index))
         issues.extend(_check_property_axioms(axiom, index))
-    issues.extend(_check_characteristic_conflicts([*existing, *incoming_active]))
-    issues.extend(_check_cycles([*existing, *incoming_active], context))
-    issues.extend(_check_duplicates([*existing, *normalized]))
+    # 不可满足类需覆盖所有可能引入矛盾的候选（subClassOf / disjointWith /
+    # equivalentClass 等）：按批内顺序逐条并入，只报告相对上一状态新增的类。
+    prior_axioms = list(existing)
+    prior_unsat = _unsatisfiable_classes(build_index(context, prior_axioms))
+    for axiom in incoming_active:
+        prior_axioms.append(axiom)
+        next_unsat = _unsatisfiable_classes(build_index(context, prior_axioms))
+        for cls in sorted(next_unsat - prior_unsat):
+            entity = (getattr(context, "entities", None) or {}).get(cls) or {}
+            issues.append(_issue(
+                "checks.hierarchy.unsatisfiable", "Violation",
+                axiom.get("axiom_key") or "",
+                params={"class": _norm(entity.get("name")) or cls},
+            ))
+        prior_unsat = next_unsat
+    # 仅报告本批相对既有 active 状态新引入的问题；既有公理之间的历史冲突
+    # 不应阻断一次无关的新增/修改/导入。
+    baseline_global_issues: list[dict] = []
+    if existing:
+        baseline_global_issues = [
+            *_check_characteristic_conflicts(existing, context),
+            *_check_cycles(existing, context),
+            *_check_duplicates(existing),
+        ]
+    baseline_sigs = {
+        json.dumps(item, ensure_ascii=False, sort_keys=True)
+        for item in baseline_global_issues
+    }
+    global_issues = [
+        *_check_characteristic_conflicts([*existing, *incoming_active], context),
+        *_check_cycles([*existing, *incoming_active], context),
+        *_check_duplicates([*existing, *incoming_active]),
+    ]
+    issues.extend(
+        item for item in global_issues
+        if json.dumps(item, ensure_ascii=False, sort_keys=True) not in baseline_sigs
+    )
 
     # 去重（同一 code/severity/target/field/params），避免同一问题重复刷屏。
     unique: list[dict] = []

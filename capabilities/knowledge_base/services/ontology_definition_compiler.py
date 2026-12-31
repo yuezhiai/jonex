@@ -185,7 +185,6 @@ def _project_entity(obj, attrs: list) -> dict:
         "aliases": _dedupe_strings(extras.get("aliases") or []),
         "source_object_id": extras.get("source_object_id"),
         "extraction_skills": extras.get("extraction_skills"),
-        "parent_codes": _dedupe_strings(obj.parent_codes or []),
         "attributes": [
             _project_attribute(attr, _extras_of(attr)) for attr in attrs_sorted
         ],

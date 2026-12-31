@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import uuid
 from typing import Iterable, Optional
@@ -68,7 +69,7 @@ _NO_FABRICATION = {
 BUILTIN_OBJECT_SPECS: list[dict] = [
     {
         "code": "Skill",
-        "name": "技能",
+        "name": "Skill",
         "category": OBJECT_CATEGORY_SKILL,
         "aliases": ["技能", "能力项", "操作能力", "作业项", "任务", "业务办理", "规程"],
         "extraction_skills": _NO_FABRICATION,
@@ -101,7 +102,7 @@ BUILTIN_OBJECT_SPECS: list[dict] = [
     },
     {
         "code": "Action",
-        "name": "动作",
+        "name": "Action",
         "category": OBJECT_CATEGORY_ACTION,
         "aliases": ["动作", "操作", "步骤", "作业", "指令", "处置"],
         "extraction_skills": {
@@ -269,6 +270,52 @@ BUILTIN_ATTRIBUTE_CODES = {
 }
 BUILTIN_OBJECT_CODES = {spec["code"].lower(): spec["category"] for spec in BUILTIN_SPECS}
 
+#: 旧版本内置对象落库的中文显示名，兼容迁移到 Skill / Action。
+BUILTIN_LEGACY_NAMES = {"skill": "技能", "action": "动作"}
+
+
+def _builtin_preferred_name(spec: dict, existing_obj=None) -> str:
+    """内置对象期望显示名：旧中文名/空名迁移为 Skill/Action，其它既有名称保持。"""
+    desired = str(spec.get("name") or spec.get("code") or "").strip()
+    code_lower = str(spec.get("code") or "").strip().lower()
+    legacy = BUILTIN_LEGACY_NAMES.get(code_lower)
+    current = str(getattr(existing_obj, "name", "") or "").strip()
+    if existing_obj is not None and current and current not in {legacy, desired}:
+        return current
+    return desired
+
+
+def _builtin_display_name(
+    spec: dict, existing_objects, *, existing_obj=None, preferred: Optional[str] = None,
+) -> str:
+    """为内置对象选一个不会与现有对象撞唯一名称的显示名。"""
+    desired = preferred or _builtin_preferred_name(spec, existing_obj)
+    code = str(spec.get("code") or "").strip()
+    self_id = existing_obj.id if existing_obj is not None else None
+
+    def taken(name: str) -> bool:
+        return any(
+            o is not existing_obj
+            and getattr(o, "id", None) != self_id
+            and str(getattr(o, "name", "") or "").strip() == name
+            for o in existing_objects
+        )
+
+    if not taken(desired):
+        return desired
+    current = str(getattr(existing_obj, "name", "") or "").strip()
+    if existing_obj is not None and current:
+        return current
+    base = f"{desired} ({code})"[:128]
+    if not taken(base):
+        return base
+    suffix = 2
+    while True:
+        candidate = f"{desired} ({code} {suffix})"[:128]
+        if not taken(candidate):
+            return candidate
+        suffix += 1
+
 
 def builtin_category(code: str) -> Optional[str]:
     return BUILTIN_OBJECT_CODES.get(str(code or "").strip().lower())
@@ -303,9 +350,16 @@ def _is_blank(value) -> bool:
 
 
 def _merge_extras_preserve(existing: Optional[dict], incoming: Optional[dict]) -> dict:
-    """extras 合并：入参缺省 / 空时保留现有非空值（保留现有非空值）。"""
+    """extras 合并：入参缺省 / 空时保留现有非空值；aliases 显式列表（含空列表）覆盖。"""
     merged = dict(existing or {})
     for key, value in (incoming or {}).items():
+        if key == "aliases" and isinstance(value, list):
+            merged[key] = _dedupe_strings(value)
+            continue
+        # 显式空对象表示清空可选扩展（如 extraction_skills / coverage）。
+        if key in {"extraction_skills", "coverage"} and isinstance(value, dict) and not value:
+            merged.pop(key, None)
+            continue
         if _is_blank(value):
             continue
         merged[key] = value
@@ -321,13 +375,20 @@ def _merge_attr_extras(
     if item.get("source_attribute_id") not in (None, ""):
         extras["source_attribute_id"] = item.get("source_attribute_id")
     for key in ("physical_name", "role", "unit", "grain"):
-        value = item.get(key)
-        if not _is_blank(value):
-            extras[key] = value
+        if key in item:
+            value = item.get(key)
+            if _is_blank(value):
+                extras.pop(key, None)
+            else:
+                extras[key] = value
     for key in ("semantic_sources", "semantic_conflicts"):
-        value = item.get(key)
-        if isinstance(value, dict) and value:
-            extras[key] = dict(value)
+        if key in item:
+            value = item.get(key)
+            if isinstance(value, dict):
+                if value:
+                    extras[key] = dict(value)
+                else:
+                    extras.pop(key, None)
     raw_values = item.get("values")
     if data_type != "enum" and isinstance(raw_values, list) and raw_values:
         extras["values"] = _dedupe_strings(raw_values)
@@ -372,7 +433,7 @@ async def ensure_builtin_objects(
     """无条件补种内置 Skill / Action 与内置属性（幂等）。
 
     - 对象缺失 → 新建并标 `is_builtin=true` / 固定 category；
-    - 对象已存在但不合规范 → 修复 category / is_builtin / parent_codes / 种子元数据；
+    - 对象已存在但不合规范 → 修复 category / is_builtin / 种子元数据；
     - 内置属性缺失 → 新建；已存在同编码 → 以默认种子元数据为准；用户自定义属性保留。
     """
     tenant_id = require_tenant(tenant_id)
@@ -406,11 +467,10 @@ async def ensure_builtin_objects(
                 tenant_id=tenant_id,
                 knowledge_base_id=knowledge_base_id,
                 code=code,
-                name=spec["name"],
+                name=_builtin_display_name(spec, objects),
                 description="",
                 category=category,
                 requirement="",
-                parent_codes=[],
                 is_builtin=True,
                 sort_order=index,
                 extras={
@@ -423,6 +483,7 @@ async def ensure_builtin_objects(
             )
             await obj_repo.create(obj)
             obj_by_code[code.lower()] = obj
+            objects.append(obj)
             stats["objects_created"] += 1
 
             # 新建对象尚未在本地 map 里带入已有属性，按空集合走属性补种。
@@ -437,11 +498,9 @@ async def ensure_builtin_objects(
                 changed = True
             if not obj.requirement:
                 obj.requirement = ""
-            if not obj.name:
-                obj.name = spec["name"]
-                changed = True
-            if obj.parent_codes:
-                obj.parent_codes = []
+            target_name = _builtin_display_name(spec, objects, existing_obj=obj)
+            if obj.name != target_name:
+                obj.name = target_name
                 changed = True
             extras = dict(obj.extras or {})
             if not extras.get("aliases"):
@@ -532,12 +591,93 @@ async def _sync_objects(
     *,
     delete_missing: bool,
     user_id: Optional[str] = None,
-) -> None:
+) -> tuple[set[str], set[str]]:
+    deleted_object_codes: set[str] = set()
+    deleted_attribute_refs: set[str] = set()
     obj_repo = OntologyObjectDefRepository(session)
     attr_repo = OntologyAttributeDefRepository(session)
     existing_objects = await obj_repo.list_by_kb(tenant_id, knowledge_base_id)
     by_code = {o.code.lower(): o for o in existing_objects}
     matched_ids: set[str] = set()
+
+    incoming_items = [
+        item for item in (entities or [])
+        if isinstance(item, dict) and str(item.get("name") or "").strip()
+    ]
+    incoming_codes = {str(item.get("name")).strip().lower() for item in incoming_items}
+
+    # 先软删编译结果里已不存在的普通对象并 flush，让换码后保留同显示名的新对象
+    # 不再撞 uq_ontology_object_defs_name；仍出现在编译结果里的对象绝不误删。
+    pre_deleted_ids: set[str] = set()
+    if delete_missing:
+        for old_obj in existing_objects:
+            if (
+                old_obj.is_builtin
+                or str(old_obj.code or "").strip().lower() in incoming_codes
+            ):
+                continue
+            old_obj.is_deleted = 1
+            old_obj.updated_by = user_id
+            pre_deleted_ids.add(old_obj.id)
+            deleted_object_codes.add(str(old_obj.code or "").lower())
+            old_attrs = await attr_repo.list_by_object(
+                tenant_id, knowledge_base_id, old_obj.id,
+            )
+            for old_attr in old_attrs:
+                old_attr.is_deleted = 1
+                old_attr.updated_by = user_id
+                deleted_attribute_refs.add(
+                    f"{old_obj.code}.{old_attr.code}".lower()
+                )
+        if pre_deleted_ids:
+            await session.flush()
+
+    active_existing = [
+        o for o in existing_objects
+        if o.id not in pre_deleted_ids and not getattr(o, "is_deleted", 0)
+    ]
+
+    # 改名 / 名称互换：先把仍被其它对象占用的旧名称临时让出并 flush，
+    # 再把对象改成最终名称，避免同事务内逐条 UPDATE 撞唯一索引。
+    desired_by_id: dict[str, str] = {}
+    desired_names: set[str] = set()
+    for item in incoming_items:
+        code = str(item.get("name")).strip()
+        obj = by_code.get(code.lower())
+        category = builtin_category(code) or OBJECT_CATEGORY_ENTITY
+        is_builtin = category in (OBJECT_CATEGORY_SKILL, OBJECT_CATEGORY_ACTION)
+        if is_builtin:
+            spec = next(
+                (s for s in BUILTIN_SPECS if s["code"].lower() == code.lower()), None,
+            )
+            desired = (
+                _builtin_preferred_name(spec, obj)
+                if spec else (str(item.get("display_name") or code).strip() or code)
+            )
+        else:
+            desired = str(item.get("display_name") or code).strip() or code
+        desired_names.add(desired)
+        if obj is not None and obj.id not in pre_deleted_ids:
+            desired_by_id[obj.id] = desired
+
+    used_names = {str(o.name or "").strip() for o in active_existing}
+    temp_renamed = False
+    for obj in active_existing:
+        current = str(obj.name or "").strip()
+        desired = desired_by_id.get(obj.id)
+        if desired is not None and current != desired and current in desired_names:
+            candidate = f"__sync_tmp__{obj.id}"[:128]
+            suffix = 1
+            while candidate in used_names or candidate in desired_names:
+                suffix += 1
+                candidate = f"__sync_tmp__{obj.id}_{suffix}"[:128]
+            used_names.add(candidate)
+            obj.name = candidate
+            obj.updated_by = user_id
+            temp_renamed = True
+    if temp_renamed:
+        await session.flush()
+    name_objects = list(active_existing)
 
     for index, item in enumerate(entities or []):
         if not isinstance(item, dict):
@@ -549,16 +689,13 @@ async def _sync_objects(
         is_builtin = category in (OBJECT_CATEGORY_SKILL, OBJECT_CATEGORY_ACTION)
         obj = by_code.get(code.lower())
         incoming_extras = {
-            "aliases": _dedupe_strings(item.get("aliases") or []),
+            **({"aliases": _dedupe_strings(item.get("aliases") or [])}
+               if "aliases" in item else {}),
             "extraction_skills": item.get("extraction_skills"),
             "coverage": item.get("coverage") if isinstance(item.get("coverage"), dict) else None,
             "status": item.get("status"),
             "source_object_id": item.get("source_object_id"),
         }
-        parent_codes = (
-            _dedupe_strings(item.get("parent_codes") or [])
-            if "parent_codes" in item else None
-        )
         requirement = str(item.get("requirement") or "").strip()
         description = str(item.get("description") or "")
         display_name = str(item.get("display_name") or code).strip() or code
@@ -566,6 +703,7 @@ async def _sync_objects(
         if obj is None:
             extras = _merge_extras_preserve({}, incoming_extras)
             extras.setdefault("status", "active")
+            spec = None
             if is_builtin:
                 spec = next(
                     (s for s in BUILTIN_SPECS if s["code"].lower() == code.lower()), None,
@@ -580,14 +718,12 @@ async def _sync_objects(
                 knowledge_base_id=knowledge_base_id,
                 code=code,
                 name=(
-                    next((s["name"] for s in BUILTIN_SPECS
-                          if s["code"].lower() == code.lower()), display_name)
-                    if is_builtin else display_name
+                    _builtin_display_name(spec, name_objects)
+                    if is_builtin and spec else display_name
                 ),
                 description=description,
                 category=category,
                 requirement=requirement,
-                parent_codes=parent_codes or [],
                 is_builtin=is_builtin,
                 sort_order=index,
                 extras=extras,
@@ -596,25 +732,30 @@ async def _sync_objects(
             )
             await obj_repo.create(obj)
             by_code[code.lower()] = obj
+            name_objects.append(obj)
             matched_ids.add(obj.id)
         else:
             matched_ids.add(obj.id)
             if is_builtin:
                 obj.category = category
                 obj.is_builtin = True
-                # 内置对象字段固定：名称 / 描述 / 更多要求 / 父类保持现值或种子值。
+                # 内置对象字段固定：名称 / 描述 / 更多要求保持现值或种子值。
                 spec = next(
                     (s for s in BUILTIN_SPECS if s["code"].lower() == code.lower()), None,
                 )
-                if not obj.name and spec:
-                    obj.name = spec["name"]
+                if spec:
+                    target_name = _builtin_display_name(
+                        spec, name_objects, existing_obj=obj,
+                        preferred=desired_by_id.get(obj.id),
+                    )
+                    if obj.name != target_name:
+                        obj.name = target_name
             else:
                 obj.name = display_name or obj.name
                 obj.description = description if "description" in item else obj.description
-                if requirement:
+                if "requirement" in item:
                     obj.requirement = requirement
-                if parent_codes is not None:
-                    obj.parent_codes = parent_codes
+                obj.sort_order = int(item.get("sort_order", index) or 0)
             merged_extras = _merge_extras_preserve(obj.extras, incoming_extras)
             if is_builtin:
                 spec = next(
@@ -717,32 +858,36 @@ async def _sync_objects(
                     continue
                 old_attr.is_deleted = 1
                 old_attr.updated_by = user_id
+                deleted_attribute_refs.add(f"{obj.code}.{old_attr.code}".lower())
 
     # 未出现在 compiled 中的对象：内置保留；普通对象按全量语义软删（连同属性）。
     if delete_missing:
         for old_obj in existing_objects:
-            if old_obj.id in matched_ids or old_obj.is_builtin:
+            if old_obj.id in matched_ids or old_obj.id in pre_deleted_ids or old_obj.is_builtin:
                 continue
             old_obj.is_deleted = 1
             old_obj.updated_by = user_id
+            deleted_object_codes.add(str(old_obj.code or "").lower())
             old_attrs = await attr_repo.list_by_object(
                 tenant_id, knowledge_base_id, old_obj.id,
             )
             for old_attr in old_attrs:
                 old_attr.is_deleted = 1
                 old_attr.updated_by = user_id
+                deleted_attribute_refs.add(
+                    f"{old_obj.code}.{old_attr.code}".lower()
+                )
 
-    # 清理指向已删除对象的父类 / 父属性悬空引用。
+    # 清理指向已删除对象的父属性悬空引用。
     await session.flush()
-    active_objects = await obj_repo.list_by_kb(tenant_id, knowledge_base_id)
-    active_codes = {o.code.lower(): o.code for o in active_objects}
-    for obj in active_objects:
-        parents = _dedupe_strings(obj.parent_codes or [])
-        filtered = [p for p in parents if p.lower() in active_codes]
-        if filtered != parents:
-            obj.parent_codes = filtered
-            obj.updated_by = user_id
-    active_attrs = await attr_repo.list_by_kb(tenant_id, knowledge_base_id)
+    active_objects = [
+        o for o in (await obj_repo.list_by_kb(tenant_id, knowledge_base_id))
+        if not getattr(o, "is_deleted", 0)
+    ]
+    active_attrs = [
+        a for a in (await attr_repo.list_by_kb(tenant_id, knowledge_base_id))
+        if not getattr(a, "is_deleted", 0)
+    ]
     attr_owner = {o.id: o.code for o in active_objects}
     active_attr_refs = {
         f"{attr_owner.get(a.object_id, '').lower()}.{a.code.lower()}"
@@ -755,6 +900,7 @@ async def _sync_objects(
             attr.parent_attributes = filtered
             attr.updated_by = user_id
     await session.flush()
+    return deleted_object_codes, deleted_attribute_refs
 
 
 async def _sync_relations(
@@ -765,10 +911,35 @@ async def _sync_relations(
     *,
     delete_missing: bool,
     user_id: Optional[str] = None,
-) -> None:
+) -> set[str]:
+    deleted_relation_codes: set[str] = set()
     rel_repo = OntologyRelationDefRepository(session)
     existing = await rel_repo.list_by_kb(tenant_id, knowledge_base_id)
     by_code = {r.code.lower(): r for r in existing}
+
+    def _effective_inverse(rel) -> str:
+        return str(
+            rel.inverse_code or (rel.extras or {}).get("legacy_inverse_of") or ""
+        ).strip()
+
+    def _clear_ref(rel, target_code: str) -> bool:
+        target_lower = str(target_code or "").strip().lower()
+        if not target_lower:
+            return False
+        changed = False
+        if str(rel.inverse_code or "").strip().lower() == target_lower:
+            rel.inverse_code = None
+            changed = True
+        extras = dict(rel.extras or {})
+        if str(extras.get("legacy_inverse_of") or "").strip().lower() == target_lower:
+            extras.pop("legacy_inverse_of", None)
+            rel.extras = extras
+            changed = True
+        return changed
+
+    previous_inverse = {r.id: _effective_inverse(r) for r in existing}
+    declared_inverse: dict[str, str] = {}
+    explicit_clear: set[str] = set()
 
     incoming_codes: dict[str, str] = {}
     for item in relations or []:
@@ -777,6 +948,7 @@ async def _sync_relations(
             incoming_codes[code.lower()] = code
 
     matched_ids: set[str] = set()
+    matched_relations: list = []
     for index, item in enumerate(relations or []):
         if not isinstance(item, dict):
             continue
@@ -784,6 +956,13 @@ async def _sync_relations(
         if not code:
             continue
         display = str(item.get("display_name") or code).strip() or code
+        if display.lower() == code.lower():
+            # 存量默认本体关系的 display_name 曾被写成编码；展示层可读优先。
+            try:
+                from .ontology_definition_service import _builtin_relation_display_names
+                display = _builtin_relation_display_names().get(code.lower(), display)
+            except Exception:  # noqa: BLE001
+                pass
         source = str(item.get("source") or "").strip()
         target = str(item.get("target") or "").strip()
         source_types = _dedupe_strings(item.get("source_types") or [])
@@ -804,6 +983,10 @@ async def _sync_relations(
 
         raw_inverse = str(item.get("inverse_of") or "").strip()
         has_inverse_key = "inverse_of" in item
+        if raw_inverse:
+            declared_inverse[code.lower()] = raw_inverse
+        elif has_inverse_key:
+            explicit_clear.add(code.lower())
         legacy_inverse: Optional[str] = None
         existing_rel_for_inverse = by_code.get(code.lower())
         if raw_inverse:
@@ -815,14 +998,18 @@ async def _sync_relations(
             else:
                 inverse_code = None
                 legacy_inverse = raw_inverse
+        elif has_inverse_key:
+            # 显式 inverse_of=null/"" 表示清空逆关系配置
+            inverse_code = None
         elif existing_rel_for_inverse is not None:
-            # 模板 / YAML 默认写 inverse_of=None 时保留定义表已有的逆关系配置
+            # 模板 / YAML 未声明 inverse_of 时保留定义表已有逆关系配置
             inverse_code = existing_rel_for_inverse.inverse_code
         else:
             inverse_code = None
         cardinality = str(item.get("cardinality") or "custom").strip() or "custom"
         incoming_extras = {
-            "aliases": _dedupe_strings(item.get("aliases") or []),
+            **({"aliases": _dedupe_strings(item.get("aliases") or [])}
+               if "aliases" in item else {}),
             "source_column": item.get("source_column"),
             "target_column": item.get("target_column"),
             "origin": item.get("origin"),
@@ -859,19 +1046,22 @@ async def _sync_relations(
             rel.source_codes = source_types
             rel.target_codes = target_types
             rel.cardinality = cardinality
-            if has_inverse_key or inverse_code is not None:
+            if has_inverse_key:
                 rel.inverse_code = inverse_code
             if "sort_order" not in item:
                 rel.sort_order = index
+            # 来自 compiled 的关系即当前声明的启用关系；同步必须恢复 enabled，
+            # 否则定义层保持停用会在随后重投影中把该关系从 compiled 静默剔除。
             rel.enabled = True
             merged = _merge_extras_preserve(rel.extras, incoming_extras)
             if legacy_inverse:
                 merged["legacy_inverse_of"] = legacy_inverse
-            elif raw_inverse:
+            elif raw_inverse or has_inverse_key:
                 merged.pop("legacy_inverse_of", None)
             rel.extras = merged
             rel.updated_by = user_id
         matched_ids.add(rel.id)
+        matched_relations.append(rel)
 
     if delete_missing:
         for old_rel in existing:
@@ -882,7 +1072,115 @@ async def _sync_relations(
                 continue
             old_rel.is_deleted = 1
             old_rel.updated_by = user_id
+            deleted_relation_codes.add(str(old_rel.code or "").lower())
 
+    if deleted_relation_codes:
+        for rel in existing:
+            if rel.id in matched_ids or rel.is_deleted:
+                continue
+            changed = False
+            if str(rel.inverse_code or "").strip().lower() in deleted_relation_codes:
+                rel.inverse_code = None
+                changed = True
+            extras = dict(rel.extras or {})
+            legacy = str(extras.get("legacy_inverse_of") or "").strip().lower()
+            if legacy and legacy in deleted_relation_codes:
+                extras.pop("legacy_inverse_of", None)
+                rel.extras = extras
+                changed = True
+            if changed:
+                rel.updated_by = user_id
+
+    # 互逆关系改向 / 解除时清理旧对方残留，并补齐新逆关系的对向引用；
+    # 对方若在本次入参显式声明了另一个逆关系，说明是需暴露的真实冲突。
+    for rel in matched_relations:
+        old_effective = previous_inverse.get(rel.id, "")
+        new_effective = _effective_inverse(rel)
+        if old_effective and old_effective.lower() != new_effective.lower():
+            old_target = by_code.get(old_effective.lower())
+            if old_target is not None and old_target.id != rel.id:
+                declared_old = declared_inverse.get(old_target.code.lower())
+                if (
+                    declared_old
+                    and declared_old.lower() == rel.code.lower()
+                    and (
+                        not new_effective
+                        or new_effective.lower() != old_target.code.lower()
+                    )
+                ):
+                    raise ResourceConflictError(
+                        message=(
+                            f"关系 {rel.code} 与 {old_target.code} 的逆关系配置冲突："
+                            f"{old_target.code} 仍显式指向 {rel.code}"
+                        ),
+                        details={
+                            "field": "inverse_of",
+                            "relation_code": rel.code,
+                            "target": old_target.code,
+                            "conflict_with": declared_old,
+                        },
+                    )
+                if _clear_ref(old_target, rel.code):
+                    old_target.updated_by = user_id
+
+    for rel in matched_relations:
+        if not rel.inverse_code:
+            continue
+        target = by_code.get(rel.inverse_code.lower())
+        if target is None or target.id == rel.id or getattr(target, "is_deleted", 0):
+            continue
+        target_effective = _effective_inverse(target)
+        if target_effective and target_effective.lower() != rel.code.lower():
+            declared = declared_inverse.get(target.code.lower())
+            if declared and declared.lower() != rel.code.lower():
+                raise ResourceConflictError(
+                    message=(
+                        f"关系 {rel.code} 与 {target.code} 的逆关系配置冲突："
+                        f"{target.code} 已指向 {declared}"
+                    ),
+                    details={
+                        "field": "inverse_of",
+                        "relation_code": rel.code,
+                        "target": target.code,
+                        "conflict_with": declared,
+                    },
+                )
+            old_ref = target_effective
+            old_counterpart = by_code.get(old_ref.lower())
+            if (
+                old_counterpart is not None
+                and old_counterpart.id != target.id
+                and old_counterpart.id != rel.id
+            ):
+                old_declared = declared_inverse.get(old_counterpart.code.lower())
+                if (
+                    old_declared
+                    and old_declared.lower() == target.code.lower()
+                ):
+                    raise ResourceConflictError(
+                        message=(
+                            f"关系 {rel.code} 与 {old_counterpart.code} 的逆关系配置冲突："
+                            f"{old_counterpart.code} 仍显式指向 {target.code}"
+                        ),
+                        details={
+                            "field": "inverse_of",
+                            "relation_code": rel.code,
+                            "target": target.code,
+                            "conflict_with": old_counterpart.code,
+                        },
+                    )
+            if _clear_ref(target, old_ref):
+                if old_counterpart is not None and old_counterpart.id != target.id:
+                    if _clear_ref(old_counterpart, target.code):
+                        old_counterpart.updated_by = user_id
+            target.inverse_code = rel.code
+            target.updated_by = user_id
+        elif not target_effective:
+            if target.code.lower() not in explicit_clear:
+                target.inverse_code = rel.code
+                target.updated_by = user_id
+
+    # 会话 autoflush=False：先 flush 让本轮软删对下面的查询可见。
     await session.flush()
     # 清理指向已删除 / 不存在关系的 inverse_code（保留停用目标的引用）。
     active_relations = await rel_repo.list_by_kb(tenant_id, knowledge_base_id)
@@ -892,6 +1190,7 @@ async def _sync_relations(
             rel.inverse_code = None
             rel.updated_by = user_id
     await session.flush()
+    return deleted_relation_codes
 
 
 async def _canonicalize_compiled_target(
@@ -906,18 +1205,24 @@ async def _canonicalize_compiled_target(
         value = str(raw or "").strip()
         if not value:
             continue
-        if target_type == "object":
-            result.append(object_codes.get(value.lower(), value))
+        if target_type in ("object", "entity"):
+            canonical = object_codes.get(value.lower())
+            if canonical:
+                result.append(canonical)
         elif target_type == "relation":
-            result.append(relation_codes.get(value.lower(), value))
+            canonical = relation_codes.get(value.lower())
+            if canonical:
+                result.append(canonical)
         else:
             owner, sep, attr = value.partition(".")
             if sep and owner and attr:
-                owner_code = object_codes.get(owner.strip().lower(), owner.strip())
+                owner_code = object_codes.get(owner.strip().lower())
+                if not owner_code:
+                    continue
                 attr_ref = f"{owner_code}.{attr.strip()}"
-                result.append(attribute_codes.get(attr_ref.lower(), attr_ref))
-            else:
-                result.append(value)
+                canonical = attribute_codes.get(attr_ref.lower())
+                if canonical:
+                    result.append(canonical)
     return _dedupe_strings(result)
 
 
@@ -1056,6 +1361,243 @@ async def _sync_constraints(
     await session.flush()
 
 
+def _type_compatible(left: str, right: str) -> bool:
+    if left == right:
+        return True
+    return {left, right} <= {"string", "text"}
+
+
+def _find_cycle_in_edges(edges: dict) -> Optional[list]:
+    state: dict = {}
+    stack: list = []
+
+    def visit(node):
+        state[node] = 1
+        stack.append(node)
+        for nxt in edges.get(node, set()):
+            if state.get(nxt) == 1:
+                if nxt in stack:
+                    return stack[stack.index(nxt):]
+                return [nxt]
+            if nxt not in state and nxt in edges:
+                found = visit(nxt)
+                if found:
+                    return found
+        stack.pop()
+        state[node] = 2
+        return None
+
+    for node in edges:
+        if node not in state:
+            found = visit(node)
+            if found:
+                return found
+    return None
+
+
+async def _sanitize_definition_hierarchy(
+    session, tenant_id: str, knowledge_base_id: str,
+    *, user_id: Optional[str] = None,
+) -> None:
+    """同步后兜底：清理不合法的父属性引用（悬空、自引用、类型不兼容、环）。"""
+    obj_repo = OntologyObjectDefRepository(session)
+    attr_repo = OntologyAttributeDefRepository(session)
+    objects = await obj_repo.list_by_kb(tenant_id, knowledge_base_id)
+    attributes = await attr_repo.list_by_kb(tenant_id, knowledge_base_id)
+    obj_by_code = {o.code.lower(): o for o in objects}
+    obj_by_id = {o.id: o for o in objects}
+    attr_by_ref = {
+        f"{obj_by_id[a.object_id].code}.{a.code}".lower(): a
+        for a in attributes if a.object_id in obj_by_id
+    }
+
+    def canonical_attr_ref(ref: str, fallback_owner: Optional[OntologyObjectDef] = None) -> Optional[str]:
+        if not isinstance(ref, str) or "." not in ref:
+            return None
+        owner_part, attr_part = ref.split(".", 1)
+        owner = obj_by_code.get(owner_part.strip().lower()) or fallback_owner
+        if owner is None:
+            return None
+        return f"{owner.code}.{attr_part.strip()}".lower()
+
+    attr_changed = False
+    for attr in attributes:
+        owner = obj_by_id.get(attr.object_id)
+        if owner is None:
+            continue
+        self_ref = f"{owner.code}.{attr.code}".lower()
+        filtered = []
+        for raw in attr.parent_attributes or []:
+            parent_ref = canonical_attr_ref(str(raw or ""), fallback_owner=None)
+            if not parent_ref or parent_ref == self_ref:
+                continue
+            target_attr = attr_by_ref.get(parent_ref)
+            if target_attr is None:
+                continue
+            if not _type_compatible(attr.data_type or "string", target_attr.data_type or "string"):
+                continue
+            target_owner = obj_by_id.get(target_attr.object_id)
+            if target_owner is None:
+                continue
+            canonical = f"{target_owner.code}.{target_attr.code}"
+            if canonical not in filtered:
+                filtered.append(canonical)
+        if filtered != list(attr.parent_attributes or []):
+            attr.parent_attributes = filtered
+            attr.updated_by = user_id
+            attr_changed = True
+
+    for _ in range(len(attributes) + 1):
+        edges: dict[str, set[str]] = {}
+        for attr in attributes:
+            owner = obj_by_id.get(attr.object_id)
+            if owner is None:
+                continue
+            node = f"{owner.code}.{attr.code}".lower()
+            edges[node] = {
+                ref for raw in (attr.parent_attributes or [])
+                if (ref := canonical_attr_ref(str(raw or ""), fallback_owner=owner)) in attr_by_ref
+            }
+        cycle = _find_cycle_in_edges(edges)
+        if not cycle:
+            break
+        victim_attr = attr_by_ref.get(str(cycle[0]))
+        if victim_attr is None or not victim_attr.parent_attributes:
+            break
+        drop_target = str(cycle[1] if len(cycle) > 1 else cycle[0])
+        owner = obj_by_id.get(victim_attr.object_id)
+        victim_attr.parent_attributes = [
+            raw for raw in victim_attr.parent_attributes
+            if canonical_attr_ref(str(raw or ""), fallback_owner=owner) != drop_target
+        ]
+        victim_attr.updated_by = user_id
+        attr_changed = True
+        logger.warning(
+            "定义同步检测到父属性环并移除边 kb=%s %s -> %s",
+            knowledge_base_id, cycle[0], drop_target,
+        )
+
+    if attr_changed:
+        await session.flush()
+
+
+def _aux_refs(node) -> list[tuple[str, str, str]]:
+    refs: list[tuple[str, str, str]] = []
+
+    def walk(value) -> None:
+        if isinstance(value, dict):
+            kind = str(value.get("kind") or "").strip().lower()
+            if kind in ("entity", "relation", "attribute"):
+                ref = value.get("ref") or value.get("id") or value.get("name")
+                if ref:
+                    refs.append((
+                        kind, str(ref).strip().lower(),
+                        str(value.get("owner") or "").strip().lower(),
+                    ))
+            for child in value.values():
+                if isinstance(child, (dict, list)):
+                    walk(child)
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                walk(child)
+
+    if isinstance(node, dict):
+        for key in ("subject", "object", "chain", "facets"):
+            if key in node:
+                walk(node.get(key))
+    elif isinstance(node, (list, tuple)):
+        walk(node)
+    return refs
+
+
+def _rule_refs_from_row(rule) -> tuple[set[str], set[str]]:
+    type_codes: set[str] = set()
+    relation_codes: set[str] = set()
+
+    def walk(value) -> None:
+        if isinstance(value, dict):
+            kind = str(value.get("kind") or "").strip().lower()
+            if kind in ("type", "entity", "entity_type", "class", "is_a"):
+                for key in ("cls", "type", "class", "entity_type", "class_code"):
+                    raw = value.get(key)
+                    if isinstance(raw, str) and raw.strip():
+                        # 类型编码本身可能叫 Type/Class，不能与 AST kind 字符串比较。
+                        type_codes.add(raw.strip().lower())
+                        break
+            elif kind in ("rel", "relation", "edge", "object_relation", "predicate"):
+                for key in ("p", "relation", "predicate", "relation_code", "rel"):
+                    raw = value.get(key)
+                    if isinstance(raw, str) and raw.strip():
+                        relation_codes.add(raw.strip().lower())
+                        break
+            for child in value.values():
+                if isinstance(child, (dict, list)):
+                    walk(child)
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                walk(child)
+
+    for field in ("premises", "conclusion", "structured_rule"):
+        value = getattr(rule, field, None)
+        if value:
+            walk(value)
+    return type_codes, relation_codes
+
+
+async def _cascade_delete_aux_references(
+    session, tenant_id: str, knowledge_base_id: str,
+    *, deleted_objects: set[str], deleted_attributes: set[str],
+    deleted_relations: set[str],
+    user_id: Optional[str] = None,
+) -> None:
+    """compiled 同步软删对象/属性/关系时，同步清理引用它们的公理与推理规则。"""
+    from ..repository.ontology_definition_repository import (
+        OntologyDefinitionAuxRepository,
+    )
+
+    aux = OntologyDefinitionAuxRepository(session)
+    axiom_keys: list[str] = []
+    for row in await aux.list_axioms(tenant_id, knowledge_base_id):
+        data = {
+            "subject": row.subject or {},
+            "object": getattr(row, "object_ref", None),
+            "chain": row.chain or [],
+            "facets": row.facets or [],
+        }
+        matched = False
+        for kind, ref, owner in _aux_refs(data):
+            if kind == "entity" and ref in deleted_objects:
+                matched = True
+            elif kind == "relation" and ref in deleted_relations:
+                matched = True
+            elif kind == "attribute":
+                full = f"{owner}.{ref}" if owner else ref
+                if full in deleted_attributes:
+                    matched = True
+                elif owner and owner in deleted_objects:
+                    matched = True
+                elif not owner and any(str(a).endswith("." + ref) for a in deleted_attributes):
+                    matched = True
+            if matched:
+                break
+        if matched:
+            axiom_keys.append(str(row.axiom_key or ""))
+    if axiom_keys:
+        await aux.soft_delete_axioms(
+            tenant_id, knowledge_base_id, axiom_keys, user_id=user_id,
+        )
+
+    rule_keys: list[str] = []
+    for row in await aux.list_rules(tenant_id, knowledge_base_id):
+        type_codes, relation_codes = _rule_refs_from_row(row)
+        if (type_codes & deleted_objects) or (relation_codes & deleted_relations):
+            rule_keys.append(str(row.rule_key or ""))
+    if rule_keys:
+        await aux.soft_delete_rules(
+            tenant_id, knowledge_base_id, rule_keys, user_id=user_id,
+        )
+
+
 async def _sync_impl(
     session,
     tenant_id: str,
@@ -1075,14 +1617,17 @@ async def _sync_impl(
         session, tenant_id, knowledge_base_id,
     ):
         return {"skipped": "abstract_schema_active"}
+    deleted_objects: set[str] = set()
+    deleted_attributes: set[str] = set()
+    deleted_relations: set[str] = set()
     if "objects" in tables:
-        await _sync_objects(
+        deleted_objects, deleted_attributes = await _sync_objects(
             session, tenant_id, knowledge_base_id,
             list(compiled.get("entity_types") or []),
             delete_missing=delete_missing, user_id=user_id,
         )
     if "relations" in tables:
-        await _sync_relations(
+        deleted_relations = await _sync_relations(
             session, tenant_id, knowledge_base_id,
             list(compiled.get("relation_types") or []),
             delete_missing=delete_missing, user_id=user_id,
@@ -1097,6 +1642,17 @@ async def _sync_impl(
         await ensure_builtin_objects(
             tenant_id, knowledge_base_id,
             session=session, user_id=user_id, acquire_lock=False,
+        )
+    await _sanitize_definition_hierarchy(
+        session, tenant_id, knowledge_base_id, user_id=user_id,
+    )
+    if delete_missing and (deleted_objects or deleted_attributes or deleted_relations):
+        await _cascade_delete_aux_references(
+            session, tenant_id, knowledge_base_id,
+            deleted_objects=deleted_objects,
+            deleted_attributes=deleted_attributes,
+            deleted_relations=deleted_relations,
+            user_id=user_id,
         )
     await session.flush()
     return {"synced": sorted(tables)}
@@ -1145,8 +1701,27 @@ async def sync_from_compiled_schema(
 # ── 同源初始化 / 批量补种 ──────────────────────────────────────────────────
 
 
-def _missing_tables(objects, relations, constraints) -> set[str]:
+def _missing_tables(objects, relations, constraints, compiled=None) -> set[str]:
     missing: set[str] = set()
+    if compiled is not None:
+        entities = [
+            e for e in (compiled.get("entity_types") or []) if isinstance(e, dict)
+        ]
+        compiled_business = {
+            str(e.get("name") or "").strip().lower()
+            for e in entities
+            if str(e.get("name") or "").strip()
+            and str(e.get("name") or "").strip().lower() not in BUILTIN_OBJECT_CODES
+        }
+        # 只有 compiled 真的带业务实体 / 关系 / 约束时，空表才代表「待同步」；
+        # 否则空关系、空约束的 KB 每次读取都会触发无意义的同步与重投影。
+        if compiled_business and not any(not bool(o.is_builtin) for o in objects):
+            missing.add("objects")
+        if compiled.get("relation_types") and not relations:
+            missing.add("relations")
+        if compiled.get("constraints") and not constraints:
+            missing.add("constraints")
+        return missing
     # 内置对象会让对象表非空，不能据此判断「已种过」；以是否存在业务对象为准。
     if not any(not bool(o.is_builtin) for o in objects):
         missing.add("objects")
@@ -1155,6 +1730,42 @@ def _missing_tables(objects, relations, constraints) -> set[str]:
     if not constraints:
         missing.add("constraints")
     return missing
+
+
+async def _definitions_match_compiled(
+    session, tenant_id: str, knowledge_base_id: str, compiled_row,
+) -> bool:
+    """定义表当前投影是否与 compiled 行一致（避免无变化也递增 schema_version）。"""
+    from .ontology_compiler import OntologyCompiler, _normalize_compare_schema
+    from .ontology_definition_compiler import build_projection
+
+    objects = await OntologyObjectDefRepository(session).list_by_kb(
+        tenant_id, knowledge_base_id,
+    )
+    attributes = await OntologyAttributeDefRepository(session).list_by_kb(
+        tenant_id, knowledge_base_id,
+    )
+    relations = await OntologyRelationDefRepository(session).list_by_kb(
+        tenant_id, knowledge_base_id,
+    )
+    constraints = await OntologyConstraintDefRepository(session).list_by_kb(
+        tenant_id, knowledge_base_id,
+    )
+    projected = build_projection(
+        objects, attributes, relations, constraints, compiler=OntologyCompiler(),
+    )
+    data = _normalize_compare_schema(compiled_row.to_dict())
+    projected = _normalize_compare_schema(projected)
+    for key in ("entity_types", "relation_types", "constraints"):
+        left = json.dumps(
+            projected.get(key) or [], ensure_ascii=False, sort_keys=True, default=str,
+        )
+        right = json.dumps(
+            data.get(key) or [], ensure_ascii=False, sort_keys=True, default=str,
+        )
+        if left != right:
+            return False
+    return True
 
 
 async def _seed_from_yaml(
@@ -1240,20 +1851,50 @@ async def ensure_definitions_seeded(
         constraints = await OntologyConstraintDefRepository(session).list_by_kb(
             tenant_id, knowledge_base_id,
         )
-        missing = _missing_tables(objects, relations, constraints)
+        compiled_data = compiled_row.to_dict() if compiled_row is not None else None
+        missing = _missing_tables(objects, relations, constraints, compiled_data)
 
         if compiled_row is not None:
+            compiled_names = {
+                str(e.get("name") or "").strip().lower()
+                for e in (compiled_data.get("entity_types") or [])
+                if isinstance(e, dict) and str(e.get("name") or "").strip()
+            }
             if missing:
                 await _sync_impl(
-                    session, tenant_id, knowledge_base_id, compiled_row.to_dict(),
+                    session, tenant_id, knowledge_base_id, compiled_data,
                     tables=missing, delete_missing=False, ensure_builtins=False,
                     acquire_lock=False, user_id=user_id, skip_abstract_check=True,
                 )
-            await ensure_builtin_objects(
+            stats = await ensure_builtin_objects(
                 tenant_id, knowledge_base_id,
                 session=session, user_id=user_id, acquire_lock=False,
             )
-            await session.commit()
+            fresh_objects = await OntologyObjectDefRepository(session).list_by_kb(
+                tenant_id, knowledge_base_id,
+            )
+            fresh_names = {str(o.code or "").strip().lower() for o in fresh_objects}
+            needs_check = (
+                bool(missing)
+                or any(bool(v) for v in (stats or {}).values())
+                or fresh_names != compiled_names
+            )
+            if needs_check and not await _definitions_match_compiled(
+                session, tenant_id, knowledge_base_id, compiled_row,
+            ):
+                from .ontology_definition_compiler import OntologyDefinitionCompiler
+
+                await OntologyDefinitionCompiler().project(
+                    session, tenant_id, knowledge_base_id,
+                    edited_by=user_id, lock=False,
+                    schema_mode=str(getattr(compiled_row, "schema_mode", "") or "manual_edited"),
+                )
+                await session.commit()
+                from .ontology_compiler import OntologyCompiler
+
+                await OntologyCompiler().invalidate_cache(tenant_id, knowledge_base_id)
+            else:
+                await session.commit()
             return {"source": "compiled", "synced": sorted(missing)}
 
         binding = await schema_repo.get_binding(tenant_id, knowledge_base_id)
@@ -1284,11 +1925,23 @@ async def ensure_definitions_seeded(
             await acquire_definition_lock(session, tenant_id, knowledge_base_id, "write")
             if await abstract_schema_managed(session, tenant_id, knowledge_base_id):
                 return {"skipped": "abstract_schema_active"}
-            await ensure_builtin_objects(
+            stats = await ensure_builtin_objects(
                 tenant_id, knowledge_base_id,
                 session=session, user_id=user_id, acquire_lock=False,
             )
-            await session.commit()
+            if any(bool(v) for v in (stats or {}).values()):
+                from .ontology_definition_compiler import OntologyDefinitionCompiler
+
+                await OntologyDefinitionCompiler().project(
+                    session, tenant_id, knowledge_base_id,
+                    edited_by=user_id, lock=False, schema_mode="template_seeded",
+                )
+                await session.commit()
+                from .ontology_compiler import OntologyCompiler
+
+                await OntologyCompiler().invalidate_cache(tenant_id, knowledge_base_id)
+            else:
+                await session.commit()
         return {"source": "template_compile", "synced": []}
 
     return await _seed_from_yaml(

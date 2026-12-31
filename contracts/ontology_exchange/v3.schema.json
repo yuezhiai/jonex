@@ -1,0 +1,254 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://jonex.example/contracts/ontology-exchange/v3.schema.json",
+  "title": "Jonex Ontology Exchange v3",
+  "type": "object",
+  "required": ["format", "version", "profile", "binding", "domain", "ontology"],
+  "additionalProperties": false,
+  "properties": {
+    "format": { "const": "jonex-ontology-exchange" },
+    "version": { "const": 3 },
+    "profile": { "enum": ["release", "archive"] },
+    "strict": { "type": "boolean", "default": true },
+    "binding": { "$ref": "#/$defs/binding" },
+    "domain": { "$ref": "#/$defs/domain" },
+    "ontology": { "$ref": "#/$defs/ontology" },
+    "validation": { "$ref": "#/$defs/validation" },
+    "annotations": { "$ref": "#/$defs/annotations" },
+    "classification": { "$ref": "#/$defs/classification" },
+    "data_bindings": { "$ref": "#/$defs/dataBindings" },
+    "resources": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/resource" },
+      "default": []
+    },
+    "extensions": { "$ref": "#/$defs/extensions" }
+  },
+  "$defs": {
+    "extensions": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "ref": {
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "iri": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 }
+      }
+    },
+    "targetRef": {
+      "type": "object",
+      "required": ["kind", "id"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "enum": ["entity", "attribute", "relation"] },
+        "id": { "type": "string", "minLength": 1 },
+        "owner_id": { "type": "string", "minLength": 1 }
+      }
+    },
+    "binding": {
+      "type": "object",
+      "required": ["binding_id", "domain_id", "module_id", "knowledge_base_id"],
+      "additionalProperties": false,
+      "properties": {
+        "binding_id": { "type": "string", "minLength": 1 },
+        "domain_id": { "type": "string", "minLength": 1 },
+        "module_id": { "type": "string", "minLength": 1 },
+        "knowledge_base_id": { "type": "string", "minLength": 1 },
+        "base_revision": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "domain": {
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "display_name": { "type": "string" },
+        "description": { "type": "string" },
+        "disambiguation": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "case_insensitive": { "type": "boolean" },
+            "alias_merge": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "attribute": {
+      "type": "object",
+      "required": ["id", "name", "type"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "iri": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "display_name": { "type": "string" },
+        "description": { "type": "string" },
+        "type": {
+          "enum": ["string", "text", "number", "integer", "boolean", "date", "datetime", "enum"]
+        },
+        "required": { "type": "boolean", "default": false },
+        "is_primary_key": { "type": "boolean", "default": false },
+        "enum_values": { "type": "array", "items": { "type": "string" } },
+        "extensions": { "$ref": "#/$defs/extensions" }
+      }
+    },
+    "entity": {
+      "type": "object",
+      "required": ["id", "name"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "iri": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "display_name": { "type": "string" },
+        "description": { "type": "string" },
+        "aliases": { "type": "array", "items": { "type": "string" } },
+        "status": { "enum": ["proposed", "active", "inactive", "deprecated"] },
+        "module_id": { "type": "string", "minLength": 1 },
+        "extraction_skills": { "type": "object", "additionalProperties": true },
+        "attributes": { "type": "array", "items": { "$ref": "#/$defs/attribute" } },
+        "extensions": { "$ref": "#/$defs/extensions" }
+      }
+    },
+    "relation": {
+      "type": "object",
+      "required": ["id", "name", "source_ref", "target_ref"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "iri": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "display_name": { "type": "string" },
+        "description": { "type": "string" },
+        "aliases": { "type": "array", "items": { "type": "string" } },
+        "source_ref": { "$ref": "#/$defs/ref" },
+        "target_ref": { "$ref": "#/$defs/ref" },
+        "source_type_refs": { "type": "array", "items": { "$ref": "#/$defs/ref" } },
+        "target_type_refs": { "type": "array", "items": { "$ref": "#/$defs/ref" } },
+        "inverse_of": { "type": "string" },
+        "cardinality": {
+          "enum": ["one_to_one", "one_to_many", "many_to_one", "many_to_many", "custom"]
+        },
+        "status": { "enum": ["proposed", "active", "inactive", "deprecated"] },
+        "module_id": { "type": "string", "minLength": 1 },
+        "extensions": { "$ref": "#/$defs/extensions" }
+      }
+    },
+    "axiom": {
+      "type": "object",
+      "required": ["id", "kind", "subject_ref", "status"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "kind": {
+          "enum": [
+            "subClassOf", "disjointWith", "equivalentClass", "subPropertyOf",
+            "transitive", "symmetric", "functional", "inverseFunctional",
+            "reflexive", "irreflexive", "asymmetric", "propertyChain", "datatypeFacet"
+          ]
+        },
+        "subject_ref": { "$ref": "#/$defs/targetRef" },
+        "object_ref": { "$ref": "#/$defs/targetRef" },
+        "chain_refs": { "type": "array", "items": { "$ref": "#/$defs/targetRef" } },
+        "facets": { "type": "array", "items": { "type": "object" } },
+        "status": { "enum": ["proposed", "active", "rejected"] },
+        "source": { "enum": ["manual", "imported", "extracted"] },
+        "description": { "type": "string" },
+        "extensions": { "$ref": "#/$defs/extensions" }
+      }
+    },
+    "constraint": {
+      "type": "object",
+      "required": ["id", "type", "target", "severity"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "type": {
+          "enum": ["required_attribute", "unique_attribute", "value_range", "relation_cardinality"]
+        },
+        "target": { "$ref": "#/$defs/targetRef" },
+        "severity": { "enum": ["error", "warning"] },
+        "enabled": { "type": "boolean", "default": true },
+        "description": { "type": "string" },
+        "prompt_hint": { "type": "string" },
+        "min": { "type": ["number", "string"] },
+        "max": { "type": ["number", "string"] },
+        "extensions": { "$ref": "#/$defs/extensions" }
+      }
+    },
+    "promptHint": {
+      "type": "object",
+      "required": ["id", "target", "type", "expression"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "target": { "$ref": "#/$defs/targetRef" },
+        "type": { "type": "string", "minLength": 1 },
+        "expression": { "type": "string" },
+        "suggestion": { "type": "string" },
+        "enabled": { "type": "boolean", "default": true },
+        "extensions": { "$ref": "#/$defs/extensions" }
+      }
+    },
+    "ontology": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "entity_types": { "type": "array", "items": { "$ref": "#/$defs/entity" } },
+        "relation_types": { "type": "array", "items": { "$ref": "#/$defs/relation" } },
+        "axioms": { "type": "array", "items": { "$ref": "#/$defs/axiom" } }
+      }
+    },
+    "validation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "constraints": { "type": "array", "items": { "$ref": "#/$defs/constraint" } },
+        "shacl_shapes": { "type": "array", "items": { "type": "object" } }
+      }
+    },
+    "annotations": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "prompt_hints": { "type": "array", "items": { "$ref": "#/$defs/promptHint" } }
+      }
+    },
+    "classification": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "skos": {
+          "type": ["object", "null"],
+          "additionalProperties": true
+        }
+      }
+    },
+    "dataBindings": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mappings": { "type": "array", "items": { "type": "object" } }
+      }
+    },
+    "resource": {
+      "type": "object",
+      "required": ["id", "kind", "media_type", "href", "sha256"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "minLength": 1 },
+        "media_type": { "type": "string", "minLength": 1 },
+        "href": { "type": "string", "minLength": 1 },
+        "sha256": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
+        "depends_on": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}

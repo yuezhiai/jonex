@@ -42,6 +42,10 @@ class SchemaContext:
             name = _norm(name)
             return name.lower() if ctx.case_insensitive else name
 
+        # 别名归属按全局统计：同一别名属于多个实体时不猜（清除别名映射），
+        # 不能只看单个实体内部的重复。
+        entity_alias_owners: dict[str, set[str]] = {}
+        relation_alias_owners: dict[str, set[str]] = {}
         for entity in schema.get("entity_types") or []:
             if not isinstance(entity, dict):
                 continue
@@ -51,18 +55,10 @@ class SchemaContext:
             ctx.entities[key(name)] = entity
             if _norm(entity.get("status")) == "deprecated":
                 ctx.deprecated_entities.add(key(name))
-            owners: dict[str, str] = {}
             for alias in entity.get("aliases") or []:
                 alias_key = key(alias)
-                if not alias_key or alias_key == key(name):
-                    continue
-                # 同名别名属于多个实体时不猜（与 Studio 的 alias 冲突口径一致）。
-                owner = owners.get(alias_key)
-                if owner is not None and owner != key(name):
-                    ctx.entity_alias.pop(alias_key, None)
-                    continue
-                owners[alias_key] = key(name)
-                ctx.entity_alias[alias_key] = key(name)
+                if alias_key and alias_key != key(name):
+                    entity_alias_owners.setdefault(alias_key, set()).add(key(name))
             for attr in entity.get("attributes") or []:
                 if not isinstance(attr, dict):
                     continue
@@ -74,6 +70,10 @@ class SchemaContext:
                 physical = _norm(attr.get("physical_name"))
                 if physical:
                     ctx.attribute_alias[(key(name), key(physical))] = attr_key
+
+        for alias_key, owners in entity_alias_owners.items():
+            if len(owners) == 1:
+                ctx.entity_alias[alias_key] = next(iter(owners))
 
         for relation in schema.get("relation_types") or []:
             if not isinstance(relation, dict):
@@ -87,7 +87,16 @@ class SchemaContext:
             for alias in relation.get("aliases") or []:
                 alias_key = key(alias)
                 if alias_key and alias_key != key(name):
-                    ctx.relation_alias.setdefault(alias_key, key(name))
+                    relation_alias_owners.setdefault(alias_key, set()).add(key(name))
+
+        for alias_key, owners in relation_alias_owners.items():
+            if len(owners) == 1:
+                ctx.relation_alias[alias_key] = next(iter(owners))
+
+        # 逆关系必须在所有真实关系入表后再判断，否则靠前声明的互指关系
+        # 会因目标尚未加载而被误登记成虚拟逆名。
+        for relation in ctx.relations.values():
+            name = _norm(relation.get("name"))
             inverse = _norm(relation.get("inverse_of"))
             if inverse and key(inverse) not in ctx.relations:
                 ctx.inverse_names.setdefault(key(inverse), key(name))

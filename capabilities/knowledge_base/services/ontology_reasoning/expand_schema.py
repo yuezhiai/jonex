@@ -48,6 +48,10 @@ def _copy_constraint(
     copied = copy.deepcopy(constraint)
     copied["name"] = name
     copied["target_code"] = target_code
+    # 多目标字段必须同步改写，否则校验仍校验父类目标。
+    raw_targets = copied.get("target_codes")
+    if isinstance(raw_targets, list) and raw_targets:
+        copied["target_codes"] = [target_code]
     copied["inherited_from"] = inherited_from
     return copied
 
@@ -71,6 +75,13 @@ def _expand_constraints(
         name = str(constraint.get("name") or "")
         target_type = str(constraint.get("target_type") or "").strip().lower()
         target_code = str(constraint.get("target_code") or "").strip()
+        if not target_code:
+            raw_targets = [
+                str(t).strip() for t in (constraint.get("target_codes") or [])
+                if str(t or "").strip()
+            ]
+            if len(raw_targets) == 1:
+                target_code = raw_targets[0]
         if not name or not target_type or not target_code:
             result.append(copy.deepcopy(constraint))
             continue

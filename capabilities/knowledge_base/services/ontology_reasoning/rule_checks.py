@@ -68,6 +68,11 @@ def _normalize_atom(atom, context: SchemaContext, key: str) -> tuple[Optional[di
         if not s or not p or not o:
             issues.append(rule_issue("checks.rule.syntax", "Violation", key, field="atom"))
             return None, issues
+        inverse_owner = context.inverse_names.get(context._key(p))
+        if inverse_owner:
+            owner_name = (context.relations.get(inverse_owner) or {}).get("name") or p
+            # 虚拟逆名按既有口径交换主客体后归一，与 DSL 文本解析路径一致。
+            return {"kind": "rel", "s": o, "p": owner_name, "o": s}, issues
         return {"kind": "rel", "s": s, "p": _resolve_relation(context, p), "o": o}, issues
     if kind == "type":
         cls = str(atom.get("cls") or "").strip()
@@ -184,6 +189,83 @@ def _resolve_rule_mode(raw: dict, key: str, issues: list[dict]) -> str:
     return "dsl"
 
 
+def _infer_legacy_type_premises(
+    premises: list[dict],
+    conclusion: dict,
+    context: SchemaContext,
+    existing_active: Iterable[dict],
+) -> list[dict]:
+    """旧版结构化规则把对象编码当变量；为无类型前提的此类变量补显式类型。
+
+    仅在读存量规则时启用（由服务层打 `_infer_legacy_types` 标记）。为避免
+    改变结论语义或制造新冲突：跳过结论变量与和结论类型同名的推断、超过
+    前提上限时放弃、会引入新的类型矛盾时放弃。
+    """
+    typed = {
+        str(atom.get("s") or "")
+        for atom in premises
+        if atom.get("kind") == "type" and atom.get("s")
+    }
+    variables: list[str] = []
+    for atom in premises:
+        for field in ("s", "o"):
+            value = atom.get(field)
+            if isinstance(value, str) and value and value not in variables:
+                variables.append(value)
+
+    conclusion_is_type = conclusion.get("kind") == "type"
+    conclusion_var = str(conclusion.get("s") or "") if conclusion_is_type else ""
+    conclusion_cls = str(conclusion.get("cls") or "").lower() if conclusion_is_type else ""
+
+    # 只认与对象编码精确同名的旧变量（不看别名/大小写归一），避免普通变量误判。
+    exact_entities = {
+        str(entity.get("name") or ""): entity
+        for entity in context.entities.values()
+        if isinstance(entity, dict) and str(entity.get("name") or "")
+    }
+    additions: list[dict] = []
+    for var in variables:
+        if var in typed or var not in exact_entities:
+            continue
+        entity = exact_entities[var]
+        if str(entity.get("status") or "").strip().lower() == "deprecated":
+            continue
+        cls = str(entity.get("name") or var)
+        if conclusion_is_type and (
+            var == conclusion_var or cls.lower() == conclusion_cls
+        ):
+            continue
+        additions.append({"kind": "type", "s": var, "cls": cls})
+        typed.add(var)
+    if not additions or len(premises) + len(additions) > 4:
+        return premises
+
+    def violation_signatures(items: list[dict]) -> set[str]:
+        probe = {
+            "rule_key": "__legacy_inference_probe__",
+            "status": RULE_STATUS_ACTIVE,
+            "premises": items,
+            "conclusion": conclusion,
+        }
+        from .rule_conflicts import check_rule_conflicts
+
+        own = _check_type_mismatch(probe, context, existing_active)
+        conflicts = check_rule_conflicts(
+            [probe], context, active_axioms=existing_active,
+        )
+        return {
+            json.dumps(issue, ensure_ascii=False, sort_keys=True, default=str)
+            for issue in [*own, *conflicts]
+            if issue.get("severity") == "Violation"
+        }
+
+    base_violations = violation_signatures(premises)
+    candidate = [*premises, *additions]
+    if violation_signatures(candidate) - base_violations:
+        return premises
+    return candidate
+
+
 def normalize_rule(
     raw, context: SchemaContext, *, existing_active: Iterable[dict] = (),
 ) -> tuple[dict, list[dict]]:
@@ -241,6 +323,14 @@ def normalize_rule(
                 ast = struct_ast or {"premises": [], "conclusion": {}}
         premises = ast.get("premises") or []
         conclusion = ast.get("conclusion") or {}
+        if raw.get("_infer_legacy_types"):
+            inferred = _infer_legacy_type_premises(
+                premises, conclusion, context, existing_active,
+            )
+            if inferred != premises:
+                premises = inferred
+                ast = {"premises": premises, "conclusion": conclusion}
+                text = render_rule_text(ast, context)
     else:
         text = _first_dsl_text(raw) or ""
         parsed_ast: Optional[dict] = None
@@ -302,7 +392,17 @@ def normalize_rule(
         rule["base_revision"] = base_revision
     rule["content_hash"] = rule_content_hash(rule)
 
-    # 单条校验
+    # 单条校验：无前提/无结论的规则不能作为有效规则写入。
+    if not premises:
+        issues.append(rule_issue(
+            "checks.rule.syntax", "Violation", key,
+            field="premises", params={"reason": "missing"},
+        ))
+    if not conclusion:
+        issues.append(rule_issue(
+            "checks.rule.syntax", "Violation", key,
+            field="conclusion", params={"reason": "missing"},
+        ))
     issues.extend(_check_one(rule, context, existing_active))
     return rule, _dedupe(issues)
 
@@ -318,17 +418,41 @@ def validation_result_from_issues(issues: Iterable[dict]) -> str:
 
 
 def prepare_import_rule(raw):
-    """YAML 导入边界：旧枚举并入两态 status，丢弃 enabled / 结构化字段。"""
+    """YAML 导入边界：旧枚举并入两态 status，丢弃 enabled / 结构化字段。
+
+    与 `normalize_rule_status` 保持同一口径：显式 status 优先；缺 status 时
+    按 enabled 布尔值映射；两者都缺省视为启用（YAML 缺键 = 启用）。
+    """
     if not isinstance(raw, dict):
         return raw
     out = dict(raw)
     status_raw = str(out.get("status") or "").strip().lower()
     enabled = out.get("enabled")
-    if status_raw == "active" and enabled is not False:
-        out["status"] = RULE_STATUS_ACTIVE
-    else:
+    if isinstance(enabled, bool):
+        if enabled is False:
+            out["status"] = RULE_STATUS_INACTIVE
+        elif status_raw in {"proposed", "rejected", "inactive"}:
+            out["status"] = RULE_STATUS_INACTIVE
+        elif status_raw:
+            out["status"] = status_raw
+        else:
+            out["status"] = RULE_STATUS_ACTIVE
+        out.pop("enabled", None)
+    elif "enabled" in out:
+        # 保留非布尔值交给 normalize_rule 报 checks.rule.syntax Violation；
+        # 不能静默吞掉后按缺省启用。
+        if status_raw in {"proposed", "rejected", "inactive"}:
+            out["status"] = RULE_STATUS_INACTIVE
+        elif status_raw:
+            out["status"] = status_raw
+        else:
+            out.pop("status", None)
+    elif status_raw in {"proposed", "rejected", "inactive"}:
         out["status"] = RULE_STATUS_INACTIVE
-    out.pop("enabled", None)
+    elif status_raw:
+        out["status"] = status_raw
+    else:
+        out.pop("status", None)
     out.pop("structured_rule", None)
     out.pop("rule_mode", None)
     return out

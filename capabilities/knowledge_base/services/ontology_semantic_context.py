@@ -1,7 +1,7 @@
 """本体语义上下文（OntologySemanticContext）：一次读取、一份指纹。
 
 jonex_logic 审查与 lightrag 抽取共用这一份语义视图：KB 级 effective schema、active 公理、
-enabled 推理规则、同义词、Action/Skill 绑定，规范化后各自算指纹，再由它们合成
+active 推理规则、同义词、Action/Skill 绑定，规范化后各自算指纹，再由它们合成
 `semantic_fingerprint`。审查 run 冻结指纹，历史结论因此可解释「用的是哪一份语义」。
 
 两条硬约束：
@@ -30,6 +30,7 @@ from ..repository.ontology_tool_binding_repository import OntologyToolBindingRep
 from .ontology_canonical import (
     CANONICALIZER_VERSION,
     axiom_fingerprint as _shared_axiom_fingerprint,
+    rule_fingerprint as _shared_rule_fingerprint,
     schema_fingerprint as _shared_schema_fingerprint,
 )
 from .ontology_compiler import OntologyCompiler
@@ -106,20 +107,73 @@ class OntologySemanticContext:
         }
 
 
+def _sorted_sources(raw) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
+    entries = [dict(item) for item in raw if isinstance(item, dict)]
+    return sorted(entries, key=_canonical)
+
+
 def _source_mapping(schema: dict) -> list[dict]:
     """从 schema 里抽 source mapping（数据源落点），只取与语义绑定相关的键。"""
     mapping: list[dict] = []
     for entity in schema.get("entity_types") or []:
         if not isinstance(entity, dict):
             continue
+        sources = _sorted_sources(entity.get("sources"))
         entry = {
             "name": entity.get("name"),
             "source_object_id": entity.get("source_object_id"),
             "source_landing": entity.get("source_landing") or entity.get("landing"),
+            "sources": sources,
         }
-        if entry["source_object_id"] or entry["source_landing"]:
+        attr_sources = {
+            str(attr.get("name")): _sorted_sources(attr.get("sources"))
+            for attr in (entity.get("attributes") or [])
+            if isinstance(attr, dict) and attr.get("sources")
+        }
+        if attr_sources:
+            entry["attributes"] = attr_sources
+        if entry["source_object_id"] or entry["source_landing"] or sources or attr_sources:
             mapping.append(entry)
-    return mapping
+    return sorted(mapping, key=_canonical)
+
+
+def _normalize_synonyms(items: Any) -> list[dict]:
+    """只保留同义词的语义字段，避免 id/时间戳变化扰动指纹。"""
+    result: list[dict] = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        entry = {
+            "terms": sorted(str(t) for t in (item.get("terms") or []) if str(t or "").strip()),
+            "canonical": item.get("canonical"),
+        }
+        if item.get("group_key") is not None:
+            entry["group_key"] = item.get("group_key")
+        result.append(entry)
+    return sorted(result, key=_canonical)
+
+
+def _normalize_bindings(items: Any) -> list[dict]:
+    """只保留工具绑定的语义字段；停用绑定不参与语义指纹。"""
+    result: list[dict] = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("enabled") is False:
+            continue
+        result.append({
+            "entity_type": item.get("entity_type"),
+            "canonical_name": item.get("canonical_name"),
+            "tool_provider": item.get("tool_provider"),
+            "tool_id": item.get("tool_id"),
+            "reference_id": item.get("reference_id"),
+            "param_mapping": item.get("param_mapping") or {},
+            "enabled": item.get("enabled") is not False,
+            "qa_callable": bool(item.get("qa_callable")),
+        })
+    return sorted(result, key=_canonical)
 
 
 def build_semantic_context(
@@ -138,25 +192,38 @@ def build_semantic_context(
     """
     schema = effective_compiled_schema if isinstance(effective_compiled_schema, dict) else {}
     source_mapping = _source_mapping(schema)
+    axioms = list(active_axioms or [])
+    rules = list(active_reasoning_rules or [])
+    normalized_synonyms = _normalize_synonyms(synonyms)
+    # 输出保留原始绑定字典（供调用方/快照使用），仅停用绑定从 active 集合剔除；
+    # 指纹计算使用剥离元数据后的 normalized_bindings。
+    bindings = [
+        dict(item) for item in (active_tool_bindings or [])
+        if isinstance(item, dict) and item.get("enabled") is not False
+    ]
+    normalized_bindings = _normalize_bindings(bindings)
 
+    schema_fp = _shared_schema_fingerprint(schema)
+    axiom_fp = _shared_axiom_fingerprint(axioms)
+    # 视图缓存按真实指纹隔离，不能用空指纹（否则多 KB 共用同一缓存项）。
     expanded = expand_compiled_schema(
         schema,
         build_reasoning_view(
             ReasoningContext(
                 merged_schema=schema,
-                axioms=list(active_axioms),
+                axioms=axioms,
                 schema_context=SchemaContext.from_schema(schema),
-                fingerprint="",
+                fingerprint=f"{schema_fp}:{axiom_fp}",
             ),
         ),
     ) or {}
 
     fingerprints = {
-        "schema_fingerprint": _shared_schema_fingerprint(schema),
-        "axiom_fingerprint": _shared_axiom_fingerprint(list(active_axioms)),
-        "rule_fingerprint": _fingerprint({"rules": list(active_reasoning_rules), "canonicalizer": CANONICALIZER_VERSION}),
-        "synonym_fingerprint": _fingerprint({"synonyms": list(synonyms), "canonicalizer": CANONICALIZER_VERSION}),
-        "tool_binding_fingerprint": _fingerprint({"bindings": list(active_tool_bindings), "canonicalizer": CANONICALIZER_VERSION}),
+        "schema_fingerprint": schema_fp,
+        "axiom_fingerprint": axiom_fp,
+        "rule_fingerprint": _shared_rule_fingerprint(rules),
+        "synonym_fingerprint": _fingerprint({"synonyms": normalized_synonyms, "canonicalizer": CANONICALIZER_VERSION}),
+        "tool_binding_fingerprint": _fingerprint({"bindings": normalized_bindings, "canonicalizer": CANONICALIZER_VERSION}),
         "source_mapping_fingerprint": _fingerprint({"mapping": source_mapping, "canonicalizer": CANONICALIZER_VERSION}),
     }
     semantic_fingerprint = _fingerprint({**fingerprints, "canonicalizer": CANONICALIZER_VERSION})
@@ -166,10 +233,10 @@ def build_semantic_context(
         knowledge_base_id=knowledge_base_id,
         effective_compiled_schema=schema,
         expanded_schema=expanded,
-        active_axioms=tuple(active_axioms),
-        active_reasoning_rules=tuple(active_reasoning_rules),
+        active_axioms=tuple(axioms),
+        active_reasoning_rules=tuple(rules),
         synonyms=tuple(synonyms),
-        active_tool_bindings=tuple(active_tool_bindings),
+        active_tool_bindings=tuple(bindings),
         semantic_fingerprint=semantic_fingerprint,
         **fingerprints,
     )
@@ -185,12 +252,11 @@ async def _default_load_axioms(tenant_id: str, kb_id: str, session_cm) -> list[d
 
 async def _default_load_rules(tenant_id: str, kb_id: str, session_cm) -> list[dict]:
     async with session_cm() as session:
-        rows = await OntologyReasoningRuleRepository(session).list_by_kb(
-            tenant_id, kb_id, limit=_MB_LIMIT,
+        # 只算启用规则：停用规则不参与推理，内容改了也不应改变语义指纹。
+        rows = await OntologyReasoningRuleRepository(session).list_active(
+            tenant_id, kb_id,
         )
-    items = [row.to_dict() for row in rows]
-    # 只算启用的规则：停用规则不参与推理，改了也不应改变语义指纹。
-    return [item for item in items if item.get("enabled", True)]
+    return [row.to_dict() for row in rows]
 
 
 async def _default_load_synonyms(tenant_id: str, kb_id: str, session_cm) -> list[dict]:
@@ -238,6 +304,36 @@ async def resolve_ontology_semantic_context(
 
     axioms = await (load_axioms or _default_load_axioms)(tenant_id, knowledge_base_id, session_cm)
     rules = await (load_rules or _default_load_rules)(tenant_id, knowledge_base_id, session_cm)
+    if load_rules is None and rules:
+        # 与规则列表/试跑/冲突检查保持同一套存量规则兼容口径（旧结构化变量补类型），
+        # 避免语义指纹与规则执行/校验看到的 AST 不一致。
+        from .ontology_reasoning.rule_checks import normalize_rule
+        from .ontology_reasoning.schema_context import SchemaContext
+
+        schema_ctx = SchemaContext.from_schema(schema)
+        active_axioms = [
+            item for item in axioms
+            if str(item.get("status") or "active") == "active"
+        ]
+        compatible_rules = []
+        for rule in rules:
+            if str(rule.get("rule_mode") or "").lower() != "structured":
+                compatible_rules.append(rule)
+                continue
+            normalized, _issues = normalize_rule(
+                {**rule, "_infer_legacy_types": True},
+                schema_ctx,
+                existing_active=active_axioms,
+            )
+            if normalized.get("premises") and normalized.get("conclusion"):
+                compatible_rules.append({
+                    **rule,
+                    "premises": normalized.get("premises") or [],
+                    "conclusion": normalized.get("conclusion") or {},
+                })
+            else:
+                compatible_rules.append(rule)
+        rules = compatible_rules
     synonyms = await (load_synonyms or _default_load_synonyms)(tenant_id, knowledge_base_id, session_cm)
     bindings = await (load_bindings or _default_load_bindings)(tenant_id, knowledge_base_id, session_cm)
 

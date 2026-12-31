@@ -575,6 +575,9 @@ class OntologyToolBindingService:
             ))
         mapping = validate_param_mapping(data.get("param_mapping"))
         enabled = bool(data.get("enabled", True))
+        from . import procedural_gate  # noqa: PLC0415
+
+        await procedural_gate.require_kb_procedural_enabled(tenant_id, kb_id)
 
         existing = await self._existing(tenant_id, kb_id, [(entity_type, name)])
         if existing is not None and (entity_type, name) not in existing:
@@ -635,6 +638,11 @@ class OntologyToolBindingService:
         async with get_db_session() as session:
             repo = OntologyToolBindingRepository(session)
             obj = await repo.get_required(binding_id, tenant_id)
+            from . import procedural_gate  # noqa: PLC0415
+
+            await procedural_gate.require_kb_procedural_enabled(
+                tenant_id, obj.knowledge_base_id,
+            )
             if "tool_provider" in data or "tool_id" in data:
                 provider = str(data.get("tool_provider", obj.tool_provider) or "").strip()
                 tool_id = str(data.get("tool_id", obj.tool_id) or "").strip()
@@ -718,6 +726,14 @@ class OntologyToolBindingService:
         pairs = [(str(k), str(n)) for k, n in pairs if k and n]
         if not pairs:
             return set()
+        from . import procedural_gate  # noqa: PLC0415
+
+        enabled_kbs = sorted({
+            k for k, _ in pairs
+            if await procedural_gate.kb_procedural_enabled(tenant_id, k)
+        })
+        if not enabled_kbs:
+            return set()
         async with get_db_session() as session:
             rows = (await session.execute(text(
                 "SELECT knowledge_base_id, canonical_name "
@@ -725,7 +741,7 @@ class OntologyToolBindingService:
                 "WHERE tenant_id = :t AND is_deleted = 0 AND enabled AND qa_callable "
                 "  AND entity_type = 'Action' "
                 "  AND knowledge_base_id = ANY(:kbs) AND canonical_name = ANY(:names)"
-            ), {"t": tenant_id, "kbs": sorted({k for k, _ in pairs}),
+            ), {"t": tenant_id, "kbs": enabled_kbs,
                 "names": sorted({n for _, n in pairs})})).all()
         wanted = set(pairs)
         return {(r[0], r[1]) for r in rows if (r[0], r[1]) in wanted}
@@ -734,6 +750,10 @@ class OntologyToolBindingService:
         """给查询工具用的闭包：`(kb_id, entity_type, name) -> bound_tool 摘要`（失败返回 None）。"""
 
         async def _lookup(kb_id: str, entity_type: str, name: str) -> Optional[dict]:
+            from . import procedural_gate  # noqa: PLC0415
+
+            if not await procedural_gate.kb_procedural_enabled(tenant_id, kb_id):
+                return None
             info = await self.get_binding_info(tenant_id, kb_id, entity_type, name)
             if info is None:
                 return None
@@ -915,6 +935,33 @@ class OntologyToolBindingService:
             ))
         async with get_db_session() as session:
             await self._ensure_kb(session, kb_id, tenant_id)
+            from . import procedural_gate  # noqa: PLC0415
+
+            if not await procedural_gate.kb_procedural_enabled(tenant_id, kb_id):
+                return {
+                    "knowledge_base_id": kb_id,
+                    "action": None,
+                    "contract": {},
+                    "decision": {
+                        "verdict": "refuse",
+                        "executable": False,
+                        "reasons": [{
+                            "code": "procedural_extract_off",
+                            "message": translate(
+                                "err.kb.procedural_extract_disabled",
+                                fallback=(
+                                    "动态本体（技能 / 动作抽取）未开启，"
+                                    "本知识库暂不可登记、绑定或调用工具"
+                                ),
+                            ),
+                        }],
+                        "checklist": [],
+                    },
+                    "binding": None,
+                    "parameters": {
+                        "resolved": {}, "input_refs": {}, "unresolved_attrs": [],
+                    },
+                }
 
         entity: Optional[dict] = None
         ontology_available = True
@@ -1157,6 +1204,10 @@ class OntologyToolBindingService:
         try:
             if not ONTOLOGY_TOOL_EXECUTION_ENABLED:
                 return _done(QA_NOT_CALLABLE, reason="execution_disabled")
+            from . import procedural_gate  # noqa: PLC0415
+
+            if not await procedural_gate.kb_procedural_enabled(tenant_id, kb_id):
+                return _done(QA_NOT_CALLABLE, reason="procedural_extract_off")
             plan = await self.resolve_action_execution(
                 tenant_id, {"knowledge_base_id": kb_id, "action_name": action_name},
             )

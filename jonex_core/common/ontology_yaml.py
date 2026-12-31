@@ -81,6 +81,17 @@ class YamlAttribute:
     type: str = "string"
     required: bool = False
     is_primary_key: bool = False
+    # None = YAML 未声明该键（导入时保留库内既有配置）；[] = 显式清空。
+    enum_values: Optional[list[str]] = None
+    parent_attributes: Optional[list[str]] = None
+    # 结构化/语义字段：缺省 None 表示 YAML 未声明或为空，导出时按非空输出。
+    physical_name: Optional[str] = None
+    role: Optional[str] = None
+    unit: Optional[str] = None
+    grain: Optional[str] = None
+    semantic_sources: Optional[dict[str, Any]] = None
+    semantic_conflicts: Optional[dict[str, Any]] = None
+    raw: Optional[dict[str, Any]] = None
 
 
 @dataclasses.dataclass
@@ -94,6 +105,11 @@ class YamlEntity:
     extraction_skills: Optional[dict[str, Any]] = None
     # [jonex] T3：active / inactive / deprecated；缺省 = active（导出时省略）
     status: Optional[str] = None
+    # 定义层字段：缺省 None 表示 YAML 未声明，导入时保留库内既有值。
+    requirement: Optional[str] = None
+    coverage: Optional[dict[str, Any]] = None
+    # 仅用于区分「YAML 显式写了 aliases（含 []）」与「完全未声明」。
+    aliases_declared: bool = False
 
 
 @dataclasses.dataclass
@@ -110,11 +126,19 @@ class YamlRelation:
     target_types: list[str] = dataclasses.field(default_factory=list)  # 为空回落 target 单值
     # [jonex] T3：active / inactive / deprecated；缺省 = active（导出时省略）
     status: Optional[str] = None
+    source_column: Optional[str] = None
+    target_column: Optional[str] = None
+    origin: Optional[str] = None
+    # 仅用于区分「YAML 显式写了 inverse_of（哪怕 null/空）」与「完全未声明」。
+    inverse_of_declared: bool = False
+    # 仅用于区分「YAML 显式写了 aliases（含 []）」与「完全未声明」。
+    aliases_declared: bool = False
 
 
 @dataclasses.dataclass
 class YamlConstraint:
     type: str
+    name: Optional[str] = None
     entity: Optional[str] = None
     attribute: Optional[str] = None
     relation: Optional[str] = None
@@ -123,6 +147,8 @@ class YamlConstraint:
     suggestion: Optional[str] = None
     # [jonex] T3/D12：只有显式 false 算停用；缺键 = 启用。
     enabled: Optional[bool] = None
+    # 多目标约束（互斥 / custom / relation_validity）；None = 未声明，单目标沿用 entity/attribute/relation。
+    targets: Optional[list[str]] = None
     raw: dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
@@ -175,6 +201,11 @@ def parse_yaml(yaml_text: str) -> tuple[Optional[OntologyYamlDocument], YamlVali
         validation.errors.append("YAML 顶层必须是对象")
         return None, validation
 
+    # v3 交换包有独立入口，legacy 解析器不再维护第二套 v3 字段解析
+    if raw.get("format") == "jonex-ontology-exchange" or raw.get("version") == 3:
+        validation.errors.append("v3 交换包请使用 parse_exchange_v3() 解析")
+        return None, validation
+
     # 2. 顶层字段
     version = raw.get("version", 1)
     if not isinstance(version, int) or version < 1:
@@ -184,6 +215,11 @@ def parse_yaml(yaml_text: str) -> tuple[Optional[OntologyYamlDocument], YamlVali
     domain = raw.get("domain", "default")
     if not isinstance(domain, str) or not domain.strip():
         domain = "default"
+
+    # 缺少 entity_types / relation_types 时不能默默按空集合覆盖定义表。
+    for required_key in ("entity_types", "relation_types"):
+        if required_key not in raw or raw.get(required_key) is None:
+            validation.errors.append(f"缺少必填顶层字段: {required_key}")
 
     # 3. entity_types
     entities: list[YamlEntity] = []
@@ -284,6 +320,10 @@ def _parse_entities(raw: list[dict], validation: YamlValidation) -> list[YamlEnt
         if raw_skills is not None and not isinstance(raw_skills, dict):
             validation.errors.append(f"{name}.extraction_skills 必须是对象")
             raw_skills = None
+        requirement = None
+        if "requirement" in item:
+            raw_req = item.get("requirement")
+            requirement = raw_req.strip() if isinstance(raw_req, str) else ""
         entities.append(YamlEntity(
             name=name,
             display_name=_str_or(item.get("display_name"), None) or name,
@@ -292,6 +332,12 @@ def _parse_entities(raw: list[dict], validation: YamlValidation) -> list[YamlEnt
             attributes=attrs,
             extraction_skills=raw_skills,
             status=_parse_entry_status(item.get("status"), f"entity_types[{i}]", validation),
+            requirement=requirement,
+            coverage=(
+                dict(item["coverage"])
+                if isinstance(item.get("coverage"), dict) else None
+            ),
+            aliases_declared=("aliases" in item),
         ))
     return entities
 
@@ -322,6 +368,15 @@ def _parse_attributes(
                 f"{entity_code}.{code}.type={raw_type} → 归一化为 {normalized_type}"
             )
 
+        has_enum_key = "enum_values" in item or "values" in item
+        raw_enum = item.get("enum_values")
+        if raw_enum is None:
+            raw_enum = item.get("values")
+        enum_values = _normalize_string_list(raw_enum) if has_enum_key else None
+        parent_attributes = (
+            _normalize_string_list(item.get("parent_attributes"))
+            if "parent_attributes" in item else None
+        )
         attrs.append(YamlAttribute(
             name=code,
             display_name=_str_or(item.get("display_name"), None) or code,
@@ -329,6 +384,21 @@ def _parse_attributes(
             type=normalized_type,
             required=bool(item.get("required", False)),
             is_primary_key=bool(item.get("is_primary_key", False)),
+            enum_values=enum_values,
+            parent_attributes=parent_attributes,
+            physical_name=_str_or(item.get("physical_name"), None),
+            role=_str_or(item.get("role"), None),
+            unit=_str_or(item.get("unit"), None),
+            grain=_str_or(item.get("grain"), None),
+            semantic_sources=(
+                dict(item["semantic_sources"])
+                if isinstance(item.get("semantic_sources"), dict) else None
+            ),
+            semantic_conflicts=(
+                dict(item["semantic_conflicts"])
+                if isinstance(item.get("semantic_conflicts"), dict) else None
+            ),
+            raw=dict(item),
         ))
     return attrs
 
@@ -374,6 +444,11 @@ def _parse_relations(
             source_types=_normalize_string_list(item.get("source_types")),
             target_types=_normalize_string_list(item.get("target_types")),
             status=_parse_entry_status(item.get("status"), f"relation_types[{i}]", validation),
+            source_column=_str_or(item.get("source_column"), None),
+            target_column=_str_or(item.get("target_column"), None),
+            origin=_str_or(item.get("origin"), None),
+            inverse_of_declared=("inverse_of" in item),
+            aliases_declared=("aliases" in item),
         ))
     return relations
 
@@ -422,8 +497,13 @@ def _parse_constraints(
             )
             enabled = None
 
+        targets = (
+            _normalize_string_list(item.get("targets"))
+            if "targets" in item else None
+        )
         constraints.append(YamlConstraint(
             type=ctype,
+            name=_str_or(item.get("name"), None),
             entity=entity,
             attribute=attr,
             relation=rel,
@@ -431,6 +511,7 @@ def _parse_constraints(
             expression=_str_or(item.get("expression"), None),
             suggestion=_str_or(item.get("suggestion"), None),
             enabled=enabled,
+            targets=targets,
             raw=item,
         ))
     return constraints
@@ -458,6 +539,22 @@ def dump_yaml(doc: OntologyYamlDocument) -> str:
         d["required"] = bool(a.required)
         if a.is_primary_key:
             d["is_primary_key"] = True
+        if a.parent_attributes:
+            d["parent_attributes"] = list(a.parent_attributes)
+        if a.enum_values:
+            d["enum_values"] = list(a.enum_values)
+        if a.physical_name:
+            d["physical_name"] = a.physical_name
+        if a.role:
+            d["role"] = a.role
+        if a.unit:
+            d["unit"] = a.unit
+        if a.grain:
+            d["grain"] = a.grain
+        if a.semantic_sources:
+            d["semantic_sources"] = dict(a.semantic_sources)
+        if a.semantic_conflicts:
+            d["semantic_conflicts"] = dict(a.semantic_conflicts)
         return d
 
     def _entity_to_dict(e: YamlEntity) -> dict:
@@ -468,13 +565,17 @@ def dump_yaml(doc: OntologyYamlDocument) -> str:
             d["description"] = e.description
         if e.attributes:
             d["attributes"] = [_attr_to_dict(a) for a in e.attributes]
-        if e.aliases:
+        if e.aliases or e.aliases_declared:
             d["aliases"] = [a for a in e.aliases]
         if e.extraction_skills:
             d["extraction_skills"] = e.extraction_skills
         # 只在非 active 时输出，保持存量导出逐字节不变；active 是解析默认值。
         if e.status and e.status != "active":
             d["status"] = e.status
+        if e.requirement:
+            d["requirement"] = e.requirement
+        if e.coverage:
+            d["coverage"] = dict(e.coverage)
         return d
 
     def _rel_to_dict(r: YamlRelation) -> dict:
@@ -483,7 +584,7 @@ def dump_yaml(doc: OntologyYamlDocument) -> str:
             d["display_name"] = r.display_name
         if r.description:
             d["description"] = r.description
-        if r.aliases:
+        if r.aliases or r.aliases_declared:
             d["aliases"] = [a for a in r.aliases]
         cardinality = to_yaml_cardinality(r.cardinality)
         if cardinality != "custom":
@@ -497,10 +598,18 @@ def dump_yaml(doc: OntologyYamlDocument) -> str:
         # 同上：active 不输出，避免改变存量导出。
         if r.status and r.status != "active":
             d["status"] = r.status
+        if r.source_column:
+            d["source_column"] = r.source_column
+        if r.target_column:
+            d["target_column"] = r.target_column
+        if r.origin:
+            d["origin"] = r.origin
         return d
 
     def _constraint_to_dict(c: YamlConstraint) -> dict:
         d: dict[str, Any] = {"type": c.type}
+        if c.name:
+            d["name"] = c.name
         if c.entity:
             d["entity"] = c.entity
         if c.attribute:
@@ -516,6 +625,8 @@ def dump_yaml(doc: OntologyYamlDocument) -> str:
         # 缺键 = 启用；显式 true/false 原样导出。
         if c.enabled is not None:
             d["enabled"] = bool(c.enabled)
+        if c.targets:
+            d["targets"] = list(c.targets)
         return d
 
     # 四个集合键始终输出（即使是空数组）：ontology builder 的 Schema v1 契约

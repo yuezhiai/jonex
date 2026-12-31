@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import json
-from typing import Iterable
+from itertools import combinations, permutations
+from typing import Iterable, Optional
 
 from .axiom_checks import AxiomIndex, build_index
-from .rule_checks import canonical_ast, rule_issue
+from .rule_checks import rule_issue
 from .schema_context import SchemaContext
 
 
@@ -13,13 +14,91 @@ def _json(payload) -> str:
     return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def _conclusion_key(rule: dict) -> str:
-    return _json(canonical_ast(rule, rename_vars=True)["conclusion"])
+def _variables_in(premises: list[dict], conclusion: dict) -> list[str]:
+    variables: list[str] = []
+    for atom in [*premises, conclusion]:
+        for field in ("s", "o"):
+            value = atom.get(field)
+            if value and value not in variables:
+                variables.append(value)
+    return variables
 
 
-def _premise_set(rule: dict) -> set[str]:
-    ast = canonical_ast(rule, rename_vars=True)
-    return {_json(atom) for atom in ast["premises"]}
+def _remap_atom(atom: dict, mapping: dict[str, str]) -> dict:
+    out = dict(atom)
+    for field in ("s", "o"):
+        value = out.get(field)
+        if value in mapping:
+            out[field] = mapping[value]
+    return out
+
+
+def _canonical_clause_key(premises: list[dict], conclusion: dict) -> str:
+    """与变量命名、前提顺序无关的子句表示。
+
+    对变量排列取字典序最小表示，同时把前提按规范化后的形状排序；这样仅前提
+    重排或变量改名的规则会得到同一 key，变量绑定不同则不会误判为相同。
+    """
+    variables = _variables_in(premises, conclusion)
+    if not variables:
+        return _json({
+            "premises": sorted(_json(atom) for atom in premises),
+            "conclusion": conclusion,
+        })
+    if len(variables) <= 6:
+        orders = permutations(variables)
+    else:
+        # 合法规则变量上限为 4；异常数据退化为按变量名排序，避免阶乘爆炸。
+        orders = [tuple(sorted(variables))]
+    best: Optional[str] = None
+    for order in orders:
+        mapping = {var: f"v{index + 1}" for index, var in enumerate(order)}
+        mapped_premises = sorted(
+            _json(_remap_atom(atom, mapping)) for atom in premises
+        )
+        key = _json({
+            "premises": mapped_premises,
+            "conclusion": _remap_atom(conclusion, mapping),
+        })
+        if best is None or key < best:
+            best = key
+    return best or ""
+
+
+def _distinct_premises(rule: dict) -> list[dict]:
+    out: list[dict] = []
+    seen: set[str] = set()
+    for atom in rule.get("premises") or []:
+        signature = _json(atom)
+        if signature not in seen:
+            seen.add(signature)
+            out.append(atom)
+    return out
+
+
+def _premise_subset_matches(
+    general: dict, specific: dict, general_key: Optional[str] = None,
+) -> bool:
+    """general 的前提集合是否为 specific 前提集合的真子集，且结论一致。"""
+    general_premises = _distinct_premises(general)
+    specific_premises = _distinct_premises(specific)
+    if len(general_premises) >= len(specific_premises):
+        return False
+    if len(specific_premises) > 8:
+        return False
+    expected = general_key or _canonical_clause_key(
+        general_premises, general.get("conclusion") or {},
+    )
+    conclusion = specific.get("conclusion") or {}
+    for subset in combinations(specific_premises, len(general_premises)):
+        if _canonical_clause_key(list(subset), conclusion) == expected:
+            return True
+    return False
+
+
+def _relation_key(context: SchemaContext, relation: str) -> str:
+    """统一用小写/canonical 键查 AxiomIndex（build_index 使用 resolve_relation）。"""
+    return context.resolve_relation(relation) or context._key(relation)
 
 
 def _predicate(atom: dict) -> str:
@@ -98,7 +177,8 @@ def _characteristic_conflicts(
     if conclusion.get("kind") != "rel":
         return issues
     relation = conclusion.get("p") or ""
-    characteristics = index.characteristics.get(relation, set())
+    relation_key = _relation_key(context, relation)
+    characteristics = index.characteristics.get(relation_key, set())
     if conclusion.get("s") == conclusion.get("o") and "irreflexive" in characteristics:
         issues.append(rule_issue(
             "checks.rule.characteristic_conflict", "Violation", key,
@@ -108,7 +188,7 @@ def _characteristic_conflicts(
         for atom in rule.get("premises") or []:
             if (
                 atom.get("kind") == "rel"
-                and atom.get("p") == relation
+                and _relation_key(context, atom.get("p") or "") == relation_key
                 and atom.get("s") == conclusion.get("o")
                 and atom.get("o") == conclusion.get("s")
             ):
@@ -127,11 +207,9 @@ def _cardinality_risk(
     if conclusion.get("kind") != "rel":
         return []
     relation = conclusion.get("p") or ""
-    key_name = context.resolve_relation(relation)
-    rel_def = context.relations.get(key_name or "") or {}
-    characteristics = index.characteristics.get(
-        (rel_def.get("name") or relation), set(),
-    )
+    key_name = _relation_key(context, relation)
+    rel_def = context.relations.get(key_name) or {}
+    characteristics = index.characteristics.get(key_name, set())
     cardinality = str(rel_def.get("cardinality") or "").lower()
     if "functional" in characteristics or cardinality == "one_to_one":
         return [rule_issue(
@@ -225,28 +303,36 @@ def check_rule_conflicts(
     # duplicate / subsumed
     by_key = {rule.get("rule_key"): rule for rule in active_rules}
     keys = list(by_key)
+    clause_keys = {
+        key: _canonical_clause_key(
+            list(by_key[key].get("premises") or []),
+            by_key[key].get("conclusion") or {},
+        )
+        for key in keys
+    }
+    subset_keys = {
+        key: _canonical_clause_key(
+            _distinct_premises(by_key[key]),
+            by_key[key].get("conclusion") or {},
+        )
+        for key in keys
+    }
     for i, left_key in enumerate(keys):
         left = by_key[left_key]
-        left_ast = canonical_ast(left, rename_vars=True)
-        left_premises = _premise_set(left)
         for right_key in keys[i + 1:]:
             right = by_key[right_key]
-            right_ast = canonical_ast(right, rename_vars=True)
-            if left_ast == right_ast:
+            if clause_keys[left_key] == clause_keys[right_key]:
                 issues.append(rule_issue(
                     "checks.rule.duplicate", "Violation", right_key,
                     params={"other": left_key},
                 ))
                 continue
-            if left_ast.get("conclusion") != right_ast.get("conclusion"):
-                continue
-            right_premises = _premise_set(right)
-            if left_premises < right_premises:
+            if _premise_subset_matches(left, right, subset_keys[left_key]):
                 issues.append(rule_issue(
                     "checks.rule.subsumed", "Warning", right_key,
                     params={"other": left_key},
                 ))
-            elif right_premises < left_premises:
+            elif _premise_subset_matches(right, left, subset_keys[right_key]):
                 issues.append(rule_issue(
                     "checks.rule.subsumed", "Warning", left_key,
                     params={"other": right_key},
@@ -256,8 +342,9 @@ def check_rule_conflicts(
         key = rule.get("rule_key") or ""
         conclusion = rule.get("conclusion") or {}
         relation = conclusion.get("p") if conclusion.get("kind") == "rel" else None
-        if relation and "transitive" in index.characteristics.get(relation, set()) \
-                and _transitive_form(rule):
+        if relation and "transitive" in index.characteristics.get(
+            _relation_key(context, relation), set(),
+        ) and _transitive_form(rule):
             issues.append(rule_issue(
                 "checks.rule.redundant_with_axiom", "Warning", key,
                 params={"relation": relation},
