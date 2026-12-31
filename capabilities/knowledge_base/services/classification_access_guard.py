@@ -72,7 +72,8 @@ _KB_ACTIONS = frozenset({
     "get_parse_result_graph_summary", "get_parse_result_graph",
     # Wiki 派生产物
     "get_wiki_page", "list_wiki_contents", "get_wiki_backlinks",
-    "get_wiki_claims", "get_wiki_outline",
+    "get_wiki_claims", "get_wiki_outline", "preview_wiki_composition",
+    "get_wiki_conflicts", "preview_wiki_decision", "publish_wiki_decision",
     # MCP 列式浏览图源（只读 KB 派生产物；漏登记 = 密级守卫 fail-open）
     "get_wiki_page_graph",
     "get_wiki_graph_types", "search_wiki_nodes", "get_wiki_node",
@@ -98,6 +99,8 @@ _KB_ACTIONS = frozenset({
     "upload_wiki_authored_asset", "get_wiki_authored_asset", "get_wiki_draft_asset",
     # schema（compiled / LLM-Wiki）：由 KB 内文档抽取而来
     "get_compiled_schema", "get_llm_wiki_schema",
+    # 语义上下文 / 图谱事实投影（KB 派生产物读侧）
+    "get_ontology_semantic_context", "project_ontology_facts",
     # 公理（T4）：引用与规则文本来自 KB schema/文档本体，按 KB 派生产物守卫。
     "list_ontology_axioms", "get_ontology_axiom",
     "validate_ontology_axioms", "export_ontology_axioms",

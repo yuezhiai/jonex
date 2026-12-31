@@ -12,15 +12,27 @@
 - 输出**恰好** `{entities, relations, metrics}`，**有非空 `tools` 覆盖时**才多一个
   `tools`（镜像 `get()` 的顶层形状，未知顶层键被丢弃；实体/属性/关系里的其余键
   原样保留；tools 条目只投影 `name`/`description`/`enabled`）；
-- 只剥 `DERIVED_LANDING_KEYS`，不做任何归一化 —— 归一化仍归 `normalize_schema`；
+- 只剥 `DERIVED_LANDING_KEYS` / `DERIVED_ENTITY_KEYS`，不做任何归一化 —— 归一化仍归 `normalize_schema`；
 - 纯函数：不改入参。
 """
 from __future__ import annotations
 
+import copy
+import hashlib
+import json
+
 from .evolution.version_store import canonical_snapshot_hash
 
 #: 读时注解在落点/背书上加的派生键（与 `_annotate_schema_staleness` 一一对应）。
-DERIVED_LANDING_KEYS = ("source_name", "stale", "stale_reason")
+DERIVED_LANDING_KEYS = (
+    "source_name",
+    "source_table",
+    "display_name",
+    "stale",
+    "stale_reason",
+)
+#: 读时注解在实体上额外加的派生键（`_annotate_schema_staleness` 的 orphan）。
+DERIVED_ENTITY_KEYS = ("orphan",)
 
 _EMPTY = {"entities": [], "relations": [], "metrics": []}
 
@@ -64,7 +76,7 @@ def canonical_abstract_schema(schema) -> dict:
     for raw in _list(schema.get("entities")):
         if not isinstance(raw, dict):
             continue
-        entity = {**raw}
+        entity = {k: v for k, v in raw.items() if k not in DERIVED_ENTITY_KEYS}
         entity["sources"] = _strip_landings(raw.get("sources"))
         entity["attributes"] = [
             {**attr, "sources": _strip_landings(attr.get("sources"))}
@@ -80,7 +92,26 @@ def canonical_abstract_schema(schema) -> dict:
     tools = _tools(schema.get("tools"))
     if tools:
         out["tools"] = tools
+    for key in ("constraints", "prompt_hints", "axioms"):
+        value = schema.get(key)
+        if isinstance(value, list) and value:
+            out[key] = copy.deepcopy([item for item in value if isinstance(item, dict)])
+    classification = schema.get("classification")
+    if classification not in (None, {}, []):
+        out["classification"] = copy.deepcopy(classification)
+    extensions = schema.get("extensions")
+    if isinstance(extensions, dict) and extensions:
+        out["extensions"] = copy.deepcopy(extensions)
     return out
+
+
+def canonical_abstract_fingerprint(schema) -> str:
+    """规范化 schema 的确定性指纹（供 merge 回读对账）。"""
+    canonical = canonical_abstract_schema(schema)
+    payload = json.dumps(
+        canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str,
+    )
+    return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def canonical_abstract_snapshot_hash(value) -> str:
@@ -103,7 +134,9 @@ def canonical_abstract_snapshot_hash(value) -> str:
 
 
 __all__ = [
+    "DERIVED_ENTITY_KEYS",
     "DERIVED_LANDING_KEYS",
+    "canonical_abstract_fingerprint",
     "canonical_abstract_schema",
     "canonical_abstract_snapshot_hash",
 ]

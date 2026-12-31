@@ -499,6 +499,7 @@ async def realize_logic_review_abox(
     ontology_context_hash: str,
     abox_assertions: list[dict],
     mode: str,
+    snapshot_canonicalizer_version: str = "",
 ) -> dict:
     """Realize frozen assertions exclusively through the external Reasoner.
 
@@ -513,6 +514,22 @@ async def realize_logic_review_abox(
         raise InvalidParameterError(message="OWL 审核增强缺少 scope 或 snapshot_id")
     if not isinstance(abox_assertions, list):
         raise InvalidParameterError(message="abox_assertions 必须是数组")
+    from .ontology_canonical import CANONICALIZER_VERSION
+
+    snapshot_version = str(snapshot_canonicalizer_version or "").strip()
+    if snapshot_version and snapshot_version != CANONICALIZER_VERSION:
+        raise ResourceConflictError(
+            message=(
+                f"本体语义指纹算法版本已变化（快照 {snapshot_version}，"
+                f"当前 {CANONICALIZER_VERSION}），无法复用历史快照进行增强"
+            ),
+            details={
+                "snapshot_id": snapshot_id,
+                "reason": "canonicalizer_version_mismatch",
+                "snapshot_canonicalizer_version": snapshot_version,
+                "current_canonicalizer_version": CANONICALIZER_VERSION,
+            },
+        )
     semantic = await resolve_ontology_semantic_context(
         tenant_id, knowledge_base_id, auto_compile=False,
     )

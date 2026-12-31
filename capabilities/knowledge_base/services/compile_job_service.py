@@ -2,7 +2,7 @@
 
 CompileJob 是 ``knowledge_base`` 内统一的知识编译作业抽象，适配三类引擎：
 ``lightrag_ontology`` / ``openkb`` / ``jonex_wiki``。对外只通过
-``platform.open_api_operations`` 暴露状态（``job_id`` 与 ``operation_id`` 同值），
+``ecosystem_management.open_api_operations`` 暴露状态（``job_id`` 与 ``operation_id`` 同值），
 本模块负责引擎分派、按 scope 提交、冲突判定与状态归并。
 
 关键语义：

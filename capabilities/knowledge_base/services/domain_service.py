@@ -502,7 +502,10 @@ class DomainServiceService:
                 "kb_count": 0,
             }
 
-        from ..services.search_service import SearchService
+        from ..services.search_service import (
+            SearchService,
+            jonex_wiki_engine_failed_kb_ids,
+        )
 
         kb_failed: list[str] = []
 
@@ -533,15 +536,31 @@ class DomainServiceService:
         tasks = [_search_kb(kb_id) for kb_id in kb_ids]
         results = await asyncio.gather(*tasks)
 
+        failed_engine_kbs = {
+            kb_id
+            for kb_id, result in zip(kb_ids, results)
+            if isinstance(result, dict) and kb_id in jonex_wiki_engine_failed_kb_ids(result)
+        }
+        for kb_id in kb_ids:
+            if kb_id in failed_engine_kbs:
+                logger.warning(
+                    "DomainService search: KB %s jonex_wiki 引擎不可用 for service %s",
+                    kb_id, service_id,
+                )
+                if kb_id not in kb_failed:
+                    kb_failed.append(kb_id)
+
         all_refs = SearchService._merge_references(*[
-            result.get("references", []) for result in results if isinstance(result, dict)
+            result.get("references", [])
+            for kb_id, result in zip(kb_ids, results)
+            if isinstance(result, dict) and kb_id not in failed_engine_kbs
         ])
         all_items: list = []
         total: int = 0
         answers: list[str] = []
 
-        for result in results:
-            if result is None:
+        for kb_id, result in zip(kb_ids, results):
+            if result is None or kb_id in failed_engine_kbs:
                 continue
             items = result.get("items", [])
             if items:

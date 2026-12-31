@@ -360,6 +360,18 @@ class AnswerFeedbackService:
             stats = await repo.get_stats(tenant_id, kb_id)
         return stats
 
+    async def get_feedback(
+        self,
+        tenant_id: str,
+        feedback_id: str,
+    ) -> dict | None:
+        """按 id 读取未删除的回答反馈（开放 API 写入前做跨知识库授权校验用）。"""
+        tenant_id = require_tenant(tenant_id)
+        async with get_db_session() as session:
+            repo = KnowledgeAnswerFeedbackRepository(session)
+            record = await repo.get_by_id(feedback_id, tenant_id)
+        return record.to_dict() if record else None
+
     async def toggle_adopted(
         self,
         tenant_id: str,
@@ -371,7 +383,11 @@ class AnswerFeedbackService:
 
         async with get_db_session() as session:
             repo = KnowledgeAnswerFeedbackRepository(session)
-            record = await repo.toggle_adopted(tenant_id, feedback_id)
+            record = await repo.toggle_adopted(
+                tenant_id,
+                feedback_id,
+                knowledge_base_id=request.get("knowledge_base_id"),
+            )
             if not record:
                 raise ResourceNotFoundError(
                     message=translate("err.feedback.not_found", fallback="反馈记录不存在")
@@ -383,13 +399,23 @@ class AnswerFeedbackService:
         tenant_id: str,
         request: dict,
     ) -> dict:
-        """软删除单条回答反馈。"""
+        """软删除单条回答反馈；带 knowledge_base_id 时限定知识库归属。"""
         tenant_id = require_tenant(tenant_id)
         feedback_id = request["feedback_id"]
+        knowledge_base_id = request.get("knowledge_base_id")
 
         async with get_db_session() as session:
             repo = KnowledgeAnswerFeedbackRepository(session)
-            deleted = await repo.delete_soft(feedback_id, tenant_id)
+            if knowledge_base_id is not None:
+                deleted = await repo.delete_soft_scoped(
+                    tenant_id, feedback_id, knowledge_base_id
+                )
+                if not deleted:
+                    raise ResourceNotFoundError(
+                        message=translate("err.feedback.not_found", fallback="反馈记录不存在")
+                    )
+            else:
+                deleted = await repo.delete_soft(feedback_id, tenant_id)
         return {"deleted": deleted}
 
     async def _resolve_kb_ids(self, session, tenant_id: str, history) -> list[str]:

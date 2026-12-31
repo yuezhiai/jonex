@@ -187,6 +187,9 @@ class KbToolService:
 
         async with get_db_session() as session:
             await self._ensure_kb(session, kb_id, tenant_id)
+            from .procedural_gate import require_kb_procedural_enabled  # noqa: PLC0415
+
+            await require_kb_procedural_enabled(tenant_id, kb_id)
             repo = KbToolRepository(session)
             if await repo.get_by_name(tenant_id, kb_id, tool_name):
                 raise self._taken(tool_name)
@@ -258,6 +261,9 @@ class KbToolService:
 
         async with get_db_session() as session:
             obj = await KbToolRepository(session).get_required(tool_id, tenant_id)
+            from .procedural_gate import require_kb_procedural_enabled  # noqa: PLC0415
+
+            await require_kb_procedural_enabled(tenant_id, obj.knowledge_base_id)
             eff_kind = values.get("kind") or obj.kind or "http"
             eff_cap = values["capability_json"] if "capability_json" in values else (obj.capability_json or {})
             if eff_kind in ("vision", "ocr") and isinstance(eff_cap, dict) and eff_cap.get("model_ref"):
@@ -321,6 +327,9 @@ class KbToolService:
             raise _field_err("arguments", "必须是对象")
         async with get_db_session() as session:
             obj = await KbToolRepository(session).get_required(tool_id, tenant_id)
+            from .procedural_gate import require_kb_procedural_enabled  # noqa: PLC0415
+
+            await require_kb_procedural_enabled(tenant_id, obj.knowledge_base_id)
             kind = obj.kind or "http"
             capability = dict(obj.capability_json or {})
             runtime, secret_enc, schema = obj.runtime, obj.secret_encrypted, obj.input_schema or {}
@@ -380,6 +389,13 @@ class KbToolService:
             obj = await KbToolRepository(session).get_in_kb(tenant_id, kb_id, tool_id)
             if obj is None or not obj.enabled:
                 return {"status": STATUS_TOOL_UNAVAILABLE, "ok": False}
+            from . import procedural_gate  # noqa: PLC0415
+
+            if not await procedural_gate.kb_procedural_enabled(tenant_id, kb_id):
+                return {
+                    "status": STATUS_TOOL_UNAVAILABLE, "ok": False,
+                    "error": "procedural_extract_off",
+                }
             tool_name = obj.tool_name
             snapshot = (obj.runtime, obj.secret_encrypted, obj.input_schema or {},
                         obj.kind or "http", dict(obj.capability_json or {}))

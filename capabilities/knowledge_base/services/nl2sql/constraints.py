@@ -60,7 +60,8 @@ def filter_constraints(constraints: list[dict] | None, entity: str) -> list[dict
                 continue
         else:
             continue
-        raw_expression = str(item.get("expression") or "")
+        hint = str(item.get("prompt_hint") or "")
+        raw_expression = hint if hint.strip() else str(item.get("expression") or "")
         if not raw_expression.strip():
             continue
         if used + len(raw_expression) > MAX_TOTAL_CHARS:

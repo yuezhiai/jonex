@@ -53,6 +53,7 @@ from jonex_core.common.tenant import require_tenant
 
 from ..models.ontology_abstract_schema import AbstractSchemaSaveHistory
 from ..repository.data_source_repository import KnowledgeDataSourceRepository
+from ..repository.knowledge_info_repository import KnowledgeInfoRepository
 from ..repository.ontology_abstract_schema_repository import (
     OntologyAbstractSchemaRepository,
 )
@@ -87,6 +88,12 @@ from .abstract_focus import (
     validate_focus_seeds,
 )
 from .abstract_merge import merge_duplicate_concepts
+from .abstract_schema_canonical import canonical_abstract_fingerprint
+from .abstract_schema_merge import merge_module
+from .compiled_schema_merge import (
+    compiled_publish_fingerprint,
+    merge_compiled_module,
+)
 from .concept_expansion import (
     MAX_ATTRIBUTES_PER_ENTITY,
     MAX_LANDING_SLOT_CHARS,
@@ -552,6 +559,29 @@ def _reconcile_landings(schema: dict, bundles: dict) -> tuple[dict, dict]:
             attr["sources"] = new_attr_sources
 
     return schema, {"reconciled": reconciled, "unmatched": unmatched}
+
+
+def _has_reference_landing_labels(schema: dict) -> bool:
+    """入参是否带跨系统导出留下的 `entity_label` / `attribute_label` 参考落点。"""
+    if not isinstance(schema, dict):
+        return False
+    for entity in schema.get("entities") or []:
+        if not isinstance(entity, dict):
+            continue
+        for source in entity.get("sources") or []:
+            if isinstance(source, dict) and (
+                source.get("entity_label") or source.get("attribute_label")
+            ):
+                return True
+        for attr in entity.get("attributes") or []:
+            if not isinstance(attr, dict):
+                continue
+            for source in attr.get("sources") or []:
+                if isinstance(source, dict) and (
+                    source.get("entity_label") or source.get("attribute_label")
+                ):
+                    return True
+    return False
 
 
 def _enrich_landing_labels(schema: dict, bundles: dict) -> dict:
@@ -2250,7 +2280,9 @@ class AbstractSchemaService:
 
     # ── 读取（含读时标脏）─────────────────────────────────────────
 
-    async def get(self, tenant_id: str, kb_id: str) -> Optional[dict]:
+    async def get(
+        self, tenant_id: str, kb_id: str, *, publish_view: bool = False,
+    ) -> Optional[dict]:
         """读出对齐；**标脏在这里现算**（决策 7）。
 
         标脏是派生量、**不落库**，理由是它的检测时机：写路径有四条（画布编辑器
@@ -2265,8 +2297,13 @@ class AbstractSchemaService:
 
         行内容按 v2 读出（`schema: {entities, relations}`）；迁移窗口内若读到 v1
         遗留行（列里还是概念数组），按迁移结果现算返回，读一次都不会写回去。
+
+        未开启结构化数据支持的库不启用抽象 schema：普通读取返回 None；
+        `publish_view=True`（OB 发布对账用）返回 compiled TBox 的发布视图。
         """
         tenant_id = require_tenant(tenant_id)
+        if not await self._structured_enabled(tenant_id, kb_id):
+            return await self._compiled_publish_view(tenant_id, kb_id) if publish_view else None
         async with get_db_session() as session:
             row = await OntologyAbstractSchemaRepository(session).get_by_kb(
                 tenant_id, kb_id,
@@ -2296,6 +2333,20 @@ class AbstractSchemaService:
         payload["schema"] = {**annotated, "metrics": base_metrics}
         if base_tools:
             payload["schema"]["tools"] = base_tools
+        if isinstance(raw, dict):
+            for key in ("constraints", "prompt_hints", "axioms", "classification", "extensions"):
+                value = raw.get(key)
+                if value not in (None, [], {}):
+                    payload["schema"][key] = value
+        modules = sorted({
+            str(item.get("module_id") or item.get("module") or "").strip()
+            for collection in ("entities", "relations")
+            for item in (payload["schema"].get(collection) or [])
+            if isinstance(item, dict)
+            and str(item.get("module_id") or item.get("module") or "").strip()
+        })
+        payload["modules"] = modules
+        payload["schema_fingerprint"] = canonical_abstract_fingerprint(payload["schema"])
         payload["stale_count"] = stale_count
         # 孤儿概念数（读时派生）：无任何有效落点、等待人工确认删除的概念。
         # 单独计数而不是并进 stale_count —— 后者是「落点/来源/背书失效条数」，
@@ -2864,11 +2915,15 @@ class AbstractSchemaService:
                 # 这两个键，原样回传会把人工公式与 disable 状态静默抹掉。
                 # 权威内部写（`_carry_landing_slots=False`）**不继承**。
                 schema = self._carry_metric_fields_from_row(schema, old_schema)
-            if _carry_landing_slots and isinstance(schema, dict):
-                # 参考落点修正（抽象 schema 跨系统导入）：先按
-                # data_source_id+entity_name+attribute_name 精确命中，不中按
-                # entity_label/attribute_label 与当前系统列描述语义匹配；
-                # 未匹配项放进响应，不静默丢弃。失败不阻断保存。
+            if (
+                _carry_landing_slots
+                and isinstance(schema, dict)
+                and _has_reference_landing_labels(schema)
+            ):
+                # 仅跨系统导入（带 entity_label / attribute_label 参考落点）时做
+                # 重映射：普通保存必须保留本地已有落点（哪怕它已 stale），
+                # 读侧只标脏、不自动删；否则一次与 mapping 无关的保存会静默清空
+                # 仍指向历史源/未编译源的落点。
                 try:
                     landing_rows, landing_ds_names = \
                         await self._load_source_schemas(tenant_id, kb_id)
@@ -3095,6 +3150,439 @@ class AbstractSchemaService:
             logger.exception("抽象 schema 镜像回写 KB 级 compiled schema 失败: kb=%s", kb_id)
             return {"ok": False, "error": str(exc)[:200]}
 
+    async def merge(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        schema: dict,
+        *,
+        module_id: str,
+        status: str = "active",
+        expected_schema_version: Optional[int] = None,
+        dry_run: bool = True,
+        adopt_module: bool = False,
+        user_id: str = "",
+    ) -> dict:
+        """模块级合并（P3-A 契约）：dry-run 只读预检，提交走 save 乐观锁。"""
+        tenant_id = require_tenant(tenant_id)
+        module_id = str(module_id or "").strip()
+        if not module_id:
+            raise InvalidParameterError(message="module_id 不能为空")
+        status = str(status or "active").strip().lower()
+        if status != "active":
+            raise InvalidParameterError(message="merge 提交状态固定为 active")
+        if not await self._structured_enabled(tenant_id, kb_id):
+            return await self._merge_compiled_publish(
+                tenant_id, kb_id, schema,
+                module_id=module_id,
+                status=status,
+                expected_schema_version=expected_schema_version,
+                dry_run=dry_run,
+                adopt_module=adopt_module,
+                user_id=user_id,
+            )
+        incoming_warnings: list[str] = []
+        if isinstance(schema, dict) and (
+            schema.get("format") == "jonex-ontology-exchange"
+            or schema.get("version") == 3
+        ):
+            from jonex_core.common.ontology_exchange_v3 import parse_exchange_v3
+
+            pkg, report = parse_exchange_v3(schema)
+            if pkg is None:
+                details = "; ".join(
+                    [*report.blocking_unsupported_sections, *report.warnings]
+                )
+                raise InvalidParameterError(message=f"merge schema 无效：{details[:500]}")
+            if pkg.resources:
+                raise InvalidParameterError(message="archive resources 尚未支持")
+            incoming, warnings, _ignored = tbox_import.map_exchange_v3_to_schema(pkg)
+            incoming_warnings = [*report.warnings, *warnings]
+        elif isinstance(schema, dict) and (
+            "entity_types" in schema or "relation_types" in schema
+        ):
+            # 兼容发布客户端当前使用的 v2 导出形状（entity_types/relation_types）
+            imported, warnings, _ignored = tbox_import.map_tbox_to_schema(schema)
+            converted_constraints: list[dict] = []
+            for item in schema.get("constraints") or []:
+                if not isinstance(item, dict):
+                    continue
+                ctype = str(item.get("type") or item.get("constraint_type") or "custom")
+                if item.get("relation"):
+                    target_type, target_code = "relation", str(item["relation"])
+                elif item.get("entity") and item.get("attribute"):
+                    target_type = "attribute"
+                    target_code = f"{item['entity']}.{item['attribute']}"
+                elif item.get("entity"):
+                    target_type, target_code = "entity", str(item["entity"])
+                else:
+                    continue
+                row = {
+                    "id": item.get("id") or f"{ctype}:{target_code}",
+                    "name": item.get("name") or f"{ctype}:{target_code}",
+                    "target_type": target_type,
+                    "target_code": target_code,
+                    "constraint_type": ctype,
+                    "severity": item.get("severity") or "warning",
+                    "enabled": item.get("enabled") is not False,
+                }
+                for key in ("min", "max", "description", "prompt_hint"):
+                    if item.get(key) is not None:
+                        row[key] = item[key]
+                if isinstance(item.get("extensions"), dict):
+                    row["extensions"] = item["extensions"]
+                converted_constraints.append(row)
+            if converted_constraints:
+                imported["constraints"] = converted_constraints
+            incoming = imported
+            incoming_warnings = list(warnings)
+        else:
+            incoming = copy.deepcopy(schema if isinstance(schema, dict) else {})
+
+        async with get_db_session() as session:
+            row = await OntologyAbstractSchemaRepository(session).get_by_kb(
+                tenant_id, kb_id,
+            )
+        existing_schema = (
+            row.schema
+            if (row is not None and isinstance(row.schema, dict))
+            else {}
+        )
+        current_version = int(getattr(row, "schema_version", 0) or 0)
+        if not dry_run:
+            if expected_schema_version is None:
+                raise InvalidParameterError(message="缺少 expected_schema_version")
+            if int(expected_schema_version) != current_version:
+                raise ResourceConflictError(
+                    message=(
+                        f"abstract schema 版本冲突: expected={expected_schema_version} "
+                        f"current={current_version}"
+                    ),
+                    details={
+                        "expected_schema_version": int(expected_schema_version),
+                        "current_schema_version": current_version,
+                    },
+                )
+
+        result = merge_module(
+            existing_schema, incoming, module_id=module_id, adopt=adopt_module,
+        )
+        warnings_out = [
+            {"code": "WARNING", "message": str(item)} for item in incoming_warnings
+        ] + list(result.warnings)
+        fingerprint = canonical_abstract_fingerprint(result.schema)
+        response = {
+            "dry_run": bool(dry_run),
+            "module_id": module_id,
+            "schema_version": current_version,
+            "status": "active",
+            "summary": result.summary,
+            "changes": result.changes,
+            "deprecated": result.deprecated,
+            "conflicts": result.conflicts,
+            "warnings": warnings_out,
+            "schema_fingerprint": fingerprint,
+        }
+        if dry_run:
+            return response
+        saved = await self.save(
+            tenant_id, kb_id, result.schema,
+            status="active",
+            edited_by=user_id,
+            expected_version=expected_schema_version,
+        )
+        saved_schema = saved.get("schema") if isinstance(saved.get("schema"), dict) else result.schema
+        response.update({
+            "schema_version": saved.get("schema_version", current_version + 1),
+            "status": saved.get("status", "active"),
+            "schema_fingerprint": canonical_abstract_fingerprint(saved_schema),
+        })
+        return response
+
+    async def _structured_enabled(self, tenant_id: str, kb_id: str) -> bool:
+        """KB 是否开启结构化数据支持。
+
+        兼容旧测试/读不到 KB 行的场景：查询失败按 True（保持抽象 schema 原行为）。
+        """
+        try:
+            async with get_db_session() as session:
+                info = await KnowledgeInfoRepository(session).get_required(kb_id, tenant_id)
+        except Exception:  # noqa: BLE001
+            return True
+        return bool(getattr(info, "structured_enabled", True))
+
+    async def _compiled_publish_view(self, tenant_id: str, kb_id: str) -> Optional[dict]:
+        """结构化开关关闭时，OB 发布对账看到的 compiled TBox 视图。"""
+        async with get_db_session() as session:
+            row = await OntologySchemaRepository(session).get_compiled_schema(tenant_id, kb_id)
+        if row is None:
+            return None
+        raw = row.to_dict()
+        entities = raw.get("entity_types") or []
+        relations = raw.get("relation_types") or []
+        constraints = raw.get("constraints") or []
+        modules = sorted({
+            str(item.get("module_id") or item.get("module") or "").strip()
+            for collection in (entities, relations, constraints)
+            for item in collection
+            if isinstance(item, dict)
+            and str(item.get("module_id") or item.get("module") or "").strip()
+        })
+        return {
+            "id": f"compiled:{kb_id}",
+            "knowledge_base_id": kb_id,
+            "schema_version": int(raw.get("schema_version") or 0),
+            "status": "active",
+            "source_type": "compiled",
+            "schema": {
+                "entities": copy.deepcopy(entities),
+                "relations": copy.deepcopy(relations),
+                "metrics": [],
+            },
+            "modules": modules,
+            "schema_fingerprint": compiled_publish_fingerprint(raw),
+        }
+
+    @staticmethod
+    def _legacy_constraints_to_compiled(schema: dict) -> list[dict]:
+        converted: list[dict] = []
+        for item in schema.get("constraints") or []:
+            if not isinstance(item, dict):
+                continue
+            ctype = str(item.get("type") or item.get("constraint_type") or "custom")
+            if item.get("relation"):
+                target_type, target_code = "relation", str(item["relation"])
+            elif item.get("entity") and item.get("attribute"):
+                target_type = "attribute"
+                target_code = f"{item['entity']}.{item['attribute']}"
+            elif item.get("entity"):
+                target_type, target_code = "entity", str(item["entity"])
+            else:
+                continue
+            row = {
+                "id": item.get("id") or f"{ctype}:{target_code}",
+                "name": item.get("name") or f"{ctype}:{target_code}",
+                "target_type": target_type,
+                "target_code": target_code,
+                "target_label": item.get("target_label"),
+                "constraint_type": ctype,
+                "expression": item.get("expression") or "",
+                "suggestion": item.get("suggestion") or "",
+                "severity": item.get("severity") or "warning",
+                "enabled": item.get("enabled") is not False,
+            }
+            for key in ("min", "max", "description", "prompt_hint"):
+                if item.get(key) is not None:
+                    row[key] = item[key]
+            if isinstance(item.get("extensions"), dict):
+                row["extensions"] = item["extensions"]
+            converted.append(row)
+        return converted
+
+    def _compiled_incoming_from_schema(self, schema) -> tuple[dict, list[dict], list[dict]]:
+        """把发布 payload（V3 优先，兼容 legacy/抽象形状）转成 compiled TBox 形状。"""
+        if isinstance(schema, dict) and (
+            schema.get("format") == "jonex-ontology-exchange"
+            or schema.get("version") == 3
+        ):
+            from jonex_core.common.ontology_exchange_v3 import parse_exchange_v3
+            from .ontology_exchange_adapter import apply_exchange_v3_package
+
+            pkg, report = parse_exchange_v3(schema)
+            if pkg is None:
+                details = "; ".join(
+                    [*report.blocking_unsupported_sections, *report.warnings]
+                )
+                raise InvalidParameterError(message=f"merge schema 无效：{details[:500]}")
+            if pkg.resources:
+                raise InvalidParameterError(message="archive resources 尚未支持")
+            mapped = apply_exchange_v3_package(pkg)
+            if mapped["errors"]:
+                raise InvalidParameterError(
+                    message=f"merge schema 无效：{'; '.join(mapped['errors'])[:500]}"
+                )
+            incoming = {
+                "entity_types": mapped["entity_types"],
+                "relation_types": mapped["relation_types"],
+                "constraints": mapped["constraints"],
+                "disambiguation": mapped["disambiguation"],
+            }
+            warnings = [{"code": "WARNING", "message": str(w)} for w in report.warnings]
+            return incoming, list(mapped.get("axioms") or []), warnings
+
+        if isinstance(schema, dict) and (
+            "entity_types" in schema or "relation_types" in schema
+        ):
+            from . import tbox_import
+
+            imported, warns, _ignored = tbox_import.map_tbox_to_schema(schema)
+            entities: list[dict] = []
+            for entity in imported.get("entities") or []:
+                if not isinstance(entity, dict):
+                    continue
+                attrs = []
+                for attr in entity.get("attributes") or []:
+                    if not isinstance(attr, dict):
+                        continue
+                    attrs.append({
+                        "name": attr.get("name"),
+                        "display_name": attr.get("display_name") or attr.get("name"),
+                        "description": attr.get("description") or "",
+                        "type": attr.get("type") or "string",
+                        "required": bool(attr.get("required")),
+                        "is_primary_key": bool(attr.get("primary_key")),
+                    })
+                entities.append({
+                    "name": entity.get("name"),
+                    "display_name": entity.get("display_name") or entity.get("name"),
+                    "description": entity.get("description") or "",
+                    "aliases": list(entity.get("aliases") or []),
+                    "attributes": attrs,
+                })
+            relations = []
+            for relation in imported.get("relations") or []:
+                if not isinstance(relation, dict):
+                    continue
+                relations.append({
+                    "name": relation.get("name"),
+                    "source": relation.get("source"),
+                    "target": relation.get("target"),
+                    "description": relation.get("description") or "",
+                    "cardinality": relation.get("cardinality") or "custom",
+                    "inverse_of": relation.get("inverse_of"),
+                    "source_types": list(relation.get("source_types") or []),
+                    "target_types": list(relation.get("target_types") or []),
+                })
+            incoming = {
+                "entity_types": entities,
+                "relation_types": relations,
+                "constraints": self._legacy_constraints_to_compiled(schema),
+            }
+            if isinstance(schema.get("disambiguation"), dict):
+                incoming["disambiguation"] = schema["disambiguation"]
+            axioms = schema.get("axioms") if isinstance(schema.get("axioms"), list) else []
+            warnings = [{"code": "WARNING", "message": str(w)} for w in warns]
+            return incoming, list(axioms), warnings
+
+        if isinstance(schema, dict) and ("entities" in schema or "relations" in schema):
+            entities = []
+            for entity in schema.get("entities") or []:
+                if not isinstance(entity, dict):
+                    continue
+                attrs = [
+                    {
+                        **attr,
+                        "is_primary_key": bool(
+                            attr.get("is_primary_key", attr.get("primary_key"))
+                        ),
+                    }
+                    for attr in entity.get("attributes") or []
+                    if isinstance(attr, dict)
+                ]
+                entities.append({**entity, "attributes": attrs})
+            relations = [
+                copy.deepcopy(rel)
+                for rel in schema.get("relations") or []
+                if isinstance(rel, dict)
+            ]
+            return (
+                {
+                    "entity_types": entities,
+                    "relation_types": relations,
+                    "constraints": copy.deepcopy(schema.get("constraints") or []),
+                },
+                copy.deepcopy(schema.get("axioms") or []),
+                [],
+            )
+        raise InvalidParameterError(
+            message="merge schema 必须包含 entity_types/relation_types 或为 v3 交换包",
+        )
+
+    async def _merge_compiled_publish(
+        self,
+        tenant_id: str,
+        kb_id: str,
+        schema,
+        *,
+        module_id: str,
+        status: str,
+        expected_schema_version: Optional[int],
+        dry_run: bool,
+        adopt_module: bool,
+        user_id: str,
+    ) -> dict:
+        incoming, axioms, warnings_out = self._compiled_incoming_from_schema(schema)
+        async with get_db_session() as session:
+            row = await OntologySchemaRepository(session).get_compiled_schema(tenant_id, kb_id)
+            existing = row.to_dict() if row is not None else {}
+            current_version = int(getattr(row, "schema_version", 0) or 0) if row is not None else 0
+        if not dry_run:
+            if expected_schema_version is None:
+                raise InvalidParameterError(message="缺少 expected_schema_version")
+            if int(expected_schema_version) != current_version:
+                raise ResourceConflictError(
+                    message=(
+                        f"compiled schema 版本冲突: expected={expected_schema_version} "
+                        f"current={current_version}"
+                    ),
+                    details={
+                        "expected_schema_version": int(expected_schema_version),
+                        "current_schema_version": current_version,
+                    },
+                )
+        result = merge_compiled_module(
+            existing, incoming, module_id=module_id, adopt=adopt_module,
+        )
+        response = {
+            "dry_run": bool(dry_run),
+            "module_id": module_id,
+            "schema_version": current_version,
+            "status": status,
+            "summary": result.summary,
+            "changes": result.changes,
+            "deprecated": result.deprecated,
+            "conflicts": result.conflicts,
+            "warnings": warnings_out + list(result.warnings),
+            "schema_fingerprint": compiled_publish_fingerprint(result.schema),
+        }
+        if dry_run:
+            return response
+        from .ontology_compiler import OntologyCompiler
+
+        saved = await OntologyCompiler().save_compiled_schema(
+            tenant_id=tenant_id,
+            knowledge_base_id=kb_id,
+            entity_types=result.schema["entity_types"],
+            relation_types=result.schema["relation_types"],
+            constraints=result.schema["constraints"],
+            expected_schema_version=expected_schema_version,
+            edited_by=user_id or None,
+            snapshot_source="ob_publish",
+        )
+        if axioms:
+            try:
+                from .ontology_reasoning.axiom_service import AxiomService
+
+                await AxiomService().import_axiom_list(
+                    tenant_id, kb_id, axioms, dry_run=False, mode="merge",
+                    user_id=user_id or "",
+                )
+            except Exception as exc:  # noqa: BLE001 — 公理失败不掩盖 TBox 已保存
+                response["warnings"] = [
+                    *response["warnings"],
+                    {"code": "WARNING", "message": f"公理导入失败: {exc}"},
+                ]
+        saved_schema = {
+            key: saved.get(key)
+            for key in ("entity_types", "relation_types", "constraints", "disambiguation")
+        }
+        response.update({
+            "schema_version": saved.get("schema_version", current_version + 1),
+            "status": saved.get("status", status),
+            "schema_fingerprint": compiled_publish_fingerprint(saved_schema),
+        })
+        return response
+
     # ── 共享本体 TBox 导入（spec 2026-10-13-abstract-tbox-import-landing-design.md）──
 
     async def import_tbox(
@@ -3114,7 +3602,46 @@ class AbstractSchemaService:
         """
         tenant_id = require_tenant(tenant_id)
         raw = tbox_import.parse_tbox_yaml(yaml_text)
-        imported, warnings, ignored = tbox_import.map_tbox_to_schema(raw)
+        report_fields: dict = {
+            "lossless": False,
+            "excluded_items": [],
+            "preserved_extensions": [],
+            "blocking_unsupported_sections": [],
+            "identity_mappings": [],
+        }
+        is_v3 = isinstance(raw, dict) and (
+            raw.get("format") == "jonex-ontology-exchange"
+            or raw.get("version") == 3
+        )
+        if is_v3:
+            from jonex_core.common.ontology_exchange_v3 import parse_exchange_v3
+
+            pkg, report = parse_exchange_v3(raw)
+            if pkg is None:
+                details = "; ".join(
+                    [*report.blocking_unsupported_sections, *report.warnings]
+                )
+                raise InvalidParameterError(
+                    message=translate(
+                        "err.abstract_schema.import_invalid_yaml",
+                        params={"err": details[:500]},
+                        fallback=f"TBox v3 交换包无效：{details[:500]}",
+                    ),
+                )
+            if pkg.resources:
+                raise InvalidParameterError(
+                    message="v3 release 交换包不支持 resources；archive 容器尚未启用",
+                )
+            imported, warnings, ignored = tbox_import.map_exchange_v3_to_schema(pkg)
+            report_fields = {
+                "lossless": False,
+                "excluded_items": list(report.excluded_items),
+                "preserved_extensions": list(report.preserved_extensions),
+                "blocking_unsupported_sections": list(report.blocking_unsupported_sections),
+                "identity_mappings": list(report.identity_mappings),
+            }
+        else:
+            imported, warnings, ignored = tbox_import.map_tbox_to_schema(raw)
         # T4：公理不写抽象 schema（D8），导入完成后写公理表。
         axioms = imported.pop("axioms", [])
         if not imported["entities"]:
@@ -3143,17 +3670,18 @@ class AbstractSchemaService:
         axiom_override = None
         axiom_dry = None
         if axioms:
-            from .ontology_compiler import abstract_to_compiled_types
+            from .ontology_compiler import OntologyCompiler, abstract_to_compiled_types
             from .ontology_reasoning.axiom_service import AxiomService
 
             entity_types, relation_types = abstract_to_compiled_types(merged)
-            axiom_override = {
-                "entity_types": entity_types,
-                "relation_types": relation_types,
-                "disambiguation": merged.get("disambiguation") or {
+            # 与运行期一致：抽象投影之外还要并入既有数据源行，否则引用数据源
+            # 实体/关系的公理会被误判缺失，也漏掉跨源的规则/公理冲突。
+            axiom_override = await OntologyCompiler()._merge_kb_schema_with_data_sources(
+                tenant_id, kb_id, entity_types, relation_types,
+                merged.get("disambiguation") or {
                     "case_insensitive": True, "alias_merge": True,
                 },
-            }
+            )
             axiom_dry = await AxiomService().import_axiom_list(
                 tenant_id, kb_id, axioms, dry_run=True, mode="merge",
                 schema_override=axiom_override,
@@ -3174,6 +3702,7 @@ class AbstractSchemaService:
         if dry_run:
             return {
                 "dry_run": True, "summary": summary, "warnings": warnings,
+                **report_fields,
                 **({"axioms": axiom_dry} if axiom_dry else {}),
             }
         if expected_version is None:
@@ -3207,6 +3736,7 @@ class AbstractSchemaService:
         )
         return {
             "dry_run": False, "summary": summary, "warnings": warnings,
+            **report_fields,
             **saved,
             **({"axioms": axiom_saved} if axiom_saved else {}),
         }

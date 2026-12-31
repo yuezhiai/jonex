@@ -83,6 +83,9 @@ class KbToolRefService:
             ))
         params_override = validate_params_override(data.get("params_override"))
         enabled = bool(data.get("enabled", True))
+        from .procedural_gate import require_kb_procedural_enabled  # noqa: PLC0415
+
+        await require_kb_procedural_enabled(tenant_id, kb_id)
         # attach 时校验：工具存在、本租户可用（grant 启用）。用 resolver（含 tenant grant 校验）。
         # 失败码原样抛出（tool_not_found / grant_disabled / tenant_mismatch）；
         # Sidecar 不可达时不放行也不阻断——记 warning 后继续（调用期 bound resolver 仍会拦）。
@@ -128,6 +131,9 @@ class KbToolRefService:
     ) -> dict:
         tenant_id = require_tenant(tenant_id)
         kb_id = str(data.get("knowledge_base_id") or "").strip()
+        from .procedural_gate import require_kb_procedural_enabled  # noqa: PLC0415
+
+        await require_kb_procedural_enabled(tenant_id, kb_id)
         async with get_db_session() as session:
             repo = KbToolRefRepository(session)
             obj = await repo.get_required(tenant_id, kb_id, ref_id)

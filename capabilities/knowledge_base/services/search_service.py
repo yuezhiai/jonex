@@ -115,6 +115,35 @@ from .search_history_service import SearchHistoryService
 
 logger = logging.getLogger(__name__)
 
+# jonex_wiki 每 KB 检索状态（query_outcomes[].stop_reason）：
+# 只有引擎故障算失败；空库与正常无答案都视为成功。
+JONEX_WIKI_STOP_REASON_ENGINE_ERROR = "engine_error"
+JONEX_WIKI_STOP_REASON_EMPTY_KB = "empty_kb"
+
+
+def jonex_wiki_engine_failed_kb_ids(result: Any) -> set[str]:
+    """提取 jonex_wiki 引擎故障的 KB ID（供聚合层判定失败，不解析答案文案）。
+
+    只认 ``stop_reason == "engine_error"``；``empty_kb``、正常无答案和缺失
+    ``query_outcomes`` 都不算引擎故障。
+    """
+    if not isinstance(result, dict):
+        return set()
+    outcomes = result.get("query_outcomes")
+    if not isinstance(outcomes, list):
+        return set()
+    failed: set[str] = set()
+    for outcome in outcomes:
+        if not isinstance(outcome, dict):
+            continue
+        if outcome.get("stop_reason") != JONEX_WIKI_STOP_REASON_ENGINE_ERROR:
+            continue
+        kb_id = outcome.get("kb_id")
+        if isinstance(kb_id, str) and kb_id:
+            failed.add(kb_id)
+    return failed
+
+
 ONTOLOGY_ROUTE_SCORE_MIN = float(os.getenv("ONTOLOGY_ROUTE_SCORE_MIN", "1.0"))
 ONTOLOGY_VECTOR_SCORE_MIN = float(os.getenv("ONTOLOGY_VECTOR_SCORE_MIN", "0.75"))
 # [jonex] S6（§4.3）：L1 路由判据统一量纲——把候选实体的 description+attributes
@@ -2189,7 +2218,59 @@ def filter_table_ontology_instances(
     return kept
 
 
+def is_openkb_effective_answer(answer: str | None) -> bool:
+    """[jonex] 判断 OpenKB run_query 的返回是否算有效答案（D9）。
+
+    无效：None / 空串 / 仅空白 / 命中 no-answer 文案特征。
+    判据故意保守：宁可把兜底文案当成有效答案透出，也不要把正常答案误判成无答案。
+    """
+    if answer is None:
+        return False
+    if not answer.strip():
+        return False
+    # 保守：只把明确的固定 no-answer 文案视为无效，
+    # 不包含通用关键词（避免正常答案含"没有找到"被判无效）。
+    no_answer_markers = (
+        "I'm sorry",
+        "I am sorry",
+        "Sorry, I'm not able",
+        "Sorry, I am not able",
+        "[no-context]",
+        # [jonex] 中文：OpenKB 空知识库时 LLM 生成的兜底表达，
+        # 样本见 knowledge_search_history（「知识库中暂无相关文档内容…」、
+        # 「现有知识库中未收录…」）。判据保守：只匹配明确的无内容前缀，
+        # 宁可漏判空答案（回到旧行为），也不误伤正常答案。
+        "知识库中暂无",
+        "知识库暂无",
+        "现有知识库中未收录",
+        "现有知识库未收录",
+        "知识库中未收录",
+        "知识库未收录",
+        "当前知识库中暂无",
+        "当前知识库未收录",
+        "未在知识库中找到",
+        "知识库中未找到",
+        # 固定兜底文案（msg.search.*_no_answer，含知识库名插值变体）：
+        "未在知识库中检索到",
+        "No relevant information was found in the",
+        "No relevant content was found in the knowledge base",
+    )
+    stripped = answer.strip()
+    # 剥掉前导礼貌语，避免「抱歉，知识库中暂无…」漏判
+    stripped = stripped.lstrip("抱歉，抱歉!，。！、 ")
+    for marker in no_answer_markers:
+        if stripped.startswith(marker):
+            return False
+    # 知识库名插值变体：如「未在 jonex_wiki 知识库中找到相关信息，请尝试调整查询。」
+    # 仍限定为「未在 … 知识库中(找到|检索到)」这一固定句式，避免误伤正常答案。
+    if re.match(r"^未在.{0,64}?知识库中(?:找到|检索到)", stripped):
+        return False
+    return True
+
+
 class SearchService:
+    jonex_wiki_engine_failed_kb_ids = staticmethod(jonex_wiki_engine_failed_kb_ids)
+
     def __init__(self):
         self._history = SearchHistoryService()
 
@@ -9209,8 +9290,6 @@ class SearchService:
                    if (allowed is None or d.knowledge_base_id in allowed)
                    and getattr(d, 'status', None) not in {'archived', 'deleting', 'deleted'}}
         kb_names = await self._get_kb_names(tenant_id, list(dict.fromkeys(k for k, _ in entries)))
-        storage = get_object_storage()
-        urls = {}
         out = []
         seen = set()
         for kid, c in entries:
@@ -9247,15 +9326,12 @@ class SearchService:
             if d is None or d.knowledge_base_id != kid:
                 continue
             seen.add(key)
-            if d.id not in urls:
-                try:
-                    urls[d.id] = await storage.presigned_url(
-                        d.storage_key or build_object_key(kid, d.id, d.file_name or ""), tenant_id)
-                except Exception:
-                    urls[d.id] = None
+            # Raw object-store links outlive the Wiki decision they are meant to explain.
+            # The evidence drawer obtains a version-scoped original via the reader API.
+            raw_url = None
             if evidence.get("kind") == "media_segment" and evidence.get("object_id"):
                 from .wiki_media import resource_media_url
-                urls[d.id] = resource_media_url(tenant_id, kid, d.id,
+                raw_url = resource_media_url(tenant_id, kid, d.id,
                     evidence["revision"], evidence["object_id"])
             spans = evidence.get("spans") or []
             timestamp = evidence.get("kind") in {"media_segment", "time_evidence"}
@@ -9297,7 +9373,7 @@ class SearchService:
             out.append(SourceReference(
                 doc_id=d.id, kb_id=kid, kb_name=kb_names.get(kid),
                 file_name=d.file_name or "", mime_type=d.mime_type, file_size=d.file_size,
-                media_type=classify_media(d.mime_type, d.file_name), raw_url=urls[d.id],
+                media_type=classify_media(d.mime_type, d.file_name), raw_url=raw_url,
                 wiki_path=c.get("page_path"), query_id=c.get("query_id"),
                 evidence_handle=c.get("handle"), bundle_sha=c.get("bundle_sha"),
                 locations=[location, *media_locations],
@@ -9314,45 +9390,8 @@ class SearchService:
 
     @staticmethod
     def _is_openkb_effective_answer(answer: str | None) -> bool:
-        """[jonex] 判断 OpenKB run_query 的返回是否算有效答案（D9）。
-
-        无效：None / 空串 / 仅空白 / 命中 no-answer 文案特征。
-        判据故意保守：宁可把兜底文案当成有效答案透出，也不要把正常答案误判成无答案。
-        """
-        if answer is None:
-            return False
-        if not answer.strip():
-            return False
-        # 保守：只把明确的固定 no-answer 文案视为无效，
-        # 不包含通用关键词（避免正常答案含"没有找到"被判无效）。
-        no_answer_markers = (
-            "I'm sorry",
-            "I am sorry",
-            "Sorry, I'm not able",
-            "Sorry, I am not able",
-            "[no-context]",
-            # [jonex] 中文：OpenKB 空知识库时 LLM 生成的兜底表达，
-            # 样本见 knowledge_search_history（「知识库中暂无相关文档内容…」、
-            # 「现有知识库中未收录…」）。判据保守：只匹配明确的无内容前缀，
-            # 宁可漏判空答案（回到旧行为），也不误伤正常答案。
-            "知识库中暂无",
-            "知识库暂无",
-            "现有知识库中未收录",
-            "现有知识库未收录",
-            "知识库中未收录",
-            "知识库未收录",
-            "当前知识库中暂无",
-            "当前知识库未收录",
-            "未在知识库中找到",
-            "知识库中未找到",
-        )
-        stripped = answer.strip()
-        # 剥掉前导礼貌语，避免「抱歉，知识库中暂无…」漏判
-        stripped = stripped.lstrip("抱歉，抱歉!，。！、 ")
-        for marker in no_answer_markers:
-            if stripped.startswith(marker):
-                return False
-        return True
+        """兼容旧调用点：委托模块级 ``is_openkb_effective_answer``。"""
+        return is_openkb_effective_answer(answer)
 
     async def _get_kb_types(self, tenant_id: str, kb_ids: list[str]) -> dict[str, str]:
         """[jonex] 批量查询 KB 的 kb_type（转调公共 helper）。"""
@@ -9550,7 +9589,8 @@ class SearchService:
                 # Recheck the pinned Bundle's full scope before returning its
                 # answer, not just when the query was initially submitted.
                 source_ids = res['source_document_ids']
-                from .search_history_service import _active_history_documents
+                from .search_history_service import _active_history_documents, _assert_wiki_versions
+                await _assert_wiki_versions(tenant_id,{kid},[{"kb_id":kid,"bundle_sha":res.get("bundle_sha")}])
                 async with get_db_session() as _session:
                     active_sources = await _active_history_documents(_session, tenant_id, [kid], source_ids)
                 if set(source_ids) != active_sources:
@@ -9871,12 +9911,12 @@ class SearchService:
                 summary="知识库暂无文档",
                 detail={"kb_id": _kid, "reason": "empty_kb"},
             )
-            query_outcomes.append({"kb_id": _kid, "incomplete": True, "stop_reason": "empty_kb"})
+            query_outcomes.append({"kb_id": _kid, "incomplete": True, "stop_reason": JONEX_WIKI_STOP_REASON_EMPTY_KB})
         for kid, res, kb_ms in results:
             if isinstance(res, Exception):
                 logger.warning("[jonex_wiki] query 失败 kb=%s: %s", kid, res)
                 kb_failed.append(kid)
-                query_outcomes.append({"kb_id": kid, "incomplete": True, "stop_reason": "engine_error"})
+                query_outcomes.append({"kb_id": kid, "incomplete": True, "stop_reason": JONEX_WIKI_STOP_REASON_ENGINE_ERROR})
                 collector.step(
                     STAGE_JONEX_WIKI_QUERY, f"jonex_wiki 检索 · {kid}",
                     status="failed",
@@ -9889,7 +9929,7 @@ class SearchService:
             # 公开检索轨迹（白名单后的 trace + CR-TRACE-002 span）。
             outcome = {key: res[key] for key in ("incomplete", "stop_reason", "failure_class",
                        "incomplete_reason", "recovery_notes", "unverified_citations", "token_usage",
-                       "full_table_ids", "source_document_ids") if isinstance(res, dict) and key in res}
+                       "full_table_ids", "source_document_ids","bundle_sha") if isinstance(res, dict) and key in res}
             query_outcomes.append({"kb_id": kid, **outcome})
             _citations = list(res.get("citations") or []) if isinstance(res, dict) else []
             _trace_events = list(res.get("trace") or []) if isinstance(res, dict) else []
@@ -10061,7 +10101,12 @@ class SearchService:
         if attach_tokens:
             usage = (query_outcomes[0].get("token_usage") or {}) if len(query_outcomes) == 1 else {}
             total = usage.get("total_tokens")
-            if len(kb_ids) == 1 and not req.query_image_ids and type(total) is int and total > 0:
+            # 对单库纯文本的直接争议回答，引擎已确认没有模型调用。
+            # 不等一笔不会出现的计量。缺失回执、图片和跨库融合仍走完整 trace。
+            exact_zero = (len(query_outcomes) == 1
+                          and query_outcomes[0].get("incomplete_reason") == "pending_review"
+                          and usage == {"total_tokens": 0, "model_calls": 0})
+            if len(kb_ids) == 1 and not req.query_image_ids and type(total) is int and (total > 0 or exact_zero):
                 result["total_tokens"] = total
             else:
                 await _attach_total_tokens(result, tenant_id, trace_id)
@@ -10523,9 +10568,20 @@ class SearchService:
             # 故障会退化成 degraded/Exception，若一律报 no_answer，用户看到的是
             # 「请调整查询」，而真实原因是服务不可用（排障方向被带偏）。
             _requested = [k for k in ("lr", "okb", "jw") if k in _by_side]
+
+            def _side_failed(side: str) -> bool:
+                res = _by_side.get(side)
+                if not isinstance(res, dict):
+                    return True
+                if res.get("degraded"):
+                    return True
+                if side == "jw":
+                    failed = jonex_wiki_engine_failed_kb_ids(res)
+                    return bool(jonex_wiki_ids) and set(jonex_wiki_ids) <= failed
+                return False
+
             _all_failed = bool(_requested) and all(
-                (not isinstance(_by_side[k], dict)) or bool(_by_side[k].get("degraded"))
-                for k in _requested
+                _side_failed(k) for k in _requested
             )
             if _all_failed:
                 logger.error("[search_mix] 全部管线查询失败（非无答案）sides=%s", _requested)
@@ -10575,9 +10631,11 @@ class SearchService:
             "references_available": references_available,
             "ontology_instances_available": ontology_instances_available,
         }
-        wiki_degraded = bool(jw_ok and jw_result.get("degraded"))
+        wiki_side_degraded = bool(jw_ok and jw_result.get("degraded"))
+        wiki_engine_failed = bool(jw_ok and jonex_wiki_engine_failed_kb_ids(jw_result))
+        wiki_degraded = wiki_side_degraded or wiki_engine_failed
         wiki_outcomes = list((jw_result.get("query_outcomes") or [])) if jw_ok else []
-        if wiki_degraded:
+        if wiki_side_degraded:
             reason = "Wiki 检索超时" if jw_result.get("degraded_reason") == "timeout" else "Wiki 检索失败"
             wiki_outcomes.extend({"kb_id": kb_id, "incomplete": True,
                                   "incomplete_reason": f"{reason}；本次结果未包含该知识库的回答。"}
@@ -10600,8 +10658,11 @@ class SearchService:
                 incomplete=True if degraded or wiki_incomplete is True else wiki_incomplete,
                 query_outcomes=wiki_outcomes,
                 degraded=degraded,
-                degraded_reason=(jw_result.get("degraded_reason") if wiki_degraded
-                                 else "pipeline_error" if other_failed else None),
+                degraded_reason=(
+                    jw_result.get("degraded_reason") if wiki_side_degraded
+                    else "pipeline_error" if (wiki_engine_failed or other_failed)
+                    else None
+                ),
             )
         # 按 trace 汇总本次检索 Token（查不到则不写键）
         await _attach_total_tokens(result, tenant_id, trace_id)

@@ -173,7 +173,11 @@ class KnowledgeInfoService:
                 owner_id=data.get("owner_id"),
                 kb_type=raw_kb_type,  # [jonex]
                 wiki_generation_requested=raw_kb_type != "jonex_wiki",
-                structured_enabled=bool(data.get("structured_enabled", False)),
+                # 规则审查型知识库没有「结构化数据支持」这个概念：一律 false
+                structured_enabled=(
+                    False if raw_kb_type == "jonex_logic"
+                    else bool(data.get("structured_enabled", False))
+                ),
                 auto_publish_verified_tables=bool(
                     data.get("auto_publish_verified_tables", True)
                 ),
@@ -725,6 +729,9 @@ class KnowledgeInfoService:
                     ),
                 )
             values = {k: v for k, v in data.items() if k in updatable and v is not None}
+            # 规则审查型知识库没有「结构化数据支持」这个概念：不接受该字段改动
+            if getattr(obj, "kb_type", "") == "jonex_logic":
+                values.pop("structured_enabled", None)
             # [jonex] `ingest_backend` 的显式 None 是**撤销**（回到跟随服务端开关）；
             # 其余字段的 None 仍是「不更新」—— 不特判的话这个设置只能设不能撤，
             # 撤销只能去改库，等于把它做成单向门。
@@ -733,6 +740,11 @@ class KnowledgeInfoService:
             # 阈值的显式 None 是**清除**（回落服务端默认），与 ingest_backend 同一条理由。
             if threshold_value is not _MISSING:
                 values["similarity_check_threshold"] = threshold_value
+            # 描述的显式 None 是**清空**（写回 NULL），未传 description 键才是不更新。
+            # 与 ingest_backend / similarity_check_threshold 同一条理由：不特判的话
+            # 描述只能设成空串，清不回 NULL 语义。
+            if "description" in updatable and "description" in data and data["description"] is None:
+                values["description"] = None
             # [jonex] 同空间重名校验（2026-10-16）：只在真的动 name / space_id 时查。
             #
             # ⚠ **必须用"目标 space_id"**：`space_id` 在本文件的 updatable 白名单里

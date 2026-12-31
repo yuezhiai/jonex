@@ -132,10 +132,35 @@ class SearchFeedbackService:
 
         async with get_db_session() as session:
             repo = KnowledgeSearchFeedbackRepository(session)
-            record = await repo.toggle_adopted(tenant_id, feedback_id)
+            record = await repo.toggle_adopted(
+                tenant_id,
+                feedback_id,
+                knowledge_base_id=request.get("knowledge_base_id"),
+            )
             if not record:
-                raise ResourceNotFoundError(message=translate("err.feedback.not_found", fallback="反馈记录不存在")  )  # 原消息)
+                raise ResourceNotFoundError(message=translate("err.feedback.not_found", fallback="反馈记录不存在"))
         return record.to_dict()
+
+    async def delete_feedback(
+        self,
+        tenant_id: str,
+        request: dict,
+    ) -> dict:
+        """按 ID 删除反馈；可带 knowledge_base_id 限定知识库归属。"""
+        tenant_id = require_tenant(tenant_id)
+        feedback_id = request["feedback_id"]
+        async with get_db_session() as session:
+            repo = KnowledgeSearchFeedbackRepository(session)
+            deleted = await repo.delete_by_id(
+                tenant_id,
+                feedback_id,
+                knowledge_base_id=request.get("knowledge_base_id"),
+            )
+        if not deleted:
+            raise ResourceNotFoundError(
+                message=translate("err.feedback.not_found", fallback="反馈记录不存在")
+            )
+        return {"deleted": True}
 
     async def get_stats(
         self,

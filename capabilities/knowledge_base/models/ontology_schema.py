@@ -7,7 +7,7 @@ Knowledge Base — 本体绑定与编译结果模型。
 """
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, Integer, String, Text
+from sqlalchemy import Column, DateTime, Integer, String, Text, func
 from sqlalchemy.dialects.postgresql import JSONB
 
 from jonex_core.common.database import Base
@@ -123,4 +123,23 @@ class OntologyCompiledSchema(TenantMixin, TimestampMixin, Base):
         }
 
 
-__all__ = ["OntologyTemplateBinding", "OntologyCompiledSchema"]
+__all__ = ["OntologyTemplateBinding", "OntologyCompiledSchema", "CompiledSchemaSaveHistory"]
+
+
+class CompiledSchemaSaveHistory(Base):
+    """编译 schema 保存历史快照（保留最近 20 条，供查看与回滚）。"""
+
+    __tablename__ = "compiled_schema_save_history"
+    __table_args__ = {"schema": "knowledge_base"}
+
+    id = Column(String(64), primary_key=True)
+    tenant_id = Column(String(64), nullable=False, index=True)
+    knowledge_base_id = Column(String(128), nullable=False, index=True)
+    data_source_id = Column(String(64), nullable=True)
+    schema_version = Column(Integer, nullable=False)
+    snapshot = Column(JSONB, nullable=False, default=dict)
+    saved_by = Column(String(128), nullable=True)
+    source = Column(String(32), nullable=False, default="manual")
+    created_at = Column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(),
+    )

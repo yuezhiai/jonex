@@ -3,8 +3,8 @@
 """本体定义层 ORM（对象 / 属性 / 关系 / 约束）。
 
 四张表是 KB 级文档本体定义的唯一权威；编译结果（ontology_compiled_schemas）
-由定义表投影得到。父类（parent_codes）与父属性（parent_attributes）是对象 /
-属性自身的普通列，独立存储，不与 ontology_axioms 同步。
+由定义表投影得到。对象的类层级由 ontology_axioms 中的 subClassOf 等公理表达；
+对象定义本身不保存父类字段。父属性（parent_attributes）仍是属性自身的普通列。
 """
 import uuid
 
@@ -77,11 +77,6 @@ class OntologyObjectDef(
         server_default=sa_text("'entity'"),
     )
     requirement = Column(Text, nullable=True)
-    #: 父类编码数组；对象自身字段，独立存储（不写公理表）。
-    parent_codes = Column(
-        JSONB, nullable=False, default=list,
-        server_default=sa_text("'[]'::jsonb"),
-    )
     is_builtin = Column(
         Boolean, nullable=False, default=False, server_default=sa_text("false"),
     )
@@ -103,7 +98,6 @@ class OntologyObjectDef(
             "description": self.description or "",
             "category": self.category or OBJECT_CATEGORY_ENTITY,
             "requirement": self.requirement or "",
-            "parent_codes": list(self.parent_codes or []),
             "aliases": [
                 str(a).strip()
                 for a in ((self.extras or {}).get("aliases") or [])

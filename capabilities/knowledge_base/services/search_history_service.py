@@ -7,6 +7,7 @@
 """
 
 import logging
+import re
 from typing import Any, Optional
 
 from jonex_core.common.database import get_db_session
@@ -29,12 +30,29 @@ from .query_image_service import QueryImageService
 logger = logging.getLogger(__name__)
 
 
-def _reference_doc_ids(references: Any) -> list[str]:
+def _covered_revision(ref: dict, covered: set[str]) -> bool:
+    """A revision is not a file. Its persisted Wiki outcome covers the source files."""
+    if ref.get("kb_id") not in covered or not ref.get("query_id") or not ref.get("evidence_handle"):
+        return False
+    locations = ref.get("locations")
+    if not isinstance(locations, list) or len(locations) != 1 or not isinstance(locations[0], dict):
+        return False
+    evidence = locations[0].get("evidence_ref")
+    if not isinstance(evidence, dict) or evidence.get("kind") != "authored_revision":
+        return False
+    revision = evidence.get("authored_revision_id")
+    return bool(isinstance(revision, str) and re.fullmatch(r"[a-f0-9]{64}", revision)
+                and ref.get("doc_id") == "authored_revision_" + revision
+                and ref.get("wiki_path") and ref["wiki_path"] == evidence.get("path")
+                and ref.get("bundle_sha") and ref["bundle_sha"] == evidence.get("bundle_sha"))
+
+
+def _reference_doc_ids(references: Any, *, covered: set[str] | None = None) -> list[str]:
     """历史快照引用里的 doc_id 列表（去重保序；非 dict / 缺 doc_id 一律跳过）。"""
     seen: set[str] = set()
     out: list[str] = []
     for ref in references or []:
-        if not isinstance(ref, dict):
+        if not isinstance(ref, dict) or (covered and _covered_revision(ref, covered)):
             continue
         doc_id = ref.get("doc_id")
         if not doc_id:
@@ -175,6 +193,21 @@ async def _wiki_history_kbs(session, tenant_id: str, kb_ids: list[str]) -> set[s
         "AND id = ANY(:ids) AND is_deleted=0 AND kb_type='jonex_wiki'"
     ), {"t": tenant_id, "ids": kb_ids})).all()
     return {str(row[0]) for row in rows}
+
+
+async def _assert_wiki_versions(tenant_id, wiki_kbs, outcomes):
+    from jonex_core.capability.atomic.jonex_wiki.client import get_jonex_wiki_client
+    for kb in sorted(wiki_kbs):
+        rows=[r for r in outcomes if isinstance(r,dict) and r.get("kb_id")==kb]
+        if not rows:
+            raise ResourceNotFoundError(message="历史版本无法核验，请重新检索")
+        applicable=[r for r in rows if r.get("stop_reason") not in ("empty_kb","engine_error")]
+        if not applicable:
+            continue
+        version=await get_jonex_wiki_client().authored_edit(tenant_id,kb,"versions")
+        active=version.get("active_bundle_sha")
+        if not active or any(r.get("bundle_sha")!=active for r in applicable):
+            raise ResourceNotFoundError(message="知识库已更新，请重新检索")
 
 
 def _wiki_history_documents(history: Any, wiki_kbs: set[str], kb_ids: list[str]) -> list[str]:
@@ -349,9 +382,17 @@ class SearchHistoryService:
         if not kb_ids or any(k not in accessible for k in kb_ids):
             raise ResourceNotFoundError(message="检索历史不存在")
         wiki_kbs = await _wiki_history_kbs(session, tenant_id, kb_ids)
+        wiki_docs = _wiki_history_documents(history, wiki_kbs, kb_ids)
+        meta = getattr(history, "extra_metadata", None)
+        outcomes = meta.get("query_outcomes") if isinstance(meta, dict) else None
+        await _assert_wiki_versions(tenant_id, wiki_kbs, outcomes if isinstance(outcomes, list) else [])
+        covered = {entry["kb_id"] for entry in outcomes if isinstance(entry, dict)
+                   and entry.get("kb_id") in wiki_kbs and entry.get("source_document_ids")
+                   and entry.get("stop_reason") not in ("empty_kb", "engine_error")
+                   } if isinstance(outcomes, list) else set()
         doc_ids = list(dict.fromkeys([
-            *_reference_doc_ids(getattr(history, "references", None)),
-            *_wiki_history_documents(history, wiki_kbs, kb_ids),
+            *_reference_doc_ids(getattr(history, "references", None), covered=covered),
+            *wiki_docs,
         ]))
         if doc_ids:
             active_docs = await _active_history_documents(session, tenant_id, kb_ids, doc_ids)

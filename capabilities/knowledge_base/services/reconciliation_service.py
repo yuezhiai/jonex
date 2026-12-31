@@ -9,6 +9,7 @@ Follows the same core logic as the previous flat-file architecture:
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -869,6 +870,208 @@ def _degrade_guard_rejects(before: int, incoming: int, threshold: float) -> bool
     if threshold <= 0 or before <= 0:
         return False
     return incoming < before * (1 - threshold)
+
+
+# ── [jonex] 退化闸门 2.0：只保护主抽取 native LLM 核心实体 ──────────────
+# 闸门最初为「native LLM 采样方差」建立（实测同一文档实体数 25~39 波动），
+# 不应把动态本体、端点补全、表格对象、工具富化等非核心层算进比较：
+#   · 核心口径 = extraction_method ∈ {native_llm, llm_guided}；
+#   · 基线存在文档 extra_metadata 的 ontology_guard_baseline（不再从 Neo4j
+#     共享节点统计 before——共享节点上的 extraction_method 不可靠）；
+#   · core_profile_hash 纳入会影响核心抽取结果的配置（schema/模型/采样/
+#     prompt/抽取器版本），**不含** procedural_enabled；
+#   · 配置变化必须显式 allow_guard_rebaseline=true 才受控重建基线。
+_GUARDED_ENTITY_METHODS = frozenset({"native_llm", "llm_guided"})
+GUARD_BASELINE_KEY = "ontology_guard_baseline"
+GUARD_REJECTED_KEY = "ontology_guard_rejected"
+_GUARD_BASELINE_VERSION = 2
+_EXTRACTOR_VERSION = "native_ontology_extractor@v1"
+_GUARD_PROMPT_CONSTANTS = (
+    "NATIVE_SYSTEM_PROMPT",
+    "NATIVE_USER_PROMPT",
+    "NATIVE_GLEANING_USER_PROMPT",
+)
+
+
+def _is_guarded_entity(entity) -> bool:
+    """是否属于退化闸门保护的核心 LLM 实体（采样方差来源）。"""
+    if not isinstance(entity, dict):
+        return False
+    return str(entity.get("extraction_method") or "").strip() in _GUARDED_ENTITY_METHODS
+
+
+def _count_guarded_entities(ont_data) -> int:
+    """统计候选产物里的核心 LLM 实体数（排除 procedural/端点补全/表格/手工/富化等）。"""
+    if not isinstance(ont_data, dict):
+        return 0
+    entities = ont_data.get("entities") or []
+    return sum(1 for e in entities if _is_guarded_entity(e))
+
+
+def _extractor_profile_versions() -> tuple[str, str]:
+    """抽取器版本与主抽取 prompt 指纹（prompt 文本变更自动改变指纹）。"""
+    prompt_version = "unavailable"
+    try:
+        from jonex_core.capability.atomic.rag import (
+            native_ontology_extractor as native_extractor,
+        )
+
+        blob = "\n---\n".join(
+            str(getattr(native_extractor, name, "") or "")
+            for name in _GUARD_PROMPT_CONSTANTS
+        )
+        prompt_version = hashlib.sha256(blob.encode("utf-8")).hexdigest()[:12]
+    except Exception as exc:  # noqa: BLE001 — 指纹降级为 unavailable，不阻断收尾
+        logger.warning("读取抽取器 prompt 版本失败: %s", exc)
+    return _EXTRACTOR_VERSION, prompt_version
+
+
+def _core_profile(doc, status_info: Optional[dict]) -> dict:
+    """核心抽取配置画像（只含影响 native LLM 核心抽取结果的输入）。"""
+    status = status_info if isinstance(status_info, dict) else {}
+
+    schema_hash = str(status.get("schema_hash") or "").strip()
+    if not schema_hash:
+        schema_hash = (
+            f"schema_v{int(getattr(doc, 'ontology_target_schema_version', 0) or 0)}"
+        )
+    model = str(
+        status.get("ontology_model")
+        or status.get("model")
+        or os.getenv("ONTOLOGY_LLM_MODEL", "")
+    ).strip()
+
+    def _int_opt(key: str, env_name: str, default: int) -> int:
+        raw = status.get(key)
+        if raw is None:
+            raw = os.environ.get(env_name)
+        if raw is None or str(raw).strip() == "":
+            return default
+        try:
+            return int(str(raw).strip())
+        except (TypeError, ValueError):
+            return default
+
+    extractor_version, prompt_version = _extractor_profile_versions()
+    return {
+        "schema_hash": schema_hash,
+        "extractor_version": extractor_version,
+        "prompt_version": prompt_version,
+        "model": model,
+        "sample_runs": _int_opt("sample_runs", "ONTOLOGY_NATIVE_SAMPLE_RUNS", 2),
+        "gleaning": _int_opt("gleaning", "ONTOLOGY_EXTRACT_GLEANING", 2),
+    }
+
+
+def _core_profile_hash(profile: dict) -> str:
+    """核心配置画像的稳定指纹（排序键 + 紧凑 JSON，SHA-256 前 16 位）。"""
+    raw = json.dumps(profile or {}, sort_keys=True, ensure_ascii=False,
+                     separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _truthy_flag(value) -> bool:
+    if value is True:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return False
+
+
+def _allow_guard_rebaseline(doc, status_info: Optional[dict]) -> bool:
+    """配置变更后受控重建基线需显式 allow_guard_rebaseline=true。"""
+    status = status_info if isinstance(status_info, dict) else {}
+    if _truthy_flag(status.get("allow_guard_rebaseline")):
+        return True
+    snapshot = status.get("config_snapshot")
+    if isinstance(snapshot, dict):
+        options = snapshot.get("options")
+        if isinstance(options, dict) and _truthy_flag(options.get("allow_guard_rebaseline")):
+            return True
+    meta = getattr(doc, "extra_metadata", None) or {}
+    return isinstance(meta, dict) and _truthy_flag(meta.get("allow_guard_rebaseline"))
+
+
+def _resolve_guard_baseline(doc) -> Optional[dict]:
+    """从文档 extra_metadata 读上一轮核心基线；缺失/格式不符返回 None。"""
+    meta = getattr(doc, "extra_metadata", None) or {}
+    raw = meta.get(GUARD_BASELINE_KEY) if isinstance(meta, dict) else None
+    if not isinstance(raw, dict):
+        return None
+    if raw.get("version") != _GUARD_BASELINE_VERSION:
+        return None
+    try:
+        count = int(raw.get("core_entity_count"))
+    except (TypeError, ValueError):
+        return None
+    if count < 0:
+        return None
+    profile_hash = str(raw.get("core_profile_hash") or "").strip()
+    if not profile_hash:
+        return None
+    return {
+        "version": _GUARD_BASELINE_VERSION,
+        "core_entity_count": count,
+        "core_profile_hash": profile_hash,
+        # 旧基线无该字段时按 false（关闭）归一，首轮遇到开启态会触发一次受控切换
+        "procedural_extract": raw.get("procedural_extract") is True,
+        "updated_at": raw.get("updated_at"),
+    }
+
+
+async def _read_kb_procedural_extract(tenant_id: str, kb_id: str) -> bool:
+    """读 KB 级动态本体开关（fail-closed）。"""
+    try:
+        from .procedural_gate import kb_procedural_enabled
+
+        return await kb_procedural_enabled(tenant_id, kb_id)
+    except Exception as exc:  # noqa: BLE001 — 开关读取失败按关处理
+        logger.warning(
+            "读取库级动态本体开关失败，按关处理: tenant=%s kb=%s err=%s",
+            tenant_id, kb_id, exc,
+        )
+        return False
+
+
+def _evaluate_guard(
+    baseline: Optional[dict],
+    profile_hash: str,
+    incoming_core: int,
+    threshold: float,
+    allow_rebaseline: bool = False,
+    *,
+    procedural_enabled: Optional[bool] = None,
+) -> dict:
+    """纯函数：退化闸门判定。
+
+    返回 ``{"rejected", "reason", "before"}``，reason 取值：
+    disabled / baseline_initialized / rebaseline / profile_changed /
+    procedural_switch_rebaseline / degrade / ok。
+    """
+    if threshold <= 0:
+        return {"rejected": False, "reason": "disabled", "before": None}
+    if not isinstance(baseline, dict):
+        # 旧文档没有新基线：首次重抽不拒绝，写图成功后初始化基线
+        return {"rejected": False, "reason": "baseline_initialized", "before": None}
+    before = int(baseline.get("core_entity_count") or 0)
+    if procedural_enabled is not None:
+        baseline_proc = baseline.get("procedural_extract") is True
+        if bool(procedural_enabled) != baseline_proc:
+            # 库级开关显式切换会改变主抽取类型归属（如 Process→Skill），
+            # 核心数变化属预期口径变化：跳过 profile/数量比较，写图成功后重建基线。
+            return {
+                "rejected": False,
+                "reason": "procedural_switch_rebaseline",
+                "before": before,
+            }
+    old_profile = str(baseline.get("core_profile_hash") or "")
+    if old_profile != profile_hash:
+        if allow_rebaseline:
+            return {"rejected": False, "reason": "rebaseline", "before": before}
+        return {"rejected": True, "reason": "profile_changed", "before": before}
+    if _degrade_guard_rejects(before, incoming_core, threshold):
+        return {"rejected": True, "reason": "degrade", "before": before}
+    return {"rejected": False, "reason": "ok", "before": before}
 
 
 def _table_reference_candidates(entities: list[dict]) -> list[str]:
@@ -1996,6 +2199,12 @@ class ReconciliationService:
         neo4j_ok = True
         neo4j_transient = False
         neo4j_write_ms = None
+        guard_rejected = False
+        guard_result: dict = {}
+        guard_profile_hash = ""
+        core_incoming = 0
+        current_procedural_extract = False
+        graph_written = False
         # 抽取期工具（catalog: 声明）的执行摘要；只有真正走到写图那一步才改写 extra_metadata
         enrich_summary = None
         enrich_ran = False
@@ -2007,29 +2216,67 @@ class ReconciliationService:
             try:
                 gdao = OntologyGraphRepository(get_neo4j_driver())
                 ref_rels: list = []
-                # [jonex] P5-var 退化闸门：before = 图中本文档现有实体贡献。
-                # [jonex] 批 6「删光重来」：先删后 merge 会让上游采样方差
-                # （实测 25~39）重新变成图数据丢失——跌幅超阈值时不删不
-                # merge、旧图保留、文档正常收尾。方差该在抽取侧治
-                # （ONTOLOGY_NATIVE_SAMPLE_RUNS 多次采样并集），存储侧
-                # 闸门是唯一兜底，不能省。
-                before_count = await gdao.count_entities_by_document(
-                    doc.tenant_id, kb_id, doc.id,
+                # [jonex] 退化闸门 2.0：只保护 native LLM 核心实体。
+                # before 取自文档 extra_metadata 的上一轮核心基线（不再查 Neo4j
+                # 共享节点）；procedural_llm / endpoint_backfill / row_as_object /
+                # manual / tool_enrichment / stub 都不进入比较。
+                profile = _core_profile(doc, status_info)
+                guard_profile_hash = _core_profile_hash(profile)
+                baseline = _resolve_guard_baseline(doc)
+                core_incoming = _count_guarded_entities(ont_data)
+                current_procedural_extract = await _read_kb_procedural_extract(
+                    doc.tenant_id, kb_id,
                 )
-                incoming_count = len(ont_data.get("entities", []) or [])
                 guard_threshold = _env_float(
                     "ONTOLOGY_RECONCILE_DEGRADE_GUARD_THRESHOLD", 0.3,
                 )
-                guard_rejected = False
-                if _degrade_guard_rejects(
-                    before_count, incoming_count, guard_threshold,
-                ):
-                    guard_rejected = True
+                guard_policy = _evaluate_guard(
+                    baseline, guard_profile_hash, core_incoming, guard_threshold,
+                    allow_rebaseline=_allow_guard_rebaseline(doc, status_info),
+                    procedural_enabled=current_procedural_extract,
+                )
+                guard_rejected = bool(guard_policy["rejected"])
+                guard_result = {
+                    "reason": guard_policy.get("reason"),
+                    "core_before": guard_policy.get("before"),
+                    "core_incoming": core_incoming,
+                    "threshold": guard_threshold,
+                    "profile_hash": guard_profile_hash,
+                    "baseline_profile_hash": (
+                        baseline.get("core_profile_hash") if baseline else None
+                    ),
+                    "procedural_extract": current_procedural_extract,
+                }
+                if guard_policy.get("reason") == "baseline_initialized":
+                    logger.info(
+                        "Ontology degrade guard baseline initialized: doc_id=%s "
+                        "core_incoming=%d profile_hash=%s",
+                        doc.id, core_incoming, guard_profile_hash,
+                    )
+                elif guard_policy.get("reason") == "rebaseline":
+                    logger.info(
+                        "Ontology degrade guard rebaseline: doc_id=%s "
+                        "old_profile=%s new_profile=%s core_incoming=%d",
+                        doc.id, guard_result["baseline_profile_hash"],
+                        guard_profile_hash, core_incoming,
+                    )
+                elif guard_policy.get("reason") == "procedural_switch_rebaseline":
+                    logger.info(
+                        "Ontology degrade guard rebaseline (procedural switch): "
+                        "doc_id=%s old_procedural=%s new_procedural=%s "
+                        "core_before=%s core_incoming=%d",
+                        doc.id,
+                        baseline.get("procedural_extract") if baseline else None,
+                        current_procedural_extract,
+                        guard_policy.get("before"), core_incoming,
+                    )
+                if guard_rejected:
                     logger.warning(
-                        "Ontology degrade guard rejected: doc_id=%s before=%d "
-                        "incoming=%d threshold=%.0f%%（删光重来模式保留旧图，"
-                        "文档正常收尾）",
-                        doc.id, before_count, incoming_count,
+                        "Ontology degrade guard rejected: doc_id=%s reason=%s "
+                        "core_before=%s core_incoming=%d threshold=%.0f%%"
+                        "（保留旧图与旧基线，文档正常收尾）",
+                        doc.id, guard_policy.get("reason"),
+                        guard_policy.get("before"), core_incoming,
                         100 * guard_threshold,
                     )
                 if not guard_rejected:
@@ -2046,25 +2293,32 @@ class ReconciliationService:
                     enrich_ran = True
                     # [jonex] 观察态知识校验：在工具补充之后、写图之前，仅做确定性检查
                     # 并产出摘要（服务内部吞异常、绝不修改 ont_data/不阻断主链）。
-                    validation_ran = True
-                    from .ontology_validation_service import OntologyValidationService
-                    validation_summary = await OntologyValidationService().observe(
-                        doc.tenant_id, kb_id, ont_data,
-                    )
+                    # 导入/实例化失败也必须隔离，不能把它当成 Neo4j 写图失败。
+                    try:
+                        from .ontology_validation_service import OntologyValidationService
+                        validation_summary = await OntologyValidationService().observe(
+                            doc.tenant_id, kb_id, ont_data,
+                        )
+                        validation_ran = True
+                    except Exception as validation_exc:  # noqa: BLE001 — 观察模式不阻断主链
+                        logger.warning(
+                            "Ontology validation observe failed for doc %s: %s",
+                            doc.id, validation_exc,
+                        )
                     # [jonex] 「先删后 merge」整段重试 + 耗尽清理——单条 transient
                     # 已在仓储层兜住，这里兜整段中途失败；终态只允许「完整的本轮
                     # 产出」或「零贡献」，不留会被检索召回的残缺图。
                     neo4j_ok, ref_rels, neo4j_transient = await _rewrite_ontology_graph(
                         gdao, doc, kb_id, ont_data,
                     )
+                    graph_written = bool(neo4j_ok)
                 neo4j_write_ms = int((time.perf_counter() - _t_neo4j) * 1000)
-                # [jonex] P5-var delta 观测：重写后按文档再统计（拒绝覆盖时
-                # before==after）；查询失败只降级日志，不影响写图结果判定。
+                # 写图后图侧观测（不再作为 before）；失败只降级日志。
                 try:
                     after_count = await gdao.count_entities_by_document(
                         doc.tenant_id, kb_id, doc.id,
                     )
-                except Exception as delta_exc:  # noqa: BLE001 — delta 观测失败不阻断
+                except Exception as delta_exc:  # noqa: BLE001 — 观测失败不阻断
                     logger.warning(
                         "Ontology delta count failed for doc %s: %s",
                         doc.id, delta_exc,
@@ -2072,14 +2326,17 @@ class ReconciliationService:
                     after_count = None
                 logger.info(
                     "Ontology written: doc_id=%s, entities=%d, relations=%d, "
-                    "ref_relations=%d, before=%d, after=%s, delta=%s",
+                    "ref_relations=%d, core_before=%s, core_incoming=%d, "
+                    "core_after=%s, guard=%s, graph_written=%s",
                     doc.id,
                     len(ont_data.get("entities", [])),
                     len(ont_data.get("relations", [])),
                     len(ref_rels),
-                    before_count,
+                    guard_result.get("core_before"),
+                    core_incoming,
                     after_count if after_count is not None else "?",
-                    (after_count - before_count) if after_count is not None else "?",
+                    guard_result.get("reason"),
+                    graph_written,
                 )
             except Exception as e:
                 neo4j_write_ms = int((time.perf_counter() - _t_neo4j) * 1000)
@@ -2201,6 +2458,22 @@ class ReconciliationService:
                     "P3a 解析链收尾（无本体结果），保持 ontology_status 不变: doc_id=%s task=%s status=%s",
                     doc.id, doc.rag_task_id, ont_status or "pending",
                 )
+            elif ont_status == "completed" and guard_rejected:
+                # [jonex] 退化闸门拒绝：旧图保留、旧基线保留、不更新 applied schema；
+                # 文档收尾但显式留痕，避免「旧图未变却显示新结果已应用」的假成功。
+                fm = dict(fm)
+                fm[GUARD_REJECTED_KEY] = {
+                    "reason": guard_result.get("reason"),
+                    "core_before": guard_result.get("core_before"),
+                    "core_incoming": guard_result.get("core_incoming"),
+                    "threshold": guard_result.get("threshold"),
+                    "profile_hash": guard_result.get("profile_hash"),
+                    "baseline_profile_hash": guard_result.get("baseline_profile_hash"),
+                    "procedural_extract": guard_result.get("procedural_extract"),
+                    "at": datetime.now().isoformat(),
+                }
+                fresh.extra_metadata = clear_ontology_write_state(fm)
+                await repo.set_ontology_status(doc, OntologyStatus.READY)
             elif ont_status == "completed" and neo4j_ok:
                 # [jonex] P1-E：写图成功后记录已应用的 schema 版本/hash，
                 # 同时将 target 版本同步到任务版本（编译 schema 升级后 task_ver > target_ver 为正常态）。
@@ -2213,10 +2486,21 @@ class ReconciliationService:
                     target_schema_version is None or task_schema_version > target_schema_version
                 ):
                     doc.ontology_target_schema_version = task_schema_version
+                # [jonex] 只有真正写图成功才更新核心基线；写图失败/未写图保留旧基线
+                fm = dict(fm)
+                if graph_written:
+                    fm[GUARD_BASELINE_KEY] = {
+                        "version": _GUARD_BASELINE_VERSION,
+                        "core_entity_count": core_incoming,
+                        "core_profile_hash": guard_profile_hash,
+                        "procedural_extract": current_procedural_extract,
+                        "updated_at": datetime.now().isoformat(),
+                    }
+                    fm.pop(GUARD_REJECTED_KEY, None)
+                    # 文档上的一次性重建授权只在写图成功后消费掉
+                    fm.pop("allow_guard_rebaseline", None)
                 # [jonex] 写图成功 → 清空全部写图重试状态（不跨轮累积）
-                _cleared = clear_ontology_write_state(fm)
-                if _cleared != fm:
-                    fresh.extra_metadata = _cleared
+                fresh.extra_metadata = clear_ontology_write_state(fm)
             elif _is_empty_ontology_output(status_info):
                 # [jonex] P0-4：抽取器明确报告无本体内容 = 合法终态，一次定案。
                 # 必须在首次收尾就判掉：否则先落 FAILED，再被 reconcile 当
@@ -3686,6 +3970,7 @@ class ReconciliationService:
             # 旧链路（无接管行）回落步骤清单默认超时；按租户查一次，组内共用
             default_timeout = await catalog_step_timeout("compile", tenant_id)
             task_map: dict[str, dict | None] = {}
+            verified_versions = {}
             unavailable_tasks: set[str] = set()
             try:
                 res = await compiler.list_compile_tasks(
@@ -3738,6 +4023,18 @@ class ReconciliationService:
                     continue
                 tstatus = task.get("status")
                 if tstatus == "completed":
+                    version = task.get("wiki_schema_version")
+                    prompt_sha = task.get("compile_prompt_sha256")
+                    if prompt_sha and version is None:
+                        if prompt_sha not in verified_versions:
+                            from ..repository.llm_wiki_schema_repository import LlmWikiSchemaRepository
+                            active = await LlmWikiSchemaRepository().get_active(tenant_id, kb_id)
+                            verified_versions[prompt_sha] = (
+                                active.schema_version if active and
+                                hashlib.sha256((active.agents_md or "").encode()).hexdigest() == prompt_sha
+                                else None
+                            )
+                        version = verified_versions[prompt_sha]
                     applied = await self._record_openkb_status_by_id(
                         doc_id, tenant_id, status="compiled",
                         # [jonex] 引擎的 compile task 文件不带 warnings 字段 → 这里恒为
@@ -3749,7 +4046,7 @@ class ReconciliationService:
                         # warnings 带进 task 文件，这里会自动改用任务侧结论。
                         warnings=(task.get("warnings") or None),
                         # [jonex] §8.1：task 文件带出的版本 → applied 回写（fencing 闭环）
-                        applied_schema_version=task.get("wiki_schema_version"),
+                        applied_schema_version=version,
                         **fence,
                     )
                     compiled += int(applied)

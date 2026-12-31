@@ -283,6 +283,204 @@ def map_tbox_to_schema(raw: dict) -> tuple[dict, list[str], list[str]]:
     return out, _cap_warnings(warnings), ignored
 
 
+def map_exchange_v3_to_schema(pkg) -> tuple[dict, list[str], list[str]]:
+    """已校验的 v3 交换包对象 → 抽象 schema 形状（纯适配器，不解析 YAML）。"""
+    import copy
+
+    warnings: list[str] = []
+    ignored: list[str] = []
+    entity_name_by_id = {e.id: e.name for e in pkg.ontology.entity_types}
+    attr_info_by_id: dict[str, tuple[str, str]] = {}
+    for entity in pkg.ontology.entity_types:
+        for attr in entity.attributes:
+            attr_info_by_id[attr.id] = (entity.name, attr.name)
+    relation_name_by_id = {r.id: r.name for r in pkg.ontology.relation_types}
+
+    def resolve_ref(ref):
+        ref_name = getattr(ref, "name", None)
+        if ref.kind == "entity":
+            return "entity", entity_name_by_id.get(ref.id, ref_name or ref.id)
+        if ref.kind == "relation":
+            return "relation", relation_name_by_id.get(ref.id, ref_name or ref.id)
+        info = attr_info_by_id.get(ref.id)
+        if not info:
+            warnings.append(f"引用不存在的属性 id: {ref.id}")
+            return "attribute", ref.id
+        return "attribute", f"{info[0]}.{info[1]}"
+
+    def resolve_target(target):
+        kind, code = resolve_ref(target)
+        return kind, code, code
+
+    entities: list[dict] = []
+    for e in pkg.ontology.entity_types:
+        attrs: list[dict] = []
+        for a in e.attributes:
+            attr = {
+                "id": a.id,
+                "name": a.name,
+                "type": a.type,
+                "required": bool(a.required),
+                "primary_key": bool(a.is_primary_key),
+            }
+            if a.iri:
+                attr["iri"] = a.iri
+            if a.display_name:
+                attr["display_name"] = a.display_name
+            if a.description:
+                attr["description"] = a.description
+            if a.enum_values:
+                attr["enum_values"] = list(a.enum_values)
+            if a.extensions:
+                attr["extensions"] = copy.deepcopy(a.extensions)
+            attrs.append(attr)
+        ent = {
+            "id": e.id,
+            "name": e.name,
+            "description": e.description or "",
+            "aliases": list(e.aliases),
+            "status": e.status,
+            "attributes": attrs,
+        }
+        if e.iri:
+            ent["iri"] = e.iri
+        if e.display_name:
+            ent["display_name"] = e.display_name
+        if e.module_id:
+            ent["module_id"] = e.module_id
+        if e.extraction_skills is not None:
+            ent["extraction_skills"] = copy.deepcopy(e.extraction_skills)
+        if e.extensions:
+            ent["extensions"] = copy.deepcopy(e.extensions)
+        entities.append(ent)
+
+    relations: list[dict] = []
+    for r in pkg.ontology.relation_types:
+        source = entity_name_by_id.get(r.source_ref.id) or r.source_ref.name or r.source_ref.id
+        target = entity_name_by_id.get(r.target_ref.id) or r.target_ref.name or r.target_ref.id
+        rel = {
+            "id": r.id,
+            "name": r.name,
+            "source": source,
+            "target": target,
+            "description": r.description or "",
+            "cardinality": r.cardinality,
+            "status": r.status,
+        }
+        if r.iri:
+            rel["iri"] = r.iri
+        if r.display_name:
+            rel["display_name"] = r.display_name
+        if r.aliases:
+            rel["aliases"] = list(r.aliases)
+        if r.inverse_of:
+            rel["inverse_of"] = r.inverse_of
+        if r.source_type_refs:
+            rel["source_types"] = [
+                entity_name_by_id.get(ref.id) or ref.name or ref.id
+                for ref in r.source_type_refs
+            ]
+        if r.target_type_refs:
+            rel["target_types"] = [
+                entity_name_by_id.get(ref.id) or ref.name or ref.id
+                for ref in r.target_type_refs
+            ]
+        if r.module_id:
+            rel["module_id"] = r.module_id
+        if r.extensions:
+            rel["extensions"] = copy.deepcopy(r.extensions)
+        relations.append(rel)
+
+    constraints: list[dict] = []
+    for c in pkg.validation.constraints:
+        target_type, target_code, target_label = resolve_target(c.target)
+        row = {
+            "id": c.id,
+            "name": c.id,
+            "target_type": target_type,
+            "target_code": target_code,
+            "target_label": target_label,
+            "constraint_type": c.type,
+            "severity": c.severity,
+            "enabled": bool(c.enabled),
+        }
+        if c.description:
+            row["description"] = c.description
+        if c.prompt_hint:
+            row["prompt_hint"] = c.prompt_hint
+        if c.min is not None:
+            row["min"] = c.min
+        if c.max is not None:
+            row["max"] = c.max
+        if c.extensions:
+            row["extensions"] = copy.deepcopy(c.extensions)
+        constraints.append(row)
+
+    prompt_hints: list[dict] = []
+    for h in pkg.annotations.prompt_hints:
+        target_type, target_code, target_label = resolve_target(h.target)
+        prompt_hints.append({
+            "id": h.id,
+            "name": h.id,
+            "target_type": target_type,
+            "target_code": target_code,
+            "target_label": target_label,
+            "constraint_type": h.type,
+            "expression": h.expression,
+            "suggestion": h.suggestion or "",
+            "enabled": bool(h.enabled),
+            **({"extensions": copy.deepcopy(h.extensions)} if h.extensions else {}),
+        })
+
+    # 公理转成公理表导入的 legacy 形状（按名称引用）
+    def legacy_ref(ref):
+        if ref.kind == "entity":
+            return {"kind": "entity", "ref": entity_name_by_id.get(ref.id, ref.id)}
+        if ref.kind == "relation":
+            return {"kind": "relation", "ref": relation_name_by_id.get(ref.id, ref.id)}
+        info = attr_info_by_id.get(ref.id)
+        if not info:
+            return {"kind": "attribute", "ref": ref.id}
+        return {"kind": "attribute", "ref": info[1], "owner": info[0]}
+
+    axioms: list[dict] = []
+    for ax in pkg.ontology.axioms:
+        row = {
+            "axiom_key": ax.id,
+            "kind": ax.kind,
+            "subject": legacy_ref(ax.subject_ref),
+            "status": ax.status,
+            "source": ax.source or "imported",
+        }
+        if ax.object_ref is not None:
+            row["object"] = legacy_ref(ax.object_ref)
+        if ax.chain_refs:
+            row["chain"] = [legacy_ref(ref) for ref in ax.chain_refs]
+        if ax.facets:
+            row["facets"] = copy.deepcopy(ax.facets)
+        if ax.description:
+            row["description"] = ax.description
+        axioms.append(row)
+
+    if pkg.resources:
+        ignored.append(f"resources({len(pkg.resources)})")
+        warnings.append("release 交换包不应携带 resources，已忽略；archive 容器尚未启用")
+
+    out: dict = {
+        "entities": entities,
+        "relations": relations,
+        "constraints": constraints,
+        "prompt_hints": prompt_hints,
+    }
+    if pkg.classification is not None:
+        out["classification"] = copy.deepcopy(pkg.classification.dict(exclude_none=True))
+    if pkg.extensions:
+        out["extensions"] = copy.deepcopy(pkg.extensions)
+    if axioms:
+        out["axioms"] = axioms
+    return out, _cap_warnings(warnings), ignored
+
+
 def _check_merged_limits(imported: dict, existing: dict) -> None:
     """合并上限预检（spec §八：**不靠 normalize 静默截断**）。
 
@@ -349,11 +547,17 @@ def merge_imported(existing: dict, imported: dict) -> tuple[dict, list[str]]:
     （过 `_cap_warnings` 封顶，与 map 侧同一口径）。
     """
     _check_merged_limits(imported, existing)
-    merged = normalize_schema({
+    payload: dict = {
         "entities": [*(imported.get("entities") or []), *(existing.get("entities") or [])],
         "relations": [*(imported.get("relations") or []), *(existing.get("relations") or [])],
         "metrics": [*(existing.get("metrics") or [])],
-    })
+    }
+    for key in ("constraints", "prompt_hints", "classification", "extensions"):
+        if imported.get(key) is not None:
+            payload[key] = imported[key]
+        elif existing.get(key) is not None:
+            payload[key] = existing[key]
+    merged = normalize_schema(payload)
     known = {str(e.get("name") or "") for e in merged.get("entities") or []}
     warnings: list[str] = []
     for r in imported.get("relations") or []:
@@ -410,6 +614,7 @@ def build_diff_summary(existing: dict, imported: dict) -> dict:
 __all__ = [
     "IMPORT_MAX_CHARS",
     "build_diff_summary",
+    "map_exchange_v3_to_schema",
     "map_tbox_to_schema",
     "merge_imported",
     "parse_tbox_yaml",

@@ -25,6 +25,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import re
 
@@ -1161,6 +1162,11 @@ def _normalize_attribute(raw) -> dict | None:
         out["display_name"] = _clean_str(raw.get("display_name"))
     if _clean_str(raw.get("description")):
         out["description"] = _clean_str(raw.get("description"))
+    for key in ("id", "iri", "module_id", "status"):
+        if _clean_str(raw.get(key)):
+            out[key] = _clean_str(raw.get(key))
+    if isinstance(raw.get("extensions"), dict):
+        out["extensions"] = copy.deepcopy(raw["extensions"])
     return out
 
 
@@ -1417,6 +1423,13 @@ def normalize_schema(schema) -> dict:
             }
             if _clean_str(raw.get("display_name")):
                 entry["display_name"] = _clean_str(raw.get("display_name"))
+            for key in ("id", "iri", "status", "module_id"):
+                if _clean_str(raw.get(key)):
+                    entry[key] = _clean_str(raw.get(key))
+            if isinstance(raw.get("extraction_skills"), dict):
+                entry["extraction_skills"] = copy.deepcopy(raw["extraction_skills"])
+            if isinstance(raw.get("extensions"), dict):
+                entry["extensions"] = copy.deepcopy(raw["extensions"])
             by_name[name] = entry
             entities.append(entry)
             if len(entities) >= MAX_ENTITIES:
@@ -1426,6 +1439,13 @@ def normalize_schema(schema) -> dict:
             existing["aliases"] = _dedupe_strings(
                 [*existing["aliases"], *_as_list(raw.get("aliases"))]
             )[:MAX_ALIASES_PER_CONCEPT]
+            for key in ("id", "iri", "status", "module_id"):
+                if key not in existing and _clean_str(raw.get(key)):
+                    existing[key] = _clean_str(raw.get(key))
+            if "extraction_skills" not in existing and isinstance(raw.get("extraction_skills"), dict):
+                existing["extraction_skills"] = copy.deepcopy(raw["extraction_skills"])
+            if "extensions" not in existing and isinstance(raw.get("extensions"), dict):
+                existing["extensions"] = copy.deepcopy(raw["extensions"])
             _merge_attributes(existing["attributes"], raw.get("attributes"))
 
     known = {e["name"] for e in entities}
@@ -1449,6 +1469,15 @@ def normalize_schema(schema) -> dict:
             }
             if _clean_str(raw.get("cardinality")):
                 entry["cardinality"] = _clean_str(raw.get("cardinality"))
+            for key in ("id", "iri", "display_name", "status", "module_id"):
+                if _clean_str(raw.get(key)):
+                    entry[key] = _clean_str(raw.get(key))
+            if isinstance(raw.get("aliases"), list):
+                aliases = _dedupe_strings(raw.get("aliases"))
+                if aliases:
+                    entry["aliases"] = aliases
+            if isinstance(raw.get("extensions"), dict):
+                entry["extensions"] = copy.deepcopy(raw["extensions"])
             # 多态端点三键（2026-10-13 TBox 导入线）：types 数组收敛为实体名列表
             # （去重、保序、超长/脏值 `_dedupe_strings` 已丢）；**单值=未设置**
             # （「集合必含 source/target」的语义校验在**导入器**做——normalize 无告警
@@ -1477,6 +1506,16 @@ def normalize_schema(schema) -> dict:
     tools = _normalize_tools(schema.get("tools"))
     if tools:
         out["tools"] = tools
+    for key in ("constraints", "prompt_hints", "axioms"):
+        value = schema.get(key)
+        if isinstance(value, list) and value:
+            out[key] = copy.deepcopy([item for item in value if isinstance(item, dict)])
+    classification = schema.get("classification")
+    if classification not in (None, {}, []):
+        out["classification"] = copy.deepcopy(classification)
+    extensions = schema.get("extensions")
+    if isinstance(extensions, dict) and extensions:
+        out["extensions"] = copy.deepcopy(extensions)
     return out
 
 

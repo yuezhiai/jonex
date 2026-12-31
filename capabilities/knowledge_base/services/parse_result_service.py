@@ -212,7 +212,46 @@ class ParseResultService:
         if await self._get_kb_type(tenant_id, kb_id) != "jonex_wiki":
             raise InvalidParameterError(message="仅 Jonex Wiki 支持编译记录")
         options = {field: request[field] for field in ("revision", "path", "document_id") if field in request}
-        return await get_jonex_wiki_client().query_resources(tenant_id, kb_id, "compile_history", options)
+        result = await get_jonex_wiki_client().query_resources(tenant_id, kb_id, "compile_history", options)
+        versions = {item["bundle_sha"]: item for item in result.get("versions", []) if not item.get("kind")}
+        if versions:
+            from sqlalchemy import select
+            from jonex_core.common.database import get_db_session
+            from ..models.wiki_authored_edit import WikiAuthoredPublication as Receipt
+
+            # Do not hydrate or return any of the draft bodies for the history list.
+            bundle = Receipt.result["bundle_sha"].as_string()
+            async with get_db_session() as session:
+                rows = (await session.execute(
+                    select(bundle, Receipt.result["publication"], Receipt.created_at)
+                    .where(Receipt.tenant_id == tenant_id, Receipt.knowledge_base_id == kb_id,
+                           bundle.in_(list(versions)))
+                    .order_by(Receipt.created_at.desc())
+                )).all()
+            for sha, metrics, created_at in rows:
+                item = versions.pop(sha, None)
+                if item is None:
+                    continue
+                if metrics:
+                    item.update(metrics)
+                    item["usage"] = {"tokens": 0, "partial": False}
+                else:
+                    item["kind"] = "authored"
+                    item["requested_at"] = created_at.isoformat()
+        return result
+
+    async def get_wiki_outline_for_assets(self, tenant_id: str, kb_id: str) -> dict:
+        """编译资产读取用：返回 jonex_wiki 页面目录元数据（不含正文）。
+
+        与 ``get_wiki_contents`` 的公开树字段不同，目录条目带 canonical ``path``，
+        供资产详情按稳定路径读取页面；openkb 由页面树自行拼路径，不走本方法。
+        """
+        kb_type = await self._get_kb_type(tenant_id, kb_id)
+        if kb_type != "jonex_wiki":
+            raise InvalidParameterError(message="仅 Jonex Wiki 支持页面目录读取")
+        return await self._wiki_compiler(kb_type).get_outline(
+            kb_name=kb_id, tenant_id=tenant_id, kb_id=kb_id,
+        ) or {}
 
     async def get_wiki_page(self, tenant_id: str, kb_id: str, path: str, *, actor: str = "",
                             bundle_sha: str = "") -> dict:

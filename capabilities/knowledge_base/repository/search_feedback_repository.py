@@ -2,7 +2,7 @@
 # -*- coding:utf-8 -*-
 """Repository for Knowledge Base search feedback."""
 
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from jonex_core.common.repository import BaseRepository
@@ -89,12 +89,17 @@ class KnowledgeSearchFeedbackRepository(BaseRepository[KnowledgeSearchFeedback])
         self,
         tenant_id: str,
         feedback_id: str,
+        knowledge_base_id: str | None = None,
     ) -> KnowledgeSearchFeedback | None:
-        """切换采纳状态。"""
+        """切换采纳状态；给了知识库 ID 时限定归属，防跨库操作。"""
         conditions = [
             KnowledgeSearchFeedback.id == feedback_id,
             KnowledgeSearchFeedback.tenant_id == self._tenant_id(tenant_id),
         ]
+        if knowledge_base_id is not None:
+            conditions.append(
+                KnowledgeSearchFeedback.knowledge_base_id == knowledge_base_id
+            )
         stmt = select(KnowledgeSearchFeedback).where(*conditions)
         result = await self.session.execute(stmt)
         record: KnowledgeSearchFeedback | None = result.scalar_one_or_none()
@@ -103,6 +108,27 @@ class KnowledgeSearchFeedbackRepository(BaseRepository[KnowledgeSearchFeedback])
         record.adopted = not record.adopted
         await self.session.flush()
         return record
+
+    async def delete_by_id(
+        self,
+        tenant_id: str,
+        feedback_id: str,
+        knowledge_base_id: str | None = None,
+    ) -> bool:
+        """按 ID 物理删除反馈记录（与取消反馈现役行为一致）；可按知识库限定。"""
+        conditions = [
+            KnowledgeSearchFeedback.id == feedback_id,
+            KnowledgeSearchFeedback.tenant_id == self._tenant_id(tenant_id),
+        ]
+        if knowledge_base_id is not None:
+            conditions.append(
+                KnowledgeSearchFeedback.knowledge_base_id == knowledge_base_id
+            )
+        result = await self.session.execute(
+            delete(KnowledgeSearchFeedback).where(*conditions)
+        )
+        await self.session.flush()
+        return result.rowcount > 0
 
     async def get_stats(
         self,

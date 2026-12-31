@@ -79,6 +79,10 @@ class CompiledAttributeInput(BaseModel):
     source_attribute_id: Optional[str] = Field(default=None, max_length=64)
     # 物理列名（catalog 原名）：属性名可能是归一后的 slug，生成 SQL 用物理名。
     physical_name: Optional[str] = Field(default=None, max_length=255)
+    id: Optional[str] = Field(default=None, max_length=128)
+    iri: Optional[str] = Field(default=None, max_length=512)
+    enum_values: list[str] = Field(default_factory=list)
+    extensions: Optional[dict] = None
 
 
 class CompiledEntityTypeInput(BaseModel):
@@ -94,6 +98,10 @@ class CompiledEntityTypeInput(BaseModel):
     # 保持 dict 形状（与 JSONB 存储 / YAML / models.py 口径一致）：
     # {"refine": [{skill, description}], "constrain": [{skill, description}]}
     extraction_skills: Optional[dict] = None
+    id: Optional[str] = Field(default=None, max_length=128)
+    iri: Optional[str] = Field(default=None, max_length=512)
+    module_id: Optional[str] = Field(default=None, max_length=128)
+    extensions: Optional[dict] = None
 
     @validator("extraction_skills")
     def _validate_extraction_skills(cls, v):
@@ -145,6 +153,10 @@ class CompiledRelationTypeInput(BaseModel):
     source_column: Optional[str] = Field(default=None, max_length=128)
     target_column: Optional[str] = Field(default=None, max_length=128)
     origin: Optional[str] = Field(default=None, max_length=16)
+    id: Optional[str] = Field(default=None, max_length=128)
+    iri: Optional[str] = Field(default=None, max_length=512)
+    module_id: Optional[str] = Field(default=None, max_length=128)
+    extensions: Optional[dict] = None
 
 
 class CompiledConstraintInput(BaseModel):
@@ -155,6 +167,14 @@ class CompiledConstraintInput(BaseModel):
     constraint_type: str = Field(default="custom", min_length=1, max_length=32)
     expression: Optional[str] = None
     suggestion: Optional[str] = None
+    id: Optional[str] = Field(default=None, max_length=128)
+    severity: Optional[str] = Field(default=None, max_length=16)
+    min: Optional[Any] = None
+    max: Optional[Any] = None
+    enabled: Optional[bool] = None
+    description: Optional[str] = None
+    prompt_hint: Optional[str] = None
+    extensions: Optional[dict] = None
 
 
 class SaveCompiledSchemaRequest(BaseModel):

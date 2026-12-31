@@ -236,13 +236,18 @@ class KnowledgeAnswerFeedbackRepository(BaseRepository[KnowledgeAnswerFeedback])
         self,
         tenant_id: str,
         feedback_id: str,
+        knowledge_base_id: str | None = None,
     ) -> KnowledgeAnswerFeedback | None:
-        """按 id 切换采纳状态（未找到返回 None）。"""
+        """按 id 切换采纳状态（未找到返回 None）；可按知识库限定归属。"""
         conditions = [
             KnowledgeAnswerFeedback.id == feedback_id,
             KnowledgeAnswerFeedback.tenant_id == self._tenant_id(tenant_id),
             KnowledgeAnswerFeedback.is_deleted == 0,
         ]
+        if knowledge_base_id is not None:
+            conditions.append(
+                KnowledgeAnswerFeedback.knowledge_base_ids.contains([knowledge_base_id])
+            )
         result = await self.session.execute(select(KnowledgeAnswerFeedback).where(*conditions))
         record = result.scalar_one_or_none()
         if not record:
@@ -250,6 +255,29 @@ class KnowledgeAnswerFeedbackRepository(BaseRepository[KnowledgeAnswerFeedback])
         record.adopted = not record.adopted
         await self.session.flush()
         return record
+
+    async def delete_soft_scoped(
+        self,
+        tenant_id: str,
+        feedback_id: str,
+        knowledge_base_id: str,
+    ) -> bool:
+        """软删除且限定知识库归属；不属于该库返回 False。"""
+        conditions = [
+            KnowledgeAnswerFeedback.id == feedback_id,
+            KnowledgeAnswerFeedback.tenant_id == self._tenant_id(tenant_id),
+            KnowledgeAnswerFeedback.is_deleted == 0,
+            KnowledgeAnswerFeedback.knowledge_base_ids.contains([knowledge_base_id]),
+        ]
+        result = await self.session.execute(
+            select(KnowledgeAnswerFeedback).where(*conditions)
+        )
+        record = result.scalar_one_or_none()
+        if not record:
+            return False
+        record.is_deleted = 1
+        await self.session.flush()
+        return True
 
 
 class KnowledgeAnswerFeedbackEventRepository(BaseRepository[KnowledgeAnswerFeedbackEvent]):

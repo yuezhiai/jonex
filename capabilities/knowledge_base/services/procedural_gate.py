@@ -25,6 +25,9 @@ import os
 from typing import Optional
 
 from jonex_core.capability.atomic.rag.ontology_extractor import PROCEDURAL_GATE_KEY
+from jonex_core.common.exceptions import InvalidParameterError
+from jonex_core.common.i18n import translate
+
 logger = logging.getLogger(__name__)
 
 #: 进程级总闸。真正读它的是执行方（atomic-rag / ontology-compile 的抽取器）；
@@ -69,3 +72,31 @@ async def with_procedural_gate(
             "读取库级 procedural 开关失败，按关处理: kb=%s err=%s", kb_id, exc,
         )
     return attach_procedural_gate(schema, enabled)
+
+
+async def kb_procedural_enabled(tenant_id: str, kb_id: str) -> bool:
+    """读库级动态本体开关（工具登记 / 绑定 / 调用共用；fail-closed）。
+
+    `knowledge_info.procedural_extract` 只认 TRUE；读失败、查不到一律按关处理。
+    """
+    try:
+        from .kb_type_service import get_kb_procedural_extract
+
+        return await get_kb_procedural_extract(tenant_id, kb_id)
+    except Exception as exc:  # noqa: BLE001 — 安全开关：读失败按关
+        logger.warning(
+            "读取库级动态本体开关失败，按关处理: tenant=%s kb=%s err=%s",
+            tenant_id, kb_id, exc,
+        )
+        return False
+
+
+async def require_kb_procedural_enabled(tenant_id: str, kb_id: str) -> None:
+    """工具登记 / 绑定写入口卫：库级动态本体开关未开启时拒绝（抛业务异常）。"""
+    if not await kb_procedural_enabled(tenant_id, kb_id):
+        raise InvalidParameterError(
+            message=translate(
+                "err.kb.procedural_extract_disabled",
+                fallback="动态本体（技能 / 动作抽取）未开启，本知识库暂不可登记、绑定或调用工具",
+            ),
+        )

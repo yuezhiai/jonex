@@ -47,7 +47,9 @@ from jonex_core.common.neo4j_client import (
 from jonex_core.common.open_api_contract import (
     KB_RUNTIME_ACTIONS as OPEN_API_RUNTIME_ACTIONS,
     REQUIRED_FIELDS as OPEN_API_REQUIRED_FIELDS,
+    SUPER_KEY_ONLY_ACTIONS as OPEN_API_SUPER_KEY_ONLY_ACTIONS,
 )
+from jonex_core.common.open_api_space_scope import is_super_admin_context
 from jonex_core.common.quota import get_system_quota
 from jonex_core.common.security_guards import assert_secure_jwt_secret
 from jonex_core.common.tenant import require_tenant
@@ -87,6 +89,8 @@ from .services.document_similarity_service import DocumentSimilarityService
 from .services.kb_type_service import enabled_kb_types, kb_type_options
 # 「更新模型」：文档行操作 → nexonto 再解析 → 草稿 → 人工确认导入。
 from .services.model_update import ModelUpdateService
+# TBox 写入后同步到 Ontology Builder（未配置/不可达时跳过）。
+from .services.ontology_builder_sync import OntologyBuilderSyncService
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +172,10 @@ _REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "delete_document": ("document_id", "knowledge_base_id"),
     "confirm_wiki_source_change": ("knowledge_base_id", "change_id", "add_document_ids", "remove_document_ids"),
     "get_wiki_source_change": ("knowledge_base_id", "change_id"),
+    "guide_wiki_review": ("knowledge_base_id", "operation"),
+    "get_wiki_conflicts": ("knowledge_base_id",),
+    "preview_wiki_decision": ("knowledge_base_id", "decision", "base_revision"),
+    "publish_wiki_decision": ("knowledge_base_id", "decision", "base_revision", "request_id"),
     "get_wiki_authored_workspace": ("knowledge_base_id",),
     "get_wiki_authored_article": ("knowledge_base_id", "path"),
     "save_wiki_authored_article": ("knowledge_base_id", "path"),
@@ -239,6 +247,7 @@ _REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "adjust_wiki_outline": ("knowledge_base_id", "instruction"),
     # ── [jonex] LLM-Wiki Schema 编译设置（方案 llmwiki-schema-settings-execution-plan §9）──
     "get_llm_wiki_schema": ("knowledge_base_id",),
+    "preview_wiki_composition": ("knowledge_base_id", "composition"),
     "save_llm_wiki_schema": ("knowledge_base_id", "expected_schema_version"),
     "apply_llm_wiki_schema": ("knowledge_base_id",),
     "export_llm_wiki_schema_yaml": ("knowledge_base_id",),
@@ -300,11 +309,17 @@ _REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
         "knowledge_base_id", "scope", "snapshot_id", "ontology_context_hash", "abox_assertions", "mode",
     ),
     "project_ontology_facts": ("knowledge_base_id",),
+    # 规则审查合格事实 → 本体实例投影（logic_engine 审查完成后调用，写 KB 本体图）
+    "project_logic_review_instances": ("knowledge_base_id", "document_id"),
     "save_compiled_schema": ("knowledge_base_id",),
     "reseed_compiled_schema": ("knowledge_base_id", "template_scenario_id"),
     "recompile_schema": ("knowledge_base_id",),
     "export_compiled_schema_yaml": ("knowledge_base_id",),
     "import_compiled_schema_yaml": ("knowledge_base_id", "yaml_text", "expected_schema_version"),
+    "migrate_compiled_schema_identity": ("knowledge_base_id",),
+    "list_compiled_schema_snapshots": ("knowledge_base_id",),
+    "get_compiled_schema_snapshot": ("knowledge_base_id", "snapshot_id"),
+    "restore_compiled_schema_snapshot": ("knowledge_base_id", "snapshot_id", "expected_schema_version"),
     "reextract_kb_documents": ("knowledge_base_id",),
     # ── 更新模型（文档行操作 → nexonto 再解析 → 草稿 → 人工确认导入）──
     "start_model_update": ("knowledge_base_id", "document_id"),
@@ -575,6 +590,7 @@ _REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "construct_abstract_schema": ("knowledge_base_id",),
     # status 必填：缺省值在 save() 里是 "proposed"，漏传会把已 active 的对齐降级。
     "save_abstract_schema": ("knowledge_base_id", "schema", "status", "expected_schema_version"),
+    "merge_abstract_schema": ("knowledge_base_id", "module_id", "schema"),
     # dry_run 是可选键（不在必填列）；正式导入还必须带 expected_schema_version，
     # 那道闸在服务层（首次导入传 0）。
     "import_abstract_schema": ("knowledge_base_id", "yaml_text"),
@@ -874,11 +890,14 @@ _STRUCTURED_ACTIONS = frozenset({
 #: 结构性派生（generate/construct/focus）仍在 `_STRUCTURED_ACTIONS`。
 _ONTOLOGY_ACTIONS = frozenset({
     "get_abstract_schema", "export_abstract_schema",
-    "save_abstract_schema", "import_abstract_schema",
+    "save_abstract_schema", "import_abstract_schema", "merge_abstract_schema",
     "list_abstract_schema_snapshots", "get_abstract_schema_snapshot",
     "restore_abstract_schema_snapshot",
-    # logic_engine 审核冻结 ABox 的只读 realization。
+    # logic_engine 审核冻结 ABox 的只读 realization 与语义上下文/图谱投影。
     "realize_logic_review_abox",
+    "get_ontology_semantic_context",
+    "project_ontology_facts",
+    "project_logic_review_instances",
     # 公理（T4）
     "list_ontology_axioms", "get_ontology_axiom",
     "validate_ontology_axioms", "import_ontology_axioms",
@@ -1361,6 +1380,8 @@ _KB_GRANT_EXCLUDED_ACTIONS = frozenset({
 
 # 空间内写（owner / manager）
 _WIKI_EDITOR_ACTIONS = frozenset({
+    "guide_wiki_review",
+    "get_wiki_conflicts","preview_wiki_decision","publish_wiki_decision",
     "get_wiki_authored_workspace", "get_wiki_authored_article", "save_wiki_authored_article",
     "save_wiki_authored_outline", "publish_wiki_authored", "restore_wiki_authored",
     "upload_wiki_authored_asset", "get_wiki_draft_asset",
@@ -1403,6 +1424,8 @@ _SPACE_WRITE_ACTIONS = _WIKI_EDITOR_ACTIONS | frozenset({
     # 跨模态对齐：建议生成与审批都写库（proposed / 状态流转），与血缘写同权限级
     "suggest_ontology_alignments", "set_ontology_alignment_status",
     "create_ontology_instance", "update_ontology_instance", "delete_ontology_instance",
+    # 规则审查事实投影写 KB 本体图（Neo4j）：与 create_ontology_instance 同权限级
+    "project_logic_review_instances",
     "create_ontology_relation", "update_ontology_relation", "delete_ontology_relation",
     "create_synonym", "update_synonym", "delete_synonym", "import_synonyms",
     # 血缘边逐条 CRUD：三个写动作都要进本表 —— 缺了不会报错，只会让空间写闸门
@@ -1446,6 +1469,7 @@ _SPACE_WRITE_ACTIONS = _WIKI_EDITOR_ACTIONS | frozenset({
     # KB 级模型配置：写与解析设置同口径（空间管理者/租户管理员/kb_manager 授权）
     "save_model_settings",
     "save_compiled_schema", "import_compiled_schema_yaml", "reseed_compiled_schema",
+    "migrate_compiled_schema_identity", "restore_compiled_schema_snapshot",
     # 公理导入写公理表（T4）；状态启停改公理生命周期，同样按写口径
     "import_ontology_axioms", "set_axiom_status",
     "create_ontology_axiom", "update_ontology_axiom", "delete_ontology_axiom",
@@ -1461,7 +1485,7 @@ _SPACE_WRITE_ACTIONS = _WIKI_EDITOR_ACTIONS | frozenset({
     "delete_ontology_constraint_def",
     # 抽象 schema：生成与确认都写库，与 save_compiled_schema 同级
     "generate_abstract_schema", "save_abstract_schema", "construct_abstract_schema",
-    "import_abstract_schema",
+    "import_abstract_schema", "merge_abstract_schema",
     # 快照还原会走公开保存（写库 + 版本推进）；列表/详情是读动作，不进本表。
     "restore_abstract_schema_snapshot",
     # 落点后台 run：start 只是建单，但后台任务会写 schema（landing_pass /
@@ -1476,6 +1500,7 @@ _SPACE_WRITE_ACTIONS = _WIKI_EDITOR_ACTIONS | frozenset({
     "recompile_schema", "reextract_kb_documents", "retry_ontology_extract",
     # 更新模型：发起再解析调 LLM（有成本），导入草稿写 compiled schema —— 都按写口径
     "start_model_update", "apply_model_update",
+    "preview_wiki_composition",
     "save_llm_wiki_schema", "import_llm_wiki_schema_yaml",
     "apply_llm_wiki_schema", "recompile_llm_wiki_schema_outdated_documents",
     # [jonex] Wiki 阅读目录生成/调整（LLM 调用有成本，按写口径：KB 管理者/空间管理者）
@@ -1564,6 +1589,7 @@ _SPACE_READ_ACTIONS = frozenset({
     "get_ontology_graph", "get_ontology_statistics",
     "expand_ontology_neighbors", "search_ontology_entities",
     "get_compiled_schema", "export_compiled_schema_yaml", "export_llm_wiki_schema_yaml",
+    "list_compiled_schema_snapshots", "get_compiled_schema_snapshot",
     # 公理读动作（T4）；状态变更预览只读、不写库
     "list_ontology_axioms", "get_ontology_axiom",
     "validate_ontology_axioms", "export_ontology_axioms",
@@ -1757,6 +1783,13 @@ _SERVICE_ID_ACTIONS = frozenset({
 })
 
 
+async def _project_logic_review_instances(tenant_id: str, data: dict) -> dict:
+    """供 logic_engine 调用的审查事实投影：把合格事实写成 KB 本体实例（写 Neo4j）。"""
+    from .services.logic_review_projection import project_logic_review_instances
+
+    return await project_logic_review_instances(tenant_id, data)
+
+
 async def _realize_logic_review_abox(tenant_id: str, data: dict) -> dict:
     """供 logic_engine 调用的冻结 ABox realization，永不写 ontology。"""
     from .services.logic_ontology_realization import realize_logic_review_abox
@@ -1769,6 +1802,7 @@ async def _realize_logic_review_abox(tenant_id: str, data: dict) -> dict:
         ontology_context_hash=str(data.get("ontology_context_hash") or ""),
         abox_assertions=list(data.get("abox_assertions") or []),
         mode=str(data.get("mode") or "shadow"),
+        snapshot_canonicalizer_version=str(data.get("snapshot_canonicalizer_version") or ""),
     )
 
 
@@ -1814,6 +1848,8 @@ class KnowledgeBaseCapability(BaseCapability):
     # 清单与方案 §15 一致——这些 action 当前都在 dispatch 直接分发、无 kb_type 校验。
     _ONTOLOGY_GATED_ACTIONS = {
         "get_compiled_schema",
+        "get_ontology_semantic_context",
+        "project_ontology_facts",
         # KB 级生命周期状态 / 重编译预览：同为「本体 schema 消费方」，openkb KB 一律拒绝
         "get_kb_compiled_schema_status",
         "preview_kb_compiled_schema_recompile",
@@ -1824,6 +1860,10 @@ class KnowledgeBaseCapability(BaseCapability):
         "recompile_schema",
         "export_compiled_schema_yaml",
         "import_compiled_schema_yaml",
+        "migrate_compiled_schema_identity",
+        "list_compiled_schema_snapshots",
+        "get_compiled_schema_snapshot",
+        "restore_compiled_schema_snapshot",
         "reextract_kb_documents",
         # 更新模型以 compiled schema 为种子，openkb 没有本体 schema 可更新
         "start_model_update", "get_model_update_status", "apply_model_update",
@@ -2446,6 +2486,156 @@ class KnowledgeBaseCapability(BaseCapability):
         model_update = ModelUpdateService(
             compiler=compiler, documents=docs, knowledge_infos=kbinfo,
         )
+        tbox_sync = OntologyBuilderSyncService(
+            compiler=compiler, knowledge_infos=kbinfo,
+        )
+
+        async def _sync_tbox_to_ontology_builder(
+            tenant_id: str, knowledge_base_id: str,
+        ) -> None:
+            """TBox 写入后 best-effort 同步到 Ontology Builder；未配置/不可达跳过。"""
+            try:
+                outcome = await tbox_sync.sync_compiled_schema(
+                    tenant_id, knowledge_base_id,
+                )
+                if outcome.get("status") == "failed":
+                    logger.warning(
+                        "Ontology Builder TBox 同步失败 kb=%s: %s",
+                        knowledge_base_id, outcome.get("detail"),
+                    )
+                elif outcome.get("warnings"):
+                    logger.warning(
+                        "Ontology Builder TBox 同步回退/告警 kb=%s: %s",
+                        knowledge_base_id,
+                        "; ".join(str(item) for item in outcome["warnings"]),
+                    )
+            except Exception as exc:  # noqa: BLE001 — 不影响本地保存/导入/更新
+                logger.warning(
+                    "Ontology Builder TBox 同步异常 kb=%s: %s",
+                    knowledge_base_id, exc,
+                )
+
+        def _sync_after_definition_write(action):
+            """本体定义写动作成功后 best-effort 同步 compiled schema 到 Ontology Builder。
+
+            `/ontology/definitions/*` 的写动作在服务层提交事务并投影到 compiled
+            schema 后返回；这里统一补同步，避免定义页签的 TBox 修改漏同步。
+            """
+            async def _wrapped(r, d):
+                result = await action(r, d)
+                await _sync_tbox_to_ontology_builder(
+                    r.tenant_id, d["knowledge_base_id"],
+                )
+                return result
+
+            return _wrapped
+
+        async def _save_compiled_schema(r, d):
+            """保存编译 schema：省略 data_source_id 为知识库级，显式传入为数据源级。
+
+            知识库级保存继续交给 `compiler.save_compiled_schema`（含抽象 schema
+            防洗行护栏、乐观锁校验与定义表同步）；显式传入空白 data_source_id
+            属于错误调用，在能力层提前按 400 拒绝。成功后同步 compiled schema 到
+            Ontology Builder（数据源级保存不同步）。
+            """
+            _require_nonblank(d, "knowledge_base_id")
+            if "data_source_id" in d and d.get("data_source_id") is not None:
+                raw_ds = d.get("data_source_id")
+                if not isinstance(raw_ds, str) or not raw_ds.strip():
+                    raise InvalidParameterError(
+                        message=translate(
+                            "err.ontology.invalid_data_source_id",
+                            fallback="data_source_id 不能为空字符串；知识库级保存请省略该字段",
+                        ),
+                        details={"field": "data_source_id", "reason": "blank"},
+                    )
+                data_source_id = raw_ds.strip()
+            else:
+                data_source_id = None
+            expected_version = d.get("expected_schema_version")
+            if (
+                expected_version is None
+                or isinstance(expected_version, bool)
+                or not isinstance(expected_version, int)
+            ):
+                raise InvalidParameterError(
+                    message=translate(
+                        "err.ontology.missing_schema_version",
+                        fallback="缺少 expected_schema_version",
+                    ),
+                    details={
+                        "field": "expected_schema_version",
+                        "reason": "required",
+                    },
+                )
+            result = await compiler.save_compiled_schema(
+                r.tenant_id, d["knowledge_base_id"],
+                d.get("entity_types", []), d.get("relation_types", []),
+                edited_by=r.user_id,
+                constraints=(d["constraints"] if "constraints" in d else None),
+                expected_schema_version=expected_version,
+                data_source_id=data_source_id,
+            )
+            if data_source_id is None:
+                await _sync_tbox_to_ontology_builder(
+                    r.tenant_id, d["knowledge_base_id"],
+                )
+            return result
+
+        async def _import_compiled_schema_yaml(r, d):
+            dry_run = d.get("dry_run", True)
+            result = await compiler.import_compiled_schema_yaml(
+                d["knowledge_base_id"], r.tenant_id,
+                d["yaml_text"], d["expected_schema_version"],
+                dry_run=dry_run,
+            )
+            if (
+                not dry_run
+                and isinstance(result, dict)
+                and not result.get("errors")
+                and not result.get("blocking_unsupported_sections")
+            ):
+                await _sync_tbox_to_ontology_builder(
+                    r.tenant_id, d["knowledge_base_id"],
+                )
+            return result
+
+        async def _apply_model_update(r, d):
+            result = await model_update.apply(
+                r.tenant_id, d["knowledge_base_id"], d["job_id"],
+                confirm_removed=d.get("confirm_removed") is True,
+                confirm_modified=d.get("confirm_modified") is True,
+                approved_changes=d.get("approved_changes"),
+                user_id=r.user_id, username=r.username, ip=r.ip,
+            )
+            await _sync_tbox_to_ontology_builder(
+                r.tenant_id, d["knowledge_base_id"],
+            )
+            return result
+
+        async def _restore_compiled_schema_snapshot(r, d):
+            result = await compiler.restore_compiled_schema_snapshot(
+                r.tenant_id, d["knowledge_base_id"], d["snapshot_id"],
+                d["expected_schema_version"],
+                edited_by=r.user_id or None,
+            )
+            await _sync_tbox_to_ontology_builder(
+                r.tenant_id, d["knowledge_base_id"],
+            )
+            return result
+
+        async def _migrate_compiled_schema_identity(r, d):
+            dry_run = d.get("dry_run", True)
+            result = await compiler.migrate_compiled_schema_identity(
+                r.tenant_id, d["knowledge_base_id"],
+                d.get("expected_schema_version"),
+                dry_run=dry_run,
+            )
+            if not dry_run and result.get("requires_migration"):
+                await _sync_tbox_to_ontology_builder(
+                    r.tenant_id, d["knowledge_base_id"],
+                )
+            return result
 
         # 试跑抽取期工具声明：空 KB 必须在能力层拒掉（空串会让空间闸门整段跳过）
         async def _preview_extract_tool(r, d):
@@ -2496,33 +2686,6 @@ class KnowledgeBaseCapability(BaseCapability):
 
         # 落点后台 run（Task 12）：建单与轮询。**调度必须在会话块之外** —— 会话
         # 在块退出时才 commit，任务若先跑会按 run_id 查不到这一行。
-        async def _save_compiled_schema(r, d):
-            """KB 级整份保存已停用（新编译配置走 /ontology/definitions/*）。
-
-            数据源级（data_source_id 非空）仍保留给数据源 schema 编辑；
-            模板 / YAML / reseed / recompile 走各自的独立 action，不受此影响。
-            """
-            if not str(d.get("data_source_id") or "").strip():
-                raise OperationNotSupportedError(
-                    message=translate(
-                        "err.ontology.kb_level_write_deprecated",
-                        fallback="KB 级整份编译 Schema 保存已停用，请使用新的编译配置接口",
-                    ),
-                    details={
-                        "field": "data_source_id",
-                        "reason": "kb_level_write_deprecated",
-                        "replacement": "/ontology/definitions/*",
-                    },
-                )
-            return await compiler.save_compiled_schema(
-                r.tenant_id, d["knowledge_base_id"],
-                d.get("entity_types", []), d.get("relation_types", []),
-                edited_by=r.user_id,
-                constraints=(d["constraints"] if "constraints" in d else None),
-                expected_schema_version=d.get("expected_schema_version"),
-                data_source_id=d.get("data_source_id"),
-            )
-
         async def _start_landing_run(r, d):
             from .services.landing_agent.run_service import (  # noqa: PLC0415
                 LandingRunService,
@@ -2918,7 +3081,8 @@ class KnowledgeBaseCapability(BaseCapability):
             # document_id 非空 = 文档级阅读视图：页面清单按文档过滤 + 目录做过滤投影
             "get_wiki_outline": lambda r, d: wo.get_view(
                 r.tenant_id, d["knowledge_base_id"], d.get("document_id", ""),
-                **({"bundle_sha": d["bundle_sha"]} if d.get("bundle_sha") else {})),
+                **({"bundle_sha": d["bundle_sha"]} if d.get("bundle_sha") else {}),
+                **({"view": d.get("view", "")} if d.get("view") else {})),
             # MCP 列式浏览：带语义全库图（BFS / depth / limit 都在 MCP 侧）
             "get_wiki_page_graph": lambda r, d: wb.get_page_graph(
                 r.tenant_id, d["knowledge_base_id"]),
@@ -2929,6 +3093,7 @@ class KnowledgeBaseCapability(BaseCapability):
             # ── [jonex] LLM-Wiki Schema 编译设置 ──
             "get_llm_wiki_schema": lambda r, d: lws.get_schema(
                 r.tenant_id, d["knowledge_base_id"]),
+            "preview_wiki_composition": lambda r, d: lws.preview_composition(r.tenant_id, d),
             "save_llm_wiki_schema": lambda r, d: lws.save_schema(
                 r.tenant_id, d, user_id=r.user_id),
             "apply_llm_wiki_schema": lambda r, d: lws.apply_schema_to_engine(
@@ -3044,6 +3209,7 @@ class KnowledgeBaseCapability(BaseCapability):
             # 生成/确认都写库（_SPACE_WRITE_ACTIONS），读取是空间内读。
             "get_abstract_schema": lambda r, d: abs_schema.get(
                 r.tenant_id, d["knowledge_base_id"],
+                publish_view=d.get("publish_view") is True,
             ),
             # 聚焦解析：prompt 原样透传（空串由服务层顶回 1001）；不落库、不占守卫
             "preview_focus_abstract_schema": lambda r, d: abs_schema.preview_focus(
@@ -3090,6 +3256,15 @@ class KnowledgeBaseCapability(BaseCapability):
                 edited_by=r.user_id or "",
                 expected_version=d.get("expected_schema_version"),
             ),
+            "merge_abstract_schema": lambda r, d: abs_schema.merge(
+                r.tenant_id, d["knowledge_base_id"], d.get("schema") or {},
+                module_id=d.get("module_id") or "",
+                status=d.get("status") or "active",
+                expected_schema_version=d.get("expected_schema_version"),
+                dry_run=d.get("dry_run") is True,
+                adopt_module=d.get("adopt_module") is True,
+                user_id=r.user_id or "",
+            ),
             # TBox 导入（2026-10-13 线）：YAML → 映射 → 反序合并 → save（乐观锁）。
             # 布尔口径同 force：只认真 `true`；`dry_run` = 只算 diff 不写库（免版本）。
             "import_abstract_schema": lambda r, d: abs_schema.import_tbox(
@@ -3129,6 +3304,7 @@ class KnowledgeBaseCapability(BaseCapability):
             "delete_ontology_axiom": lambda r, d: ax.delete_axiom(
                 r.tenant_id, d["knowledge_base_id"], d["axiom_key"],
                 user_id=r.user_id or "",
+                force=d.get("force") is True,
             ),
             # ── 本体定义（对象 / 属性 / 关系 / 约束）──
             "get_ontology_definition_tree": lambda r, d: defs.get_tree(
@@ -3238,6 +3414,7 @@ class KnowledgeBaseCapability(BaseCapability):
                 dry_run=d.get("dry_run") is True,
                 mode=d.get("mode") or "merge",
                 removed_axiom_keys=d.get("removed_axiom_keys"),
+                force=d.get("force") is True,
             ),
             "export_ontology_axioms": lambda r, d: ax.export_axioms(
                 r.tenant_id, d["knowledge_base_id"],
@@ -3348,6 +3525,9 @@ class KnowledgeBaseCapability(BaseCapability):
                 r.tenant_id, d["knowledge_base_id"],
                 document_id=d.get("document_id"), limit=int(d.get("limit") or 500),
             ),
+            "project_logic_review_instances": lambda r, d: _project_logic_review_instances(
+                r.tenant_id, d,
+            ),
             "save_compiled_schema": _save_compiled_schema,
             "reseed_compiled_schema": lambda r, d: compiler.reseed_from_template(
                 r.tenant_id, d["knowledge_base_id"],
@@ -3364,12 +3544,20 @@ class KnowledgeBaseCapability(BaseCapability):
             # ── [jonex] compiled schema YAML 导入导出 ──
             "export_compiled_schema_yaml": lambda r, d: compiler.export_compiled_schema_yaml(
                 d["knowledge_base_id"], r.tenant_id,
+                profile=d.get("profile"),
+                format_version=int(d.get("format_version") or 3),
             ),
-            "import_compiled_schema_yaml": lambda r, d: compiler.import_compiled_schema_yaml(
-                d["knowledge_base_id"], r.tenant_id,
-                d["yaml_text"], d["expected_schema_version"],
-                dry_run=d.get("dry_run", True),
+            "import_compiled_schema_yaml": _import_compiled_schema_yaml,
+            "migrate_compiled_schema_identity": _migrate_compiled_schema_identity,
+            "list_compiled_schema_snapshots": lambda r, d: compiler.list_compiled_schema_snapshots(
+                r.tenant_id, d["knowledge_base_id"],
+                data_source_id=d.get("data_source_id"),
+                limit=int(d.get("limit") or 20),
             ),
+            "get_compiled_schema_snapshot": lambda r, d: compiler.get_compiled_schema_snapshot(
+                r.tenant_id, d["knowledge_base_id"], d["snapshot_id"],
+            ),
+            "restore_compiled_schema_snapshot": _restore_compiled_schema_snapshot,
             # ── 更新模型（文档行操作 → nexonto 再解析 → 草稿 → 人工确认导入）──
             "start_model_update": lambda r, d: model_update.start(
                 r.tenant_id, d["knowledge_base_id"], d["document_id"],
@@ -3378,10 +3566,7 @@ class KnowledgeBaseCapability(BaseCapability):
             "get_model_update_status": lambda r, d: model_update.get_status(
                 r.tenant_id, d["knowledge_base_id"], d["job_id"],
             ),
-            "apply_model_update": lambda r, d: model_update.apply(
-                r.tenant_id, d["knowledge_base_id"], d["job_id"],
-                user_id=r.user_id, username=r.username, ip=r.ip,
-            ),
+            "apply_model_update": _apply_model_update,
             # ── KB 级按新 schema 批量重抽本体（C→B 联动，走对账被动）──
             "reextract_kb_documents": lambda r, d: ontology.reextract_kb_documents(
                 r.tenant_id, d["knowledge_base_id"],
@@ -3738,6 +3923,26 @@ class KnowledgeBaseCapability(BaseCapability):
             "open_api_request_upload": open_api.request_upload,
             "open_api_get_operation": open_api.get_operation,
             "open_api_list_knowledge_bases": open_api.list_knowledge_bases,
+            "open_api_list_documents": open_api.list_documents,
+            "open_api_list_compile_assets": open_api.list_compile_assets,
+            "open_api_get_compile_asset": open_api.get_compile_asset,
+            "open_api_list_data_assets": open_api.list_data_assets,
+            "open_api_get_data_asset": open_api.get_data_asset,
+            "open_api_get_data_asset_columns": open_api.get_data_asset_columns,
+            "open_api_get_data_asset_lineage": open_api.get_data_asset_lineage,
+            "open_api_get_data_asset_profile": open_api.get_data_asset_profile,
+            "open_api_manage_data_asset": open_api.manage_data_asset,
+            "open_api_publish_data_asset": open_api.publish_data_asset,
+            "open_api_archive_data_asset": open_api.archive_data_asset,
+            "open_api_delete_data_asset": open_api.delete_data_asset,
+            "open_api_list_search_feedback": open_api.list_search_feedback,
+            "open_api_get_search_feedback_stats": open_api.get_search_feedback_stats,
+            "open_api_toggle_search_feedback_adopted": open_api.toggle_search_feedback_adopted,
+            "open_api_delete_search_feedback": open_api.delete_search_feedback,
+            "open_api_list_answer_feedback": open_api.list_answer_feedback,
+            "open_api_get_answer_feedback_stats": open_api.get_answer_feedback_stats,
+            "open_api_toggle_answer_feedback_adopted": open_api.toggle_answer_feedback_adopted,
+            "open_api_delete_answer_feedback": open_api.delete_answer_feedback,
             "open_api_archive_document": open_api.archive_document,
             "open_api_restore_document": open_api.restore_document,
             "open_api_get_document": open_api.get_document,
@@ -3999,6 +4204,20 @@ class KnowledgeBaseCapability(BaseCapability):
             # ── 演化语料治理（Task 6）：自动播种 ──
             "evolution_seed_corpus": lambda r, d: _evolution_seed_corpus(r, d),
         }
+
+        # 本体定义写动作（对象/属性/关系/约束 CRUD）：服务层提交事务并投影到
+        # compiled schema 后返回，这里统一包一层 Ontology Builder TBox 同步。
+        for _definition_action in (
+            "create_ontology_object", "update_ontology_object", "delete_ontology_object",
+            "create_ontology_attribute", "update_ontology_attribute", "delete_ontology_attribute",
+            "create_ontology_relation_def", "update_ontology_relation_def",
+            "delete_ontology_relation_def", "set_ontology_relation_enabled",
+            "create_ontology_constraint_def", "update_ontology_constraint_def",
+            "delete_ontology_constraint_def",
+        ):
+            dispatch[_definition_action] = _sync_after_definition_write(
+                dispatch[_definition_action],
+            )
 
         # [jonex] 任务中心接入：运行方那两个入口（§4.1 ① 派活 `execute` / ② 删除
         # `remove_task`）。**就这一行，别自己往 `dispatch` 里塞方法** —— `bind()` 兜住
@@ -4320,6 +4539,10 @@ class KnowledgeBaseCapability(BaseCapability):
             return await service.asset(*scope, data["asset_id"], draft=action == "get_wiki_draft_asset",
                                        bundle_sha=data.get("bundle_sha", ""))
         handler = {
+            "guide_wiki_review": service.guide,
+            "get_wiki_conflicts": service.conflicts,
+            "preview_wiki_decision": service.preview_decision,
+            "publish_wiki_decision": service.publish_decision,
             "save_wiki_authored_article": service.save_article,
             "save_wiki_authored_outline": service.save_outline,
             "publish_wiki_authored": service.publish,
@@ -4783,6 +5006,13 @@ class KnowledgeBaseCapability(BaseCapability):
         data = request.payload.get("data") or {}
         if not isinstance(data, dict):
             return False
+        # 仅超管可用的动作：普通 Key 即使缺字段也放行进 handler，
+        # 由 handler 的 super-only 闸门统一返回稳定 403（不泄露参数/资源信息）。
+        if (
+            action in OPEN_API_SUPER_KEY_ONLY_ACTIONS
+            and not is_super_admin_context(request.context)
+        ):
+            return True
         return all(data.get(field) is not None for field in _REQUIRED_FIELDS.get(action, ()))
 
     async def _require_structured_enabled(self, tenant_id: str, data: dict) -> None:
