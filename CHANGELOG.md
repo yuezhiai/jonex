@@ -4,6 +4,29 @@ All notable changes to Jonex Platform will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project intends to follow [Semantic Versioning](https://semver.org/). Release sections are dated by public release; version tags have not yet been adopted.
 
+## [2026-12-31]
+
+### Added
+
+- Ontology exchange v3 contract with schema, fixtures, builder sync, validation and compiled schema save history.
+- Open API two-layer permissions, tenant super keys, space scope and key management moved to ecosystem management.
+- Logic engine: review ontology projection and report enrichment.
+- Jonex Wiki: guided review, reader pages and wiki review guides.
+- Platform: audit action groups, high-risk alerts, tenant admin audit, step-up security and audit cold archive.
+- Ecosystem management schema and console updates.
+- Knowledge-base data asset governance overlay and ontology status constraints.
+
+### Changed
+
+- Knowledge-base document, review projection and service updates.
+- Business domain skill and template updates; task center open task and space repositories.
+- Frontend core-business, platform management, shared shell updates and gateway/MCP updates.
+- Deployment migrations and environment templates refreshed.
+
+### Fixed
+
+- Core configuration, storage and runtime hardening; OpenAPI key permission edge cases.
+
 ## [2026-12-17]
 
 ### Added
