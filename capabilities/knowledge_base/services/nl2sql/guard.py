@@ -23,6 +23,7 @@ from dataclasses import dataclass
 
 import sqlglot
 from sqlglot import exp
+from sqlglot.optimizer.scope import traverse_scope
 
 # 方言别名表与服务层共用一份（`services/schema_source._ENGINES`），不在本文件另立第三张：
 # 改那边等于改这里，改一处要改两处。
@@ -86,8 +87,18 @@ _FORBIDDEN = (
     "insert", "update", "delete", "drop", "alter", "create", "truncate",
     "grant", "revoke", "merge", "call", "exec", "execute", "into",
     "begin", "commit", "rollback", "set", "copy", "vacuum", "analyze",
-    # 拖时间/读文件一类的函数名，出现即拒
-    "pg_sleep", "sleep", "benchmark", "load_file", "xp_cmdshell",
+    # 拖时间/读文件/会话设置/XML 导出等函数名，出现即拒
+    "pg_sleep", "pg_sleep_for", "pg_sleep_until",
+    "sleep", "benchmark", "load_file", "xp_cmdshell",
+    "set_config",
+    "query_to_xml", "query_to_xmlschema", "query_to_xml_and_xmlschema",
+    "table_to_xml", "table_to_xmlschema", "table_to_xml_and_xmlschema",
+    "database_to_xml", "database_to_xmlschema", "database_to_xml_and_xmlschema",
+    "schema_to_xml", "schema_to_xmlschema", "schema_to_xml_and_xmlschema",
+    "cursor_to_xml", "cursor_to_xmlschema",
+    "pg_read_file", "pg_read_binary_file", "pg_stat_file",
+    "pg_ls_dir", "pg_ls_logdir", "pg_ls_waldir", "pg_ls_tmpdir",
+    "pg_terminate_backend", "pg_cancel_backend", "pg_reload_conf",
 )
 
 _FORBIDDEN_RE = re.compile(r"\b(" + "|".join(_FORBIDDEN) + r")\b", re.IGNORECASE)
@@ -209,20 +220,22 @@ def _ast_referenced_tables(body: str, engine: str) -> set[str] | None:
     for source in (*tree.find_all(exp.From), *tree.find_all(exp.Join)):
         if not isinstance(source.this, _TABLE_SOURCE_NODES):
             return None
-    cte_names = {
-        str(cte.alias_or_name).lower()
-        for cte in tree.find_all(exp.CTE)
-        if cte.alias_or_name
-    }
+    cte_table_ids: set[int] = set()
+    if tree.find(exp.CTE) is not None:
+        for scope in traverse_scope(tree):
+            visible_ctes = {str(k).lower() for k in scope.cte_sources}
+            for table in scope.tables:
+                qualified = bool((table.db or "").strip() or (table.catalog or "").strip())
+                if not qualified and (table.name or "").strip().lower() in visible_ctes:
+                    cte_table_ids.add(id(table))
     found: set[str] = set()
     for table in tree.find_all(exp.Table):
         name = (table.name or "").strip()
         if not name:
             return None
-        # CTE 名不能被 schema 限定：`public.apply_jobs` 里的 `apply_jobs` 是真表，
-        # 不能因为同名的 CTE 存在就被剔掉（否则那句 SQL 的越权表会被静默放过）。
-        qualified = bool((table.db or "").strip() or (table.catalog or "").strip())
-        if not qualified and name.lower() in cte_names:
+        # CTE 名不能被 schema 限定，且只在定义它的词法作用域内可见：
+        # 子查询内部定义的同名 CTE 不能抵消外层对真实物理表的引用。
+        if id(table) in cte_table_ids:
             continue
         # 保留限定段（`catalog.db.schema.table`，按非空段拼接）：白名单按后缀匹配逐条判。
         # ⚠️ 必须用 `table.parts`（列出全部标识符）：四段名 `srv.db.schema.table` 在
